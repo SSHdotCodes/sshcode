@@ -19,6 +19,19 @@ const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 const primitives = nodeNoisePrimitives;
 
 export const deviceIdPattern = /^[A-Za-z0-9_-]{21}[AQgw]$/;
+
+/**
+ * A new device ID. It is typed after `e2e remove`, where a leading "-" reads as a flag, so
+ * an ID that begins with one (1 in 64) is drawn again.
+ */
+export const newDeviceId = (randomBytes: (size: number) => Uint8Array): string => {
+  let id = "";
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    id = Buffer.from(randomBytes(16)).toString("base64url");
+    if (!id.startsWith("-")) break;
+  }
+  return id;
+};
 const publicKeyPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const IsoTimestamp = Schema.String.check(
   Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
@@ -511,7 +524,7 @@ const make = Effect.gen(function* () {
           const at = yield* nowIso;
           const device = {
             ...input,
-            id: Buffer.from(primitives.randomBytes(16)).toString("base64url"),
+            id: newDeviceId((size) => primitives.randomBytes(size)),
             publicKey: Buffer.from(key).toString("base64url"),
             enrolledAt: at,
           };

@@ -48,6 +48,17 @@ export function availableDefaultHarnesses(providers: ReadonlyArray<ServerProvide
   );
 }
 
+/**
+ * The harnesses a new chat can start on right now: the ones offered as defaults, minus any
+ * that is signed out. Settings still lists a signed-out harness so it can be chosen and
+ * signed in; a new chat never lands on it by itself.
+ */
+export function startableHarnesses(providers: ReadonlyArray<ServerProvider>) {
+  return availableDefaultHarnesses(providers).filter(
+    (provider) => provider.auth?.status !== "unauthenticated",
+  );
+}
+
 /** Shared settings rows keep native labels and invalid-choice feedback consistent on both clients. */
 export function harnessDefaultsControls(provider: ServerProvider, state: HarnessDefaultsState) {
   const override = state.harnesses[provider.instanceId];

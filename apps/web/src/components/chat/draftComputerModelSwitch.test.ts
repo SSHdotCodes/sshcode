@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import {
   draftComputerModelFallbackMessage,
+  draftComputerUsedModels,
   resolveDraftComputerModel,
 } from "./draftComputerModelSwitch";
 
@@ -115,5 +116,95 @@ describe("switching the computer in a new chat", () => {
     expect(
       draftComputerModelFallbackMessage(note, tower, { ...selection, model: "sonnet" }),
     ).toBeNull();
+  });
+});
+
+describe("a new chat's model on a computer where its own is not set up", () => {
+  const muse = ProviderInstanceId.make("muse");
+  const wonder: ModelSelection = { instanceId: muse, model: "wonder" };
+  // Muse installed but signed out: it lists one placeholder model and is the default harness.
+  const signedOutMuse = {
+    instanceId: muse,
+    driver: "muse",
+    enabled: true,
+    installed: true,
+    auth: { status: "unauthenticated" },
+    isHarnessDefault: true,
+    models: [{ slug: "default", name: "default" }],
+  } as unknown as ServerProvider;
+  const defaults = { defaultHarness: muse, harnesses: {} };
+
+  it("never lands on the signed-out harness, even as that computer's default", () => {
+    expect(
+      resolveDraftComputerModel(
+        config(signedOutMuse, provider(codex), provider(claude)),
+        project,
+        wonder,
+        "muse",
+        defaults,
+      ),
+    ).toEqual({ kind: "fallback", selection: { instanceId: claude, model: "opus" } });
+  });
+
+  it("prefers a model the owner starts chats with, on that computer's account of it", () => {
+    // The Mac's account is called `codex`; this computer has the same harness as `codex_work`.
+    const used = [
+      { selection: { instanceId: ProviderInstanceId.make("pi_open"), model: "glm" }, driver: "pi" },
+      {
+        selection: {
+          instanceId: codex,
+          model: "gpt",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        driver: "codex",
+      },
+      { selection: { instanceId: claude, model: "opus" }, driver: "claudeAgent" },
+    ];
+    expect(
+      resolveDraftComputerModel(
+        config(signedOutMuse, provider(claude), provider(work)),
+        project,
+        wonder,
+        "muse",
+        defaults,
+        used,
+      ),
+    ).toEqual({
+      kind: "fallback",
+      selection: {
+        instanceId: work,
+        model: "gpt",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    });
+  });
+
+  it("ranks what the owner starts chats with, not what subagents ran", () => {
+    const now = Date.parse("2026-11-30T12:00:00Z");
+    const chat = (createdBy: string, daysAgo: number, modelSelection: ModelSelection) => ({
+      environmentId: mac,
+      source: { createdBy },
+      createdAt: new Date(now - daysAgo * 86_400_000).toISOString(),
+      modelSelection,
+    });
+    const opus: ModelSelection = { instanceId: claude, model: "opus" };
+    const gpt: ModelSelection = { instanceId: codex, model: "gpt" };
+    expect(
+      draftComputerUsedModels(
+        [
+          chat("user", 1, opus),
+          chat("user", 2, opus),
+          chat("user", 1, gpt),
+          chat("agent", 0, wonder),
+          chat("agent", 0, wonder),
+          chat("agent", 0, wonder),
+        ],
+        new Map([[mac, { providers: [provider(claude)] }]]),
+        now,
+      ),
+    ).toEqual([
+      { selection: opus, driver: "claudeAgent" },
+      { selection: gpt, driver: null },
+    ]);
   });
 });

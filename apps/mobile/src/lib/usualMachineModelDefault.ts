@@ -1,5 +1,5 @@
 import type { ModelSelection, ServerProvider, ServerSettings } from "@t3tools/contracts";
-import { availableDefaultHarnesses } from "@t3tools/shared/harnessDefaults";
+import { startableHarnesses } from "@t3tools/shared/harnessDefaults";
 
 /**
  * The usual machine's default model (its server's `defaultModelSelection`) as
@@ -19,7 +19,7 @@ export function borrowDefaultModelSelection(
   const driver =
     from.providers.find((provider) => provider.instanceId === selection.instanceId)?.driver ??
     from.settings.providerInstances[selection.instanceId]?.driver;
-  const candidates = availableDefaultHarnesses(to.providers).filter(
+  const candidates = startableHarnesses(to.providers).filter(
     (provider) =>
       (driver === undefined
         ? provider.instanceId === selection.instanceId

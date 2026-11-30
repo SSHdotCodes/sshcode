@@ -117,7 +117,10 @@ it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         { blockers: [] },
       ]);
       expect(yield* fs.readDirectory(stateDir)).toEqual(originalFiles);
-      const key = generateKeyPair(nodeNoisePrimitives);
+      // A key that begins with "-" reads as a flag here; a person would put "--" before it.
+      let key = generateKeyPair(nodeNoisePrimitives);
+      while (Buffer.from(key.publicKey).toString("base64url").startsWith("-"))
+        key = generateKeyPair(nodeNoisePrimitives);
       key.privateKey.fill(0);
       const publicKey = Buffer.from(key.publicKey).toString("base64url");
       yield* run(["e2e", "enroll-key", publicKey, "Headless client", "--base-dir", baseDir]);

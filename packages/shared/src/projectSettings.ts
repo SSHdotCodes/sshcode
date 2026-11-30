@@ -18,7 +18,8 @@ import {
   type WorktreeCleanupRules,
 } from "@t3tools/contracts";
 import { pickAccountForNewSession } from "./accountBalance.ts";
-import { availableDefaultHarnesses, defaultModelOptions } from "./harnessDefaults.ts";
+import { harnessStrengthRank } from "./continueOnModel.ts";
+import { defaultModelOptions, startableHarnesses } from "./harnessDefaults.ts";
 import { normalizeProjectPathForComparison } from "./path.ts";
 import { fallbackTextGenerationModelSelection } from "./serverSettings.ts";
 
@@ -313,12 +314,24 @@ export function nativeHarnessModelSelection(
   providers: ReadonlyArray<ServerProvider>,
   selection: ModelSelection | null | undefined,
 ): ModelSelection | null {
-  const provider =
-    availableDefaultHarnesses(providers).find((entry) => entry.isHarnessDefault) ??
-    providers.find((entry) => entry.instanceId === selection?.instanceId);
+  const startable = startableHarnesses(providers);
+  const saved = providers.find((entry) => entry.instanceId === selection?.instanceId);
+  // A saved default that is signed out gives way to a harness that can start a chat, the
+  // strongest first. With none signed in, the saved one stays and its card says to sign in.
+  const signedIn =
+    saved?.auth?.status === "unauthenticated"
+      ? startable
+          .map((entry, order) => ({ entry, order }))
+          .sort(
+            (a, b) =>
+              harnessStrengthRank(a.entry.driver) - harnessStrengthRank(b.entry.driver) ||
+              a.order - b.order,
+          )[0]?.entry
+      : undefined;
+  const provider = startable.find((entry) => entry.isHarnessDefault) ?? signedIn ?? saved;
   const model =
     provider?.models.find((entry) => entry.isDefault) ??
-    (provider?.isHarnessDefault ? provider.models[0] : undefined);
+    (provider?.isHarnessDefault || provider === signedIn ? provider?.models[0] : undefined);
   if (!provider || !model) return selection ?? null;
   const options = defaultModelOptions(model);
   return {
@@ -374,7 +387,7 @@ export function resolveNewChatModelSelection(input: {
     | null
     | undefined;
 }): ModelSelection | null {
-  const available = availableDefaultHarnesses(input.providers);
+  const available = startableHarnesses(input.providers);
   const onRoomierAccount = (selection: ModelSelection | null): ModelSelection | null => {
     if (!input.balanceAccounts || !selection) return selection;
     const pick = pickAccountForNewSession(input.providers, selection, {

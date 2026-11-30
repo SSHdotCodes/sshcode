@@ -31,7 +31,7 @@ import {
 import { PanelLoading } from "./ui/panel-loading";
 import { DiscordTypingIndicator } from "./chat/DiscordTypingIndicator";
 import { ICloudFolderNotice } from "./chat/ICloudFolderNotice";
-import { readThreadShell, readThreadShells } from "../state/entities";
+import { readServerConfigs, readThreadShell, readThreadShells } from "../state/entities";
 import { openQuestThread, questPanelRole } from "../questBridge";
 import {
   HarnessMascotDriver,
@@ -584,6 +584,7 @@ import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import {
   draftComputerModelFallbackMessage,
   draftComputerModelLabel,
+  draftComputerUsedModels,
   resolveDraftComputerModel,
   type DraftComputerModelFallback,
 } from "./chat/draftComputerModelSwitch";
@@ -5315,6 +5316,8 @@ export default function ChatView(props: ChatViewProps) {
     if (!pending || environmentId !== pending.environmentId || !serverConfig || !activeProject)
       return;
     let canceled = false;
+    // Read once per switch, not subscribed to: the owner's habits do not change mid-switch.
+    const used = draftComputerUsedModels(readThreadShells(), readServerConfigs(), Date.now());
     const resolve = (defaults: typeof harnessDefaultsQuery.data) =>
       resolveDraftComputerModel(
         serverConfig,
@@ -5322,6 +5325,7 @@ export default function ChatView(props: ChatViewProps) {
         pending.selection,
         pending.sourceDriver,
         defaults,
+        used,
       );
     const apply = (result: ReturnType<typeof resolve>) => {
       if (canceled) return;

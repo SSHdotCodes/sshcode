@@ -9,6 +9,11 @@ export function canContinueOnAnotherModel(
 
 // The strongest general harnesses first; others keep the order they were given in.
 const DRIVER_ORDER = ["claudeAgent", "codex", "grok"];
+/** Lower is stronger; every other harness ranks equal, after these. */
+export function harnessStrengthRank(driver: string): number {
+  const index = DRIVER_ORDER.indexOf(driver);
+  return index === -1 ? DRIVER_ORDER.length : index;
+}
 
 /**
  * The providers a chat whose model stopped can continue on, strongest harness first: not the
@@ -23,10 +28,7 @@ export function continueOnProviders<
       | undefined;
   },
 >(providers: ReadonlyArray<P>, failedInstanceId: string | null): P[] {
-  const rank = (driver: string) => {
-    const index = DRIVER_ORDER.indexOf(driver);
-    return index === -1 ? DRIVER_ORDER.length : index;
-  };
+  const rank = harnessStrengthRank;
   // A copied array sorted in place: the phone's Hermes has no Array#toSorted.
   const ranked = providers
     .filter(

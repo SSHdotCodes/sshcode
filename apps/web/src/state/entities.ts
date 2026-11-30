@@ -450,3 +450,8 @@ export function readEnvironmentThreadRefs(
 export function readThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
 }
+
+/** Every connected computer's config, read once rather than subscribed to. */
+export function readServerConfigs(): ReadonlyMap<EnvironmentId, ServerConfig> {
+  return appAtomRegistry.get(environmentServerConfigsAtom);
+}

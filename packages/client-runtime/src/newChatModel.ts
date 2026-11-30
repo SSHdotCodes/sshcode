@@ -97,3 +97,33 @@ export function matchNewTaskModelOnComputer(
     ...(options?.length ? { options } : {}),
   };
 }
+
+/** A model the owner starts chats with, and the harness of the account it ran on when known. */
+export interface UsedModelChoice {
+  readonly selection: ModelSelection;
+  readonly driver: string | null;
+}
+
+/**
+ * The first of the models the owner starts chats with that this computer can run now: where
+ * a new chat goes when its own model is not set up here. An account the computer does not
+ * have gives way to its account of the same harness.
+ */
+export function usedModelOnComputer(
+  config: Pick<T3ServerConfig, "providers" | "settings">,
+  projectId: ProjectId,
+  used: ReadonlyArray<UsedModelChoice>,
+): ModelSelection | null {
+  for (const { selection, driver } of used) {
+    const matched = matchNewTaskModelOnComputer(
+      config,
+      projectId,
+      selection,
+      driver ??
+        config.providers.find((provider) => provider.instanceId === selection.instanceId)?.driver ??
+        null,
+    );
+    if (matched) return matched;
+  }
+  return null;
+}

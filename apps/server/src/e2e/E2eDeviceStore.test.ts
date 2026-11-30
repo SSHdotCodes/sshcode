@@ -475,3 +475,12 @@ it.effect("explicit reset of a locked store creates a new key with require and c
     );
   }).pipe(Effect.provide(layer)),
 );
+
+it("never issues a device ID that would read as a command-line flag", () => {
+  // 0xf8 leads to "-" in base64url; the third draw does not.
+  const draws = [0xf8, 0xfb, 0x00];
+  const id = Devices.newDeviceId((size) => new Uint8Array(size).fill(draws.shift() ?? 0x01));
+  expect(id.startsWith("-")).toBe(false);
+  expect(id).toMatch(Devices.deviceIdPattern);
+  expect(draws).toEqual([]);
+});

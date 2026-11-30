@@ -1046,3 +1046,69 @@ describe("resolveNewChatModelSelection following a remembered model", () => {
     expect(asked).toBe(0);
   });
 });
+
+describe("a signed-out harness never starts a new chat by itself", () => {
+  const muse = ProviderInstanceId.make("muse");
+  const grok = ProviderInstanceId.make("grok");
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const harness = (
+    instanceId: ProviderInstanceId,
+    driver: string,
+    status: string,
+    models: ReadonlyArray<{ slug: string; isDefault?: boolean }>,
+    isHarnessDefault = false,
+  ) => ({
+    instanceId,
+    driver,
+    enabled: true,
+    installed: true,
+    auth: { status },
+    isHarnessDefault,
+    models,
+  });
+  // A computer where Muse is installed but signed out: it lists one placeholder model.
+  const providers = [
+    harness(muse, "muse", "unauthenticated", [{ slug: "default" }], true),
+    harness(grok, "grok", "authenticated", [{ slug: "grok", isDefault: true }]),
+    harness(claude, "claudeAgent", "authenticated", [{ slug: "opus", isDefault: true }]),
+  ] as unknown as ReadonlyArray<ServerProvider>;
+  const museDefault = createModelSelection(muse, "default");
+
+  it("skips it as the chosen default harness, the last used harness and the saved default", () => {
+    expect(
+      resolveNewChatModelSelection({
+        providers,
+        harnessDefaults: { defaultHarness: muse, harnesses: {} },
+        fallbackSelection: museDefault,
+        stickyActiveProvider: muse,
+        stickyModelSelectionByProvider: { [muse]: museDefault },
+      }),
+    ).toEqual({ instanceId: claude, model: "opus" });
+  });
+
+  it("takes the strongest signed-in harness in place of a signed-out saved default", () => {
+    expect(nativeHarnessModelSelection(providers, museDefault)).toEqual({
+      instanceId: claude,
+      model: "opus",
+    });
+  });
+
+  it("keeps the saved default when nothing is signed in, so its card can say so", () => {
+    const signedOut = providers.map((provider) => ({
+      ...provider,
+      auth: { status: "unauthenticated" },
+    })) as unknown as ReadonlyArray<ServerProvider>;
+    expect(nativeHarnessModelSelection(signedOut, museDefault)).toEqual(museDefault);
+    expect(
+      resolveNewChatModelSelection({ providers: signedOut, fallbackSelection: museDefault }),
+    ).toEqual(museDefault);
+  });
+
+  it("leaves a signed-in saved default alone", () => {
+    const grokDefault = createModelSelection(grok, "grok");
+    expect(nativeHarnessModelSelection(providers, grokDefault)).toEqual({
+      instanceId: grok,
+      model: "grok",
+    });
+  });
+});

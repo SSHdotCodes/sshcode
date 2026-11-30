@@ -114,6 +114,7 @@ it.effect.each([
                     modelSelection: { instanceId: selected, model: "gpt-6.1-sol" },
                     runtimeMode: "full-access",
                     interactionMode: "default",
+                    lineage: { relationshipToParent: null },
                   },
                   providerThreads: [
                     {

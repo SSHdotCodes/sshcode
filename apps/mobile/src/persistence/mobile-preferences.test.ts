@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import { vi } from "vite-plus/test";
+import { EnvironmentId } from "@t3tools/contracts";
 
 vi.mock("expo-sqlite", () => ({}));
 vi.mock("expo-secure-store", () => ({}));
@@ -47,6 +48,18 @@ function preferencesStorage(payload: string, fallbackPayload?: string) {
     Effect.provideService(MobileSecureStorage.MobileSecureStorage, secure),
   );
 }
+
+it.effect("remembers the new chat computer across launches", () =>
+  Effect.gen(function* () {
+    const storage = preferencesStorage(JSON.stringify({ themeMode: "light" }));
+    const first = yield* storage;
+    const newChatEnvironmentId = EnvironmentId.make("tower");
+    yield* first.savePatch({ newChatEnvironmentId });
+
+    const relaunched = yield* storage;
+    expect(yield* relaunched.load).toEqual({ themeMode: "light", newChatEnvironmentId });
+  }),
+);
 
 describe("harness theme preferences", () => {
   it.effect(

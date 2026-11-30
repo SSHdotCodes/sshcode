@@ -1,6 +1,7 @@
 import { PlayIcon, RotateCwIcon, TriangleAlertIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 
+import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { cn } from "../../lib/utils";
 import { prepareVideoFirstFrame } from "../../lib/videoFirstFrame";
 import { Button } from "../ui/button";
@@ -60,9 +61,10 @@ export function MediaVideoPlayer({
   const [retrying, setRetrying] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [preloadedSrc, setPreloadedSrc] = useState<string | null>(null);
-  const src = playbackSource?.src ?? latestSrc;
+  const playbackUrl = playbackSource?.src ?? latestSrc;
+  const { url: src, error: loadError } = useEnvironmentObjectUrl(playbackUrl);
   const sourceRevision = playbackSource === null ? revision : playbackSource.revision;
-  const failed = src !== null ? failedSrc === src : sourceFailed;
+  const failed = loadError !== null || (src !== null ? failedSrc === src : sourceFailed);
 
   // Re-signing must not reset the playhead. Changed files refresh once playback pauses.
   const refreshPausedRevision = useCallback(() => {
@@ -191,11 +193,14 @@ export function MediaVideoPlayer({
           )}
           style={style}
           onLoadedMetadata={(event) => prepareVideoFirstFrame(event.currentTarget)}
-          onPlay={() => setPlaybackSource({ src, revision: sourceRevision })}
+          onPlay={() => {
+            if (playbackUrl !== null)
+              setPlaybackSource({ src: playbackUrl, revision: sourceRevision });
+          }}
           onPause={refreshPausedRevision}
           onEnded={refreshPausedRevision}
           onError={() => {
-            if (latestSrc !== null && src !== latestSrc) setPlaybackSource(null);
+            if (latestSrc !== null && playbackUrl !== latestSrc) setPlaybackSource(null);
             else setFailedSrc(src);
           }}
         />

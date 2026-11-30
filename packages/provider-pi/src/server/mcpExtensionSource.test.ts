@@ -7,7 +7,14 @@ import * as NodeVM from "node:vm";
 import { assert, describe, expect, it } from "@effect/vitest";
 
 import { PI_T3_MCP_EXTENSION_SOURCE } from "./mcpExtensionSource.ts";
-import { T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  orchestrationInstructionsFor,
+  T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT,
+  withAgentBehaviorLevels,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
+import { DEFAULT_AGENT_BEHAVIOR } from "@t3tools/contracts";
+import { buildPiRpcLaunch } from "./mcpInjection.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
@@ -150,6 +157,42 @@ describe("Pi MCP tool exposure", () => {
     assert.isTrue(prompt.systemPrompt.endsWith(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT.trim()));
     assert.include(prompt.systemPrompt, "delegate_task — Delegate work to another agent.");
   });
+
+  it.each(["low", "high"] as const)(
+    "follows Settings > Agents Token use %s from the launch environment",
+    async (tokens) => {
+      const levels = { ...DEFAULT_AGENT_BEHAVIOR, tokens, subagents: "high" as const };
+      const instructions = withAgentBehaviorLevels(levels, () =>
+        orchestrationInstructionsFor("thread-pi").trim(),
+      );
+      const launch = buildPiRpcLaunch({
+        launchArgs: [],
+        environment: {},
+        mcpSession: {
+          endpoint: "http://fixture.invalid/mcp",
+          authorizationHeader: "Bearer fixture-token",
+        } as never,
+        extensionPath: "/fixture/pi-t3-extension.ts",
+        instructions,
+        lowTokens: tokens === "low",
+      });
+      const bridge = await loadMcpBridge({
+        modern: true,
+        toolSearchAvailable: true,
+        env: launch.env,
+      });
+      await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+      const prompt = await bridge.handlers.get("before_agent_start")!(
+        { systemPrompt: "Pi system prompt" },
+        discoveryContext,
+      );
+      assert.isTrue(prompt.systemPrompt.endsWith(instructions));
+      assert.notEqual(instructions, T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim());
+      // At Low, t3_tool carries the index, so the system prompt lists no tools of its own.
+      if (tokens === "low") assert.notInclude(prompt.systemPrompt, "Available t3-code MCP tools");
+      else assert.include(prompt.systemPrompt, "Available t3-code MCP tools");
+    },
+  );
 
   it("lists every tool's purpose before Pi loads any T3 schemas", async () => {
     const bridge = await loadMcpBridge({ modern: true, toolSearchAvailable: true });

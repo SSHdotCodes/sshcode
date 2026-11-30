@@ -24,6 +24,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import { DispatchModeLimit } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import * as TeamBoardGit from "./TeamBoardGit.ts";
+import { STEER_OFFER_MS } from "./TeamBoardMailbox.ts";
 import {
   overlapEdits,
   PRESENCE_MS,
@@ -96,6 +97,52 @@ export const layer = Layer.effectDiscard(
       checkouts.set(workspace, repo);
       return { repo: repo.id, repoName: repo.name, cwd: workspace };
     });
+    board.registerMergeCheck((threadId, repo, heads) =>
+      Effect.gen(function* () {
+        const shell = yield* projection.getThreadShell(threadId);
+        if (shell === null) return undefined;
+        const checkout = yield* locate(shell);
+        if (checkout?.repo !== repo) return undefined;
+        const target = yield* git.head(checkout.cwd, shell.branch ?? undefined);
+        if (target === undefined) return undefined;
+        const tips = yield* Effect.forEach(
+          heads,
+          ({ threadId }) =>
+            Effect.gen(function* () {
+              if (threadId === undefined) return undefined;
+              const member = yield* projection.getThreadShell(threadId);
+              if (member === null) return undefined;
+              if (member.branch !== null) return yield* git.head(checkout.cwd, member.branch);
+              const location = yield* locate(member);
+              return location?.repo === repo ? yield* git.head(location.cwd) : undefined;
+            }),
+          { concurrency: 4 },
+        );
+        const stale = heads.findIndex(
+          ({ commit }, i) => tips[i] !== undefined && !tips[i]!.startsWith(commit.toLowerCase()),
+        );
+        const refs = (stale < 0 ? heads : heads.slice(0, stale)).map(({ commit }) => commit);
+        const checks = refs.length === 0 ? [] : yield* git.mergeSteps(checkout.cwd, refs, target);
+        return {
+          target: shell.branch ?? `HEAD ${target.slice(0, 8)}`,
+          steps: heads.map(({ commit }, i) => {
+            const tip = tips[i];
+            const conflicts = checks?.[i];
+            return {
+              ...(conflicts === undefined ? {} : { conflicts }),
+              ...(tip === undefined
+                ? { tipUnknown: true as const }
+                : tip.startsWith(commit.toLowerCase())
+                  ? {}
+                  : { staleTip: tip }),
+            };
+          }),
+        };
+      }).pipe(Effect.orElseSucceed(() => undefined)),
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => board.registerMergeCheck(() => Effect.succeed(undefined))),
+    );
     const readMember = Effect.fnUntraced(function* (
       task: OrchestrationV2Subagent & { childThreadId: ThreadId },
     ) {
@@ -205,7 +252,11 @@ export const layer = Layer.effectDiscard(
               peers.add(threadId);
               ready.set(leadId, peers);
               const current = leads.get(leadId);
-              if (peers.size < 2 && (current?.size ?? 0) < 2) return;
+              if (
+                new Set([...peers, ...(current?.keys() ?? [])]).size < 2 &&
+                !knownRepos.has(leadId)
+              )
+                return;
               if (current === undefined || !current.has(threadId) || current.size < 2) {
                 const parent = yield* projection.getThreadRecords(leadId, ["subagents"]);
                 leads.set(
@@ -540,28 +591,81 @@ export const layer = Layer.effectDiscard(
       if (lead) yield* board.queueLeadGuidance(id, runId);
     });
     const deliver = Effect.fnUntraced(function* (notice: TeamBoard.TeamBoardNotice, until: number) {
-      if (!board.noticeIsLive(notice)) return;
+      const now = yield* Clock.currentTimeMillis;
+      if (!board.steerIsOffered(notice, now)) return false;
+      const live = board.noticeIsLive(notice);
+      if (!live && !notice.wake) return false;
       const shell = yield* projection.getThreadShell(notice.threadId);
-      if (shell === null || shell.activeRunId !== notice.runId) return;
-      if (notice.guidance || notice.leadGuidance) {
-        const { available, policy } = yield* currentAgentToolPolicyState;
-        if (!available || !isAgentToolEnabled(policy, TEAM_BOARD_TOOL, shell.providerInstanceId))
-          return;
-      }
-      if (shell.activityRunStatus === "starting" || shell.activityRunStatus === "waiting") {
-        if ((yield* Clock.currentTimeMillis) < until && pendingNotices.size < 512)
-          pendingNotices.set(notice.id, { notice, until });
-        return;
-      }
+      if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return false;
+      if (live) {
+        const waiting = shell.activityRunStatus === "waiting";
+        if ((waiting ? shell.latestRunId : shell.activeRunId) !== notice.runId) return false;
+        if (notice.guidance || notice.leadGuidance) {
+          const { available, policy } = yield* currentAgentToolPolicyState;
+          if (!available || !isAgentToolEnabled(policy, TEAM_BOARD_TOOL, shell.providerInstanceId))
+            return false;
+        }
+        if (shell.activityRunStatus === "starting" || waiting) {
+          if (now >= until || pendingNotices.size >= 512) return false;
+          pendingNotices.set(`${notice.id}:${notice.runId}`, { notice, until });
+          return true;
+        }
+      } else if (shell.activeRunId !== null) return false;
       const source =
-        notice.from === undefined ? undefined : yield* projection.getThreadShell(notice.from);
-      if (source === null) return;
-      yield* threads
+        notice.from === undefined ? null : yield* projection.getThreadShell(notice.from);
+      const limit =
+        source === null || source.deletedAt !== null
+          ? undefined
+          : { runtimeMode: source.runtimeMode, interactionMode: source.interactionMode };
+      if (limit === undefined && (notice.wake || notice.from !== undefined)) return false;
+      if (!live) {
+        yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const receipt = yield* board.reserveWake(notice);
+            if (receipt === undefined) return;
+            const id = `team-board:${notice.id}`;
+            yield* restore(
+              threads.sendToThread({
+                projectId: shell.projectId,
+                threadId: notice.threadId,
+                commandId: CommandId.make(id),
+                messageId: MessageId.make(id),
+                text: receipt.text,
+                attachments: [],
+                mode: "queue",
+                createdBy: "system",
+                creationSource: "mcp",
+              }),
+            ).pipe(
+              Effect.provideService(DispatchModeLimit, limit),
+              Effect.onExit((exit) => receipt.finish(exit._tag === "Success")),
+              Effect.option,
+            );
+          }),
+        );
+        return false;
+      }
+      const provider = yield* projection.getThreadProviderContext(
+        notice.threadId,
+        shell.providerInstanceId,
+      );
+      const sessionId = provider.providerThreads.find(
+        ({ id }) => id === provider.thread.activeProviderThreadId,
+      )?.providerSessionId;
+      const turns = provider.providerSessions.find(({ id }) => id === sessionId)?.capabilities
+        .turns;
+      if (turns?.supportsActiveSteering === false || turns?.activeSteeringInterruptsTools === true)
+        return false;
+      const result = yield* threads
         .sendToThread({
           projectId: shell.projectId,
           threadId: notice.threadId,
           expectedRunId: notice.runId,
-          commandId: CommandId.make(`team-board:${notice.id}`),
+          commandId: CommandId.make(
+            notice.attemptAt === undefined
+              ? `team-board:${notice.id}`
+              : `team-board:${notice.id}:${notice.runId}`,
+          ),
           messageId: MessageId.make(`team-board:${notice.id}`),
           text: notice.text,
           attachments: [],
@@ -570,22 +674,27 @@ export const layer = Layer.effectDiscard(
           createdBy: "system",
           creationSource: "mcp",
         })
-        .pipe(
-          Effect.provideService(
-            DispatchModeLimit,
-            source === undefined
-              ? undefined
-              : { runtimeMode: source.runtimeMode, interactionMode: source.interactionMode },
-          ),
-          Effect.option,
-        );
+        .pipe(Effect.provideService(DispatchModeLimit, limit), Effect.option);
+      return Option.isSome(result);
     });
+    // Only a queued retry or a submitted provider command keeps the offer.
+    // Every other exit gives attachment ownership back to the mailbox.
+    const dispatchNotice = (notice: TeamBoard.TeamBoardNotice, until: number) =>
+      deliver(notice, until).pipe(
+        Effect.onExit((exit) =>
+          notice.attemptAt !== undefined && (exit._tag !== "Success" || !exit.value)
+            ? board.deferSteer(notice)
+            : Effect.void,
+        ),
+      );
     yield* board.notices.pipe(
       Stream.mapEffect(
         (notice) =>
           handled(
             "steer",
-            Effect.flatMap(Clock.currentTimeMillis, (now) => deliver(notice, now + 60_000)),
+            Effect.flatMap(Clock.currentTimeMillis, (now) =>
+              dispatchNotice(notice, (notice.attemptAt ?? now) + STEER_OFFER_MS),
+            ),
           ),
         { concurrency: 4 },
       ),
@@ -596,10 +705,10 @@ export const layer = Layer.effectDiscard(
       Stream.runForEach(() =>
         Effect.gen(function* () {
           yield* Effect.forEach(
-            [...pendingNotices.values()],
-            ({ notice, until }) => {
-              pendingNotices.delete(notice.id);
-              return handled("pending steer", deliver(notice, until));
+            [...pendingNotices.entries()],
+            ([key, { notice, until }]) => {
+              pendingNotices.delete(key);
+              return handled("pending steer", dispatchNotice(notice, until));
             },
             { concurrency: 4, discard: true },
           );

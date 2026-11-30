@@ -140,6 +140,7 @@ describe("subagents confirmation", () => {
       "council",
       "task_status",
       "task_cancel",
+      "merge_task",
       "workflow",
     ]);
     expect(isSubagentOrchestrationTool("delegate_task")).toBe(true);

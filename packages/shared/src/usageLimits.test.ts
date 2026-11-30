@@ -24,7 +24,9 @@ import {
   displayProviderUsageWindows,
   elapsedShare,
   formatAsOf,
+  formatCompactUsageBalance,
   formatResetsIn,
+  formatUsageBalance,
   limitsClock,
   limitsNotice,
   MISTRAL_USAGE_URL,
@@ -2209,5 +2211,72 @@ describe("plans ordered by recent use", () => {
       "claudeAgent",
       "claudeAgent:mac:claudeAgent_work",
     ]);
+  });
+});
+
+describe("balance-only usage limits (ModelScope magicubes)", () => {
+  it("formats remaining magicubes and treats a balance reading as live with hideRing respected", () => {
+    expect(formatUsageBalance({ available: 3000, unit: "magicubes", label: "Magicubes" })).toBe(
+      "3,000 magicubes left",
+    );
+    expect(formatUsageBalance({ available: 2999.5, unit: "magicubes", label: "Magicubes" })).toBe(
+      "2,999.5 magicubes left",
+    );
+    expect(formatUsageBalance({ available: 1, unit: "magicubes", label: "Magicubes" })).toBe(
+      "1 magicube left",
+    );
+    expect(
+      formatCompactUsageBalance({ available: 6200, unit: "magicubes", label: "Magicubes" }),
+    ).toBe("6200 magicubes");
+    expect(
+      formatCompactUsageBalance({ available: 2999.5, unit: "magicubes", label: "Magicubes" }),
+    ).toBe("2999.5 magicubes");
+    expect(formatCompactUsageBalance({ available: 1, unit: "magicubes", label: "Magicubes" })).toBe(
+      "1 magicube",
+    );
+
+    const balanceLimits = {
+      checkedAt: "2026-09-03T11:55:00.000Z",
+      windows: [],
+      balance: { available: 2999.5, unit: "magicubes", label: "Magicubes" },
+      credentialFingerprint: "modelscope-fp",
+    };
+    expect(limitsNotice(balanceLimits)).toBeNull();
+    expect(olderReadingAt(balanceLimits)).toBeNull();
+    expect(olderReadingAt({ ...balanceLimits, refreshing: true })).toBe(
+      Date.parse("2026-09-03T11:55:00.000Z"),
+    );
+
+    const input = new Map([
+      [
+        EnvironmentId.make("mac"),
+        {
+          entry: { target: { label: "Mac" } },
+          serverConfig: {
+            providers: [
+              provider({
+                driver: ProviderDriverKind.make("acpRegistry"),
+                instanceId: ProviderInstanceId.make("qwen_modelscope"),
+                displayName: "Qwen Code · ModelScope",
+                hideLimitRing: true,
+                usageLimits: balanceLimits,
+              }),
+            ],
+          },
+        },
+      ],
+    ]);
+
+    const accounts = collectLimitAccounts(input, { withNotices: true });
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]?.notice).toBeUndefined();
+    expect(accounts[0]?.hideRing).toBe(true);
+    expect(accounts[0]?.limits.balance).toEqual(balanceLimits.balance);
+
+    const pools = collectLimitPools(accounts, now);
+    expect(pools).toHaveLength(1);
+    expect(pools[0]?.label).toBe("Qwen Code · ModelScope");
+    expect(pools[0]?.windows).toEqual([]);
+    expect(pools[0]?.accounts[0]?.limits.balance?.available).toBe(2999.5);
   });
 });

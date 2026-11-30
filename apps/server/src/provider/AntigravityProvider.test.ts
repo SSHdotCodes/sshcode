@@ -134,6 +134,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly auth?: { readonly type: string; readonly label: string };
     readonly enabled?: boolean;
     readonly safe?: boolean;
+    readonly usageLimits?: Parameters<typeof makeAntigravityProvider>[1]["usageLimits"];
   } = {},
 ) {
   const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse, ProbeError>();
@@ -148,6 +149,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     {
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
+      ...(options.usageLimits ? { usageLimits: options.usageLimits } : {}),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
         Effect.flatten,
@@ -1077,6 +1079,68 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* harness.provider.onSignedOut;
         yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
         expect((yield* harness.provider.snapshot.refresh).usageLimits).toMatchObject(expected);
+      }),
+    ),
+  );
+
+  it.effect("publishes agy's reading through health checks and clears it on sign-out", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const reads = yield* Ref.make(0);
+        const cleared = yield* Ref.make(0);
+        const harness = yield* makeHarness({
+          usageLimits: {
+            probe: Ref.update(reads, (count) => count + 1).pipe(
+              Effect.as({
+                read: {
+                  _tag: "Buckets" as const,
+                  buckets: [
+                    {
+                      id: "gemini-weekly",
+                      window: "weekly",
+                      remainingFraction: 0.75,
+                      resetsAt: "2026-12-03T07:28:41.000Z",
+                    },
+                  ],
+                },
+                checkedAt: "2026-11-28T22:00:00.000Z",
+              }),
+            ),
+            clear: Ref.update(cleared, (count) => count + 1),
+          },
+        });
+        // The first reading replaces the placeholder; no "not shared" notice first.
+        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
+        const withWindows = yield* Stream.toPull(
+          harness.provider.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0),
+          ),
+        );
+        yield* Deferred.succeed(harness.initialProbe, initializeResult);
+        const published = (yield* withWindows)[0];
+        expect(published.usageLimits).toMatchObject({
+          windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPercent: 25 }],
+        });
+        expect(published.usageLimits?.unavailable).toBeUndefined();
+        // A health check carries no limits of its own, so it keeps the reading.
+        const checked = yield* harness.provider.snapshot.refresh;
+        expect(checked.usageLimits?.windows).toHaveLength(1);
+
+        yield* harness.provider.onSignedOut;
+        expect((yield* harness.provider.snapshot.refresh).usageLimits).toMatchObject({
+          windows: [],
+          unavailable: {
+            reason: "unsupported",
+            message: "Sign in with Google to use Antigravity.",
+          },
+        });
+        expect(
+          (yield* harness.provider.snapshot.getSnapshot).usageLimits?.unavailable,
+        ).toMatchObject({
+          reason: "unsupported",
+          message: "Sign in with Google to use Antigravity.",
+        });
+        expect(yield* Ref.get(cleared)).toBeGreaterThan(0);
       }),
     ),
   );

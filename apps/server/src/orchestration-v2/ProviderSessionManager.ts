@@ -1,4 +1,5 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -410,6 +411,7 @@ export const layerWithOptions = (
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const agentScope = yield* AgentScope;
+      const supportsDeviceTools = (yield* HostProcess.Platform) === "darwin";
       const agentAccessSettings = Effect.fn("ProviderSessionManagerV2.agentAccessSettings")(
         function* (threadId: ThreadId) {
           if (Option.isNone(serverSettings)) return { browser: true, device: false };
@@ -431,6 +433,7 @@ export const layerWithOptions = (
                 return {
                   browser: browserOverridden ? false : settings.enableAgentBrowserAccess,
                   device:
+                    supportsDeviceTools &&
                     settings.enableDeviceSupport &&
                     !deviceOverridden &&
                     settings.enableAgentDeviceAccess,
@@ -440,7 +443,10 @@ export const layerWithOptions = (
             return {
               browser: effective.enableAgentBrowserAccess,
               // With the Device hub off there is no device to reach, so no tools or instructions.
-              device: settings.enableDeviceSupport && effective.enableAgentDeviceAccess,
+              device:
+                supportsDeviceTools &&
+                settings.enableDeviceSupport &&
+                effective.enableAgentDeviceAccess,
             };
           }).pipe(
             Effect.catch((cause) =>

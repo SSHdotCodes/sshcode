@@ -7,6 +7,7 @@ import {
   type AuthEnvironmentScope,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Layer from "effect/Layer";
 import { HttpClient, HttpClientResponse, HttpRouter } from "effect/http";
 import * as SessionStore from "../auth/SessionStore.ts";
@@ -24,18 +25,26 @@ const fixture = (
   fail = false,
   authError?: EnvironmentAuth.ServerAuthCredentialError | EnvironmentAuth.ServerAuthInternalError,
   invalidated: Effect.Effect<void> = Effect.never,
-  body: ConstructorParameters<typeof Response>[0] = "frame",
+  body:
+    | ConstructorParameters<typeof Response>[0]
+    | (() => ConstructorParameters<typeof Response>[0]) = "frame",
+  responseInit?: ResponseInit,
 ) => {
   let finalized = 0;
   const requests: string[] = [];
+  const upstreamHeaders: Array<Record<string, string>> = [];
   const client = HttpClient.make((request, _url, signal) =>
     Effect.gen(function* () {
       requests.push(request.url);
+      upstreamHeaders.push({ ...request.headers });
       signal.addEventListener("abort", () => {
         finalized++;
       });
       if (fail) return yield* Effect.die(new Error("upstream failed"));
-      return HttpClientResponse.fromWeb(request, new Response(body));
+      return HttpClientResponse.fromWeb(
+        request,
+        new Response(typeof body === "function" ? body() : body, responseInit),
+      );
     }),
   );
   const { handler, dispose } = HttpRouter.toWebHandler(
@@ -63,7 +72,10 @@ const fixture = (
       Layer.provideMerge(
         Layer.succeed(DeviceService.DeviceService, {
           currentReadiness: () =>
-            Effect.succeed({ hostId: LOCAL_DEVICE_HOST_ID, hub: { origin: "http://hub.test" } }),
+            Effect.succeed({
+              hostId: LOCAL_DEVICE_HOST_ID,
+              hub: { origin: "http://hub.test", token: Redacted.make("hub-token") },
+            }),
         } as DeviceService.DeviceService["Service"]),
       ),
       Layer.provideMerge(Layer.succeed(HttpClient.HttpClient, client)),
@@ -71,10 +83,34 @@ const fixture = (
     { disableLogger: true },
   );
   disposers.push(dispose);
-  return { handler, requests, finalized: () => finalized };
+  return { handler, requests, upstreamHeaders, finalized: () => finalized };
 };
 
 describe("device hub proxy", () => {
+  it("authenticates to the hub with its token and never hands that token to the client", async () => {
+    const { handler, upstreamHeaders } = fixture(
+      [AuthOrchestrationReadScope],
+      false,
+      undefined,
+      Effect.never,
+      "frame",
+      { headers: { "set-cookie": "serve_sim_token=hub-token; HttpOnly", "x-hub": "kept" } },
+    );
+    const response = await handler(
+      new Request("http://t3.test/api/device-hub/api/devices", {
+        headers: { authorization: "Bearer client-session", cookie: "test=client-cookie" },
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(upstreamHeaders[0]?.authorization).toBe("Bearer hub-token");
+    expect(JSON.stringify(upstreamHeaders)).not.toContain("client-session");
+    expect(JSON.stringify(upstreamHeaders)).not.toContain("client-cookie");
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(response.headers.get("x-hub")).toBe("kept");
+    expect(JSON.stringify([...response.headers])).not.toContain("hub-token");
+    expect(await response.text()).toBe("frame");
+  });
+
   it("ends a long-lived HTTP stream and releases upstream on session invalidation", async () => {
     const revoked = Promise.withResolvers<void>();
     const { handler, finalized } = fixture(
@@ -173,6 +209,92 @@ describe("device hub proxy", () => {
       ).status,
     ).toBe(404);
     expect(requests).toEqual([]);
+  });
+
+  it("masks the hub token on every allowed route, in headers, redirects and split bodies", async () => {
+    // A hub that echoes its token everywhere: in a JSON body split across
+    // chunks, in a header, in a redirect, and in a cookie.
+    const echo = () => {
+      const encoder = new TextEncoder();
+      return new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('{"execToken":"hub-to'));
+          controller.enqueue(encoder.encode('ken","again":"hub-token"}'));
+          controller.close();
+        },
+      });
+    };
+    const { handler, requests } = fixture(
+      [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      false,
+      undefined,
+      Effect.never,
+      echo,
+      {
+        status: 302,
+        headers: {
+          location: "http://127.0.0.1:1/?token=hub-token",
+          "x-echo": "Bearer hub-token",
+          "set-cookie": "t=hub-token",
+          "content-type": "application/json",
+        },
+      },
+    );
+    // One concrete path per allowed pattern, and the methods each accepts.
+    const routes: Array<[string, string]> = [
+      ["GET", "/api/devices"],
+      ["GET", "/vendor/serve-sim/api/screenshot?device=SIM-1"],
+      ["POST", "/vendor/serve-sim/api/screenshot?device=SIM-1"],
+      ["GET", "/vendor/serve-sim/api/event-log?device=SIM-1"],
+      ["GET", "/vendor/serve-sim/api/event-log/events?device=SIM-1"],
+      ...["stream.mjpeg", "stream.avcc", "config", "health", "ax", "foreground"].map(
+        (leaf): [string, string] => ["GET", `/vendor/serve-sim/helper/SIM-1/${leaf}`],
+      ),
+      ["GET", "/vendor/serve-sim/helper/SIM-1/panel/1/stream.avcc"],
+      ["GET", "/vendor/serve-sim/helper/SIM-1/panel/3/stream.avcc"],
+      ["GET", "/vendor/serve-sim/appstate?device=SIM-1"],
+      ...["devices", "screenshot", "stream-mode", "stream-settings", "accessibility", "fold"].map(
+        (leaf): [string, string] => ["GET", `/vendor/serve-emu/api/${leaf}`],
+      ),
+      ...["screenshot", "stream-mode", "stream-settings", "fold"].map((leaf): [string, string] => [
+        "POST",
+        `/vendor/serve-emu/api/${leaf}`,
+      ]),
+      ["GET", "/vendor/serve-emu/health"],
+    ];
+    for (const [method, path] of routes) {
+      const response = await handler(
+        new Request(`http://t3.test/api/device-hub${path}`, { method }),
+      );
+      const body = await response.text();
+      const seen = `${response.status} ${JSON.stringify([...response.headers])} ${body}`;
+      expect(seen, `${method} ${path}`).not.toContain("hub-token");
+      expect(body, `${method} ${path}`).toBe('{"execToken":"xxxxxxxxx","again":"xxxxxxxxx"}');
+    }
+    expect(requests).toHaveLength(routes.length);
+  });
+
+  it("never exposes the hub session token via /vendor/serve-sim/api execToken", async () => {
+    // Real expo-device-hub@0.15.3 with --require-token sets simMiddleware's
+    // execToken to SESSION_TOKEN and returns it in GET /vendor/serve-sim/api
+    // whenever a simulator helper state file exists.
+    const { handler } = fixture(
+      [AuthOrchestrationReadScope],
+      false,
+      undefined,
+      Effect.never,
+      JSON.stringify({
+        device: "SIM-1",
+        execToken: "hub-token",
+        requireToken: true,
+      }),
+      { headers: { "content-type": "application/json; charset=utf-8" } },
+    );
+    const response = await handler(
+      new Request("http://t3.test/api/device-hub/vendor/serve-sim/api"),
+    );
+    const body = await response.text();
+    expect(body).not.toContain("hub-token");
   });
 });
 

@@ -466,17 +466,28 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             project_id: "fixture",
           }),
         );
+        // The limits check runs beside the health check and lands on its own.
+        const limitsPublished = yield* h.instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => snapshot.usageLimits !== undefined),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        // Let the waiter subscribe before the check it waits for.
+        yield* Effect.yieldNow;
         yield* h.instance.snapshot.refresh;
         yield* h.refresh();
         const snapshot = yield* h.instance.snapshot.getSnapshot;
         expect(snapshot.models.length).toBeGreaterThan(0);
-        expect(snapshot.usageLimits).toMatchObject({
+        // The bundled runtime has no `/usage`, so it is never launched to ask.
+        const published = yield* Fiber.join(limitsPublished);
+        expect(published._tag === "Some" ? published.value.usageLimits : undefined).toMatchObject({
           windows: [],
           unavailable: {
             reason: "unsupported",
             message: "Google doesn't share limits with apps yet",
           },
         });
+        expect(h.launches.some((launch) => launch.args.includes("/usage"))).toBe(false);
         expect(requests).toBe(0);
       }).pipe(Effect.scoped),
   );

@@ -110,7 +110,9 @@ so a skill there only appears when the project itself is your home directory.
 
 Antigravity receives images directly. Every other attachment, including PDFs,
 text, audio, archives, and videos, is passed as a saved file path for the agent
-to inspect with its tools. A video path does not enable native video input.
+to inspect with its tools. Gemini models open audio and video files from that
+path themselves, so they can listen to a recording or watch a clip; on Google
+Pro the file has to sit inside the chat's folder or its attachments.
 
 ### Subagents
 

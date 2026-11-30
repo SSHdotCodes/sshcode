@@ -9,6 +9,7 @@ import {
   UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { recentUsageRunOut } from "@t3tools/shared/usageLimitForecast";
+import { formatCompactUsageBalance } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
@@ -51,6 +52,7 @@ const Reading = Schema.Struct({
     }),
   ),
   externalUsage: ServerProviderUsageLimits.fields.externalUsage,
+  balance: Schema.optional(Schema.String),
 });
 
 export const UsageLimitsResult = Schema.Struct({
@@ -67,6 +69,7 @@ export const UsageLimitsResult = Schema.Struct({
       recentLimit: Schema.optional(
         Schema.Struct({ occurredAt: IsoDateTime, resetAt: Schema.optional(IsoDateTime) }),
       ),
+      incident: Schema.optional(Schema.String),
     }),
   ),
   sources: Schema.Array(
@@ -133,8 +136,25 @@ function reading(
         }
       : {}),
     ...(limits.externalUsage ? { externalUsage: limits.externalUsage } : {}),
+    ...(limits.balance === undefined ? {} : { balance: formatCompactUsageBalance(limits.balance) }),
   };
 }
+
+export const incidentNote = (incident: ServerProvider["incident"]): string | undefined => {
+  if (!incident) return undefined;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+    timeZone: "UTC",
+  }).formatToParts(DateTime.toDate(DateTime.makeUnsafe(incident.since)));
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((entry) => entry.type === type)?.value ?? "";
+  const at = `${part("month")} ${part("day")}, ${part("hour")}:${part("minute")} ${part("dayPeriod").toUpperCase()} UTC`;
+  return `${incident.impact} incident since ${at}`;
+};
 
 /** Reads only materialized snapshots, without probing providers or exposing credential identities. */
 export function collectUsageLimits(
@@ -164,6 +184,7 @@ export function collectUsageLimits(
           };
       // A run that just hit the limit is fresher than the last quota probe.
       const limitedRun = activeProviderFailure(provider, now);
+      const incident = incidentNote(provider.incident);
       return [
         {
           providerInstanceId: provider.instanceId,
@@ -180,6 +201,7 @@ export function collectUsageLimits(
                   },
                 }
               : {}),
+          ...(incident === undefined ? {} : { incident }),
         },
       ];
     }),

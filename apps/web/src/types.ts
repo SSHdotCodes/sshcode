@@ -12,9 +12,9 @@ import type {
   ProjectScript as ContractProjectScript,
   ProviderInteractionMode,
   RunId,
-  RuntimeMode,
   ScheduledTaskId,
   ThreadId,
+  ThreadLinkPeer,
 } from "@t3tools/contracts";
 import type {
   EnvironmentProject,
@@ -26,9 +26,9 @@ import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thre
 import { videoMimeType } from "@t3tools/shared/video";
 
 export { videoMimeType } from "@t3tools/shared/video";
+export { DEFAULT_RUNTIME_MODE } from "@t3tools/contracts";
 
 export type SessionPhase = "disconnected" | "connecting" | "ready" | "running";
-export const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
 
 export const DEFAULT_INTERACTION_MODE: ProviderInteractionMode = "default";
 export const DEFAULT_THREAD_TERMINAL_HEIGHT = 280;
@@ -102,6 +102,7 @@ export interface ChatMessage {
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
+  readonly linkedPeer?: ThreadLinkPeer;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly inputIntent?: OrchestrationV2UserMessageInputIntent | undefined;

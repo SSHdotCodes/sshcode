@@ -16,15 +16,31 @@ describe("desktop primary auth", () => {
     Reflect.deleteProperty(globalThis, "window");
   });
 
-  it("reuses the main-process bearer token across renderer requests", async () => {
+  it("shares one main-process request between concurrent renderer requests", async () => {
     const getLocalEnvironmentBearerToken = vi.fn().mockResolvedValue("desktop-bearer-token");
     window.desktopBridge = {
       getLocalEnvironmentBearerToken,
     } as unknown as DesktopBridge;
 
-    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("desktop-bearer-token");
-    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("desktop-bearer-token");
+    await expect(
+      Promise.all([readDesktopPrimaryBearerToken(), readDesktopPrimaryBearerToken()]),
+    ).resolves.toEqual(["desktop-bearer-token", "desktop-bearer-token"]);
     expect(getLocalEnvironmentBearerToken).toHaveBeenCalledTimes(1);
+  });
+
+  // Review 1 finding 3: after a backend-only restart the main process exchanges a new token
+  // (the owner session lives in the backend's memory); the renderer must not keep the old one.
+  it("picks up the token the main process holds now", async () => {
+    const getLocalEnvironmentBearerToken = vi
+      .fn()
+      .mockResolvedValueOnce("before-restart")
+      .mockResolvedValueOnce("after-restart");
+    window.desktopBridge = {
+      getLocalEnvironmentBearerToken,
+    } as unknown as DesktopBridge;
+
+    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("before-restart");
+    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("after-restart");
   });
 
   it("does not require desktop auth in a browser", async () => {

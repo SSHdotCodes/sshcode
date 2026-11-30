@@ -1,3 +1,4 @@
+// @effect-diagnostics globalFetchInEffect:off -- Probes a fake OpenCode server over real HTTP.
 import type { OpencodeClient } from "@opencode-ai/sdk/v2";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
@@ -230,6 +231,98 @@ server.listen(0, "127.0.0.1", () => {
           ),
           FetchHttpClient.layer,
         ]),
+      ),
+    10_000,
+  );
+});
+
+describe("OpenCode server password", () => {
+  effectIt.live(
+    "gives a spawned server a fresh password when none is configured",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { OPENCODE_SERVER_PASSWORD: _inherited, ...environment } =
+          yield* HostProcess.Environment;
+        const executablePath = yield* HostProcess.ExecutablePath;
+        const platform = yield* HostProcess.Platform;
+        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-password-" });
+        const isWindows = platform === "win32";
+        const binaryPath = path.join(tempDir, isWindows ? "opencode.cmd" : "opencode");
+        const scriptPath = path.join(tempDir, "opencode.mjs");
+
+        // Like OpenCode 1.x: every route is open unless the environment sets a password.
+        yield* fs.writeFileString(
+          scriptPath,
+          `import { createServer } from "node:http";
+const password = process.env.OPENCODE_SERVER_PASSWORD;
+const expected = password ? "Basic " + Buffer.from("opencode:" + password).toString("base64") : undefined;
+const server = createServer((request, response) => {
+  if (expected !== undefined && request.headers.authorization !== expected) {
+    response.statusCode = 401;
+    response.end();
+    return;
+  }
+  response.setHeader("Content-Type", "application/json");
+  response.end(JSON.stringify({ healthy: true, version: "1.14.19" }));
+});
+server.listen(0, "127.0.0.1", () => {
+  process.stdout.write("opencode server listening on http://127.0.0.1:" + server.address().port + "\\n");
+});
+`,
+        );
+        yield* fs.writeFileString(
+          binaryPath,
+          [
+            ...(isWindows ? ["@echo off"] : ["#!/bin/sh"]),
+            isWindows
+              ? '"%T3_TEST_NODE_BINARY%" "%T3_TEST_OPENCODE_SCRIPT%" %*'
+              : 'exec "$T3_TEST_NODE_BINARY" "$T3_TEST_OPENCODE_SCRIPT" "$@"',
+            "",
+          ].join("\n"),
+        );
+        if (!isWindows) {
+          yield* fs.chmod(binaryPath, 0o755);
+        }
+
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime;
+        const start = runtime.startOpenCodeServerProcess({
+          binaryPath,
+          directory: tempDir,
+          port: 0,
+          environment: {
+            ...environment,
+            T3_TEST_NODE_BINARY: executablePath,
+            T3_TEST_OPENCODE_SCRIPT: scriptPath,
+          },
+        });
+        const server = yield* start;
+        const password = server.serverPassword ?? "";
+        // 32 random bytes, base64url.
+        expect(password).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        expect((yield* start).serverPassword).not.toBe(password);
+
+        const status = (headers: Record<string, string>) =>
+          Effect.promise(() =>
+            fetch(`${server.url}/session`, { method: "POST", headers }).then(
+              (response) => response.status,
+            ),
+          );
+        const basic = (value: string) =>
+          `Basic ${Buffer.from(`opencode:${value}`, "utf8").toString("base64")}`;
+        expect(yield* status({})).toBe(401);
+        expect(yield* status({ authorization: basic(`${password}x`) })).toBe(401);
+        expect(yield* status({ origin: "https://other.example" })).toBe(401);
+        expect(yield* status({ authorization: basic(password) })).toBe(200);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          OpenCodeRuntime.layer.pipe(
+            Layer.provide(OpenCodeServerLedger.layerTest),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
       ),
     10_000,
   );

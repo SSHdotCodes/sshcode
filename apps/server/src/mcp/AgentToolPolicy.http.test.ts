@@ -13,6 +13,7 @@ import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  AGENT_TOKEN_LEVELS,
   AuthMcpClientAccess,
   DEFAULT_AGENT_BEHAVIOR,
   EnvironmentId,
@@ -20,11 +21,13 @@ import {
   ProjectId,
   NodeId,
   RunId,
+  ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
   ServerSettingsError,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { registerAgentBehavior } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -54,6 +57,7 @@ import * as SourceControlRepositoryService from "../sourceControl/SourceControlR
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as MergeTaskMcpServiceTestkit from "./MergeTaskMcpService.testkit.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
@@ -78,6 +82,7 @@ const layerStubServices = Layer.mergeAll(
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(GitVcsDriver.GitVcsDriver)({}),
   Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+  MergeTaskMcpServiceTestkit.layerStub,
   Layer.mock(PreviewManager.PreviewManager)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
@@ -102,6 +107,10 @@ const decodeRpc = (text: string) =>
       readonly capabilities?: { readonly tools?: { readonly listChanged?: boolean } };
       readonly tools?: ReadonlyArray<{
         readonly name: string;
+        readonly description?: string;
+        readonly inputSchema?: unknown;
+        readonly outputSchema?: unknown;
+        readonly annotations?: unknown;
         readonly _meta?: Readonly<Record<string, unknown>>;
       }>;
       readonly isError?: boolean;
@@ -622,6 +631,7 @@ it.effect("filters and refuses tools on the same MCP session as settings change"
               Layer.provide(NodeServices.layer),
             ),
             NodeServices.layer,
+            Layer.succeed(HostProcess.Platform, "darwin"),
             ServerSettings.layerTest(),
           ),
         ),
@@ -826,7 +836,7 @@ it.effect(
 );
 
 it.effect(
-  "marks show_card with anthropic/alwaysLoad for Claude at High and in bot chats, and omits it from compact default lists",
+  "marks show_card with anthropic/alwaysLoad for Claude at High and in bot chats, and keeps discovery in sync with callable tools",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -908,8 +918,10 @@ it.effect(
               init.headers["mcp-session-id"]!,
               `{"jsonrpc":"2.0","id":${id},"method":"tools/list","params":{}}`,
             );
-            expect(listed.status).toBe(200);
-            return decodeRpc(yield* listed.text).result?.tools ?? [];
+            expect(listed.status, `${provider}/${id}`).toBe(200);
+            const tools = decodeRpc(yield* listed.text).result?.tools ?? [];
+            const discovery = yield* cred!.config.toolDiscoveryCatalog ?? Effect.succeed("");
+            return { tools, discovery, auth, sessionId: init.headers["mcp-session-id"]! };
           });
 
         try {
@@ -917,19 +929,23 @@ it.effect(
           // Claude sees show_card without anthropic/alwaysLoad; Antigravity omits it; report_progress is hidden.
           registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
           McpHttpServer.registerEagerCardsCheck(() => false);
-          const claudeDefault = yield* openAndList("thread-claude-default", "claudeAgent", 2);
+          const { tools: claudeDefault } = yield* openAndList(
+            "thread-claude-default",
+            "claudeAgent",
+            2,
+          );
           const defaultCard = claudeDefault.find((t) => t.name === "show_card");
           expect(defaultCard).toBeDefined();
           expect(defaultCard?._meta?.["anthropic/alwaysLoad"]).toBeUndefined();
           expect(claudeDefault.some((t) => t.name === "report_progress")).toBe(false);
 
-          const agDefault = yield* openAndList("thread-ag-default", "antigravity", 3);
+          const { tools: agDefault } = yield* openAndList("thread-ag-default", "antigravity", 3);
           expect(agDefault.some((t) => t.name === "show_card")).toBe(false);
 
           // High token use via ServerSettingsService alone (module global intentionally still Default):
           // Claude sees show_card + report_progress with anthropic/alwaysLoad=true; Antigravity includes show_card.
           yield* settings.updateSettings({ agentBehavior: { tokens: "high" } });
-          const claudeHigh = yield* openAndList("thread-claude-high", "claudeAgent", 4);
+          const { tools: claudeHigh } = yield* openAndList("thread-claude-high", "claudeAgent", 4);
           const highCard = claudeHigh.find((t) => t.name === "show_card");
           expect(highCard).toBeDefined();
           expect(highCard?._meta?.["anthropic/alwaysLoad"]).toBe(true);
@@ -937,16 +953,98 @@ it.effect(
           expect(highProgress).toBeDefined();
           expect(highProgress?._meta?.["anthropic/alwaysLoad"]).toBe(true);
 
-          const agHigh = yield* openAndList("thread-ag-high", "antigravity", 5);
+          const { tools: agHigh } = yield* openAndList("thread-ag-high", "antigravity", 5);
           expect(agHigh.some((t) => t.name === "show_card")).toBe(true);
 
           // Bot chat at Default token use: Claude still sees anthropic/alwaysLoad=true.
           yield* settings.updateSettings({ agentBehavior: { tokens: "default" } });
           McpHttpServer.registerEagerCardsCheck((id) => id === "thread-claude-bot");
-          const claudeBot = yield* openAndList("thread-claude-bot", "claudeAgent", 6);
+          const { tools: claudeBot } = yield* openAndList("thread-claude-bot", "claudeAgent", 6);
           const botCard = claudeBot.find((t) => t.name === "show_card");
           expect(botCard).toBeDefined();
           expect(botCard?._meta?.["anthropic/alwaysLoad"]).toBe(true);
+
+          for (const agentId of ["devin", "hermes", "kimi", "other"]) {
+            yield* settings.updateProviderInstance({
+              operation: "upsert",
+              instanceId: ProviderInstanceId.make(`registry_${agentId}`),
+              instance: {
+                driver: ProviderDriverKind.make("acpRegistry"),
+                config: { agentId, distribution: "auto" },
+              },
+            });
+          }
+          const highCatalogs = new Map<string, string[]>();
+          for (const tokens of AGENT_TOKEN_LEVELS.toReversed()) {
+            yield* settings.updateSettings({ agentBehavior: { tokens } });
+            for (const provider of [
+              "antigravity",
+              "codex",
+              "claudeAgent",
+              "cursor",
+              "grok",
+              "opencode",
+              "muse",
+              "registry_devin",
+              "registry_hermes",
+              "registry_kimi",
+              "registry_other",
+            ]) {
+              const label = `${provider}/${tokens}`;
+              const { tools, discovery, auth, sessionId } = yield* openAndList(
+                "thread-discovery",
+                provider,
+                7,
+              );
+              const dispatcher = tools.find(({ name }) => name === "t3_tool");
+              const indexed = (dispatcher?.description ?? "")
+                .split("\n")
+                .slice(1)
+                .map((line) => line.split(": ", 1)[0]!);
+              const callable = [
+                ...tools.filter(({ name }) => name !== "t3_tool").map(({ name }) => name),
+                ...indexed,
+              ].sort();
+              for (const name of [
+                "cloud_session_move",
+                "cloud_session_status",
+                "cloud_session_return",
+              ]) {
+                expect(callable.includes(name), label).toBe(false);
+              }
+              const compactEager = ["antigravity", "registry_kimi", "registry_hermes"];
+              expect(callable.includes("show_card"), label).toBe(
+                tokens !== "default" || !compactEager.includes(provider),
+              );
+              if (tokens === "low") {
+                expect(discovery, label).toBe("");
+                const expectedLow = new Set(highCatalogs.get(provider));
+                expectedLow.add("merge_task");
+                expect(callable, label).toEqual([...expectedLow].sort());
+                if (provider === "claudeAgent") {
+                  const lookup = yield* post(
+                    auth,
+                    sessionId,
+                    `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"t3_tool","arguments":{"name":"merge_task"}}}`,
+                  );
+                  expect(lookup.status).toBe(200);
+                  const payload = decodeRpc(yield* lookup.text);
+                  expect(payload.result?.isError).not.toBe(true);
+                  expect(resultText(payload)).toContain('"name":"merge_task"');
+                  expect(resultText(payload)).toContain('"inputSchema"');
+                }
+              } else {
+                const advertised = discovery.split("\n").map((line) => line.split(" — ", 1)[0]);
+                expect(advertised.sort(), label).toEqual(callable);
+                if (tokens === "high") {
+                  highCatalogs.set(
+                    provider,
+                    callable.filter((name) => name !== "report_progress"),
+                  );
+                }
+              }
+            }
+          }
         } finally {
           registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
           McpHttpServer.registerEagerCardsCheck(() => false);
@@ -960,6 +1058,230 @@ it.effect(
             Layer.provide(NodeServices.layer),
           ),
           NodeServices.layer,
+          ServerSettings.layerTest(),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "strips wire outputSchema only on harnesses proven not to pass it to the model, with byte-identical model-facing fields",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const layerRoutes = McpHttpServer.layer.pipe(
+          Layer.provide(
+            Layer.mock(ComputerUseService.ComputerUseService)({
+              status: () => Effect.die("unused"),
+            }),
+          ),
+          Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
+          Layer.provide(
+            Layer.mock(DeviceService.DeviceService)({
+              list: Effect.succeed({
+                hostStatus: "idle",
+                hostStatuses: {},
+                hosts: [],
+                devices: [],
+                sessions: [],
+                onboardingCompleted: true,
+                agentAccessEnabled: true,
+                hubBasePath: "/devices",
+                revision: 0,
+              }),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (request) =>
+                Effect.succeed(
+                  request.headers.authorization === `Bearer ${externalToken}`
+                    ? externalScope
+                    : undefined,
+                ),
+            }),
+          ),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+          Layer.provide(Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({})),
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              canDeliver: () => true,
+              ownsCwd: () => false,
+              hasOpenWork: () => false,
+            }),
+          ),
+          Layer.provide(
+            McpSessionRegistry.layer.pipe(
+              Layer.provide(AgentToolPolicy.layerDiscovery),
+              Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, settings)),
+            ),
+          ),
+        );
+        yield* HttpRouter.serve(layerRoutes, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed("environment-output-schema-http" as never),
+            }),
+          ),
+          Layer.provide(PreviewAutomationBroker.layer),
+          Layer.provide(Layer.mock(QaSandbox)({ touch: () => Effect.void })),
+          Layer.provide(PreviewBrowser.layer),
+          Layer.provide(layerStubServices),
+          Layer.build,
+        );
+
+        for (const agentId of [
+          "hermes",
+          "kimi",
+          "qwen-code",
+          "mistral-vibe",
+          "github-copilot-cli",
+          "other",
+        ]) {
+          yield* settings.updateProviderInstance({
+            operation: "upsert",
+            instanceId: ProviderInstanceId.make(`registry_${agentId.replace(/-/g, "_")}`),
+            instance: {
+              driver: ProviderDriverKind.make("acpRegistry"),
+              config: { agentId, distribution: "auto" },
+            },
+          });
+        }
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: ProviderInstanceId.make("registry_qwen_path"),
+          instance: {
+            driver: ProviderDriverKind.make("acpRegistry"),
+            config: { commandPath: "/opt/homebrew/bin/qwen", distribution: "custom" },
+          },
+        });
+
+        const httpClient = yield* HttpClient.HttpClient;
+        const post = (authorization: string, sessionId: string | undefined, body: string) =>
+          httpClient.post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization,
+              ...(sessionId === undefined
+                ? {}
+                : { "mcp-protocol-version": "2025-06-18", "mcp-session-id": sessionId }),
+            },
+            body: HttpBody.text(body, "application/json"),
+          });
+
+        const listFor = (provider: string | null) =>
+          Effect.gen(function* () {
+            const auth =
+              provider === null
+                ? `Bearer ${externalToken}`
+                : (yield* McpSessionRegistry.issueActiveMcpCredential({
+                    threadId: ThreadId.make(`thread-out-${provider}`),
+                    providerInstanceId: ProviderInstanceId.make(provider),
+                    capabilities: new Set(["orchestration", "device", "preview"]),
+                  }))!.config.authorizationHeader;
+            const init = yield* post(
+              auth,
+              undefined,
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"out-test","version":"1.0.0"}}}`,
+            );
+            expect(init.status).toBe(200);
+            const sessionId = init.headers["mcp-session-id"]!;
+            const listed = yield* post(
+              auth,
+              sessionId,
+              `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+            );
+            expect(listed.status).toBe(200);
+            const tools = decodeRpc(yield* listed.text).result?.tools ?? [];
+            return { auth, sessionId, tools };
+          });
+
+        const outputBytes = (tools: ReadonlyArray<{ readonly outputSchema?: unknown }>) =>
+          Buffer.byteLength(
+            JSON.stringify(
+              tools.filter((tool) => tool.outputSchema !== undefined).map((t) => t.outputSchema),
+            ),
+            "utf8",
+          );
+
+        const stripOut = (tools: ReadonlyArray<{ readonly outputSchema?: unknown }>) =>
+          tools.map((tool) => {
+            const { outputSchema: _omitted, ...rest } = tool;
+            return rest;
+          });
+
+        const codex = yield* listFor("codex");
+        const codexWithoutOutput = JSON.stringify(stripOut(codex.tools));
+        expect(outputBytes(codex.tools)).toBeGreaterThan(60_000);
+
+        for (const preserved of [
+          "opencode",
+          "pi",
+          "cursor",
+          "registry_mistral_vibe",
+          "registry_github_copilot_cli",
+          "registry_other",
+        ]) {
+          const { tools } = yield* listFor(preserved);
+          expect(outputBytes(tools), preserved).toBeGreaterThan(60_000);
+        }
+
+        const external = yield* listFor(null);
+        expect(outputBytes(external.tools), "external").toBeGreaterThan(30_000);
+
+        for (const strippedFull of [
+          "claudeAgent",
+          "grok",
+          "registry_qwen_code",
+          "registry_qwen_path",
+        ]) {
+          const { tools } = yield* listFor(strippedFull);
+          expect(outputBytes(tools), strippedFull).toBe(2);
+          expect(
+            tools.every((tool) => !("outputSchema" in tool)),
+            strippedFull,
+          ).toBe(true);
+          expect(JSON.stringify(tools), `${strippedFull} byte-identical model fields`).toBe(
+            codexWithoutOutput,
+          );
+        }
+
+        for (const strippedCompact of ["antigravity", "registry_hermes", "registry_kimi"]) {
+          const { tools } = yield* listFor(strippedCompact);
+          expect(outputBytes(tools), strippedCompact).toBe(2);
+          expect(
+            tools.every((tool) => !("outputSchema" in tool)),
+            strippedCompact,
+          ).toBe(true);
+          expect(tools.length, strippedCompact).toBeGreaterThan(50);
+        }
+
+        // Calling a tool on a stripped harness still succeeds and returns content + structuredContent.
+        const claude = yield* listFor("claudeAgent");
+        const call = yield* post(
+          claude.auth,
+          claude.sessionId,
+          `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"device_list","arguments":{}}}`,
+        );
+        expect(call.status).toBe(200);
+        const callResult = decodeRpc(yield* call.text).result;
+        expect(callResult?.isError).not.toBe(true);
+        expect(callResult?.content?.length).toBeGreaterThan(0);
+        expect(callResult?.structuredContent).toBeDefined();
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          NodeHttpServer.layerTest,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-output-schema-http-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+          NodeServices.layer,
+          Layer.succeed(HostProcess.Platform, "darwin"),
           ServerSettings.layerTest(),
         ),
       ),

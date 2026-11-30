@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import { DEFAULT_AGENT_BEHAVIOR } from "@t3tools/contracts";
 
 import {
@@ -11,9 +12,13 @@ import {
   orchestrationInstructionsFor,
   registerAgentBehavior,
   registerGradingEnabled,
+  registerHeavyOptIn,
   registerRankedTaskKinds,
   t3AcpPromptWithInstructions,
+  t3AcpInstructionDigests,
   t3AcpInstructionState,
+  t3AcpPersistedInstructionBaseline,
+  t3AcpPreviousStateFromDigests,
   t3OrchestrationPromptForFirstRun,
   t3OrchestrationSystemPrompt,
 } from "./orchestrationInstructions.ts";
@@ -132,7 +137,10 @@ describe("T3 orchestration provider instructions", () => {
     for (const enabled of [false, true]) {
       const rules = orchestrationInstructionsFor("child", () => enabled, true);
       assert.equal(rules, T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT);
-      assert.include(rules, "You are a subagent: a lead reads your final reply.");
+      assert.include(
+        rules,
+        "You are a subagent: a lead reads your final reply once nothing you started still runs (stop leftover watches first).",
+      );
       assert.include(rules, "start subagents only if asked");
       assert.include(rules, "Ask via `ask_user` only when blocked");
       assert.include(rules, "Commit or save notes as you go");
@@ -311,7 +319,7 @@ describe("T3 orchestration provider instructions", () => {
     const next = t3AcpPromptWithInstructions({ prompt, state: updated, previousState: initial });
     assert.include(next, "schedule_task —");
     assert.notInclude(next, "request_api_key");
-    assert.notInclude(next, "## T3 Code orchestration");
+    assert.notInclude(next, "## SSHCode orchestration");
   });
 
   it("reinjects ACP guidance only when mode or tool availability changes", () => {
@@ -557,6 +565,32 @@ describe("Settings > Agents behavior levels", () => {
       assert.notInclude(sub, "another model's independent review");
       assert.include(sub, "Replies to Detailed");
 
+      // Subagents = Low wins over Thorough's cross-model review clause while Default/High keep it.
+      for (const tokens of ["low", "default", "high"] as const) {
+        registerAgentBehavior(() => ({
+          ...DEFAULT_AGENT_BEHAVIOR,
+          tokens,
+          subagents: "low",
+          verification: "thorough",
+        }));
+        const lowThorough = orchestrationInstructionsFor("team", () => true, false);
+        assert.include(lowThorough, "Checking work to Thorough");
+        assert.include(
+          lowThorough,
+          "run full relevant tests and inspect the real screen or output",
+        );
+        assert.notInclude(lowThorough, "another model's independent review");
+      }
+
+      registerAgentBehavior(() => ({
+        ...DEFAULT_AGENT_BEHAVIOR,
+        subagents: "high",
+        verification: "thorough",
+      }));
+      const highThorough = orchestrationInstructionsFor("team", () => true, false);
+      assert.include(highThorough, "Checking work to Thorough");
+      assert.include(highThorough, "another model's independent review");
+
       registerAgentBehavior(() => ({
         ...DEFAULT_AGENT_BEHAVIOR,
         questions: "fewer",
@@ -607,6 +641,41 @@ describe("Settings > Agents behavior levels", () => {
     }
   });
 
+  it("renders one delegation policy for leads at every behavior level", () => {
+    const delegationRules = {
+      low: /delegate only when the user explicitly asks/gi,
+      default: /delegate (?:only when it clearly beats|via `delegate_task` \(check)/gi,
+      high: /delegate readily/gi,
+    };
+    try {
+      for (const tokens of ["low", "default", "high"] as const) {
+        for (const subagents of ["none", "low", "default", "high"] as const) {
+          for (const questions of ["fewer", "default", "more"] as const) {
+            for (const verification of ["light", "default", "thorough"] as const) {
+              for (const replies of ["short", "default", "detailed"] as const) {
+                registerAgentBehavior(() => ({
+                  tokens,
+                  subagents,
+                  questions,
+                  verification,
+                  replies,
+                }));
+                const text = orchestrationInstructionsFor("team", () => true, false);
+                const label = [tokens, subagents, questions, verification, replies].join("/");
+                for (const [level, rule] of Object.entries(delegationRules)) {
+                  assert.lengthOf([...text.matchAll(rule)], Number(level === subagents), label);
+                }
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+    }
+    assert.equal(orchestrationInstructionsFor("team"), T3_CODE_ORCHESTRATION_INSTRUCTIONS);
+  });
+
   it("keeps forbidden words out of every non-default level combination", () => {
     try {
       for (const tokens of ["low", "default", "high"] as const) {
@@ -650,5 +719,104 @@ describe("Settings > Agents behavior levels", () => {
     } finally {
       registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
     }
+  });
+
+  it("adds the heavy-command clause only to opted-in threads", () => {
+    const clause = 'Run typechecks and test suites as `"$T3CODE_CLI_PATH" heavy -- <command>`.';
+    assert.equal(Buffer.byteLength(clause), 74);
+    assert.notInclude(orchestrationInstructionsFor("heavy-thread"), clause);
+    assert.notInclude(
+      orchestrationInstructionsFor("heavy-thread", () => true, true),
+      clause,
+    );
+    registerHeavyOptIn((threadId) => threadId === "heavy-thread");
+    try {
+      assert.include(orchestrationInstructionsFor("heavy-thread"), clause);
+      assert.include(
+        orchestrationInstructionsFor("heavy-thread", () => true, true),
+        clause,
+      );
+      assert.notInclude(orchestrationInstructionsFor("plain-thread"), clause);
+    } finally {
+      registerHeavyOptIn(() => false);
+    }
+  });
+});
+
+describe("ACP instruction state persisted across a re-attach", () => {
+  const states = [
+    t3AcpInstructionState({ interactionMode: "default", hasT3Mcp: true }),
+    t3AcpInstructionState({ interactionMode: "plan", hasT3Mcp: true }),
+    t3AcpInstructionState({ interactionMode: "default", hasT3Mcp: false }),
+    t3AcpInstructionState({ interactionMode: "default", hasT3Mcp: true, isSubagent: true }),
+    t3AcpInstructionState({
+      interactionMode: "default",
+      hasT3Mcp: true,
+      toolDiscoveryInstructions: "schedule_task — Schedule work.",
+    }),
+  ];
+
+  it("diffs from persisted fingerprints exactly as from the remembered state", () => {
+    for (const previous of states) {
+      for (const state of states) {
+        const rebuilt = t3AcpPreviousStateFromDigests(state, t3AcpInstructionDigests(previous));
+        for (const prompt of ["Continue.", "/compact"]) {
+          assert.equal(
+            t3AcpPromptWithInstructions({ prompt, state, previousState: rebuilt }),
+            t3AcpPromptWithInstructions({ prompt, state, previousState: previous }),
+          );
+        }
+      }
+    }
+  });
+
+  it("keeps the mode change and the revoked-tools notice after a re-attach", () => {
+    const [build, plan, noTools] = states;
+    const modeOnly = t3AcpPromptWithInstructions({
+      prompt: "Go.",
+      state: plan!,
+      previousState: t3AcpPreviousStateFromDigests(plan!, t3AcpInstructionDigests(build!)),
+    });
+    assert.include(modeOnly, "SSHCode interaction mode: Plan");
+    assert.notInclude(modeOnly, "SSHCode orchestration");
+    const revoked = t3AcpPromptWithInstructions({
+      prompt: "Go.",
+      state: noTools!,
+      previousState: t3AcpPreviousStateFromDigests(noTools!, t3AcpInstructionDigests(build!)),
+    });
+    assert.include(revoked, "MCP tools are not attached");
+  });
+
+  it("sends in full only for new, compacted, foreign or corrupt state, and adopts upgrades", () => {
+    const blocks = t3AcpInstructionDigests(states[0]!);
+    const before = DateTime.makeUnsafe("2026-11-20T00:00:00Z");
+    const baseline = (
+      persisted: Parameters<typeof t3AcpPersistedInstructionBaseline>[0]["persisted"],
+      hasEarlierTurns = true,
+      createdAt = before,
+    ) =>
+      t3AcpPersistedInstructionBaseline({
+        persisted,
+        sessionId: "session-1",
+        hasEarlierTurns,
+        createdAt,
+      }).kind;
+
+    assert.equal(baseline({ sessionId: "session-1", blocks }), "diff");
+    // First start of this build on a conversation that already holds the blocks.
+    assert.equal(baseline(undefined), "adopt");
+    // A conversation started since records began only lost its marker: never adopt it.
+    assert.equal(baseline(undefined, true, DateTime.makeUnsafe("2026-11-29T09:00:00Z")), "full");
+    // A new conversation, or a failed resume that started one.
+    assert.equal(baseline(undefined, false), "full");
+    assert.equal(baseline({ sessionId: "session-2", blocks }), "full");
+    // Known to this build, but nothing delivered yet.
+    assert.equal(baseline({ sessionId: "session-1" }), "full");
+    assert.equal(baseline({ sessionId: "session-1", blocks, compacted: true }), "full");
+    // Corrupt: a missing block, a stray key, a malformed fingerprint.
+    const { bot: _bot, ...missing } = blocks;
+    assert.equal(baseline({ sessionId: "session-1", blocks: missing }), "full");
+    assert.equal(baseline({ sessionId: "session-1", blocks: { ...blocks, extra: "" } }), "full");
+    assert.equal(baseline({ sessionId: "session-1", blocks: { ...blocks, mode: "x" } }), "full");
   });
 });

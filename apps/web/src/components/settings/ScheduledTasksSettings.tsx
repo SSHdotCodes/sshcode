@@ -52,7 +52,7 @@ import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import {
   useEnvironment,
   useEnvironments,
-  useEnvironmentHttpBaseUrl,
+  useEnvironmentDisplayBaseUrl,
   type EnvironmentPresentation,
 } from "../../state/environments";
 import { useProjects } from "../../state/entities";
@@ -767,7 +767,7 @@ function WebhookEndpointField({
   const canRotate = useAtomValue(
     serverEnvironment.rotateScheduledTaskWebhookToken.permissionAtom(environmentId),
   );
-  const httpBaseUrl = useEnvironmentHttpBaseUrl(environmentId);
+  const httpBaseUrl = useEnvironmentDisplayBaseUrl(environmentId);
   const { copyToClipboard, isCopied } = useCopyToClipboard({ target: "webhook URL" });
   const rotate = useAtomCommand(serverEnvironment.rotateScheduledTaskWebhookToken, {
     label: "scheduled task rotate webhook token",

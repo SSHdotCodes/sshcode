@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off - This browser-only renderer owns abortable asset requests without an Effect runtime, like the live stream.
+import { environmentFetchWithoutSession } from "../e2e/directFetch.ts";
 import { Box3, Group, Mesh, MeshBasicMaterial, Texture, type Material, type Object3D } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import type { DeviceAssetSource } from "./model.ts";
@@ -101,8 +101,12 @@ export function createImportedPhoneScene(
   };
 }
 
-export async function loadDeviceModel(source: DeviceAssetSource, signal: AbortSignal) {
-  const response = await fetch(source.url, { signal });
+export async function loadDeviceModel(
+  source: DeviceAssetSource,
+  signal: AbortSignal,
+  environmentFetch = environmentFetchWithoutSession,
+) {
+  const response = await environmentFetch(source.url, { signal });
   if (!response.ok) throw new Error(`Device model request failed: ${response.status}`);
   const data = await response.arrayBuffer();
   signal.throwIfAborted();

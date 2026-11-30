@@ -1,3 +1,11 @@
+import {
+  linkedPeerPrompt,
+  linkById,
+  linksOf,
+  prepareThreadLinkAwareness,
+  quietHistoryFrame,
+  quietPeerPrompt,
+} from "./ThreadLinks.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
@@ -527,13 +535,13 @@ export const layer: Layer.Layer<
       const settleRunBeforeStart = Effect.fn("orchestrationV2.providerTurnStart.settleBeforeStart")(
         function* (input: {
           readonly signal: string;
-          readonly status: "completed" | "failed";
+          readonly status: "completed" | "failed" | "cancelled";
           readonly now: DateTime.Utc;
           /** Omitted when the run never started, so `startedAt` stays as projected. */
           readonly startedAt?: DateTime.Utc;
           readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
           readonly itemProviderThreadId: OrchestrationV2ProviderThread["id"];
-          readonly item:
+          readonly item?:
             | Pick<
                 Extract<OrchestrationV2TurnItem, { type: "error" }>,
                 "type" | "title" | "failure"
@@ -548,30 +556,33 @@ export const layer: Layer.Layer<
           settlementAttempted = true;
           const { now, status } = input;
           const started = input.startedAt === undefined ? {} : { startedAt: input.startedAt };
-          const item: OrchestrationV2TurnItem = {
-            id: idAllocator.derive.runSignalTurnItem({ runId, signal: input.signal }),
-            threadId: projection.thread.id,
-            runId,
-            nodeId: rootNode.id,
-            providerThreadId: input.itemProviderThreadId,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal:
-              Math.max(
-                0,
-                ...projection.turnItems
-                  .filter((item) => item.runId === runId)
-                  .map((item) => item.ordinal),
-              ) + 1,
-            status,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            ...input.item,
-          };
+          const item: OrchestrationV2TurnItem | undefined =
+            input.item === undefined
+              ? undefined
+              : {
+                  id: idAllocator.derive.runSignalTurnItem({ runId, signal: input.signal }),
+                  threadId: projection.thread.id,
+                  runId,
+                  nodeId: rootNode.id,
+                  providerThreadId: input.itemProviderThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal:
+                    Math.max(
+                      0,
+                      ...projection.turnItems
+                        .filter((item) => item.runId === runId)
+                        .map((item) => item.ordinal),
+                    ) + 1,
+                  status,
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                  ...input.item,
+                };
           const eventPayloads = [
-            { type: "turn-item.updated", payload: item },
+            ...(item === undefined ? [] : [{ type: "turn-item.updated" as const, payload: item }]),
             { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
             {
               type: "run-attempt.updated",
@@ -622,6 +633,19 @@ export const layer: Layer.Layer<
             ? message
             : (projection.messages.find((source) => source.id === recoveryRun.userMessageId) ??
               message);
+        if (
+          providerMessage.linkedPeer !== undefined &&
+          linkById(projection.thread, providerMessage.linkedPeer.linkId) === undefined
+        ) {
+          yield* settleRunBeforeStart({
+            signal: "link-unlinked",
+            status: "cancelled",
+            now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: providerThread.id,
+          });
+          return;
+        }
         const inputError = expandedCitationInputError(providerMessage.text);
         if (inputError !== undefined) {
           yield* settleRunBeforeStart({
@@ -638,7 +662,11 @@ export const layer: Layer.Layer<
           });
           return;
         }
-        if (message.attachments.length === 0 && message.text.trimStart().startsWith("/")) {
+        if (
+          message.linkedPeer === undefined &&
+          message.attachments.length === 0 &&
+          message.text.trimStart().startsWith("/")
+        ) {
           const isEmptyCompaction =
             message.text.trim().toLowerCase() === "/compact" && !projection.hasConversation;
           // Preparing a run may already point the thread at a newly selected
@@ -715,11 +743,11 @@ export const layer: Layer.Layer<
                       output: "Provider signed out",
                       exitCode: 0,
                     },
-              providerThreadUpdate: {
+              providerThreadUpdate: EventSink.providerThreadStatusWrite({
                 ...providerThread,
                 status: providerThread.nativeThreadRef === null ? "not_loaded" : "idle",
                 updatedAt: now,
-              },
+              }),
             });
             return;
           }
@@ -1151,10 +1179,14 @@ export const layer: Layer.Layer<
         });
         // The last attempt already failed the run.
         if (loadedProviderThread === undefined) return;
-        const originalUserText = projectComposerContextForProvider({
-          text: providerMessage.text,
-          records: providerMessage.context?.records ?? [],
-        });
+        const originalUserText = linkedPeerPrompt(
+          providerMessage.linkedPeer,
+          projectComposerContextForProvider({
+            text: providerMessage.text,
+            records: providerMessage.context?.records ?? [],
+          }),
+          providerMessage.senderThreadId,
+        );
         const knownModelWindow = session.getModelContextWindow?.(
           run.modelSelection,
           resolvedRuntimePolicy.cwd,
@@ -1462,7 +1494,9 @@ export const layer: Layer.Layer<
                 message.attachments.length === 0 &&
                 originalUserText.trim().toLowerCase() === "/compact"
                   ? "The user requested compaction. Reply with the summary and wait for the next request."
-                  : `Then continue with the user's request:\n${originalUserText}`,
+                  : providerMessage.linkedPeer === undefined
+                    ? `Then continue with the user's request:\n${originalUserText}`
+                    : originalUserText,
               ].join("\n\n")
             : originalUserText);
         // Delivered once: this run's provider turn marks the work as told. A
@@ -1779,7 +1813,9 @@ export const layer: Layer.Layer<
                 text:
                   context === ""
                     ? turnInput.message.text
-                    : `${context}\n\nUser message:\n${turnInput.message.text}`,
+                    : providerMessage.linkedPeer === undefined
+                      ? `${context}\n\nUser message:\n${turnInput.message.text}`
+                      : `${context}\n\n${turnInput.message.text}`,
               },
             }).pipe(
               // A pending marker would make the next turn abandon this native
@@ -1817,13 +1853,66 @@ export const layer: Layer.Layer<
           !promptedContinuation
             ? session
             : makeDeliverySession(session, startWithHandoffs);
-        const boardSession =
-          teamBoard === undefined
+        const linked = linksOf(projection.thread).length > 0;
+        const acceptsLinkContext =
+          linked &&
+          // A linked chat's message is never a slash command, so it gets the note too.
+          (providerMessage.linkedPeer !== undefined ||
+            !providerMessage.text.trimStart().startsWith("/")) &&
+          (run.restartContinuationOfRunId === undefined || promptedContinuation);
+        const awareness = acceptsLinkContext
+          ? yield* prepareThreadLinkAwareness(projection.thread, projectionStore, providerThread.id)
+          : [];
+        const quiet =
+          acceptsLinkContext && message.createdBy === "user"
+            ? yield* eventSink
+                .readQuietPeerMessages(projection.thread.id)
+                .pipe(Effect.orElseSucceed(() => []))
+            : [];
+        const quietPrompt = quiet.length === 0 ? undefined : quietPeerPrompt(quiet);
+        const linkSession =
+          !linked || (awareness.length === 0 && !quietPrompt?.count)
             ? deliverySession
             : {
                 ...deliverySession,
                 startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
-                  startTurnWithBoardNotices(turnInput, deliverySession.startTurn, teamBoard),
+                  deliverySession
+                    .startTurn({
+                      ...turnInput,
+                      message: {
+                        ...turnInput.message,
+                        text:
+                          awareness.map((note) => note.text).join("") +
+                          (quietPrompt?.count ? quietHistoryFrame(quietPrompt.text) : "") +
+                          turnInput.message.text,
+                      },
+                    })
+                    .pipe(
+                      Effect.tap(() =>
+                        eventSink
+                          .acknowledgeThreadLink({
+                            threadId: projection.thread.id,
+                            messageId: turnInput.message.messageId,
+                            receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
+                            ...(quietPrompt?.count
+                              ? {
+                                  quietRunIds: quiet
+                                    .slice(0, quietPrompt.count)
+                                    .map((entry) => entry.runId),
+                                }
+                              : {}),
+                          })
+                          .pipe(Effect.ignore),
+                      ),
+                    ),
+              };
+        const boardSession =
+          teamBoard === undefined
+            ? linkSession
+            : {
+                ...deliverySession,
+                startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                  startTurnWithBoardNotices(turnInput, linkSession.startTurn, teamBoard),
               };
         return runExecution.startRootRun({
           commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),

@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -25,6 +26,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as TeamBoardJournal from "./TeamBoardJournal.ts";
 import * as TeamBoardMailbox from "./TeamBoardMailbox.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import { taskReference } from "../orchestration-v2/taskReference.ts";
 import {
   boardSnapshot,
@@ -54,6 +56,7 @@ import {
   type BoardStats,
   type BoardTarget,
   type BoardTeam,
+  type BoardWait,
   type EndedMember,
   type EditState,
   type Ledger,
@@ -72,8 +75,19 @@ export const TeamBoardToolInput = Schema.Struct({
   post: Schema.optionalKey(ToolPost),
   replyTo: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(64))),
   repo: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
+  wait: Schema.optionalKey(
+    Schema.Struct({
+      on: Schema.String.check(Schema.isMaxLength(128)),
+      for: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(128))),
+      files: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(10))),
+      cancel: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  plan: Schema.optionalKey(Schema.Boolean),
 });
 type TeamBoardToolInput = typeof TeamBoardToolInput.Type;
+export type BoardReadSettlement = (accepted: boolean) => Effect.Effect<void>;
+type OnReadWritten = (settle: BoardReadSettlement) => void;
 
 export interface BoardTeamObservation extends BoardTeam {
   readonly pushId: string;
@@ -81,11 +95,26 @@ export interface BoardTeamObservation extends BoardTeam {
   readonly previousEdits: ReadonlyMap<ThreadId, EditState>;
 }
 
-export type TeamBoardNotice = TeamBoardJournal.TeamBoardNotice;
+export interface BoardMergeCheck {
+  readonly target: string;
+  readonly steps: ReadonlyArray<{
+    readonly conflicts?: ReadonlySet<string>;
+    readonly staleTip?: string;
+    readonly tipUnknown?: true;
+  }>;
+}
+
+export type TeamBoardNotice = TeamBoardJournal.TeamBoardNotice & { readonly attemptAt?: number };
 type NoticeOptions = Pick<
   TeamBoardNotice,
-  "from" | "late" | "guidance" | "fallbackText" | "batchAt" | "postIds"
-> & { readonly user?: true; readonly crossChat?: true; readonly leadTeam?: Team };
+  "from" | "late" | "guidance" | "fallbackText" | "batchAt" | "postIds" | "durable" | "wake"
+> & {
+  readonly user?: true;
+  readonly crossChat?: true;
+  readonly leadTeam?: Team;
+  readonly recipientTeam?: Team;
+  readonly id?: string;
+};
 
 interface Team {
   readonly leadId: ThreadId;
@@ -102,6 +131,8 @@ interface Team {
   pairs: ReadonlyArray<BoardPair>;
   readonly noticeSeverity: Map<string, number>;
   readonly implicitNotices: Map<string, number>;
+  waits: ReadonlyArray<BoardWait>;
+  dependencies: NonNullable<OpenPush["dependencies"]>;
   leadGuided: boolean;
 }
 
@@ -129,6 +160,8 @@ const samePost = Schema.toEquivalence(TeamBoardPost);
 const sameFiles = Schema.toEquivalence(Schema.Array(TeamBoardFile));
 const MAX_CLAIMS_PER_RUN = 40;
 const MAX_CACHED_BOARDS = 64;
+const MAX_RETIRED_MEMBERS = 32;
+const MAX_WAITS = 64;
 const pushPosts = (ledger: Ledger, team: Team) =>
   ledger.posts.filter(({ pushId }) => pushId === team.cohort);
 const pairKey = (pair: BoardPair) => [pair.a, pair.b, pair.path].join("\0");
@@ -173,7 +206,13 @@ export class TeamBoard extends Context.Service<
     readonly reserveSteer: (
       threadId: ThreadId,
       messageId: string,
+      commandId?: string,
     ) => TeamBoardMailbox.NoticeDelivery | undefined;
+    readonly steerIsOffered: (notice: TeamBoardNotice, now: number) => boolean;
+    readonly reserveWake: (
+      notice: TeamBoardNotice,
+    ) => Effect.Effect<TeamBoardMailbox.NoticeDelivery | undefined>;
+    readonly deferSteer: (notice: TeamBoardNotice) => Effect.Effect<void>;
     readonly memberAvailable: (threadId: ThreadId) => boolean;
     readonly availabilityChanges: Stream.Stream<ReadonlyArray<ThreadId>>;
     readonly toolListChanges: Stream.Stream<ReadonlyArray<ThreadId>>;
@@ -182,6 +221,7 @@ export class TeamBoard extends Context.Service<
     readonly access: (
       threadId: ThreadId,
       input: TeamBoardToolInput,
+      onReadWritten?: OnReadWritten,
     ) => Effect.Effect<BoardReceipt, TeamBoardError>;
     readonly postUser: (input: TeamBoardPostInput) => Effect.Effect<void, TeamBoardError>;
     readonly subscribe: (
@@ -200,12 +240,24 @@ export class TeamBoard extends Context.Service<
       listener: (leadId: ThreadId, threadId: ThreadId) => Effect.Effect<void>,
     ) => void;
     readonly registerFinalScan: (scan: (target: BoardTarget) => Effect.Effect<void>) => void;
+    readonly registerMergeCheck: (
+      check: (
+        threadId: ThreadId,
+        repo: string,
+        heads: ReadonlyArray<{ readonly commit: string; readonly threadId?: ThreadId }>,
+      ) => Effect.Effect<BoardMergeCheck | undefined>,
+    ) => void;
     readonly updateEdits: (input: {
       readonly team: BoardTeam & { readonly pushId?: string };
       readonly edits: ReadonlyMap<ThreadId, EditState>;
       readonly pairs: ReadonlyArray<BoardPair>;
     }) => Effect.Effect<void, TeamBoardError>;
     readonly claimsFor: (leadId: ThreadId) => Ledger["claims"];
+    /** Questions to the person on live boards that neither the person nor the lead answered. */
+    readonly ownerQuestions: () => ReadonlyArray<{
+      readonly leadId: ThreadId;
+      readonly post: TeamBoardPost;
+    }>;
     readonly notices: Stream.Stream<TeamBoardNotice>;
     readonly lateNotice: (
       notice: NonNullable<TeamBoardNotice["late"]>,
@@ -221,6 +273,16 @@ export class TeamBoard extends Context.Service<
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const enabled = yield* SubagentsEnabled;
+  const settings = Option.getOrUndefined(
+    yield* Effect.serviceOption(ServerSettings.ServerSettingsService),
+  );
+  const handOffsEnabled =
+    settings?.getSettings.pipe(
+      Effect.map(({ teamBoardHandOffs }) => teamBoardHandOffs === true),
+      Effect.orElseSucceed(() => false),
+    ) ?? Effect.succeed(false);
+  let checkMerge: Parameters<TeamBoard["Service"]["registerMergeCheck"]>[0] = () =>
+    Effect.succeed(undefined);
   let onChildPrepared: (leadId: ThreadId, threadId: ThreadId) => Effect.Effect<void> = () =>
     Effect.void;
   let scanFinal: (target: BoardTarget) => Effect.Effect<void> = () => Effect.void;
@@ -379,32 +441,46 @@ const make = Effect.gen(function* () {
     member?.runId === undefined || endedRuns.has(member.runId)
       ? undefined
       : { threadId: member.threadId, runId: member.runId };
+  const currentRun = (id: ThreadId) =>
+    activeByMember.get(id)?.members.find((member) => member.threadId === id && targetFor(member))
+      ?.runId;
+  const offerSteer = (threadId: ThreadId, now: number) => {
+    const runId = currentRun(threadId);
+    if (runId === undefined) return Effect.void;
+    const next = mailbox.offerSteer(threadId, now, (notice) =>
+      noticeIsLive({ ...notice, runId }) ? runId : undefined,
+    );
+    return next === undefined ? Effect.void : Effect.asVoid(Queue.offer(notices, next));
+  };
   const send = Effect.fnUntraced(function* (
     target: BoardTarget,
     text: string,
     options: NoticeOptions = {},
   ) {
-    const { user, crossChat, leadTeam, fallbackText, postIds, ...metadata } = options;
+    const { id, user, crossChat, leadTeam, recipientTeam, fallbackText, postIds, ...metadata } =
+      options;
     const prefix = user
       ? TeamBoardMailbox.BOARD_USER_PREFIX
       : crossChat
         ? TeamBoardMailbox.BOARD_CROSS_CHAT_PREFIX
         : TeamBoardMailbox.BOARD_NOTICE_PREFIX;
-    const team = leadTeam ?? activeByMember.get(target.threadId);
+    const team = leadTeam ?? recipientTeam ?? activeByMember.get(target.threadId);
     if (
       team === undefined ||
-      terminalNoticeRuns.get(target.threadId) === target.runId ||
-      (leadTeam === undefined &&
+      (recipientTeam === undefined && terminalNoticeRuns.get(target.threadId) === target.runId) ||
+      (recipientTeam === undefined &&
+        leadTeam === undefined &&
         !activeMembers(team).some(
           ({ threadId, runId }) => threadId === target.threadId && runId === target.runId,
         ))
     )
-      return;
+      return false;
     const formatted = noticeText(prefix, text);
     const fallback = fallbackText === undefined ? undefined : noticeText(prefix, fallbackText);
     const notice: TeamBoardNotice = {
       ...target,
       ...metadata,
+      durable: options.durable ?? false,
       text: formatted.text,
       pushId: team.cohort,
       ...(leadTeam === undefined ? {} : { leadGuidance: true }),
@@ -412,10 +488,16 @@ const make = Effect.gen(function* () {
       ...(postIds === undefined || !formatted.complete || fallback !== undefined
         ? {}
         : { postIds }),
-      id: yield* newId,
+      id: id ?? (yield* newId),
       at: yield* Clock.currentTimeMillis,
     };
-    if (yield* mailbox.enqueue(notice)) yield* Queue.offer(notices, notice);
+    const { immediate, saved } = yield* mailbox.enqueue(notice);
+    const runId = notice.wake ? currentRun(target.threadId) : undefined;
+    if (notice.wake && (runId === undefined || !noticeIsLive({ ...notice, runId }))) {
+      if (saved && immediate) yield* Queue.offer(notices, notice);
+    } else if (notice.durable) yield* offerSteer(target.threadId, notice.at);
+    else if (immediate) yield* Queue.offer(notices, notice);
+    return saved;
   });
   const batch = Effect.fnUntraced(function* (
     target: BoardTarget,
@@ -534,6 +616,8 @@ const make = Effect.gen(function* () {
     repoName: team.repoName,
     startedAt: team.startedAt,
     members: names,
+    ...(team.waits.length === 0 ? {} : { waits: team.waits }),
+    ...(team.dependencies.length === 0 ? {} : { dependencies: team.dependencies }),
     namesByThread: team.namesByThread,
     implicitNotices: Object.fromEntries(team.implicitNotices),
     ended: endedMembers(team),
@@ -544,6 +628,249 @@ const make = Effect.gen(function* () {
         : [{ threadId, edit: { ...edit, committed: [...edit.committed] } }];
     }),
     pairs: team.pairs,
+  });
+  const matchesMember = (member: BoardMember, reference: string | undefined) =>
+    reference !== undefined &&
+    (reference === member.taskId ||
+      reference === member.threadId ||
+      reference === taskReference(member.taskId) ||
+      reference.toLowerCase() === member.name.toLowerCase());
+  const waitMemberName = (team: Team, ledger: Ledger, id: NodeId) =>
+    team.participants.get(id)?.name ?? ledger.open?.[team.cohort]?.members[id] ?? "Sibling";
+  const trimRetiredMembers = (
+    team: Team,
+    current: ReadonlyArray<BoardMember>,
+    pending: ReadonlyMap<NodeId, string>,
+    names: Record<string, string>,
+    namesByThread: Record<string, string>,
+  ) => {
+    const kept = new Set([
+      ...current.map(({ taskId }) => taskId),
+      ...pending.keys(),
+      ...team.waits.flatMap(({ waiter, on }) => [waiter, on]),
+    ]);
+    const retired = [...team.participants.keys()].filter((id) => !kept.has(id));
+    for (const id of retired.slice(0, Math.max(0, retired.length - MAX_RETIRED_MEMBERS))) {
+      team.participants.delete(id);
+      team.finalClaims.delete(id);
+    }
+    for (const id of team.participants.keys()) kept.add(id);
+    const threads = new Set<string>([
+      ...current.map(({ threadId }) => threadId),
+      ...[...team.participants.values()].map(({ threadId }) => threadId),
+    ]);
+    for (const id of Object.keys(names)) if (!kept.has(id as NodeId)) delete names[id];
+    for (const id of Object.keys(namesByThread)) if (!threads.has(id)) delete namesByThread[id];
+    for (const id of team.edits.keys()) if (!threads.has(id)) team.edits.delete(id);
+    for (const id of team.implicitNotices.keys())
+      if (!threads.has(id)) team.implicitNotices.delete(id);
+    team.pairs = team.pairs.filter(({ a, b }) => kept.has(a) && kept.has(b));
+  };
+  const saveWaits = Effect.fnUntraced(function* (
+    team: Team,
+    ledger: Ledger,
+    waits: ReadonlyArray<BoardWait>,
+    now: number,
+  ) {
+    const open = ledger.open?.[team.cohort];
+    if (open === undefined) return;
+    const { waits: _previous, ...push } = checkpoint(team, open.members);
+    yield* persist(
+      team.leadId,
+      ledger,
+      [
+        {
+          type: "open",
+          id: team.cohort,
+          push: { ...push, ...(waits.length === 0 ? {} : { waits }) },
+        },
+      ],
+      now,
+    );
+    team.waits = waits;
+  });
+  const reconcileWaits = Effect.fnUntraced(function* (
+    team: Team,
+    now: number,
+    force = false,
+    ending?: NodeId | true,
+  ) {
+    if (team.waits.length === 0 || (!force && !(yield* handOffsEnabled))) return;
+    const ledger = yield* load(team.leadId, now);
+    const posts = pushPosts(ledger, team);
+    const waiting: BoardWait[] = [];
+    let dependencies = team.dependencies;
+    let changed = false;
+    for (const wait of team.waits) {
+      const holder = team.participants.get(wait.on);
+      const done = posts.findLast(
+        ({ post }) =>
+          post.author.taskId === wait.on &&
+          post.kind === "done" &&
+          (wait.files === undefined ||
+            post.files === undefined ||
+            wait.files.some((path) => post.files?.some((file) => pathsOverlap(file, path)))),
+      )?.post;
+      const names = waitMemberName(team, ledger, wait.on);
+      const from = holder?.threadId ?? wait.onThreadId;
+      const files = wait.files?.join(", ");
+      const stopped =
+        ending === true ||
+        ending === wait.on ||
+        (!team.pendingMembers.has(wait.on) &&
+          !activeMembers(team).some((member) => member.taskId === wait.on));
+      const released =
+        wait.files !== undefined &&
+        !ledger.claims.some(
+          (claim) =>
+            claim.memberId === wait.on &&
+            wait.files?.some((file) => pathsOverlap(claim.file, file)),
+        );
+      const text =
+        done !== undefined
+          ? `${names} finished${done.commit === undefined ? "" : ` at ${done.commit}`}.`
+          : stopped
+            ? `${names} stopped${files === undefined ? "" : `. Files: ${files}`}.`
+            : released
+              ? `${names} released ${files}.`
+              : undefined;
+      if (
+        text === undefined ||
+        !(yield* send(
+          wait.target,
+          done === undefined || from === undefined ? text : `${text} ${lineText(done.text, 140)}`,
+          {
+            durable: true,
+            wake: true,
+            recipientTeam: team,
+            id: `wait:${wait.id}`,
+            ...(done === undefined ? {} : { fallbackText: text }),
+            ...(from === undefined ? {} : { from }),
+          },
+        ))
+      )
+        waiting.push(wait);
+      else {
+        const { waiter, on } = wait;
+        dependencies = [
+          ...dependencies.filter(
+            (edge) =>
+              !(edge.waiter === waiter && edge.on === on) &&
+              !(edge.waiter === on && edge.on === waiter),
+          ),
+          { waiter, on },
+        ].slice(-MAX_WAITS);
+        changed = true;
+      }
+    }
+    if (changed) {
+      const previous = team.dependencies;
+      team.dependencies = dependencies;
+      yield* saveWaits(team, ledger, waiting, now).pipe(
+        Effect.onError(() =>
+          Effect.sync(() => {
+            team.dependencies = previous;
+          }),
+        ),
+      );
+    }
+  });
+  const registerWait = Effect.fnUntraced(function* (
+    team: Team,
+    member: BoardMember | undefined,
+    request: NonNullable<TeamBoardToolInput["wait"]>,
+    now: number,
+  ) {
+    if (!(yield* handOffsEnabled))
+      return yield* new TeamBoardError({ message: "Board waits are disabled." });
+    if (member !== undefined && request.for !== undefined)
+      return yield* new TeamBoardError({ message: "Only the lead can assign waits." });
+    const ledger = yield* load(team.leadId, now);
+    if (request.cancel) {
+      const matchesWaitMember = (id: NodeId, threadId: ThreadId | undefined, reference?: string) =>
+        reference !== undefined &&
+        (reference === id ||
+          reference === taskReference(id) ||
+          reference === (team.participants.get(id)?.threadId ?? threadId) ||
+          reference.toLowerCase() === waitMemberName(team, ledger, id).toLowerCase());
+      const keep = team.waits.filter(
+        (wait) =>
+          !matchesWaitMember(wait.on, wait.onThreadId, request.on) ||
+          (member === undefined
+            ? !matchesWaitMember(wait.waiter, wait.target.threadId, request.for)
+            : wait.waiter !== member.taskId),
+      );
+      if (keep.length === team.waits.length) return { posts: [], notice: "No matching wait." };
+      yield* saveWaits(team, ledger, keep, now);
+      return { posts: [], notice: "Wait cancelled." };
+    }
+    const roster = [...team.members, ...team.participants.values()];
+    const holder = roster.find((candidate) => matchesMember(candidate, request.on));
+    const waiter = member ?? roster.find((candidate) => matchesMember(candidate, request.for));
+    if (holder === undefined || waiter?.runId === undefined)
+      return yield* new TeamBoardError({
+        message: "Use a sibling name or ID for on and, as lead, for.",
+      });
+    if (holder.threadId === waiter.threadId)
+      return yield* new TeamBoardError({ message: "Choose another sibling." });
+    const files = normalizePaths(request.files ?? []);
+    if (files === undefined)
+      return yield* new TeamBoardError({ message: "Use repository-relative paths." });
+    const old = team.waits.filter(
+      ({ waiter: id, on }) => id !== waiter.taskId || on !== holder.taskId,
+    );
+    if (old.length >= MAX_WAITS)
+      return yield* new TeamBoardError({ message: "Board waits are full." });
+    const reachable = new Set([holder.taskId]);
+    for (const id of reachable)
+      for (const edge of old) if (edge.waiter === id) reachable.add(edge.on);
+    if (reachable.has(waiter.taskId))
+      return yield* new TeamBoardError({ message: "That wait would form a cycle." });
+    const previousDone = pushPosts(ledger, team).some(
+      ({ post }) =>
+        post.kind === "done" &&
+        post.author.taskId === holder.taskId &&
+        (files.length === 0 ||
+          post.files === undefined ||
+          files.some((path) => post.files?.some((file) => pathsOverlap(file, path)))),
+    );
+    if (
+      !previousDone &&
+      targetFor(holder) !== undefined &&
+      files.some(
+        (file) =>
+          !ledger.claims.some(
+            (claim) => claim.memberId === holder.taskId && pathsOverlap(claim.file, file),
+          ),
+      )
+    )
+      return yield* new TeamBoardError({
+        message: "That sibling must hold each file. Omit files to wait on the sibling.",
+      });
+    const id = yield* newId;
+    yield* saveWaits(
+      team,
+      ledger,
+      [
+        ...old,
+        {
+          id,
+          on: holder.taskId,
+          onThreadId: holder.threadId,
+          waiter: waiter.taskId,
+          target: { threadId: waiter.threadId, runId: waiter.runId },
+          ...(files.length === 0 ? {} : { files }),
+        },
+      ],
+      now,
+    );
+    yield* reconcileWaits(team, now, true);
+    return {
+      posts: [],
+      notice: team.waits.some((wait) => wait.id === id)
+        ? `${waiter.name} waits on ${holder.name}.`
+        : `Handoff notice saved for ${waiter.name}.`,
+    };
   });
   const queueImplicit = Effect.fnUntraced(function* (
     team: Team,
@@ -616,6 +943,10 @@ const make = Effect.gen(function* () {
           posts,
           files: (summary.files ?? []).slice(0, 128),
           overlapCount: summary.overlapCount,
+          ...(team.dependencies.length === 0 ? {} : { dependencies: team.dependencies }),
+          memberThreads: Object.fromEntries(
+            [...team.participants].map(([id, member]) => [id, member.threadId]),
+          ),
         },
       },
       { type: "stats", cohort: team.cohort },
@@ -711,6 +1042,14 @@ const make = Effect.gen(function* () {
               .map((pair) => [pairKey(pair), pair.severity]),
           ),
           leadGuided: false,
+          waits: recovered?.[1].waits?.filter(({ settled }) => !settled) ?? [],
+          dependencies:
+            recovered?.[1].dependencies ??
+            recovered?.[1].waits
+              ?.filter(({ settled }) => settled)
+              .map(({ waiter, on }) => ({ waiter, on }))
+              .slice(-MAX_WAITS) ??
+            [],
           implicitNotices: new Map(Object.entries(recovered?.[1].implicitNotices ?? {})),
         };
         const departed = team.members.filter(
@@ -769,14 +1108,19 @@ const make = Effect.gen(function* () {
             );
         }
         const closed = members.length === 0 && pending.size === 0;
+        trimRetiredMembers(team, members, pending, names, namesByThread);
         if (!closed)
           entries.push({
             type: "open",
             id: cohort,
             push: { ...checkpoint(team, names), namesByThread },
           });
-        if (closed) entries.push(...(yield* archivePush(team, ledger, now)));
+        if (closed) {
+          yield* reconcileWaits(team, now, false, true);
+          entries.push(...(yield* archivePush(team, ledger, now)));
+        }
         yield* persist(input.leadId, ledger, entries, now);
+        if (closed) yield* mailbox.discardPush(team.cohort);
         for (const member of members) {
           subagents.add(member.threadId);
           const prior = team.participants.get(member.taskId);
@@ -810,6 +1154,14 @@ const make = Effect.gen(function* () {
         if (existing === undefined && !closed && !changed.includes(team.leadId))
           changed.push(team.leadId);
         if (changed.length > 0) yield* PubSub.publish(availabilityChanges, changed);
+        if (!closed) {
+          yield* reconcileWaits(team, now);
+          for (const member of members) {
+            if (member.runId === undefined) continue;
+            yield* mailbox.carryOver(member.threadId, member.runId, team.cohort, now);
+            yield* offerSteer(member.threadId, now);
+          }
+        }
         yield* publish(input.leadId);
       }).pipe(Effect.uninterruptible),
     );
@@ -824,6 +1176,7 @@ const make = Effect.gen(function* () {
           (item) => item.threadId === target.threadId && item.runId === target.runId,
         );
         if (team !== undefined && member !== undefined && !endedRuns.has(target.runId)) {
+          yield* reconcileWaits(team, now, false, member.taskId);
           const ledger = yield* load(team.leadId, now);
           const held = ledger.claims
             .filter((claim) => claim.runId === target.runId)
@@ -850,6 +1203,7 @@ const make = Effect.gen(function* () {
               push: checkpoint(team, open.members),
             });
           yield* persist(team.leadId, ledger, entries, now);
+          if (last) yield* mailbox.discardPush(team.cohort);
           endedRuns.add(target.runId);
           if (last) {
             for (const { threadId, runId } of team.members) {
@@ -864,6 +1218,7 @@ const make = Effect.gen(function* () {
           if (terminalNoticeRuns.get(target.threadId) === target.runId)
             terminalNoticeRuns.delete(target.threadId);
           if (changed.length > 0) yield* PubSub.publish(availabilityChanges, changed);
+          if (!last) yield* reconcileWaits(team, now);
           saveCompletion(team, member, ledger, last);
           yield* publish(team.leadId);
         }
@@ -871,16 +1226,63 @@ const make = Effect.gen(function* () {
     );
   };
 
+  const readerFor = (team: Team, threadId: ThreadId | undefined) =>
+    threadId === undefined ? `${team.cohort}:lead` : `${team.cohort}:thread:${threadId}`;
+  const readsFor = (team: Team, ledger: Ledger, threadId: ThreadId | undefined) => {
+    const read = new Set(ledger.reads[readerFor(team, threadId)]);
+    if (threadId !== undefined) {
+      for (const member of team.participants.values()) {
+        if (member.threadId !== threadId) continue;
+        for (const id of ledger.reads[`${team.cohort}:${member.taskId}`] ?? []) read.add(id);
+      }
+    }
+    return read;
+  };
+  const acknowledgeRead = (
+    team: Team,
+    threadId: ThreadId | undefined,
+    ids: ReadonlyArray<string>,
+  ) =>
+    lock
+      .withPermits(1)(
+        Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const ledger = yield* load(team.leadId, now);
+          if (ledger.open?.[team.cohort] === undefined) return;
+          const read = readsFor(team, ledger, threadId);
+          const reader = readerFor(team, threadId);
+          const fresh = ids.filter((id) => !read.has(id));
+          if (fresh.length === 0) return;
+          yield* persist(
+            team.leadId,
+            ledger,
+            [
+              { type: "read", reader, read: [...read, ...fresh] },
+              recordStats(ledger, team, {
+                postsRead: fresh.filter((id) => !id.includes("/")).length,
+              }),
+            ],
+            now,
+          );
+        }),
+      )
+      .pipe(Effect.catch(() => Effect.logWarning("Could not record a team board read")));
+
   const execute = Effect.fnUntraced(function* (
     team: Team,
     actor: BoardActor,
     input: TeamBoardToolInput,
     now: number,
     user?: TeamBoardPostInput,
+    onReadWritten?: OnReadWritten,
   ) {
     const ledger = yield* load(actor.leadId, now);
     const repoPosts = pushPosts(ledger, team).map(({ post }) => post);
-    const reader = `${team.cohort}:${actor.author.taskId ?? "lead"}`;
+    const source =
+      actor.author.taskId === undefined
+        ? undefined
+        : team.participants.get(actor.author.taskId)?.threadId;
+    const reader = readerFor(team, source);
     const entries: LedgerEntry[] = [];
     const requested = input.post;
     let conflicts: BoardConflict[] = [];
@@ -1047,7 +1449,15 @@ const make = Effect.gen(function* () {
         .map(({ file }) => file),
       ...(write?.files ?? []),
     ];
-    const previousRead = new Set(ledger.reads[reader]);
+    const previousRead = readsFor(team, ledger, source);
+    const waiting =
+      user === undefined && team.waits.length > 0 && (yield* handOffsEnabled)
+        ? waitSummary([team], ledger, actor.author.taskId)
+        : "";
+    const dropped =
+      user === undefined && source === undefined ? mailbox.droppedFor(team.cohort) : undefined;
+    const drops = dropSummary(dropped?.count ?? 0);
+    const notice = [drops, waiting, duplicate].filter(Boolean).join(" ");
     const {
       result: receipt,
       delivered,
@@ -1069,49 +1479,78 @@ const make = Effect.gen(function* () {
       ...(requested?.kind === "claim" && conflicts.length > 0 && (requested.files?.length ?? 0) > 1
         ? { claimed: write?.files ?? [] }
         : {}),
-      ...(duplicate === undefined ? {} : { notice: duplicate }),
+      ...(notice === "" ? {} : { notice }),
     });
     const result =
       requested === undefined &&
       user === undefined &&
       receipt.posts.length === 0 &&
-      receipt.more === undefined
+      receipt.more === undefined &&
+      receipt.notice === undefined
         ? { ...receipt, notice: EMPTY_BOARD_READ }
         : receipt;
-    if (user === undefined && delivered.length > 0)
-      entries.push({ type: "read", reader, read: [...previousRead, ...delivered] });
-    if (write || (delivered.length > 0 && user === undefined))
+    const readNow = user === undefined && delivered.length > 0 && onReadWritten === undefined;
+    if (readNow) entries.push({ type: "read", reader, read: [...previousRead, ...delivered] });
+    if (write || readNow)
       entries.push(
         recordStats(ledger, team, {
           claims: claimCount,
           conflicts: conflicts.length,
           postsWritten: write ? 1 : 0,
-          postsRead: user === undefined ? completed : 0,
+          postsRead: readNow ? completed : 0,
         }),
       );
     if (entries.length > 0) yield* persist(actor.leadId, ledger, entries, now);
+    if (user === undefined && delivered.length > 0 && onReadWritten !== undefined)
+      onReadWritten((accepted) =>
+        accepted ? acknowledgeRead(team, source, delivered) : Effect.void,
+      );
+    if (dropped !== undefined && result.notice?.startsWith(drops)) {
+      if (onReadWritten === undefined) yield* dropped.acknowledge;
+      else onReadWritten((accepted) => (accepted ? dropped.acknowledge : Effect.void));
+    }
     if (write === undefined) return result;
     yield* publish(actor.leadId);
     const currentPost = write;
+    if (currentPost.kind === "done" || currentPost.kind === "release")
+      yield* reconcileWaits(team, now);
     const replyAuthor = repoPosts.find((post) => post.id === input.replyTo)?.author;
     const replyThreadId =
       replyAuthor?.taskId === undefined
         ? undefined
         : team.participants.get(replyAuthor.taskId)?.threadId;
     const fromLead = actor.author.taskId === undefined;
-    for (const member of team.members) {
-      const target = targetFor(member);
-      if (target === undefined || member.taskId === actor.author.taskId) continue;
+    const directlyAddressed = (member: BoardMember) =>
+      matchesMember(member, currentPost.to) ||
+      replyAuthor?.taskId === member.taskId ||
+      replyThreadId === member.threadId;
+    const recipients = new Map(activeMembers(team).map((member) => [member.threadId, member]));
+    for (const member of team.participants.values())
+      if (!recipients.has(member.threadId) && (directlyAddressed(member) || fromLead))
+        recipients.set(member.threadId, member);
+    const durableHandoff = currentPost.commit !== undefined && (yield* handOffsEnabled);
+    for (const member of recipients.values()) {
+      if (member.runId === undefined || member.threadId === source) continue;
+      const activeTarget = targetFor(member);
+      const target = { threadId: member.threadId, runId: member.runId };
       const conflict = conflictRecipients.get(member.taskId);
-      if (conflict)
-        yield* send(target, `${actor.author.name} also wants ${conflict.file}.`, {
+      if (conflict && activeTarget !== undefined)
+        yield* send(activeTarget, `${actor.author.name} also wants ${conflict.file}.`, {
           late: { leadId: actor.leadId, repo: actor.repo, file: pathOf(conflict.file) },
         });
       if (user !== undefined) {
-        yield* send(target, user.text, { user: true, postIds: [currentPost.id] });
+        yield* send(target, user.text, {
+          user: true,
+          postIds: [currentPost.id],
+          durable: true,
+          recipientTeam: team,
+        });
         continue;
       }
+      const addressed = directlyAddressed(member) || fromLead;
       const relevantHandoff =
+        !addressed &&
+        activeTarget !== undefined &&
         currentPost.commit &&
         currentPost.files?.some(
           (file) =>
@@ -1129,15 +1568,10 @@ const make = Effect.gen(function* () {
               team.members.find(({ taskId }) => taskId === actor.author.taskId)?.threadId ??
               team.leadId,
             fallbackText: `${actor.author.name} handed off ${currentPost.commit} (${currentPost.files?.join(", ")}).`,
+            ...(durableHandoff ? { durable: true } : {}),
           },
         );
-      } else if (
-        currentPost.pinned ||
-        fromLead ||
-        currentPost.to?.toLowerCase() === member.name.toLowerCase() ||
-        replyAuthor?.taskId === member.taskId ||
-        replyThreadId === member.threadId
-      ) {
+      } else if (addressed || (activeTarget !== undefined && currentPost.pinned)) {
         const verb = currentPost.pinned
           ? "pinned a decision"
           : currentPost.kind === "question"
@@ -1151,7 +1585,11 @@ const make = Effect.gen(function* () {
           target,
           `${actor.author.name} ${verb}${files === undefined ? "" : ` about ${files}`}${commit} (reply ${currentPost.id}). ${currentPost.text}`,
           now,
-          { postIds: [currentPost.id] },
+          {
+            postIds: [currentPost.id],
+            ...(addressed ? { durable: true } : {}),
+            recipientTeam: team,
+          },
         );
       }
     }
@@ -1162,10 +1600,26 @@ const make = Effect.gen(function* () {
     toolListed(id) && enabled(id)
       ? Effect.succeed({ posts: [], notice: NO_BOARD_SIBLINGS })
       : Effect.fail(unavailable());
+  const waitSummary = (teams: ReadonlyArray<Team>, ledger: Ledger, who?: NodeId) =>
+    compactBoardState(
+      "Waiting",
+      teams.flatMap((team) =>
+        team.waits
+          .filter(({ waiter, on }) => who === undefined || who === waiter || who === on)
+          .map(
+            ({ waiter, on }) =>
+              `${waitMemberName(team, ledger, waiter)} → ${waitMemberName(team, ledger, on)}`,
+          ),
+      ),
+      320,
+    );
+  const dropSummary = (count: number) =>
+    count === 0 ? "" : `${count} notice${count === 1 ? "" : "s"} dropped at the mailbox limit.`;
   const readLeadBoards = Effect.fnUntraced(function* (
     choices: ReturnType<typeof liveChoices>,
     ledger: Ledger,
     now: number,
+    onReadWritten?: OnReadWritten,
   ) {
     const repos = new Map<string, string>();
     const postsByPush = new Map<string, Set<string>>();
@@ -1178,6 +1632,16 @@ const make = Effect.gen(function* () {
       return posts;
     });
     const leadId = choices[0]!.team.leadId;
+    const dropped = choices.flatMap(({ id }) => mailbox.droppedFor(id) ?? []);
+    const drops = dropSummary(dropped.reduce((sum, { count }) => sum + count, 0));
+    const waits =
+      choices.some(({ team }) => team.waits.length > 0) && (yield* handOffsEnabled)
+        ? waitSummary(
+            choices.map(({ team }) => team),
+            ledger,
+          )
+        : "";
+    const notice = [drops, waits].filter(Boolean).join(" ");
     const { result, delivered } = readPosts({
       posts,
       actor: { leadId, repo: "", author: { name: "Lead" } },
@@ -1185,6 +1649,7 @@ const make = Effect.gen(function* () {
       repos,
       conflicts: [],
       files: [],
+      ...(notice === "" ? {} : { notice }),
     });
     const entries: LedgerEntry[] = [];
     for (const { team } of choices) {
@@ -1192,57 +1657,189 @@ const make = Effect.gen(function* () {
       const read = delivered.filter((id) => ids.has(id.split("/", 1)[0]!));
       if (read.length === 0) continue;
       const reader = `${team.cohort}:lead`;
+      if (onReadWritten !== undefined) {
+        onReadWritten((accepted) =>
+          accepted ? acknowledgeRead(team, undefined, read) : Effect.void,
+        );
+        continue;
+      }
       entries.push(
         { type: "read", reader, read: [...(ledger.reads[reader] ?? []), ...read] },
         recordStats(ledger, team, { postsRead: read.filter((id) => ids.has(id)).length }),
       );
     }
     if (entries.length > 0) yield* persist(leadId, ledger, entries, now);
-    return result.posts.length === 0 && result.more === undefined
+    if (drops !== "" && result.notice?.startsWith(drops)) {
+      const acknowledge = Effect.forEach(dropped, ({ acknowledge }) => acknowledge, {
+        discard: true,
+      });
+      if (onReadWritten === undefined) yield* acknowledge;
+      else onReadWritten((accepted) => (accepted ? acknowledge : Effect.void));
+    }
+    return result.posts.length === 0 && result.more === undefined && result.notice === undefined
       ? { ...result, notice: EMPTY_BOARD_READ }
       : result;
   });
-  const access: TeamBoard["Service"]["access"] = (threadId, input) =>
+  const readMergePlan = Effect.fnUntraced(function* (threadId: ThreadId, repo?: string) {
+    if (!(yield* handOffsEnabled))
+      return yield* new TeamBoardError({ message: "Board merge planning is disabled." });
+    const data = yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const team = activeByMember.get(threadId);
+        const leadId = team?.leadId ?? threadId;
+        const ledger = yield* load(leadId, now);
+        const live =
+          team === undefined
+            ? liveChoices(leadId)
+            : [{ team, id: team.cohort, name: team.repoName }];
+        const selected = chooseRepository(live, ledger, repo === undefined ? {} : { repo });
+        if (selected !== undefined)
+          return {
+            leadId,
+            repo: selected.repo,
+            posts: pushPosts(ledger, selected),
+            names: new Map<string, string>(
+              [...selected.participants].map(([id, member]) => [id, member.threadId]),
+            ),
+            dependencies: [...selected.dependencies, ...selected.waits],
+            memberThreads: new Map(
+              [...selected.participants].map(([id, { threadId }]) => [id, threadId]),
+            ),
+          };
+        if (live.length > 1 && repo === undefined) return yield* repositoryRequired(live);
+        const archived = ledger.history?.findLast(
+          (push) =>
+            repo === undefined ||
+            push.id === repo ||
+            push.repoName?.toLowerCase() === repo.toLowerCase(),
+        );
+        return archived === undefined || team !== undefined
+          ? undefined
+          : {
+              leadId,
+              repo: archived.repo,
+              posts: archived.posts,
+              names: new Map(Object.entries(archived.members)),
+              dependencies: archived.dependencies ?? [],
+              memberThreads: new Map(Object.entries(archived.memberThreads ?? {})),
+            };
+      }),
+    );
+    if (data === undefined) return { posts: [], notice: "No board for that repository." };
+    const planMember = (id: NodeId) => data.names.get(id) ?? id;
+    const commits = new Map<
+      string,
+      {
+        readonly name: string;
+        readonly commit: string;
+        readonly threadId?: ThreadId;
+      }
+    >();
+    for (const { post } of data.posts) {
+      if (post.kind !== "done" || post.commit === undefined || post.author.taskId === undefined)
+        continue;
+      const id = planMember(post.author.taskId);
+      commits.delete(id);
+      const threadId = data.memberThreads.get(post.author.taskId);
+      commits.set(id, {
+        name: post.author.name,
+        commit: post.commit,
+        ...(threadId === undefined ? {} : { threadId }),
+      });
+    }
+    const remaining = new Map([...commits].slice(-12));
+    const steps = [];
+    while (remaining.size > 0) {
+      const next =
+        [...remaining].find(
+          ([id]) =>
+            !data.dependencies.some(({ waiter, on }) => {
+              const holder = planMember(on);
+              return planMember(waiter) === id && holder !== id && remaining.has(holder);
+            }),
+        ) ?? [...remaining][0]!;
+      remaining.delete(next[0]);
+      steps.push(next[1]);
+    }
+    if (steps.length === 0) return { posts: [], notice: "No handoff commits." };
+    const checked = yield* checkMerge(data.leadId, data.repo, steps);
+    const lines = steps.map(({ name, commit }, i) => {
+      const step = checked?.steps[i];
+      const paths = [...(step?.conflicts ?? [])];
+      const result =
+        step?.staleTip !== undefined
+          ? `stale (tip ${step.staleTip.slice(0, 8)}); unchecked`
+          : step?.conflicts === undefined
+            ? "unchecked"
+            : paths.length > 0
+              ? `conflict: ${paths.slice(0, 5).join(", ")}`
+              : "clean";
+      return `${i + 1}. ${name} ${commit} ${result}${step?.tipUnknown ? " (tip unknown)" : ""}`;
+    });
+    const omitted = commits.size - steps.length;
+    return {
+      posts: [],
+      notice: lineText(
+        `${checked === undefined ? "Git check unavailable" : `Against ${checked.target}`}.${omitted ? ` ${omitted} earlier handoffs unchecked.` : ""} ${lines.join(" ")}`,
+        960,
+      ),
+    };
+  });
+  const access: TeamBoard["Service"]["access"] = (threadId, input, onReadWritten) =>
     Effect.suspend(() =>
-      !available(threadId)
-        ? noActiveBoard(threadId)
-        : lock.withPermits(1)(
-            Effect.gen(function* () {
-              let team = teamFor(threadId);
-              if (team === undefined || !enabled(team.leadId) || !enabled(threadId))
-                return yield* noActiveBoard(threadId);
-              const now = yield* Clock.currentTimeMillis;
-              if (team.leadId === threadId) {
-                const choices = liveChoices(threadId);
-                if (choices.length > 1 || (input.post !== undefined && input.repo !== undefined)) {
-                  const ledger = yield* load(threadId, now);
-                  if (input.post === undefined) return yield* readLeadBoards(choices, ledger, now);
-                  const chosen = chooseRepository(choices, ledger, input);
-                  if (chosen === undefined)
-                    return yield* repositoryRequired(choices, input.replyTo);
-                  team = chosen;
+      input.plan
+        ? toolListed(threadId) && enabled(threadId)
+          ? readMergePlan(threadId, input.repo)
+          : noActiveBoard(threadId)
+        : !available(threadId)
+          ? noActiveBoard(threadId)
+          : lock.withPermits(1)(
+              Effect.gen(function* () {
+                let team = teamFor(threadId);
+                if (team === undefined || !enabled(team.leadId) || !enabled(threadId))
+                  return yield* noActiveBoard(threadId);
+                const now = yield* Clock.currentTimeMillis;
+                if (team.leadId === threadId) {
+                  const choices = liveChoices(threadId);
+                  if (
+                    choices.length > 1 ||
+                    ((input.post !== undefined || input.wait !== undefined) &&
+                      input.repo !== undefined)
+                  ) {
+                    const ledger = yield* load(threadId, now);
+                    if (input.post === undefined && input.wait === undefined)
+                      return yield* readLeadBoards(choices, ledger, now, onReadWritten);
+                    const chosen = chooseRepository(choices, ledger, input);
+                    if (chosen === undefined)
+                      return yield* repositoryRequired(choices, input.replyTo);
+                    team = chosen;
+                  }
                 }
-              }
-              const member = team.members.find((candidate) => candidate.threadId === threadId);
-              if (team.leadId !== threadId && targetFor(member) === undefined)
-                return yield* unavailable();
-              const author =
-                member === undefined
-                  ? { name: "Lead" }
-                  : { name: member.name, taskId: member.taskId };
-              return yield* execute(
-                team,
-                {
-                  leadId: team.leadId,
-                  repo: team.repo,
-                  author,
-                  ...(member?.runId === undefined ? {} : { runId: member.runId }),
-                },
-                input,
-                now,
-              );
-            }).pipe(Effect.uninterruptible),
-          ),
+                const member = team.members.find((candidate) => candidate.threadId === threadId);
+                if (team.leadId !== threadId && targetFor(member) === undefined)
+                  return yield* unavailable();
+                if (input.wait !== undefined)
+                  return yield* registerWait(team, member, input.wait, now);
+                const author =
+                  member === undefined
+                    ? { name: "Lead" }
+                    : { name: member.name, taskId: member.taskId };
+                return yield* execute(
+                  team,
+                  {
+                    leadId: team.leadId,
+                    repo: team.repo,
+                    author,
+                    ...(member?.runId === undefined ? {} : { runId: member.runId }),
+                  },
+                  input,
+                  now,
+                  undefined,
+                  onReadWritten,
+                );
+              }).pipe(Effect.uninterruptible),
+            ),
     );
 
   const postUser: TeamBoard["Service"]["postUser"] = (input) =>
@@ -1374,16 +1971,20 @@ const make = Effect.gen(function* () {
               presence: [],
               ...historyPage,
             };
-      const latest = closed.posts.at(-1)?.post.id;
+      const posts =
+        closed.posts.some(({ post }) => post.kind === "wait") && !(yield* handOffsEnabled)
+          ? closed.posts.filter(({ post }) => post.kind !== "wait")
+          : closed.posts;
+      const latest = posts.at(-1)?.post.id;
       return {
         active: false,
         pushId: closed.id,
-        postCount: closed.posts.length,
+        postCount: posts.length,
         overlapCount: closed.overlapCount,
         presence: [],
         ...(latest === undefined ? {} : { latestPostId: latest }),
         ...(input.details
-          ? { posts: closed.posts.toReversed().map(({ post }) => post), files: closed.files }
+          ? { posts: posts.toReversed().map(({ post }) => post), files: closed.files }
           : historyPage),
       };
     }
@@ -1522,8 +2123,16 @@ const make = Effect.gen(function* () {
         batch.due = now + NOTICE_BATCH_MS;
       }
       for (const notice of mailbox.due(now)) yield* Queue.offer(notices, notice);
+      if (yield* handOffsEnabled)
+        for (const notice of mailbox.dueWakes(now, (notice) => {
+          const runId = currentRun(notice.threadId);
+          return runId !== undefined && noticeIsLive({ ...notice, runId });
+        }))
+          yield* Queue.offer(notices, notice);
+      for (const threadId of mailbox.threads()) yield* offerSteer(threadId, now);
       yield* mailbox.flushRemoved;
       for (const team of teams.values()) {
+        if (team.waits.length > 0) yield* reconcileWaits(team, now);
         let expired = false;
         for (const [threadId, edit] of team.edits) {
           if (edit.changedAt > now - PRESENCE_MS || edit.files.length === 0) continue;
@@ -1600,8 +2209,8 @@ const make = Effect.gen(function* () {
           if (ids.size === 0) return;
           const now = yield* Clock.currentTimeMillis;
           const ledger = yield* load(team.leadId, now);
-          const reader = `${team.cohort}:${member.taskId}`;
-          const previous = new Set(ledger.reads[reader]);
+          const reader = readerFor(team, destination);
+          const previous = readsFor(team, ledger, destination);
           const seen = pushPosts(ledger, team).flatMap(({ post }) =>
             !post.pinned && ids.has(post.id) && !previous.has(post.id) ? [post.id] : [],
           );
@@ -1629,6 +2238,15 @@ const make = Effect.gen(function* () {
           finish: (accepted) =>
             Effect.gen(function* () {
               yield* delivery.finish(accepted);
+              const destination = delivery.notices[0]?.threadId;
+              if (destination !== undefined) {
+                const now = yield* Clock.currentTimeMillis;
+                const active = activeByMember.get(destination);
+                const run = currentRun(destination);
+                if (run !== undefined && active !== undefined)
+                  yield* mailbox.carryOver(destination, run, active.cohort, now);
+                yield* offerSteer(destination, now);
+              }
               if (!accepted) return;
               yield* markDeliveredPosts(delivery.notices);
               for (const { late, threadId, pushId, leadGuidance } of delivery.notices) {
@@ -1722,18 +2340,56 @@ const make = Effect.gen(function* () {
           return Effect.void;
         return send({ threadId, runId }, `${TEAM_BOARD_CLAUSE} ${kickoffState(team)}`, {
           guidance: true,
-        });
+        }).pipe(Effect.asVoid);
       }),
     hasNotices: mailbox.pending,
     noticeIsLive,
     reserveNotices: (threadId, runId) =>
-      trackDelivery(mailbox.reserve(threadId, noticeIsLive, undefined, runId)),
-    reserveSteer: (threadId, messageId) =>
-      messageId.startsWith("team-board:")
-        ? trackDelivery(
-            mailbox.reserve(threadId, noticeIsLive, messageId.slice("team-board:".length)),
-          )
-        : undefined,
+      trackDelivery(
+        mailbox.reserve(threadId, noticeIsLive, undefined, runId, currentRun(threadId)),
+      ),
+    reserveSteer: (threadId, messageId, commandId) => {
+      if (!messageId.startsWith("team-board:")) return undefined;
+      const runId = currentRun(threadId);
+      // The outbox reaches this call after committing the run-scoped steer.
+      const committed = runId !== undefined && commandId === `${messageId}:${runId}`;
+      if (commandId !== undefined && commandId !== messageId && !committed) return undefined;
+      return trackDelivery(
+        mailbox.reserve(
+          threadId,
+          noticeIsLive,
+          messageId.slice("team-board:".length),
+          undefined,
+          runId,
+          false,
+          committed,
+        ),
+      );
+    },
+    steerIsOffered: (notice, now) =>
+      notice.attemptAt === undefined || mailbox.steerIsOffered(notice.id, notice.runId, now),
+    deferSteer: (notice) =>
+      Effect.gen(function* () {
+        mailbox.deferSteer(notice.id, notice.runId);
+        yield* offerSteer(notice.threadId, yield* Clock.currentTimeMillis);
+      }),
+    reserveWake: (notice) =>
+      handOffsEnabled.pipe(
+        Effect.map((enabled) =>
+          enabled
+            ? trackDelivery(
+                mailbox.reserve(
+                  notice.threadId,
+                  noticeIsLive,
+                  notice.id,
+                  undefined,
+                  undefined,
+                  true,
+                ),
+              )
+            : undefined,
+        ),
+      ),
     memberAvailable: (threadId) => activeByMember.has(threadId) && available(threadId),
     availabilityChanges: Stream.fromPubSub(availabilityChanges),
     toolListChanges: Stream.fromPubSub(toolListChanges),
@@ -1767,9 +2423,38 @@ const make = Effect.gen(function* () {
     registerFinalScan: (scan) => {
       scanFinal = scan;
     },
+    registerMergeCheck: (check) => {
+      checkMerge = check;
+    },
     completion: (leadId, taskId) => completionNotes.get(completionKey(leadId, taskId)) ?? "",
     updateEdits,
     claimsFor: (leadId) => Ref.getUnsafe(ledgers).get(leadId)?.claims ?? [],
+    ownerQuestions: () => {
+      const all = Ref.getUnsafe(ledgers);
+      return [...teams.values()].flatMap((team) => {
+        // A question outlives its asker while the board stays live.
+        const ledger = all.get(team.leadId);
+        if (ledger === undefined || activeMembers(team).length === 0 || !enabled(team.leadId))
+          return [];
+        const posts = pushPosts(ledger, team).map(({ post }) => post);
+        const answered = new Set(
+          posts.flatMap((post) =>
+            post.replyTo !== undefined &&
+            (post.author.user === true || post.author.taskId === undefined)
+              ? [post.replyTo]
+              : [],
+          ),
+        );
+        return posts
+          .filter(
+            (post) =>
+              post.kind === "question" &&
+              /^(you|user)$/iu.test(post.to?.trim() ?? "") &&
+              !answered.has(post.id),
+          )
+          .map((post) => ({ leadId: team.leadId, post }));
+      });
+    },
     notices: Stream.fromQueue(notices),
     lateNotice,
     queueNotice: (target, text) =>
@@ -1790,4 +2475,5 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(TeamBoard, make).pipe(Layer.provide(TeamBoardJournal.layer));
+export const layerWithoutJournal = Layer.effect(TeamBoard, make);
+export const layer = layerWithoutJournal.pipe(Layer.provide(TeamBoardJournal.layer));

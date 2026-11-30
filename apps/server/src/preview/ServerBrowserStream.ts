@@ -11,18 +11,13 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import {
-  HttpPlatform,
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerResponse,
-  Multipart,
-} from "effect/http";
+import { HttpPlatform, HttpServerRequest, HttpServerResponse, Multipart } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 
 import * as SessionStore from "../auth/SessionStore.ts";
 import { authenticateMediaRequest } from "../auth/http.ts";
 import { assetResponseHeaders } from "../http.ts";
+import { addRoute, defineDispatch, useRouter } from "../http/routeRegistry.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 
@@ -51,23 +46,50 @@ const parseMessage = (chunk: Uint8Array | string): unknown => {
   }
 };
 
+/**
+ * The stream route's dispatch, which the handler branches on and the route
+ * guard reads. The socket's thread and tab are the values the handler uses.
+ */
+export const dispatchPreviewStream = (
+  request: Pick<HttpServerRequest.HttpServerRequest, "method" | "headers">,
+  url: URL,
+) => {
+  if (url.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/download`) {
+    return { branch: "download", entry: "previewStream.download" } as const;
+  }
+  if (url.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`) {
+    return request.method === "POST"
+      ? ({ branch: "upload", entry: "previewStream.upload" } as const)
+      : ({ branch: "method-not-allowed", entry: null } as const);
+  }
+  if (
+    url.pathname !== `${PREVIEW_STREAM_ROUTE_PREFIX}/ws` ||
+    request.headers.upgrade?.toLowerCase() !== "websocket"
+  ) {
+    return { branch: "not-found", entry: null } as const;
+  }
+  return {
+    branch: "socket",
+    entry: "previewStream.ws",
+    threadId: url.searchParams.get("threadId") ?? "",
+    tabId: url.searchParams.get("tabId") ?? "",
+  } as const;
+};
+
 const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const url = HttpServerRequest.toURL(request);
     if (Option.isNone(url)) return HttpServerResponse.text("Bad Request", { status: 400 });
-    if (url.value.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/download`) {
+    const dispatch = dispatchPreviewStream(request, url.value);
+    if (dispatch.branch === "download") {
       return yield* serveDownload(browser, url.value.searchParams);
     }
-    if (url.value.pathname === `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`) {
-      return request.method === "POST"
-        ? yield* receiveUpload(browser, url.value.searchParams)
-        : HttpServerResponse.text("Method Not Allowed", { status: 405 });
+    if (dispatch.branch === "upload") return yield* receiveUpload(browser, url.value.searchParams);
+    if (dispatch.branch === "method-not-allowed") {
+      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
     }
-    if (
-      url.value.pathname !== `${PREVIEW_STREAM_ROUTE_PREFIX}/ws` ||
-      request.headers.upgrade?.toLowerCase() !== "websocket"
-    ) {
+    if (dispatch.branch === "not-found") {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
     const session = yield* authenticateMediaRequest(AuthOrchestrationReadScope);
@@ -76,8 +98,7 @@ const makeHandler = (browser: ServerBrowser.ServerBrowser["Service"]) =>
     // Watching needs read access; driving the page is a preview mutation.
     const canOperate =
       session.scopes.includes(AuthPreviewOperateScope) && params.get("interactive") !== "false";
-    const threadId = params.get("threadId") ?? "";
-    const tabId = params.get("tabId") ?? "";
+    const { threadId, tabId } = dispatch;
     if (threadId.length === 0 || tabId.length === 0) {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
@@ -282,15 +303,32 @@ const receiveUpload = (browser: ServerBrowser.ServerBrowser["Service"], params: 
       : HttpServerResponse.text("The page's file picker is no longer open.", { status: 409 });
   }).pipe(Effect.scoped);
 
+const previewDispatch = (request: HttpServerRequest.HttpServerRequest) => {
+  const url = HttpServerRequest.toURL(request);
+  if (Option.isNone(url)) return { entry: null };
+  const dispatch = dispatchPreviewStream(request, url.value);
+  return dispatch.branch === "socket"
+    ? { entry: dispatch.entry, bound: { threadId: dispatch.threadId, tabId: dispatch.tabId } }
+    : { entry: dispatch.entry };
+};
+defineDispatch("previewStreamGet", previewDispatch);
+defineDispatch("previewStreamUpload", previewDispatch);
+
 // Capture the browser because handlers only see request-scoped services.
-export const routeLayer = HttpRouter.use((router) =>
+export const routeLayer = useRouter((router) =>
   Effect.gen(function* () {
     const browser = yield* ServerBrowser.ServerBrowser;
     const platform = yield* Effect.context<
       HttpPlatform.HttpPlatform | FileSystem.FileSystem | Path.Path
     >();
     const handler = makeHandler(browser).pipe(Effect.provideContext(platform));
-    yield* router.add("GET", `${PREVIEW_STREAM_ROUTE_PREFIX}/*`, handler);
-    yield* router.add("POST", `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`, handler);
+    yield* addRoute(router, "previewStreamGet", "GET", `${PREVIEW_STREAM_ROUTE_PREFIX}/*`, handler);
+    yield* addRoute(
+      router,
+      "previewStreamUpload",
+      "POST",
+      `${PREVIEW_STREAM_ROUTE_PREFIX}/upload`,
+      handler,
+    );
   }),
 );

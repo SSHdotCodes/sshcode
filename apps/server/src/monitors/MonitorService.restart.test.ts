@@ -9,6 +9,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import * as MonitorService from "./MonitorService.ts";
 
 const threadId = ThreadId.make("thread:monitor-restart-test");
@@ -155,15 +156,24 @@ describe("monitors across a server restart", () => {
         start(service, { command: "sleep 600", description: "Wait for training" }),
       );
 
+      const tracker = makeNeedsYouTracker();
       yield* serverRun(baseDir)((service) =>
         Effect.gen(function* () {
-          yield* service.recover(() => Effect.succeed("ok"));
+          yield* service
+            .recover(() => Effect.succeed("ok"))
+            .pipe(Effect.provideService(NeedsYouTracker, tracker));
           const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
           expect(event?.monitorId).toBe(monitorId);
           expect(event?.notification).toMatchObject({
             outcome: "failed",
             summary: "Wait for training: ended: the server restarted before it reported a result",
           });
+          // Overview lists it until the person opens the chat.
+          expect(
+            tracker
+              .diedMonitors()
+              .map(({ monitorId, description }) => ({ monitorId, description })),
+          ).toEqual([{ monitorId, description: "Wait for training" }]);
           expect(event?.notification.detail).toContain("restartable:true");
           expect(yield* service.list(threadId)).toEqual([]);
         }),

@@ -5,7 +5,6 @@ import {
   AGENT_BEHAVIOR_TITLE,
   agentBehaviorLevelsPatch,
   agentBehaviorSliderState,
-  agentTokenCostLine,
   withAgentBehaviorLevel,
 } from "@t3tools/client-runtime/state/agent-behavior";
 import {
@@ -21,7 +20,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/AppText";
 import type { AppSymbolName } from "../../components/AppSymbol";
 import { ScreenScrollView } from "../../components/ScreenScrollView";
-import { useUniwindTheme } from "../../lib/useUniwindTheme";
+import { useAppearancePreferences } from "./appearance/AppearancePreferencesProvider";
 import { serverEnvironment } from "../../state/server";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -84,7 +83,7 @@ export function SettingsAgentsRouteScreen() {
     },
     [],
   );
-  const primaryColor = useUniwindTheme()["--color-primary"];
+  const primaryColor = useAppearancePreferences().themeVariables["--color-primary"];
 
   const write = (next: AgentBehaviorLevels) => {
     if (disabled || locked || sameLevels(next, shown)) return;
@@ -151,8 +150,8 @@ export function SettingsAgentsRouteScreen() {
           const { options, index, option, defaultIndex } = agentBehaviorSliderState(slider, shown);
           const footnote =
             slider.key === "tokens" ? (
-              agentTokenCostLine(shown.tokens, {}) === null ? null : (
-                <TokenCostLine level={shown.tokens} />
+              targets[0] === undefined ? null : (
+                <TokenCostLine level={shown.tokens} environmentId={targets[0].environmentId} />
               )
             ) : option.hint ? (
               <Text className="text-xs text-foreground-muted">{option.hint}</Text>

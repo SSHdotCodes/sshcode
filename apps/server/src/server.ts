@@ -18,6 +18,7 @@ import * as ScheduledTaskShells from "./scheduledTasks/ScheduledTaskShells.ts";
 import * as FirstSubagentVerdicts from "./sessionBoxes/firstSubagentVerdicts.ts";
 import * as BoxNamer from "./sessionBoxes/BoxNamer.ts";
 import * as ClaudeRcService from "./project/ClaudeRcService.ts";
+import * as ApiKeyStore from "./secrets/ApiKeyStore.ts";
 import * as HarnessDefaultsService from "./harnessDefaults/HarnessDefaultsService.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
@@ -41,16 +42,31 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
+import * as References from "effect/References";
 import * as Stream from "effect/Stream";
 import * as Schedule from "effect/Schedule";
+import * as SqlClient from "effect/sql/SqlClient";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import { gateRouteRequests } from "./http/routeGate.ts";
+import {
+  guardRoutes,
+  registerHttpApi,
+  ROUTER_CONFIG,
+  RouteGate,
+  routeMiddleware,
+} from "./http/routeRegistry.ts";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as KeepAwake from "./background/KeepAwake.ts";
 import * as NonBlockingSpawner from "./process/NonBlockingSpawner.ts";
 import * as ServerConfig from "./config.ts";
+import * as ControlListener from "./control/ControlListener.ts";
+import * as E2eDeviceStore from "./e2e/E2eDeviceStore.ts";
+import * as E2eEnrollment from "./e2e/E2eEnrollment.ts";
+import * as E2eRequire from "./e2e/E2eRequire.ts";
+import * as E2eRequireSwitch from "./e2e/E2eRequireSwitch.ts";
+import * as E2eSocketRoute from "./e2e/E2eSocketRoute.ts";
 import { withUntracedRequests } from "./http.ts";
 import * as ServerHttp from "./http.ts";
 import { layerTransportSecurity } from "./httpSecurity.ts";
@@ -88,8 +104,11 @@ import * as ProjectSettingsOverrideSweep from "./provider/ProjectSettingsOverrid
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as MonitorDelivery from "./monitors/MonitorDelivery.ts";
 import * as ApiKeyHttp from "./secrets/ApiKeyHttp.ts";
+import { countWorkingThreads } from "./orchestration-v2/WorkingThreads.ts";
 import * as WorkingThreadsHttp from "./orchestration-v2/WorkingThreadsHttp.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
+import * as MergeTaskMcpService from "./mcp/MergeTaskMcpService.ts";
+import * as AgentTokenCost from "./provider/AgentTokenCost.ts";
 import * as AgentToolPolicy from "./mcp/AgentToolPolicy.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as QaSandbox from "./preview/QaSandbox.ts";
@@ -108,6 +127,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
+import { installScriptCliLauncher } from "./cli/invocation.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import * as BotService from "./bots/BotService.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -122,11 +142,13 @@ import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegi
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as ProviderUsageLimitsIngestion from "./provider/ProviderUsageLimitsIngestion.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import * as HeavyInstructions from "./heavy/heavyInstructions.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
+import * as WorkspaceScope from "./workspace/WorkspaceScope.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
@@ -218,10 +240,9 @@ import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale"
 import * as ServerActivation from "./serverActivation.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
-// 100-character default for one path segment.
-const HTTP_ROUTER_CONFIG = {
-  maxParamLength: 512,
-} as const;
+// 100-character default for one path segment. One source with the registry's
+// inner-request match (`ROUTER_CONFIG`).
+const HTTP_ROUTER_CONFIG = ROUTER_CONFIG;
 
 // Effect's default preemptive shutdown waits 20s before finalizing request scopes.
 // T3's primary transport is long-lived WebSocket RPC, whose Effect scope finalizer
@@ -323,12 +344,16 @@ const layerHttpServer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const env = yield* HostProcess.Environment;
+    const routeGate = yield* RouteGate;
     // A socket-activated server keeps its configured port for everything it advertises,
     // but accepts on the socket systemd already bound.
     const fd = systemdListenFd(env, process.pid);
     return NodeHttpServer.layer(
       // Clients reconnect the moment the port opens, before the routes attach.
-      () => holdEarlyRequests(guardHttpResponseWriteErrors(NodeHttp.createServer())),
+      () =>
+        holdEarlyRequests(
+          guardHttpResponseWriteErrors(gateRouteRequests(NodeHttp.createServer(), routeGate)),
+        ),
       {
         ...(fd === null ? { host: config.host ?? "127.0.0.1", port: config.port } : { fd }),
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
@@ -493,7 +518,16 @@ const layerProjectFaviconResolver = ProjectFaviconResolver.layer.pipe(
 
 const layerServerEnvironment = ServerEnvironment.layer.pipe(Layer.provide(ServerSecretStore.layer));
 
+// Require mode's credential rule, read by SessionStore and PairingGrantStore (A-E7a.2).
+// Same store instance as the socket and control listener (layers are memoized).
+const layerE2eRequire = E2eRequire.layer.pipe(
+  Layer.provideMerge(E2eDeviceStore.layer),
+  Layer.provide(layerServerSettings),
+  Layer.provide(ServerSecretStore.layer),
+);
+
 const layerAuth = EnvironmentAuth.layer.pipe(
+  Layer.provideMerge(layerE2eRequire),
   Layer.provideMerge(layerPersistence),
   Layer.provide(layerServerEnvironment),
   Layer.provide(ServerSecretStore.layer),
@@ -600,6 +634,7 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   AgentAwarenessRelay.layer,
   MonitorDelivery.layer,
+  HeavyInstructions.layer,
   // Asks T3 Connect to deliver webhooks it held while this environment was offline.
   HeldHooksWaker.layer,
   layerThreadSettlementWorker,
@@ -771,6 +806,7 @@ const layerRuntimeCoreDependencies = Layer.merge(WorkflowsService.layer, BotServ
   Layer.provideMerge(layerRepositoryIdentityResolver),
   Layer.provideMerge(layerServerEnvironment),
   Layer.provideMerge(layerAuth),
+  Layer.provideMerge(E2eDeviceStore.layer),
   Layer.provideMerge(ServerSecretStore.layer),
   Layer.provideMerge(
     Layer.mergeAll(
@@ -800,19 +836,24 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   ),
   Layer.provideMerge(ServerLifecycleEvents.layer),
   Layer.provide(NetService.layer),
+  // Provider hosts, orchestration, and routes share the store's tickets and metadata lock.
+  Layer.provideMerge(ApiKeyStore.layerLive),
 );
 
-const layerCommandReadiness = HttpRouter.middleware(
-  (httpEffect) =>
-    Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
-      startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
-    ),
-  { global: true },
+const layerCommandReadiness = routeMiddleware(
+  "commandReadiness",
+  HttpRouter.middleware(
+    (httpEffect) =>
+      Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
+        startup.awaitCommandReady.pipe(Effect.orDie, Effect.andThen(httpEffect)),
+      ),
+    { global: true },
+  ),
 );
 
-const layerMakeRoutes = Layer.mergeAll(
+export const layerMakeRoutes = Layer.mergeAll(
   Layer.mergeAll(
-    HttpApiBuilder.layer(EnvironmentHttpApi).pipe(
+    registerHttpApi(EnvironmentHttpApi).pipe(
       Layer.provide(AuthHttp.layer),
       Layer.provide(McpOAuthHttp.layer),
       Layer.provide(CloudHttp.layer),
@@ -832,8 +873,11 @@ const layerMakeRoutes = Layer.mergeAll(
     WorkingThreadsHttp.layer,
     ServerBrowserStream.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer.pipe(
+    // The encrypted socket's RPC sessions share the plaintext socket's usage service.
+    Layer.merge(Ws.layer, E2eSocketRoute.layer).pipe(
+      Layer.provide(E2eRequireSwitch.layerSocketHook),
       Layer.provide(ThreadUsageService.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
+      Layer.provide(AgentTokenCost.layer),
     ),
   ),
   // The MCP session registry is provided globally (shared with V2 provider
@@ -842,6 +886,8 @@ const layerMakeRoutes = Layer.mergeAll(
   // orchestrator uses, so MCP capability reporting can never drift from
   // what dispatch can actually serve.
   McpHttpServer.layer.pipe(
+    // merge_task is a required orchestrator-toolkit dependency; toolkit-only tests use a stub.
+    Layer.provide(MergeTaskMcpService.layer),
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
   ),
@@ -857,8 +903,8 @@ const layerMakeRoutes = Layer.mergeAll(
   // The stream route and the WebSocket RPCs share one browser.
   Layer.provide(ServerBrowser.layer.pipe(Layer.provide(DesktopBrowserChannel.layer))),
   // Server browser tabs and HTML render previews install and run the same headless browser.
-  Layer.provide(PreviewBrowser.layer),
   Layer.provide(QaSandbox.layer),
+  Layer.provide(PreviewBrowser.layer),
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
   Layer.provide(layerCommandReadiness),
@@ -867,6 +913,10 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(ServerHttp.layerHttpCompression),
   Layer.provide(ServerHttp.layerUnloggedSignedRequests),
   Layer.provide(layerTransportSecurity),
+  // Last: every route and middleware above registers on this router. With the
+  // encrypted socket on, the guard is installed so inner requests are checked
+  // at dispatch (E6).
+  (routes) => guardRoutes(routes).pipe(Layer.provide(E2eSocketRoute.layerRouteGate)),
 );
 
 const layerMakeServer = Layer.unwrap(
@@ -874,6 +924,9 @@ const layerMakeServer = Layer.unwrap(
     const config = yield* ServerConfig.ServerConfig;
     // Before anything opens the database: one server per SSHCode home.
     const ownership = yield* ServerOwnership.acquireServerOwnership(config.serverRuntimeStatePath);
+    yield* installScriptCliLauncher(config).pipe(
+      Effect.catch(() => Effect.logWarning("Could not install the server CLI launcher.")),
+    );
     const activation = yield* Deferred.make<void>();
     const awaitActivation = Deferred.await(activation);
     const layerActivation = Layer.mergeAll(
@@ -906,10 +959,25 @@ const layerMakeServer = Layer.unwrap(
         }
 
         const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+        const control = yield* ControlListener.startOptional({
+          runtimeStatePath: config.serverRuntimeStatePath,
+          desktop: config.mode === "desktop",
+          deviceManagement: {
+            store: yield* E2eDeviceStore.E2eDeviceStore,
+            enrollment: yield* E2eEnrollment.E2eEnrollment,
+            requireSwitch: yield* E2eRequireSwitch.E2eRequireSwitch,
+          },
+          // Polled every few seconds by restart.sh and the desktop app; kept out of traces.
+          localActivity: countWorkingThreads.pipe(
+            Effect.provideService(SqlClient.SqlClient, yield* SqlClient.SqlClient),
+            Effect.provideService(References.TracerEnabled, false),
+          ),
+        });
         const state = yield* makePersistedServerRuntimeState({
           config,
           port: address.port,
           serviceManaged: launcher.managed,
+          ...(Option.isSome(control) ? { controlSocketPath: control.value.path } : {}),
         });
         // Ownership release removes this record.
         yield* ownership
@@ -1226,6 +1294,10 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(OutsideAgents.layer.pipe(Layer.provideMerge(McpOAuth.layer))),
       // The connect routes and the startup/shutdown link work share one instance.
       Layer.provide(CloudLink.layer),
+      // Runs the start-up revocation check before the app serves (§17.2 step 6).
+      Layer.provideMerge(E2eRequireSwitch.layer),
+      Layer.provideMerge(E2eEnrollment.layer),
+      Layer.provideMerge(WorkspaceScope.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
       Layer.provideMerge(layerRuntimeServices),
       Layer.provideMerge(
         McpSessionRegistry.layer.pipe(
@@ -1248,7 +1320,9 @@ const layerMakeServer = Layer.unwrap(
       Layer.provideMerge(AgentScopeLive.layer),
       // Other services also build projection stores; all must capture the same recorder.
       Layer.provideMerge(SubagentRankings.layer),
-      Layer.provideMerge(TeamBoard.layer.pipe(Layer.provide(ChatControls.layer))),
+      Layer.provideMerge(
+        TeamBoard.layer.pipe(Layer.provide(Layer.merge(ChatControls.layer, layerServerSettings))),
+      ),
       Layer.provideMerge(layerPlatformServices),
     );
   }),

@@ -33,6 +33,7 @@ export const PersistedServerRuntimeState = Schema.Struct({
    * written by older servers.
    */
   serverVersion: Schema.optional(Schema.String),
+  controlSocketPath: Schema.optional(Schema.String),
 });
 export type PersistedServerRuntimeState = typeof PersistedServerRuntimeState.Type;
 
@@ -66,6 +67,7 @@ export const makePersistedServerRuntimeState = (input: {
   readonly config: Pick<ServerConfig.ServerConfig["Service"], "host" | "devUrl">;
   readonly port: number;
   readonly serviceManaged?: boolean;
+  readonly controlSocketPath?: string;
 }): Effect.Effect<PersistedServerRuntimeState> =>
   Effect.map(DateTime.now, (now) => ({
     version: 1,
@@ -77,6 +79,9 @@ export const makePersistedServerRuntimeState = (input: {
     startedAt: DateTime.formatIso(now),
     ...(input.serviceManaged ? { serviceManaged: true } : {}),
     serverVersion: packageJson.version,
+    ...(input.controlSocketPath === undefined
+      ? {}
+      : { controlSocketPath: input.controlSocketPath }),
   }));
 
 export const persistServerRuntimeState = (input: {

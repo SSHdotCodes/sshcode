@@ -15,6 +15,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
@@ -719,6 +720,20 @@ export const make = Effect.gen(function* () {
         candidate && (queueContinuation || undeliveredAccountMove(candidate, projection))
           ? candidate
           : undefined;
+      // Continuing after updates is off: Overview lists the cut run instead.
+      if (
+        candidate &&
+        !continuationRun &&
+        projection.thread.archivedAt === null &&
+        projection.thread.deletedAt === null
+      ) {
+        (yield* NeedsYouTracker).recordStoppedRun({
+          threadId: projection.thread.id,
+          runId: candidate.id,
+          reason: "setting",
+          at: now,
+        });
+      }
       const effects: Array<EffectOutbox.PendingOrchestrationEffectV2> = continuationRun
         ? [
             {

@@ -57,6 +57,7 @@ function AttachmentDocumentBody(props: {
   readonly document: ReturnType<typeof useAttachmentDocument>;
   readonly name: string;
   readonly environmentId: EnvironmentId | null;
+  readonly local: boolean;
   readonly htmlRender: boolean;
   readonly nativeViewer: "pending" | "open" | "unavailable" | null;
   readonly nativeError: string | null;
@@ -146,9 +147,19 @@ function AttachmentDocumentBody(props: {
   }
   if (document.kind === "html") {
     return props.htmlRender ? (
-      <HtmlRenderWebView key={document.uri} uri={document.uri} title={props.name} nested={false} />
+      <HtmlRenderWebView
+        key={document.uri}
+        environmentId={props.local ? null : props.environmentId}
+        uri={document.uri}
+        title={props.name}
+        nested={false}
+      />
     ) : (
-      <WorkspaceFileWebPreview uri={document.uri} scriptsAllowed />
+      <WorkspaceFileWebPreview
+        environmentId={props.local ? null : props.environmentId}
+        uri={document.uri}
+        scriptsAllowed
+      />
     );
   }
   return (
@@ -413,6 +424,7 @@ export function AttachmentFileScreen(props: AttachmentFileScreenProps) {
       </NativeHeaderToolbar>
       <AttachmentDocumentBody
         document={document}
+        local={!!localAttachment}
         name={params.name}
         environmentId={environmentId}
         htmlRender={params.htmlRender === "1"}

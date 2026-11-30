@@ -111,3 +111,12 @@ export function filterNewTaskBranches<T extends { readonly name: string }>(
     ? branches
     : branches.filter((branch) => branch.name.toLowerCase().includes(query));
 }
+export function newTaskModelFallbackNote(
+  previousModel: string | null,
+  computer: string,
+  fallbackModel: string | null,
+): string | null {
+  return previousModel && fallbackModel
+    ? `${previousModel} isn't set up on ${computer}. Using ${fallbackModel}.`
+    : null;
+}

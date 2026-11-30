@@ -673,6 +673,15 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "provider-incident-checks",
+    title: "Provider incident checks",
+    to: "/settings/general",
+    searchTerms: [
+      "public status feeds outage degraded incident warning codex claude cursor grok opencode devin",
+    ],
+    scope: "environment-defaults",
+  },
+  {
     id: "continue-threads-after-server-update",
     title: "Continue chats after restarts",
     to: "/settings/general",

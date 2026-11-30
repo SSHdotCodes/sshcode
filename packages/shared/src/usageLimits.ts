@@ -15,6 +15,8 @@ import {
   isProviderAvailable,
   rememberedAccountFailure,
   type ServerProvider,
+  type ServerProviderIncident,
+  type ServerProviderUsageBalance,
   type ServerProviderUsageLimits,
   type ServerSettings,
   type ServerProviderUsageWindow,
@@ -232,6 +234,7 @@ export interface LimitAccount {
     readonly environmentId: EnvironmentId;
     readonly input: ProviderConsumeResetCreditInput;
   } | null;
+  readonly incident?: ServerProviderIncident;
   readonly limits: ServerProviderUsageLimits;
   /** Set when the server serves a saved reading during or after a probe. */
   readonly asOf?: number;
@@ -242,13 +245,40 @@ export interface LimitAccount {
   readonly notice?: string;
 }
 
+export function hasUsageReading(
+  limits: Pick<ServerProviderUsageLimits, "windows" | "balance">,
+): boolean {
+  return limits.windows.length > 0 || limits.balance !== undefined;
+}
+
+const BALANCE_NUMBER_FORMAT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+
+/** Formats a remaining unit balance without estimating calls left or per-model prices. */
+export function formatUsageBalance(balance: ServerProviderUsageBalance): string {
+  const unit =
+    balance.available === 1 && balance.unit.endsWith("s")
+      ? balance.unit.slice(0, -1)
+      : balance.unit;
+  return `${BALANCE_NUMBER_FORMAT.format(balance.available)} ${unit} left`;
+}
+
+/** Compact single-field balance for agent tool payloads, e.g. `"6200 magicubes"`. */
+export function formatCompactUsageBalance(balance: ServerProviderUsageBalance): string {
+  const amount = String(Number(balance.available.toFixed(2)));
+  const unit =
+    balance.available === 1 && balance.unit.endsWith("s")
+      ? balance.unit.slice(0, -1)
+      : balance.unit;
+  return `${amount} ${unit}`;
+}
+
 /**
- * Saved windows keep the date they were read, including while a new probe is pending.
+ * Saved windows or balances keep the date they were read, including while a new probe is pending.
  */
 export function olderReadingAt(limits: ServerProviderUsageLimits): number | null {
   if (
     (!limits.refreshing && limits.unavailable?.reason !== "probeFailed") ||
-    limits.windows.length === 0
+    !hasUsageReading(limits)
   )
     return null;
   const at = Date.parse(limits.checkedAt);
@@ -364,6 +394,9 @@ export function collectLimitAccounts(
       ...((previous.hideRing ?? next.hideRing) === undefined
         ? {}
         : { hideRing: (previous.hideRing ?? true) && (next.hideRing ?? true) }),
+      ...((previous.incident ?? next.incident) === undefined
+        ? {}
+        : { incident: previous.incident ?? next.incident }),
       environments,
       // A hub only names the account when no environment has it natively.
       sourceLabel: environments.length > 0 ? null : (previous.sourceLabel ?? next.sourceLabel),
@@ -429,6 +462,7 @@ export function collectLimitAccounts(
         environments: [{ environmentId, label }],
         sourceLabel: null,
         redeem: { environmentId, input: { instanceId: provider.instanceId } },
+        ...(provider.incident === undefined ? {} : { incident: provider.incident }),
         limits: provider.usageLimits,
         ...(asOf === null ? {} : { asOf }),
         ...(notice === null ? {} : { notice }),
@@ -896,7 +930,7 @@ export function limitsNotice(limits: ServerProviderUsageLimits): string | null {
   if (limits.unavailable?.reason === "probeFailed") {
     return limits.unavailable.message ?? "Could not read limits.";
   }
-  return limits.windows.length === 0 ? "No limits reported." : null;
+  return hasUsageReading(limits) ? null : "No limits reported.";
 }
 
 type UsageWindowAmount = Pick<ServerProviderUsageWindow, "usedPercent" | "limited">;
@@ -1117,7 +1151,10 @@ export function collectProviderUsageLimits(
   const nativeAccounts = new Set(
     native.flatMap((provider) => {
       const key = resolveKey(nativeReport(provider));
-      return key && provider.usageLimits?.windows.length && !provider.usageLimits.unavailable
+      return key &&
+        provider.usageLimits &&
+        hasUsageReading(provider.usageLimits) &&
+        !provider.usageLimits.unavailable
         ? [key]
         : [];
     }),

@@ -79,6 +79,26 @@ const stopHub = hub => {
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const healthy = async (port, route) => { try { return (await fetch('http://127.0.0.1:' + port + route, { signal: AbortSignal.timeout(2000) })).ok; } catch { return false; } };
+// The hub mints its session token and prints it once, as "http://localhost:<port>/?token=<token>".
+// Returns the first token written to the log since this start and blanks every one there, so the
+// token lives only in hub.json (0600). Blanked values are x's, which the pattern still matches; only
+// the read right after the hub turns healthy uses the return value.
+const scrubHubLog = (file, from) => {
+  let fd;
+  try { fd = fs.openSync(file, 'r+'); } catch { return null; }
+  try {
+    const size = fs.fstatSync(fd).size - from;
+    if (size <= 0) return null;
+    const text = Buffer.alloc(size);
+    fs.readSync(fd, text, 0, size, from);
+    let first = null;
+    for (const found of text.toString('latin1').matchAll(/\/\?token=([A-Za-z0-9._~-]{32,})/g)) {
+      first ??= found[1];
+      fs.writeSync(fd, Buffer.alloc(found[1].length, 'x'), 0, found[1].length, from + found.index + found[0].length - found[1].length);
+    }
+    return first;
+  } finally { fs.closeSync(fd); }
+};
 const port = () => new Promise((resolve, reject) => { const server = net.createServer(); server.once('error', reject); server.listen(0, '127.0.0.1', () => { const value = server.address().port; server.close(() => resolve(value)); }); });
 async function acquireLock(lock, complete = () => false) {
   const deadline = Date.now() + 600000;
@@ -144,7 +164,7 @@ async function install(name, version, entry) {
     if (run('npm', ['--version']).status !== 0) throw Error('npm is missing from the non-interactive SSH PATH.');
     console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions() })); return;
   }
-  fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(state, { recursive: true, mode: 0o700 }); fs.chmodSync(state, 0o700);
   // Serialize starts and stops for this environment/host owner, including agent startup.
   const hostLock = path.join(state, 'runtime.lock');
   const releaseHost = await acquireLock(hostLock);
@@ -163,15 +183,21 @@ async function install(name, version, entry) {
     return;
   }
   if (!ios && !android) throw Error(platforms.map(p => p.reason).join(' '));
-  fs.mkdirSync(state, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(state, { recursive: true, mode: 0o700 }); fs.chmodSync(state, 0o700);
   const hubEntry = await install('expo-device-hub', hubVersion, 'dist/server/cli.mjs');
   let hub = read(hubFile);
-  if (!hub || hub.owner !== owner || hub.entryPath !== hubEntry || !await healthy(hub.port, '/readyz')) {
+  // A hub without a token predates --require-token and answers anything on loopback: replace it.
+  if (!hub || hub.owner !== owner || hub.entryPath !== hubEntry || !hub.token || !await healthy(hub.port, '/readyz')) {
     stopHub(hub);
     for (let attempt = 0; attempt < 5; attempt++) {
       const hubPort = await port();
-      const log = fs.openSync(path.join(state, 'hub.log'), 'a');
-      const child = spawn(process.execPath, [hubEntry, '--port', String(hubPort), '--host', '127.0.0.1', '--hide-sidebar', '--hide-boot-device'], {
+      const logFile = path.join(state, 'hub.log');
+      const log = fs.openSync(logFile, 'a', 0o600);
+      fs.fchmodSync(log, 0o600);
+      const logStart = fs.fstatSync(log).size;
+      // Every way out of this attempt, ready, crashed, timed out or thrown, leaves no token in hub.log.
+      try {
+      const child = spawn(process.execPath, [hubEntry, '--port', String(hubPort), '--host', '127.0.0.1', '--hide-sidebar', '--hide-boot-device', '--require-token'], {
         cwd: state, detached: true, stdio: ['ignore', log, log], env: { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' },
       });
       try { await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); }); }
@@ -182,7 +208,10 @@ async function install(name, version, entry) {
       const deadline = Date.now() + 30000;
       let listening = false;
       while (child.exitCode === null && child.signalCode === null) {
-        if (await healthy(hub.port, '/readyz')) { listening = true; break; }
+        if (await healthy(hub.port, '/readyz')) {
+          const token = scrubHubLog(logFile, logStart);
+          if (token) { hub = { ...hub, token }; write(hubFile, hub); listening = true; break; }
+        }
         if (Date.now() > deadline) { stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
         await sleep(200);
       }
@@ -190,6 +219,7 @@ async function install(name, version, entry) {
       // Port reservation and binding happen in different processes. Retry an early exit with a fresh port.
       fs.rmSync(hubFile, { force: true });
       if (attempt === 4) throw Error('Device hub exited before becoming ready. See ' + path.join(state, 'hub.log'));
+      } finally { scrubHubLog(logFile, logStart); }
     }
   }
   let agentResult = {};
@@ -217,7 +247,7 @@ async function install(name, version, entry) {
   const vendor = path.resolve(path.dirname(hubEntry), '../../vendor/serve-sim/dist');
   const optional = file => fs.existsSync(file) ? file : null;
   await pruneTools(path.join(root, 'tools'), [['expo-device-hub', hubVersion], ...(mode === 'agent-start' ? [['agent-device', agentVersion]] : [])], true).catch(() => {});
-  console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions(), hubPort: hub.port, ...agentResult,
+  console.log(JSON.stringify({ nodePath: process.execPath, platforms, tools: versions(), hubPort: hub.port, hubToken: hub.token, ...agentResult,
     helpers: { serveSimAxSettings: optional(path.join(vendor, 'simax/serve-sim-ax-settings')), serveSimCli: optional(path.join(vendor, 'serve-sim.js')) } }));
   } finally { releaseHost(); }
 })().catch(error => { console.error(error.message); process.exitCode = 1; });

@@ -3057,6 +3057,3135 @@ describe("AcpAdapterV2", () => {
   );
 
   it.live(
+    "keeps delivered ACP instructions across re-attaches, resending only for new or compacted context",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-instruction-reattach");
+        const threadId = ThreadId.make("thread-acp-instruction-reattach");
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-acp-instruction-reattach"),
+          threadId,
+          providerSessionId: "mcp-session-acp-instruction-reattach",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer instruction-reattach-token",
+          browserToolsAvailable: false,
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const now = yield* DateTime.now;
+        let ordinal = 0;
+        // Each attach is a new adapter, as after an app restart or an idle release:
+        // nothing in memory, and the provider thread as it was last persisted.
+        const attach = Effect.fnUntraced(function* (environment?: Record<string, string>) {
+          const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              supportsCompaction: true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                protocolEvents,
+                ...(environment === undefined
+                  ? {}
+                  : {
+                      environment,
+                      // Deterministic compaction during the prompt, as in the compaction harness.
+                      wrapRuntime: (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) => ({
+                        ...runtime,
+                        prompt: (
+                          payload: Parameters<typeof runtime.prompt>[0],
+                          options: Parameters<typeof runtime.prompt>[1],
+                        ) =>
+                          runtime
+                            .prompt(payload, options)
+                            .pipe(Effect.tap(() => runtime.drainEvents)),
+                      }),
+                    }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(
+              `provider-session-acp-instruction-reattach-${ordinal}`,
+            ),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const runTurn = Effect.fnUntraced(function* (
+            providerThread: OrchestrationV2ProviderThread,
+            messageText: string,
+            options?: {
+              readonly interactionMode?: "default" | "plan";
+              readonly nativeThreadHasTurns?: boolean;
+            },
+          ) {
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy: policy(options?.interactionMode ?? "default"),
+                now,
+                ordinal: ++ordinal,
+                messageText,
+              }),
+              nativeThreadHasTurns: options?.nativeThreadHasTurns ?? ordinal > 1,
+            });
+            let persisted = providerThread;
+            // Every thread update in order, with how it is persisted.
+            const emitted: Array<{
+              readonly thread: OrchestrationV2ProviderThread;
+              readonly sessionScoped: boolean;
+              readonly beforeTerminal: boolean;
+            }> = [];
+            let terminal = false;
+            yield* runtime.events.pipe(
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  if (event.type === "turn.terminal") terminal = true;
+                  if (event.type !== "provider_thread.updated") return;
+                  persisted = event.providerThread;
+                  emitted.push({
+                    thread: event.providerThread,
+                    sessionScoped: event.sessionScoped === true,
+                    beforeTerminal: !terminal,
+                  });
+                }),
+              ),
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            while (true) {
+              const event = yield* Queue.take(protocolEvents);
+              if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+                return {
+                  prompt: rawProtocolPromptText(event),
+                  providerThread: persisted,
+                  emitted,
+                };
+              }
+            }
+          });
+          return {
+            runTurn,
+            ensureThread: runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy: policy("default"),
+            }),
+          };
+        });
+        const sent = (turn: { readonly prompt: string }) =>
+          turn.prompt.includes("<t3_code_instructions>");
+
+        const firstAttach = yield* attach();
+        // A conversation SSHCode resumes with session/load on every attach.
+        const created = yield* firstAttach.ensureThread;
+        // A session this adapter created is known before turn 1, so it can never be adopted.
+        assert.equal(created.nativeMetadata?.acpInstructions?.sessionId, "mock-session-1");
+        assert.isUndefined(created.nativeMetadata?.acpInstructions?.blocks);
+        let thread: OrchestrationV2ProviderThread = {
+          ...created,
+          nativeThreadRef: {
+            driver: ACP_TEST_DRIVER,
+            nativeId: "native-conversation-1",
+            strength: "strong",
+          },
+        };
+        const turn1 = yield* firstAttach.runTurn(thread, "First request.");
+        assert.isTrue(sent(turn1));
+        assert.include(turn1.prompt, "SSHCode orchestration");
+        thread = turn1.providerThread;
+        assert.equal(thread.nativeMetadata?.acpInstructions?.sessionId, "native-conversation-1");
+        // A live turn's record goes through its run, in order with the turn's updates.
+        const delivery = turn1.emitted.find(
+          (entry) => entry.thread.nativeMetadata?.acpInstructions?.blocks !== undefined,
+        );
+        assert.isDefined(delivery);
+        assert.isTrue(delivery!.beforeTerminal);
+        assert.isFalse(delivery!.sessionScoped);
+
+        const turn2 = yield* (yield* attach()).runTurn(thread, "After a restart.");
+        assert.equal(turn2.prompt, "After a restart.");
+        thread = turn2.providerThread;
+
+        const compactingAttach = yield* attach();
+        yield* compactingAttach
+          .runTurn(thread, "/compact")
+          .pipe(Effect.tap((turn) => Effect.sync(() => (thread = turn.providerThread))));
+        assert.isTrue(thread.nativeMetadata?.acpInstructions?.compacted);
+        const turn3 = yield* (yield* attach()).runTurn(thread, "After compaction and a restart.");
+        assert.isTrue(sent(turn3));
+        assert.include(turn3.prompt, "SSHCode orchestration");
+        assert.include(turn3.prompt, "<runtime_info>");
+        thread = turn3.providerThread;
+        assert.isUndefined(thread.nativeMetadata?.acpInstructions?.compacted);
+
+        // A mode change still arrives alone across a re-attach, and its return too.
+        const planned = yield* (yield* attach()).runTurn(thread, "Plan it.", {
+          interactionMode: "plan",
+        });
+        assert.include(planned.prompt, "SSHCode interaction mode: Plan");
+        assert.notInclude(planned.prompt, "SSHCode orchestration");
+        thread = planned.providerThread;
+        const built = yield* (yield* attach()).runTurn(thread, "Build it.");
+        assert.include(built.prompt, "SSHCode interaction mode: Default");
+        assert.notInclude(built.prompt, "SSHCode orchestration");
+        thread = built.providerThread;
+
+        // A slash command marks nothing delivered.
+        const slash = yield* (yield* attach()).runTurn(thread, "/repro-skill");
+        assert.equal(slash.prompt, "/repro-skill");
+        assert.deepEqual(
+          slash.providerThread.nativeMetadata?.acpInstructions?.blocks,
+          thread.nativeMetadata?.acpInstructions?.blocks,
+        );
+
+        const { acpInstructions: _record, ...withoutRecord } = thread.nativeMetadata ?? {};
+        const preRecords = DateTime.makeUnsafe("2026-11-20T00:00:00Z");
+        // Upgrade: a conversation from before this record existed already holds the
+        // blocks, so they are adopted without another copy, and then persisted.
+        const adopted = yield* (yield* attach()).runTurn(
+          { ...thread, nativeMetadata: withoutRecord, createdAt: preRecords },
+          "First turn on the new build.",
+        );
+        assert.equal(adopted.prompt, "First turn on the new build.");
+        assert.equal(
+          adopted.providerThread.nativeMetadata?.acpInstructions?.sessionId,
+          "native-conversation-1",
+        );
+        assert.isDefined(adopted.providerThread.nativeMetadata?.acpInstructions?.blocks);
+        // A conversation started since records began only lost its marker: full, never adopt.
+        assert.isTrue(
+          sent(
+            yield* (yield* attach()).runTurn(
+              {
+                ...thread,
+                nativeMetadata: withoutRecord,
+                createdAt: DateTime.makeUnsafe("2026-11-29T09:00:00Z"),
+              },
+              "Marker lost.",
+            ),
+          ),
+        );
+        // No accepted turn in this native session (new, or a failed resume replaced it).
+        assert.isTrue(
+          sent(
+            yield* (yield* attach()).runTurn(
+              { ...thread, nativeMetadata: withoutRecord, createdAt: preRecords },
+              "Fresh conversation.",
+              { nativeThreadHasTurns: false },
+            ),
+          ),
+        );
+        // Protocol compaction inside a turn is durable before the turn settles: a restart
+        // right then still owes the full block.
+        const compactingTurn = yield* (yield* attach({
+          T3_ACP_COMPACTION_PROMPT_ORDINALS: "1",
+        })).runTurn(thread, "Work until the agent compacts.");
+        const compactedRecord = compactingTurn.emitted.find(
+          (entry) => entry.thread.nativeMetadata?.acpInstructions?.compacted === true,
+        );
+        assert.isDefined(compactedRecord);
+        // Published at once, through the run (not around it), before the turn settles.
+        assert.isTrue(compactedRecord!.beforeTerminal);
+        assert.isFalse(compactedRecord!.sessionScoped);
+        assert.isTrue(
+          sent(
+            yield* (yield* attach()).runTurn(compactedRecord!.thread, "After a mid-turn restart."),
+          ),
+        );
+        // A harness that summarizes its own context only shows it as a drop in reported
+        // usage (Antigravity: 511,423 -> 31,382 tokens). The real numbers from one chat.
+        const conversation = (nativeId: string): OrchestrationV2ProviderThread => ({
+          ...created,
+          nativeThreadRef: { driver: ACP_TEST_DRIVER, nativeId, strength: "strong" },
+          nativeMetadata: null,
+          contextUsage: null,
+        });
+        const silent = yield* attach({ T3_ACP_USAGE_USED_TOKENS: "511423,31382" });
+        const before = yield* silent.runTurn(conversation("native-silent"), "Long work.", {
+          nativeThreadHasTurns: false,
+        });
+        assert.isTrue(sent(before));
+        // The first reading of a session compares against nothing.
+        const dropped = yield* silent.runTurn(before.providerThread, "More work.");
+        assert.equal(dropped.prompt, "More work.");
+        assert.isTrue(dropped.providerThread.nativeMetadata?.acpInstructions?.compacted);
+        const restored = yield* silent.runTurn(dropped.providerThread, "After the checkpoint.");
+        assert.isTrue(sent(restored));
+        assert.include(restored.prompt, "SSHCode orchestration");
+
+        const steady = yield* attach({ T3_ACP_USAGE_USED_TOKENS: "100000,90000" });
+        const steadyFirst = yield* steady.runTurn(conversation("native-steady"), "Work.", {
+          nativeThreadHasTurns: false,
+        });
+        const steadySecond = yield* steady.runTurn(steadyFirst.providerThread, "Work on.");
+        assert.equal(
+          (yield* steady.runTurn(steadySecond.providerThread, "Still working.")).prompt,
+          "Still working.",
+        );
+
+        // Across a re-attach the previous reading is the one persisted on the thread.
+        const beforeRestart = yield* (yield* attach({
+          T3_ACP_USAGE_USED_TOKENS: "511423",
+        })).runTurn(conversation("native-silent-restart"), "Long work before a restart.", {
+          nativeThreadHasTurns: false,
+        });
+        assert.equal(beforeRestart.providerThread.contextUsage?.usedTokens, 511_423);
+        const reattached = yield* attach({ T3_ACP_USAGE_USED_TOKENS: "31382" });
+        const afterRestart = yield* reattached.runTurn(
+          beforeRestart.providerThread,
+          "Work after the restart.",
+        );
+        assert.equal(afterRestart.prompt, "Work after the restart.");
+        assert.isTrue(afterRestart.providerThread.nativeMetadata?.acpInstructions?.compacted);
+        assert.isTrue(
+          sent(yield* reattached.runTurn(afterRestart.providerThread, "After the checkpoint.")),
+        );
+
+        // Devin's own compactions can keep half the context (203,199 -> 105,753, ratio 0.52):
+        // any live reading below 75% of the previous one counts, a 20% dip does not.
+        for (const [readings, fires] of [
+          ["203199,105753", true],
+          ["260847,182787", true],
+          ["100000,80000", false],
+        ] as const) {
+          const ratioAttach = yield* attach({ T3_ACP_USAGE_USED_TOKENS: readings });
+          const ratioFirst = yield* ratioAttach.runTurn(
+            conversation(`native-ratio-${readings}`),
+            "Work.",
+            { nativeThreadHasTurns: false },
+          );
+          const ratioSecond = yield* ratioAttach.runTurn(ratioFirst.providerThread, "More.");
+          assert.equal(
+            ratioSecond.providerThread.nativeMetadata?.acpInstructions?.compacted === true,
+            fires,
+            readings,
+          );
+        }
+
+        // A session that never reports its context size gets every block again after 20
+        // turns without a reading, across a re-attach, and then the count starts over.
+        let silentThread = conversation("native-budget");
+        let silentAttach = yield* attach();
+        const fullSends: Array<number> = [];
+        for (let n = 1; n <= 22; n++) {
+          if (n === 10) silentAttach = yield* attach();
+          const turn = yield* silentAttach.runTurn(silentThread, `Prompt ${n}.`, {
+            nativeThreadHasTurns: n > 1,
+          });
+          if (sent(turn)) fullSends.push(n);
+          silentThread = turn.providerThread;
+        }
+        assert.deepEqual(fullSends, [1, 21]);
+        assert.equal(silentThread.nativeMetadata?.acpInstructions?.promptsWithoutReading, 2);
+        // A session with readings relies on the drop detector only.
+        const readingsAttach = yield* attach({
+          T3_ACP_USAGE_USED_TOKENS: Array.from({ length: 22 }, () => "50000").join(","),
+        });
+        let readingThread = conversation("native-budget-readings");
+        const readingSends: Array<number> = [];
+        for (let n = 1; n <= 22; n++) {
+          const turn = yield* readingsAttach.runTurn(readingThread, `Prompt ${n}.`, {
+            nativeThreadHasTurns: n > 1,
+          });
+          if (sent(turn)) readingSends.push(n);
+          readingThread = turn.providerThread;
+        }
+        assert.deepEqual(readingSends, [1]);
+        assert.isUndefined(readingThread.nativeMetadata?.acpInstructions?.promptsWithoutReading);
+
+        // A placeholder reading of 0 after a re-attach neither fires nor hides the drop.
+        const zeroBefore = yield* (yield* attach({ T3_ACP_USAGE_USED_TOKENS: "511423" })).runTurn(
+          conversation("native-zero"),
+          "Long work.",
+          { nativeThreadHasTurns: false },
+        );
+        const zeroAttach = yield* attach({ T3_ACP_USAGE_USED_TOKENS: "0,31382" });
+        const zeroTurn = yield* zeroAttach.runTurn(zeroBefore.providerThread, "Placeholder.");
+        assert.isUndefined(zeroTurn.providerThread.nativeMetadata?.acpInstructions?.compacted);
+        assert.equal(zeroTurn.providerThread.contextUsage?.usedTokens, 511_423);
+        const zeroDrop = yield* zeroAttach.runTurn(zeroTurn.providerThread, "Real drop.");
+        assert.isTrue(zeroDrop.providerThread.nativeMetadata?.acpInstructions?.compacted);
+
+        // A refused prompt is not kept in the conversation: nothing stays recorded.
+        const refusing = yield* attach({ T3_ACP_REFUSE_PROMPT_ORDINALS: "1" });
+        const refused = yield* refusing.runTurn(conversation("native-refused"), "Refused.", {
+          nativeThreadHasTurns: false,
+        });
+        assert.isTrue(sent(refused));
+        assert.isUndefined(refused.providerThread.nativeMetadata?.acpInstructions?.blocks);
+        assert.isTrue(sent(yield* refusing.runTurn(refused.providerThread, "Try again.")));
+
+        // Corrupt state and a record for another native session both fail safe.
+        const record = thread.nativeMetadata!.acpInstructions!;
+        for (const acpInstructions of [
+          { ...record, blocks: { ...record.blocks, mode: "not-a-digest" } },
+          { ...record, sessionId: "another-conversation" },
+        ]) {
+          assert.isTrue(
+            sent(
+              yield* (yield* attach()).runTurn(
+                { ...thread, nativeMetadata: { ...thread.nativeMetadata, acpInstructions } },
+                "Unknown delivery.",
+              ),
+            ),
+          );
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "keeps instruction delivery exact over a long seeded session with restarts, errors and drops",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-instruction-long");
+        const threadId = ThreadId.make("thread-acp-instruction-long");
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-acp-instruction-long"),
+          threadId,
+          providerSessionId: "mcp-session-acp-instruction-long",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer instruction-long-token",
+          browserToolsAvailable: false,
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const now = yield* DateTime.now;
+        let ordinal = 0;
+        // One adapter per segment: an app restart or idle release between segments.
+        const attach = Effect.fnUntraced(function* (environment: Record<string, string>) {
+          const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              supportsCompaction: true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                protocolEvents,
+                environment,
+                wrapRuntime: (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) => ({
+                  ...runtime,
+                  prompt: (
+                    payload: Parameters<typeof runtime.prompt>[0],
+                    options: Parameters<typeof runtime.prompt>[1],
+                  ) => runtime.prompt(payload, options).pipe(Effect.tap(() => runtime.drainEvents)),
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`provider-session-acp-long-${ordinal}`),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const runTurn = Effect.fnUntraced(function* (
+            providerThread: OrchestrationV2ProviderThread,
+            messageText: string,
+            interactionMode: "default" | "plan",
+          ) {
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy: policy(interactionMode),
+                now,
+                ordinal: ++ordinal,
+                messageText,
+              }),
+              nativeThreadHasTurns: providerThread.lastRunOrdinal !== null,
+            });
+            let persisted = providerThread;
+            yield* runtime.events.pipe(
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  if (event.type === "provider_thread.updated") persisted = event.providerThread;
+                }),
+              ),
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            while (true) {
+              const event = yield* Queue.take(protocolEvents);
+              if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+                return { prompt: rawProtocolPromptText(event), providerThread: persisted };
+              }
+            }
+          });
+          const rollback = (providerThread: OrchestrationV2ProviderThread) =>
+            runtime
+              .rollbackThread({
+                providerThread,
+                providerThreadTurns: [],
+                target: {
+                  type: "thread_start",
+                  checkpointId: CheckpointId.make("checkpoint-acp-long-rollback"),
+                  appRunOrdinal: 0,
+                },
+              })
+              .pipe(Effect.map((result) => result.providerThread));
+          return { runtime, runTurn, rollback };
+        });
+
+        // mulberry32: the same plan on every run.
+        let seed = 0x2026_1129;
+        const random = () => {
+          seed = (seed + 0x6d2b79f5) | 0;
+          let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        type Action =
+          | "plain"
+          | "fail"
+          | "refuse"
+          | "cancel"
+          | "compact"
+          | "drop"
+          | "mode"
+          | "big"
+          | "rollback"
+          | "exit"
+          | "dropfail"
+          | "zero";
+        const pick = (): Action => {
+          const r = random();
+          return r < 0.03
+            ? "fail"
+            : r < 0.06
+              ? "refuse"
+              : r < 0.09
+                ? "cancel"
+                : r < 0.11
+                  ? "compact"
+                  : r < 0.14
+                    ? "drop"
+                    : r < 0.18
+                      ? "mode"
+                      : r < 0.3
+                        ? "big"
+                        : r < 0.32
+                          ? "rollback"
+                          : r < 0.34
+                            ? "exit"
+                            : r < 0.36
+                              ? "dropfail"
+                              : r < 0.38
+                                ? "zero"
+                                : "plain";
+        };
+        const isFull = (prompt: string) =>
+          prompt.includes("SSHCode orchestration") && prompt.includes("<runtime_info>");
+        const DROPS = [
+          [511_423, 31_382],
+          [203_199, 105_753],
+        ] as const;
+
+        const created = yield* (yield* attach({})).runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: policy("default"),
+        });
+        let thread: OrchestrationV2ProviderThread = {
+          ...created,
+          nativeThreadRef: {
+            driver: ACP_TEST_DRIVER,
+            nativeId: "native-long-session",
+            strength: "strong",
+          },
+        };
+        let mode: "default" | "plan" = "default";
+        // What the model expects the session to hold: owed means every block must go out.
+        let owed = true; // the first prompt of a conversation carries every block
+        let heldMode: "default" | "plan" | undefined;
+        let silent = 0; // settled turns since a trusted reading or a full delivery
+        let usage = 30_000; // last reported context size; grows except at a drop
+        let drops = 0;
+        let prompts = 0;
+        let fullSends = 0;
+        let legitimate = 0;
+        let resends = 0;
+        let lastWasResend = false;
+        let previousHadReading = false;
+        const seen = new Map<Action, number>();
+        // A rollback starts a replacement agent whose prompt count restarts at 1, so it
+        // opens a segment: the segment's per-prompt plan then lines up with that agent.
+        let rollbackNext = false;
+        // About 270 seeded prompts, then a silent finale of 21 prompts with no readings,
+        // so the prompt-count resend must fire as well.
+        const SEEDED_PROMPTS = 270;
+        let finaleDone = false;
+        while (!finaleDone) {
+          const finale = prompts >= SEEDED_PROMPTS;
+          finaleDone = finale;
+          const length = finale ? 21 : 5 + Math.floor(random() * 11);
+          const reporting = !finale && random() < 0.5;
+          const plan: Array<Action> = [];
+          for (let i = 0; i < length; i++) plan.push(finale ? "plain" : pick());
+          // One RPC failure per process at most: a plain failure or one right after a drop.
+          const failAt = plan.findIndex((action) => action === "fail" || action === "dropfail");
+          const readings: Array<string> = [];
+          // Context size after each planned prompt, so an early exit keeps it exact.
+          const usageAfter: Array<number> = [];
+          let segmentUsage = usage;
+          let plannedDrops = drops;
+          for (const [i, action] of plan.entries()) {
+            if (action === "drop" || (action === "dropfail" && i === failAt)) {
+              // The drop within one step, with the real numbers.
+              const [before, after] = DROPS[plannedDrops % DROPS.length]!;
+              plannedDrops += 1;
+              readings.push(`${Math.max(before, segmentUsage + 1_000)}|${after}`);
+              segmentUsage = after;
+            } else if (action === "zero") {
+              // A placeholder after the re-attach: neither a reading nor a drop.
+              readings.push("0");
+            } else if (reporting) {
+              segmentUsage += 1_000;
+              readings.push(String(segmentUsage));
+            } else {
+              readings.push("");
+            }
+            usageAfter.push(segmentUsage);
+          }
+          const environment: Record<string, string> = {
+            T3_ACP_USAGE_USED_TOKENS: readings.join(","),
+            T3_ACP_REFUSE_PROMPT_ORDINALS: plan
+              .flatMap((action, i) => (action === "refuse" ? [String(i + 1)] : []))
+              .join(","),
+            T3_ACP_CANCEL_PROMPT_ORDINALS: plan
+              .flatMap((action, i) => (action === "cancel" ? [String(i + 1)] : []))
+              .join(","),
+            ...(failAt < 0 ? {} : { T3_ACP_FAIL_PROMPT_ORDINAL: String(failAt + 1) }),
+            T3_ACP_CRASH_PROMPT: "1",
+          };
+          const segment = yield* attach(environment);
+          if (rollbackNext) {
+            rollbackNext = false;
+            seen.set("rollback", (seen.get("rollback") ?? 0) + 1);
+            // As CheckpointRollbackService does, the rolled-back thread drops its usage.
+            thread = { ...(yield* segment.rollback(thread)), contextUsage: null };
+            owed = true; // a fresh native session holds nothing
+            heldMode = undefined;
+            silent = 0;
+          }
+          for (let i = 0; i < plan.length; i++) {
+            let action = plan[i]!;
+            if ((action === "fail" || action === "dropfail") && i !== failAt) action = "plain";
+            if (action === "rollback") {
+              rollbackNext = true;
+              break;
+            }
+            if (action === "mode") mode = mode === "default" ? "plan" : "default";
+            const message =
+              action === "compact"
+                ? "/compact"
+                : action === "exit"
+                  ? "crash now"
+                  : action === "big"
+                    ? `Prompt ${prompts}. ${"x".repeat(25_000)}`
+                    : `Prompt ${prompts}.`;
+            seen.set(action, (seen.get(action) ?? 0) + 1);
+            const turn = yield* segment.runTurn(thread, message, mode);
+            prompts += 1;
+            const blocks = turn.prompt.split("<t3_code_instructions>").length - 1;
+            assert.isAtMost(blocks, 1, `prompt ${prompts} carries the blocks twice`);
+            const full = isFull(turn.prompt);
+            // After 20 silent turns the next prompt resends every block, once.
+            const resendDue = !owed && heldMode !== undefined && silent >= 20;
+            if (action === "compact") {
+              assert.equal(turn.prompt, "/compact");
+            } else if (owed || resendDue) {
+              assert.isTrue(full, `prompt ${prompts} owed every block`);
+            } else if (mode !== heldMode) {
+              assert.equal(blocks, 1, `prompt ${prompts} owed the mode`);
+              assert.isFalse(full, `prompt ${prompts} sent every block for a mode change`);
+            } else {
+              assert.equal(turn.prompt, message, `prompt ${prompts} owed nothing`);
+            }
+            if (full) {
+              fullSends += 1;
+              if (owed) {
+                legitimate += 1;
+              } else {
+                resends += 1;
+                assert.isFalse(previousHadReading, `prompt ${prompts}: a resend after a reading`);
+                assert.isFalse(lastWasResend, `prompt ${prompts}: two resends in a row`);
+              }
+            }
+            lastWasResend = full && !owed;
+            // A refusal, an RPC error or an agent that exits first: not delivered.
+            const accepted =
+              action !== "fail" &&
+              action !== "dropfail" &&
+              action !== "refuse" &&
+              action !== "exit";
+            if (blocks > 0 && accepted) heldMode = mode;
+            if (full && accepted) owed = false;
+            if (action === "compact" || action === "drop" || action === "dropfail") {
+              owed = true;
+              if (action !== "compact") drops += 1;
+            }
+            usage = usageAfter[i]!;
+            // The agent exits before it reports anything.
+            const reading = action === "exit" ? "" : (readings[i] ?? "");
+            previousHadReading = reading !== "" && reading !== "0";
+            silent = previousHadReading ? 0 : full && accepted ? 1 : silent + 1;
+            assert.equal(
+              turn.providerThread.nativeMetadata?.acpInstructions?.promptsWithoutReading ?? 0,
+              silent,
+              `prompt ${prompts}: silent-turn count`,
+            );
+            thread = turn.providerThread;
+            // The agent is gone: the next prompt goes to a new runtime.
+            if (action === "exit") break;
+          }
+        }
+        // Every full send was owed (first prompt, compaction, drop, rollback or a delivery
+        // that did not settle) or was the prompt-count resend.
+        assert.equal(fullSends, legitimate + resends);
+        // The seed exercises every fault at least once, and the resend.
+        for (const action of [
+          "fail",
+          "refuse",
+          "cancel",
+          "compact",
+          "drop",
+          "mode",
+          "big",
+          "rollback",
+          "exit",
+          "dropfail",
+          "zero",
+        ] as const) {
+          assert.isAbove(seen.get(action) ?? 0, 0, action);
+        }
+        assert.isAtLeast(resends, 1, "the silent finale resends");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    { timeout: 120_000 },
+  );
+
+  it.live(
+    "keeps mid-turn compaction when a prompt with an instruction diff fails with an RPC error",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-review5-compaction-undo");
+        const threadId = ThreadId.make("thread-acp-review5-compaction-undo");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const now = yield* DateTime.now;
+        let ordinal = 0;
+        const attach = Effect.fnUntraced(function* (environment?: Record<string, string>) {
+          const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              supportsCompaction: true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                protocolEvents,
+                ...(environment === undefined ? {} : { environment }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`provider-session-review5-undo-${ordinal}`),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const runTurn = Effect.fnUntraced(function* (
+            providerThread: OrchestrationV2ProviderThread,
+            messageText: string,
+            interactionMode: "default" | "plan" = "default",
+          ) {
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy: policy(interactionMode),
+                now,
+                ordinal: ++ordinal,
+                messageText,
+              }),
+              nativeThreadHasTurns: ordinal > 1,
+            });
+            let persisted = providerThread;
+            yield* runtime.events.pipe(
+              Stream.tap((event) =>
+                Effect.sync(() => {
+                  if (event.type === "provider_thread.updated") persisted = event.providerThread;
+                }),
+              ),
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+            while (true) {
+              const event = yield* Queue.take(protocolEvents);
+              if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+                return { prompt: rawProtocolPromptText(event), providerThread: persisted };
+              }
+            }
+          });
+          return {
+            runTurn,
+            ensureThread: runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy: policy("default"),
+            }),
+          };
+        });
+
+        const first = yield* attach({
+          T3_ACP_USAGE_USED_TOKENS: "511423,31382",
+          T3_ACP_FAIL_PROMPT_ORDINAL: "2",
+        });
+        const created = yield* first.ensureThread;
+        const turn1 = yield* first.runTurn(created, "Long work in default mode.", "default");
+        assert.isDefined(turn1.providerThread.nativeMetadata?.acpInstructions?.blocks);
+        // Turn 2 switches to Plan (so delivered !== undefined), hits a silent compaction drop
+        // mid-turn (511,423 -> 31,382), and then fails with an RPC error.
+        const turn2 = yield* first.runTurn(turn1.providerThread, "Plan after compaction.", "plan");
+        // The failed prompt records nothing, and keeps compacted: true seen during the turn.
+        assert.isTrue(turn2.providerThread.nativeMetadata?.acpInstructions?.compacted);
+        // After a restart / re-attach, Turn 3 in default mode must resend full instructions.
+        const turn3 = yield* (yield* attach()).runTurn(
+          turn2.providerThread,
+          "After restart and compaction.",
+          "default",
+        );
+        assert.include(turn3.prompt, "<t3_code_instructions>");
+        // This thread has no T3 MCP session, so a full send is mode plus runtime, no policy.
+        assert.include(turn3.prompt, "<runtime_info>");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("records nothing when the agent exits before its prompt settles", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review5-dead-dispatch");
+      const threadId = ThreadId.make("thread-acp-review5-dead-dispatch");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      const makeAdapter = (
+        onPrompt?: (peer: AcpSessionRuntime.AcpSessionRuntime["Service"]) => Effect.Effect<void>,
+      ) => {
+        const protocolEvents = Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+        return Effect.gen(function* () {
+          const events = yield* protocolEvents;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                protocolEvents: events,
+                environment: { T3_ACP_HANG_PROMPT_FOREVER: onPrompt ? "1" : "0" },
+                ...(onPrompt === undefined
+                  ? {}
+                  : {
+                      wrapRuntime: (peer) => ({
+                        ...peer,
+                        prompt: (payload, options) =>
+                          Effect.gen(function* () {
+                            // Once the prompt went out, the agent process exits without
+                            // answering (a dying process on turn 1).
+                            const killer = yield* Effect.forkDetach(
+                              (options?.dispatched === undefined
+                                ? Effect.void
+                                : Deferred.await(options.dispatched)
+                              ).pipe(Effect.andThen(onPrompt(peer))),
+                            );
+                            return yield* peer
+                              .prompt(payload, options)
+                              .pipe(Effect.ensuring(Fiber.interrupt(killer)));
+                          }),
+                      }),
+                    }),
+              }),
+            },
+            selfInvocation,
+          });
+          return { adapter, protocolEvents: events };
+        });
+      };
+
+      const first = yield* makeAdapter((peer) => peer.notify("_test/exit", {}).pipe(Effect.ignore));
+      const runtime1 = yield* first.adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review5-dead-1"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = yield* runtime1.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime1.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: created,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "First prompt to dying process.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      let persisted = created;
+      // Drain until the adapter's event stream fails on transport termination.
+      yield* runtime1.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") persisted = event.providerThread;
+          }),
+        ),
+        Stream.runDrain,
+        Effect.ignore,
+      );
+      assert.isUndefined(persisted.nativeMetadata?.acpInstructions?.blocks);
+
+      const second = yield* makeAdapter();
+      const runtime2 = yield* second.adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review5-dead-2"),
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime2.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: persisted,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 2,
+          messageText: "Retry after crash.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      yield* runtime2.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      while (true) {
+        const event = yield* Queue.take(second.protocolEvents);
+        if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+          assert.include(rawProtocolPromptText(event), "<t3_code_instructions>");
+          break;
+        }
+      }
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "preserves persisted context usage when resume receives a pre-turn 0 or replayed usage reading",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-review5-resume-usage");
+        const threadId = ThreadId.make("thread-acp-review5-resume-usage");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const now = yield* DateTime.now;
+
+        const firstAdapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              environment: { T3_ACP_USAGE_USED_TOKENS: "511423" },
+            }),
+          },
+          selfInvocation,
+        });
+        const runtime1 = yield* firstAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-review5-resume-1"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const created = {
+          ...(yield* runtime1.ensureThread({ threadId, modelSelection, runtimePolicy })),
+          nativeThreadRef: {
+            driver: ACP_TEST_DRIVER,
+            nativeId: "native-resume-usage",
+            strength: "strong" as const,
+          },
+        };
+        yield* runtime1.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: created,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            messageText: "Build up context.",
+          }),
+          nativeThreadHasTurns: false,
+        });
+        let afterTurn1: OrchestrationV2ProviderThread = created;
+        yield* runtime1.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") afterTurn1 = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(afterTurn1.contextUsage?.usedTokens, 511_423);
+
+        // Fresh runtime re-attaches via resumeThread; during session/load (while loadingSessionId
+        // is set, or as a 0 placeholder on setup) a usage_update arrives before startTurn.
+        let loadCalled = false;
+        let sessionUpdateHandler:
+          | ((
+              notification: EffectAcpSchema.SessionNotification,
+            ) => Effect.Effect<void, EffectAcpErrors.AcpError>)
+          | undefined;
+        const secondAdapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              environment: { T3_ACP_USAGE_USED_TOKENS: "31382" },
+              wrapRuntime: (peer) => ({
+                ...peer,
+                handleSessionUpdate: (handler) => {
+                  sessionUpdateHandler = handler;
+                  return peer.handleSessionUpdate(handler);
+                },
+                loadSession: (sessionId, activationOptions) =>
+                  peer.loadSession(sessionId, activationOptions).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        loadCalled = true;
+                      }).pipe(
+                        Effect.andThen(
+                          sessionUpdateHandler?.({
+                            sessionId,
+                            update: {
+                              sessionUpdate: "usage_update",
+                              used: 0,
+                              size: 1_048_576,
+                            },
+                          }) ?? Effect.void,
+                        ),
+                      ),
+                    ),
+                  ),
+              }),
+            }),
+          },
+          selfInvocation,
+        });
+        const runtime2 = yield* secondAdapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-review5-resume-2"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const resumed = yield* runtime2.resumeThread({
+          providerThread: afterTurn1,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(loadCalled);
+        assert.equal(resumed.contextUsage?.usedTokens, 511_423);
+
+        yield* runtime2.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: resumed,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageText: "After re-attach and silent compaction.",
+          }),
+          nativeThreadHasTurns: true,
+        });
+        let afterTurn2 = resumed;
+        yield* runtime2.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") afterTurn2 = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.isTrue(afterTurn2.nativeMetadata?.acpInstructions?.compacted);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("detects a silent compaction on a forked session's first turn", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const instanceId = ProviderInstanceId.make("acp-test-review6-fork-drop");
+      const sourceThreadId = ThreadId.make("thread-acp-review6-fork-source");
+      const targetThreadId = ThreadId.make("thread-acp-review6-fork-target");
+      for (const threadId of [sourceThreadId, targetThreadId]) {
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("env-acp-review6-fork-drop"),
+          threadId,
+          providerSessionId: `mcp-${threadId}`,
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer review6-fork-token",
+          browserToolsAvailable: false,
+        });
+      }
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            protocolEvents,
+            environment: { T3_ACP_USAGE_USED_TOKENS: "511423,31382" },
+            wrapRuntime: (peer) => ({
+              ...peer,
+              prompt: (payload, options) =>
+                peer.prompt(payload, options).pipe(Effect.tap(() => peer.drainEvents)),
+            }),
+          }),
+        },
+        selfInvocation,
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const now = yield* DateTime.now;
+      const runtime = yield* adapter.openSession({
+        threadId: sourceThreadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review6-fork"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const sourceThread = yield* runtime.ensureThread({
+        threadId: sourceThreadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId: sourceThreadId,
+          providerThread: sourceThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "Fill source context near compaction.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      let persistedSource = sourceThread;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") persistedSource = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.equal(persistedSource.contextUsage?.usedTokens, 511_423);
+      assert.isDefined(persistedSource.nativeMetadata?.acpInstructions?.blocks);
+
+      const forkedThread = yield* runtime.forkThread({
+        sourceProviderThread: persistedSource,
+        targetThreadId,
+      });
+      assert.isDefined(forkedThread.nativeMetadata?.acpInstructions?.blocks);
+      yield* Queue.takeAll(protocolEvents);
+
+      // Turn 1 on the fork inherits the 511K conversation without resending blocks,
+      // and silently compacts down to 31,382 tokens.
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId: targetThreadId,
+          providerThread: forkedThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "First turn on forked 511K session hits silent compaction.",
+        }),
+        nativeThreadHasTurns: true,
+      });
+      let afterForkTurn1 = forkedThread;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") afterForkTurn1 = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.isTrue(
+        afterForkTurn1.nativeMetadata?.acpInstructions?.compacted,
+        "forked session must inherit source contextUsage so a Turn-1 silent compaction is detected",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("keeps a refused prompt-count resend owed across a re-attach", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review6-budget-undo");
+      const threadId = ThreadId.make("thread-acp-review6-budget-undo");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      let ordinal = 0;
+      const attach = Effect.fnUntraced(function* (environment?: Record<string, string>) {
+        const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              protocolEvents,
+              ...(environment === undefined ? {} : { environment }),
+            }),
+          },
+          selfInvocation,
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(`provider-session-review6-budget-${ordinal}`),
+          modelSelection,
+          runtimePolicy,
+        });
+        const runTurn = Effect.fnUntraced(function* (
+          providerThread: OrchestrationV2ProviderThread,
+          messageText: string,
+          nativeThreadHasTurns: boolean,
+        ) {
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal: ++ordinal,
+              messageText,
+            }),
+            nativeThreadHasTurns,
+          });
+          let persisted = providerThread;
+          yield* runtime.events.pipe(
+            Stream.tap((event) =>
+              Effect.sync(() => {
+                if (event.type === "provider_thread.updated") persisted = event.providerThread;
+              }),
+            ),
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          while (true) {
+            const event = yield* Queue.take(protocolEvents);
+            if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+              return { prompt: rawProtocolPromptText(event), providerThread: persisted };
+            }
+          }
+        });
+        return {
+          runTurn,
+          ensureThread: runtime.ensureThread({ threadId, modelSelection, runtimePolicy }),
+        };
+      });
+
+      const first = yield* attach();
+      const created = yield* first.ensureThread;
+      let thread: OrchestrationV2ProviderThread = {
+        ...created,
+        nativeThreadRef: {
+          driver: ACP_TEST_DRIVER,
+          nativeId: "native-review6-budget-undo",
+          strength: "strong",
+        },
+        contextUsage: null,
+      };
+      for (let n = 1; n <= 20; n++) {
+        const turn = yield* first.runTurn(thread, `Prompt ${n}.`, n > 1);
+        thread = turn.providerThread;
+      }
+      assert.equal(thread.nativeMetadata?.acpInstructions?.promptsWithoutReading, 20);
+      // Twenty silent turns: prompt 21 resends every block, and is refused.
+      const prompt21 = yield* (yield* attach({
+        T3_ACP_REFUSE_PROMPT_ORDINALS: "1",
+      })).runTurn(thread, "Prompt 21.", true);
+      assert.include(prompt21.prompt, "<t3_code_instructions>");
+      // The resend is still owed on the next runtime, and once delivered it is settled.
+      const next = yield* attach();
+      const prompt22 = yield* next.runTurn(prompt21.providerThread, "Prompt 22.", true);
+      assert.include(prompt22.prompt, "<t3_code_instructions>");
+      assert.equal(
+        prompt22.providerThread.nativeMetadata?.acpInstructions?.promptsWithoutReading,
+        1,
+      );
+      assert.equal(
+        (yield* next.runTurn(prompt22.providerThread, "Prompt 23.", true)).prompt,
+        "Prompt 23.",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("leaves nothing recorded when a hard Stop lands before turn 1 settles", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review6-hard-stop");
+      const threadId = ThreadId.make("thread-acp-review6-hard-stop");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      let spawnCount = 0;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          restartRuntimeAfterInterrupt: true,
+          terminateRuntimeProcessGroupOnInterrupt: true,
+          makeRuntime: (runtimeInput) =>
+            makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              protocolEvents,
+              environment: {
+                T3_ACP_HANG_PROMPT_FOREVER: ++spawnCount === 1 ? "1" : "0",
+              },
+              wrapRuntime: (peer) => ({
+                ...peer,
+                terminateProcessGroup: Effect.void,
+              }),
+            })(runtimeInput),
+        },
+        selfInvocation,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review6-hard-stop"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: created,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "Turn 1 interrupted by hard Stop before agent settles.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      let providerTurnId:
+        | Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { readonly type: "provider_turn.updated" }
+          >["providerTurn"]["id"]
+        | undefined;
+      let persisted = created;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_turn.updated") providerTurnId = event.providerTurn.id;
+            if (event.type === "provider_thread.updated") persisted = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "provider_turn.updated"),
+        Stream.runDrain,
+      );
+      // The agent has the prompt.
+      while (true) {
+        const event = yield* Queue.take(protocolEvents);
+        if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+          assert.include(rawProtocolPromptText(event), "<t3_code_instructions>");
+          break;
+        }
+      }
+      assert.isDefined(providerTurnId);
+      yield* runtime.interruptTurn({
+        providerThread: persisted,
+        providerTurnId: providerTurnId!,
+        requestRuntimeRestart: true,
+      });
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") persisted = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.isUndefined(persisted.nativeMetadata?.acpInstructions?.blocks);
+      // The restarted agent gets every block again.
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: persisted,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 2,
+          messageText: "After the hard Stop.",
+        }),
+        nativeThreadHasTurns: true,
+      });
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      while (true) {
+        const event = yield* Queue.take(protocolEvents);
+        if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+          const text = rawProtocolPromptText(event);
+          if (text.includes("After the hard Stop.")) {
+            assert.include(text, "<t3_code_instructions>");
+            break;
+          }
+        }
+      }
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("never sends the prompt-count resend twice in a row", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review6-budget-twice");
+      const threadId = ThreadId.make("thread-acp-review6-budget-twice");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({ childProcessSpawner, mockAgentPath, protocolEvents }),
+        },
+        selfInvocation,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review6-budget-twice"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+      let thread: OrchestrationV2ProviderThread = {
+        ...created,
+        nativeThreadRef: {
+          driver: ACP_TEST_DRIVER,
+          nativeId: "native-review6-budget-twice",
+          strength: "strong",
+        },
+        contextUsage: null,
+      };
+      const fullSends: Array<number> = [];
+      for (let n = 1; n <= 42; n++) {
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: thread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: n,
+            messageText: `Prompt ${n}.`,
+          }),
+          nativeThreadHasTurns: n > 1,
+        });
+        let persisted = thread;
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") persisted = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        while (true) {
+          const event = yield* Queue.take(protocolEvents);
+          if (event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt") {
+            if (rawProtocolPromptText(event).includes("<t3_code_instructions>")) {
+              fullSends.push(n);
+            }
+            break;
+          }
+        }
+        thread = persisted;
+      }
+      // The resend comes after every 20 turns without a reading, its own turn included.
+      assert.deepEqual(fullSends, [1, 21, 41]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("ignores a restarted agent process's setup reading before its first turn", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review6-restart-trust");
+      const threadId = ThreadId.make("thread-acp-review6-restart-trust");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      let spawnCount = 0;
+      let injectedSetupReading = false;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          restartRuntimeAfterInterrupt: true,
+          terminateRuntimeProcessGroupOnInterrupt: true,
+          makeRuntime: (runtimeInput) => {
+            const ordinalSpawn = ++spawnCount;
+            let handlerRef:
+              | ((
+                  notification: EffectAcpSchema.SessionNotification,
+                ) => Effect.Effect<void, EffectAcpErrors.AcpError>)
+              | undefined;
+            return makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              environment:
+                ordinalSpawn === 1
+                  ? { T3_ACP_USAGE_USED_TOKENS: "511423", T3_ACP_HANG_PROMPT_FOREVER: "0" }
+                  : {},
+              wrapRuntime: (peer) => ({
+                ...peer,
+                terminateProcessGroup: Effect.void,
+                handleSessionUpdate: (handler) => {
+                  handlerRef = handler;
+                  return peer.handleSessionUpdate(handler);
+                },
+                prompt: (payload, options) =>
+                  ordinalSpawn === 1 &&
+                  payload.prompt.some((p) => p.type === "text" && p.text.includes("Hang turn 2"))
+                    ? Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        return yield* Effect.never;
+                      })
+                    : peer.prompt(payload, options).pipe(Effect.tap(() => peer.drainEvents)),
+                // On the restarted runtime (spawn 2), emit a pre-turn setup reading during
+                // configureSession (after loadingSessionId has been cleared).
+                getConfigOptions: peer.getConfigOptions.pipe(
+                  Effect.tap(() => {
+                    if (ordinalSpawn !== 2 || injectedSetupReading || handlerRef === undefined) {
+                      return Effect.void;
+                    }
+                    injectedSetupReading = true;
+                    return handlerRef({
+                      sessionId: "native-review6-restart-trust",
+                      update: {
+                        sessionUpdate: "usage_update",
+                        used: 2_263,
+                        size: 1_048_576,
+                      },
+                    }).pipe(Effect.ignore);
+                  }),
+                ),
+              }),
+            })(runtimeInput);
+          },
+        },
+        selfInvocation,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review6-restart-trust"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = {
+        ...(yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy })),
+        nativeThreadRef: {
+          driver: ACP_TEST_DRIVER,
+          nativeId: "native-review6-restart-trust",
+          strength: "strong" as const,
+        },
+      };
+      // Turn 1 establishes 511,423 tokens and adds the session to trustedUsageSessions.
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: created,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "Turn 1 reaches 511K.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      let afterTurn1: OrchestrationV2ProviderThread = created;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") afterTurn1 = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.equal(afterTurn1.contextUsage?.usedTokens, 511_423);
+
+      // Turn 2 is hard-stopped so the next resume/turn spawns a fresh runtime inside the same adapter.
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: afterTurn1,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 2,
+          messageText: "Hang turn 2 for Stop.",
+        }),
+        nativeThreadHasTurns: true,
+      });
+      let turn2Id:
+        | Extract<
+            ProviderAdapter.ProviderAdapterV2Event,
+            { readonly type: "provider_turn.updated" }
+          >["providerTurn"]["id"]
+        | undefined;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_turn.updated") turn2Id = event.providerTurn.id;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "provider_turn.updated"),
+        Stream.runDrain,
+      );
+      yield* runtime.interruptTurn({
+        providerThread: afterTurn1,
+        providerTurnId: turn2Id!,
+        requestRuntimeRestart: true,
+      });
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+
+      // resumeThread restarts the runtime; configureSession receives a pre-turn setup reading
+      // (2,263) before any turn has started on the new runtime.
+      const resumed = yield* runtime.resumeThread({
+        providerThread: afterTurn1,
+        modelSelection,
+        runtimePolicy,
+      });
+      assert.isTrue(injectedSetupReading);
+      assert.equal(
+        resumed.contextUsage?.usedTokens,
+        511_423,
+        "restarted runtime must not trust pre-turn setup readings before starting a turn",
+      );
+      assert.isUndefined(resumed.nativeMetadata?.acpInstructions?.compacted);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("keeps a later mode delivery when an earlier steered prompt resolves late", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review6-steer-order");
+      const threadId = ThreadId.make("thread-acp-review6-steer-order");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const policy = (interactionMode: "default" | "plan") =>
+        ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode,
+          cwd: process.cwd(),
+        });
+      const now = yield* DateTime.now;
+
+      for (const lateStopReason of ["end_turn", "refusal"] as const) {
+        const p1Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+        const p1Entered = yield* Deferred.make<void>();
+        const seenPrompts: Array<string> = [];
+        let promptCall = 0;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            steersWithPrompt: () => true,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner,
+              mockAgentPath,
+              wrapRuntime: (peer) => ({
+                ...peer,
+                prompt: (payload, options) => {
+                  promptCall += 1;
+                  const text = payload.prompt
+                    .map((part) => (part.type === "text" ? part.text : ""))
+                    .join("");
+                  seenPrompts.push(text);
+                  if (promptCall === 1) {
+                    // Hold prompt 1 open past steer + Turn 2 so it resolves out of order.
+                    return Effect.gen(function* () {
+                      if (options?.dispatched) {
+                        yield* Deferred.succeed(options.dispatched, undefined);
+                      }
+                      yield* Deferred.succeed(p1Entered, undefined);
+                      return yield* Deferred.await(p1Finish);
+                    });
+                  }
+                  return peer.prompt(payload, options);
+                },
+              }),
+            }),
+          },
+          selfInvocation,
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make(
+            `provider-session-review6-steer-${lateStopReason}`,
+          ),
+          modelSelection,
+          runtimePolicy: policy("default"),
+        });
+        const created = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: policy("default"),
+        });
+        // Turn 1 starts in default mode (deliverySequence = 1) and stays open.
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: created,
+            instanceId,
+            runtimePolicy: policy("default"),
+            now,
+            ordinal: 1,
+            messageText: "Turn 1 in default mode.",
+          }),
+          nativeThreadHasTurns: false,
+        });
+        yield* Deferred.await(p1Entered);
+        let turn1Id:
+          | Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { readonly type: "provider_turn.updated" }
+            >["providerTurn"]["id"]
+          | undefined;
+        let persisted = created;
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_turn.updated") turn1Id = event.providerTurn.id;
+              if (event.type === "provider_thread.updated") persisted = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "provider_turn.updated"),
+          Stream.runDrain,
+        );
+        assert.isDefined(turn1Id);
+        // Steer Turn 1 (prompt 2, promptParts: null); Turn 1 finishes while prompt 1 stays open.
+        yield* runtime.steerTurn!({
+          threadId,
+          runId: RunId.make(`run-review6-steer-${lateStopReason}`),
+          providerThread: persisted,
+          providerTurnId: turn1Id!,
+          message: {
+            messageId: MessageId.make(`msg-review6-steer-${lateStopReason}`),
+            text: "Steer finishes turn 1.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") persisted = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        // Turn 2 switches to plan mode (deliverySequence = 2) and completes.
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: persisted,
+            instanceId,
+            runtimePolicy: policy("plan"),
+            now,
+            ordinal: 2,
+            messageText: "Turn 2 switches to plan.",
+          }),
+          nativeThreadHasTurns: true,
+        });
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") persisted = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        // Prompt 1 has not settled, so nothing is recorded yet: turn 2 sends every block.
+        assert.include(seenPrompts[2]!, "SSHCode interaction mode: Plan");
+
+        // Now prompt 1 resolves LATE (after prompt 3 / deliverySequence=2 already settled).
+        yield* Deferred.succeed(p1Finish, { stopReason: lateStopReason });
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+
+        // Turn 3 stays in plan mode: prompt 1's late resolution must not have overwritten
+        // Plan back to Default (nor undone Plan on refusal).
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread: persisted,
+            instanceId,
+            runtimePolicy: policy("plan"),
+            now,
+            ordinal: 3,
+            messageText: "Turn 3 stays in plan.",
+          }),
+          nativeThreadHasTurns: true,
+        });
+        yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        assert.equal(
+          seenPrompts[3],
+          "Turn 3 stays in plan.",
+          `late ${lateStopReason} on prompt 1 must not overwrite Turn 2's Plan delivery`,
+        );
+      }
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live("records no instructions when an ACP v2 prompt ends with stop reason error", () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-test-review7-v2-error");
+      const threadId = ThreadId.make("thread-acp-review7-v2-error");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const now = yield* DateTime.now;
+      const seenPrompts: Array<string> = [];
+      let calls = 0;
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime: makeMockRuntime({
+            childProcessSpawner,
+            mockAgentPath,
+            wrapRuntime: (peer) => ({
+              ...peer,
+              prompt: (payload, options) => {
+                calls += 1;
+                seenPrompts.push(
+                  payload.prompt.map((part) => (part.type === "text" ? part.text : "")).join(""),
+                );
+                if (calls === 1) {
+                  return Effect.gen(function* () {
+                    if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+                    return {
+                      stopReason: "error" as const,
+                      error: { code: -32603, message: "backend failure before turn stored" },
+                    };
+                  });
+                }
+                return peer.prompt(payload, options);
+              },
+            }),
+          }),
+        },
+        selfInvocation,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-review7-v2-error"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: created,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "Turn 1 fails with ACP v2 idle stopReason error.",
+        }),
+        nativeThreadHasTurns: false,
+      });
+      let persisted = created;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") persisted = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.include(seenPrompts[0]!, "<t3_code_instructions>");
+      assert.isUndefined(
+        persisted.nativeMetadata?.acpInstructions?.blocks,
+        "ACP v2 stopReason 'error' must not record instructions as delivered",
+      );
+      yield* runtime.startTurn({
+        ...makeTurnInput({
+          threadId,
+          providerThread: persisted,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 2,
+          messageText: "Turn 2 retries after ACP v2 error.",
+        }),
+        nativeThreadHasTurns: true,
+      });
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.include(
+        seenPrompts[1]!,
+        "<t3_code_instructions>",
+        "Turn 2 must resend instructions after Turn 1 failed with ACP v2 stopReason 'error'",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "costs no extra instruction copy for steers, a mode switch, Stop and a double steer",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-review7-steers");
+        const threadId = ThreadId.make("thread-acp-review7-steers");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const now = yield* DateTime.now;
+        let runSeq = 0;
+
+        // C1: Turn 1 settles -> Turn 2 starts -> mid-turn steer (both settle orders) -> Turn 3 is bare (also across re-attach).
+        for (const order of ["prompt2-first", "steer-first"] as const) {
+          const p2Entered = yield* Deferred.make<void>();
+          const p2Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const seen: Array<string> = [];
+          let call = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  prompt: (payload, options) => {
+                    call += 1;
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    if (call === 2) {
+                      return Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(p2Entered, undefined);
+                        return yield* Deferred.await(p2Finish);
+                      });
+                    }
+                    if (call === 3 && order === "prompt2-first") {
+                      return Deferred.succeed(p2Finish, { stopReason: "end_turn" }).pipe(
+                        Effect.andThen(peer.prompt(payload, options)),
+                      );
+                    }
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`ps-r7-c1-${order}`),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const created = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let persisted = created;
+          // Turn 1 settles with record.
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 1.",
+            }),
+            nativeThreadHasTurns: false,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.include(seen[0]!, "<t3_code_instructions>");
+          // Turn 2 starts (bare), receives mid-turn steer (bare).
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 2.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* Deferred.await(p2Entered);
+          let turn2Id:
+            | Extract<
+                ProviderAdapter.ProviderAdapterV2Event,
+                { readonly type: "provider_turn.updated" }
+              >["providerTurn"]["id"]
+            | undefined;
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_turn.updated") turn2Id = e.providerTurn.id;
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "provider_turn.updated"),
+            Stream.runDrain,
+          );
+          yield* runtime.steerTurn!({
+            threadId,
+            runId: RunId.make(`run-r7-c1-${order}`),
+            providerThread: persisted,
+            providerTurnId: turn2Id!,
+            message: {
+              messageId: MessageId.make(`msg-r7-c1-${order}`),
+              text: "Steer Turn 2.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          if (order === "steer-first") {
+            yield* Deferred.succeed(p2Finish, { stopReason: "end_turn" });
+            yield* Effect.yieldNow;
+          }
+          assert.equal(seen[1], "Turn 2.");
+          assert.equal(seen[2], "Steer Turn 2.");
+          // Turn 3 is bare on the same runtime.
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 3.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.equal(seen[3], "Turn 3.", `C1 (${order}): Turn 3 must stay bare`);
+        }
+
+        // C2: Steer on Turn 1 (full blocks): bare Turn 2 when p1 settles before OR after steer (before Turn 2),
+        // full resend ONLY when p1 is still unsettled when Turn 2 starts.
+        for (const mode of ["p1-before-steer", "p1-after-steer", "p1-unsettled"] as const) {
+          const p1Entered = yield* Deferred.make<void>();
+          const p1Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const seen: Array<string> = [];
+          let call = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  prompt: (payload, options) => {
+                    call += 1;
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    if (call === 1) {
+                      return Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(p1Entered, undefined);
+                        return yield* Deferred.await(p1Finish);
+                      });
+                    }
+                    if (call === 2 && mode === "p1-before-steer") {
+                      return Deferred.succeed(p1Finish, { stopReason: "end_turn" }).pipe(
+                        Effect.andThen(peer.prompt(payload, options)),
+                      );
+                    }
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`ps-r7-c2-${mode}`),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const created = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let persisted = created;
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 1 full.",
+            }),
+            nativeThreadHasTurns: false,
+          });
+          yield* Deferred.await(p1Entered);
+          let turn1Id:
+            | Extract<
+                ProviderAdapter.ProviderAdapterV2Event,
+                { readonly type: "provider_turn.updated" }
+              >["providerTurn"]["id"]
+            | undefined;
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_turn.updated") turn1Id = e.providerTurn.id;
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "provider_turn.updated"),
+            Stream.runDrain,
+          );
+          yield* runtime.steerTurn!({
+            threadId,
+            runId: RunId.make(`run-r7-c2-${mode}`),
+            providerThread: persisted,
+            providerTurnId: turn1Id!,
+            message: {
+              messageId: MessageId.make(`msg-r7-c2-${mode}`),
+              text: "Steer Turn 1.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          if (mode === "p1-after-steer") {
+            yield* Deferred.succeed(p1Finish, { stopReason: "end_turn" });
+            // Wait for the post-finalize session-scoped record write from prompt 1.
+            yield* runtime.events.pipe(
+              Stream.tap((e) =>
+                Effect.sync(() => {
+                  if (e.type === "provider_thread.updated") persisted = e.providerThread;
+                }),
+              ),
+              Stream.takeUntil(
+                (e) =>
+                  e.type === "provider_thread.updated" &&
+                  e.providerThread.nativeMetadata?.acpInstructions?.blocks !== undefined,
+              ),
+              Stream.runDrain,
+            );
+          }
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 2 after Turn 1 steer.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.include(seen[0]!, "<t3_code_instructions>");
+          assert.equal(seen[1], "Steer Turn 1.");
+          if (mode === "p1-unsettled") {
+            assert.include(seen[2]!, "<t3_code_instructions>");
+            yield* Deferred.succeed(p1Finish, { stopReason: "end_turn" });
+          } else {
+            assert.equal(
+              seen[2],
+              "Turn 2 after Turn 1 steer.",
+              `C2 (${mode}): Turn 2 must be bare once prompt 1 settled`,
+            );
+          }
+        }
+
+        // C3: Mode switch on Turn 2 + steer while prompt 2 stays unsettled -> Turn 3 sends ONLY Plan diff (not full).
+        {
+          const p2Entered = yield* Deferred.make<void>();
+          const p2Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const seen: Array<string> = [];
+          let call = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  prompt: (payload, options) => {
+                    call += 1;
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    if (call === 2) {
+                      return Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(p2Entered, undefined);
+                        return yield* Deferred.await(p2Finish);
+                      });
+                    }
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-c3"),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let persisted = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 1 default.",
+            }),
+            nativeThreadHasTurns: false,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("plan"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 2 plan.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* Deferred.await(p2Entered);
+          let turn2Id:
+            | Extract<
+                ProviderAdapter.ProviderAdapterV2Event,
+                { readonly type: "provider_turn.updated" }
+              >["providerTurn"]["id"]
+            | undefined;
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_turn.updated") turn2Id = e.providerTurn.id;
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "provider_turn.updated"),
+            Stream.runDrain,
+          );
+          yield* runtime.steerTurn!({
+            threadId,
+            runId: RunId.make("run-r7-c3"),
+            providerThread: persisted,
+            providerTurnId: turn2Id!,
+            message: {
+              messageId: MessageId.make("msg-r7-c3"),
+              text: "Steer during plan.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("plan"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 3 plan.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.include(seen[3]!, "SSHCode interaction mode: Plan");
+          assert.notInclude(
+            seen[3]!,
+            "<runtime_info>",
+            "C3: unsettled mode-change turn must resend only the mode diff, not every block",
+          );
+          yield* Deferred.succeed(p2Finish, { stopReason: "end_turn" });
+        }
+
+        // C4 & C5: Two steers in one turn, and Stop right after a steer (Turn 1 already settled) -> next turn bare.
+        {
+          const p2Entered = yield* Deferred.make<void>();
+          const s1Entered = yield* Deferred.make<void>();
+          const s2Entered = yield* Deferred.make<void>();
+          const p2Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const s1Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const s2Finish = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+          const seen: Array<string> = [];
+          let call = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  cancel: Deferred.succeed(s2Finish, { stopReason: "cancelled" }).pipe(
+                    Effect.asVoid,
+                  ),
+                  prompt: (payload, options) => {
+                    call += 1;
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    if (call === 2) {
+                      return Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(p2Entered, undefined);
+                        return yield* Deferred.await(p2Finish);
+                      });
+                    }
+                    if (call === 3) {
+                      return Effect.gen(function* () {
+                        yield* Deferred.succeed(p2Finish, { stopReason: "end_turn" });
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(s1Entered, undefined);
+                        return yield* Deferred.await(s1Finish);
+                      });
+                    }
+                    if (call === 4) {
+                      return Effect.gen(function* () {
+                        yield* Deferred.succeed(s1Finish, { stopReason: "end_turn" });
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        yield* Deferred.succeed(s2Entered, undefined);
+                        return yield* Deferred.await(s2Finish);
+                      });
+                    }
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-c4c5"),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let persisted = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 1.",
+            }),
+            nativeThreadHasTurns: false,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 2.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* Deferred.await(p2Entered);
+          let turn2Id:
+            | Extract<
+                ProviderAdapter.ProviderAdapterV2Event,
+                { readonly type: "provider_turn.updated" }
+              >["providerTurn"]["id"]
+            | undefined;
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_turn.updated") turn2Id = e.providerTurn.id;
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "provider_turn.updated"),
+            Stream.runDrain,
+          );
+          yield* runtime.steerTurn!({
+            threadId,
+            runId: RunId.make("run-r7-c5-1"),
+            providerThread: persisted,
+            providerTurnId: turn2Id!,
+            message: {
+              messageId: MessageId.make("msg-r7-c5-1"),
+              text: "Steer 1.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* Deferred.await(s1Entered);
+          yield* runtime.steerTurn!({
+            threadId,
+            runId: RunId.make("run-r7-c5-2"),
+            providerThread: persisted,
+            providerTurnId: turn2Id!,
+            message: {
+              messageId: MessageId.make("msg-r7-c5-2"),
+              text: "Steer 2.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          yield* Deferred.await(s2Entered);
+          // Stop right after second steer.
+          yield* runtime.interruptTurn({
+            providerThread: persisted,
+            providerTurnId: turn2Id!,
+            requestRuntimeRestart: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++runSeq,
+              messageText: "Turn 3 after double steer and Stop.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.equal(seen[1], "Turn 2.");
+          assert.equal(seen[2], "Steer 1.");
+          assert.equal(seen[3], "Steer 2.");
+          assert.equal(seen[4], "Turn 3 after double steer and Stop.");
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
+    "records max_tokens replies, catches a post-settle drop after a re-attach, and keeps the silent count across a mode diff",
+    () =>
+      Effect.gen(function* () {
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const path = yield* Path.Path;
+        const selfInvocation = yield* resolveSelfInvocation();
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const instanceId = ProviderInstanceId.make("acp-test-review7-edges");
+        const threadId = ThreadId.make("thread-acp-review7-edges");
+        const modelSelection = { instanceId, model: "default" } as const;
+        const policy = (interactionMode: "default" | "plan") =>
+          ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode,
+            cwd: process.cwd(),
+          });
+        const now = yield* DateTime.now;
+        let ord = 0;
+
+        // D: max_tokens and max_turn_requests both record delivery so Turn 2 is bare.
+        for (const stopReason of ["max_tokens", "max_turn_requests"] as const) {
+          const seen: Array<string> = [];
+          let calls = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  prompt: (payload, options) => {
+                    calls += 1;
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    if (calls === 1) {
+                      return Effect.gen(function* () {
+                        if (options?.dispatched)
+                          yield* Deferred.succeed(options.dispatched, undefined);
+                        return { stopReason };
+                      });
+                    }
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(`ps-r7-d-${stopReason}`),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let persisted = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++ord,
+              messageText: `Turn 1 ${stopReason}.`,
+            }),
+            nativeThreadHasTurns: false,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") persisted = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.isDefined(persisted.nativeMetadata?.acpInstructions?.blocks, stopReason);
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: persisted,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++ord,
+              messageText: `Turn 2 after ${stopReason}.`,
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.equal(seen[1], `Turn 2 after ${stopReason}.`, stopReason);
+        }
+
+        // E: Post-settle trusted reading after re-attach detects silent compaction and publishes session-scoped.
+        {
+          let updateHandler:
+            | ((
+                notification: EffectAcpSchema.SessionNotification,
+              ) => Effect.Effect<void, EffectAcpErrors.AcpError>)
+            | undefined;
+          const adapter1 = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                environment: { T3_ACP_USAGE_USED_TOKENS: "511423" },
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime1 = yield* adapter1.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-e-1"),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          const created = {
+            ...(yield* runtime1.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy: policy("default"),
+            })),
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "native-r7-post-settle-drop",
+              strength: "strong" as const,
+            },
+          };
+          yield* runtime1.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: created,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++ord,
+              messageText: "Reach 511K.",
+            }),
+            nativeThreadHasTurns: false,
+          });
+          let after1: OrchestrationV2ProviderThread = created;
+          yield* runtime1.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") after1 = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.equal(after1.contextUsage?.usedTokens, 511_423);
+
+          const adapter2 = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  handleSessionUpdate: (handler) => {
+                    updateHandler = handler;
+                    return peer.handleSessionUpdate(handler);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime2 = yield* adapter2.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-e-2"),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          // Turn 2 completes with no reading during the turn; reading arrives AFTER finalizeTurn.
+          yield* runtime2.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: after1,
+              instanceId,
+              runtimePolicy: policy("default"),
+              now,
+              ordinal: ++ord,
+              messageText: "Turn 2 after re-attach.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime2.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          yield* updateHandler!({
+            sessionId: "native-r7-post-settle-drop",
+            update: { sessionUpdate: "usage_update", used: 31_382, size: 1_048_576 },
+          });
+          let sessionScopedCompact = false;
+          yield* runtime2.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (
+                  e.type === "provider_thread.updated" &&
+                  e.sessionScoped === true &&
+                  e.providerThread.nativeMetadata?.acpInstructions?.compacted === true
+                ) {
+                  sessionScopedCompact = true;
+                }
+              }),
+            ),
+            Stream.takeUntil(() => sessionScopedCompact),
+            Stream.runDrain,
+          );
+          assert.isTrue(sessionScopedCompact);
+        }
+
+        // F: Mode diff preserves promptsWithoutReading (still fires at 21); post-settle reading
+        // suppresses resend on same runtime and clears at next settle, but re-attach before next
+        // settle resends once (accepted risk).
+        {
+          let updateHandler:
+            | ((
+                notification: EffectAcpSchema.SessionNotification,
+              ) => Effect.Effect<void, EffectAcpErrors.AcpError>)
+            | undefined;
+          const seen: Array<string> = [];
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  handleSessionUpdate: (handler) => {
+                    updateHandler = handler;
+                    return peer.handleSessionUpdate(handler);
+                  },
+                  prompt: (payload, options) => {
+                    seen.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-f-1"),
+            modelSelection,
+            runtimePolicy: policy("default"),
+          });
+          let thread: OrchestrationV2ProviderThread = {
+            ...(yield* runtime.ensureThread({
+              threadId,
+              modelSelection,
+              runtimePolicy: policy("default"),
+            })),
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "native-r7-counter-f",
+              strength: "strong",
+            },
+            contextUsage: null,
+          };
+          for (let n = 1; n <= 20; n++) {
+            // Mode switch on turn 10 (diff, not full) must preserve promptsWithoutReading.
+            const mode = n >= 10 ? "plan" : "default";
+            yield* runtime.startTurn({
+              ...makeTurnInput({
+                threadId,
+                providerThread: thread,
+                instanceId,
+                runtimePolicy: policy(mode),
+                now,
+                ordinal: ++ord,
+                messageText: `Silent ${n}.`,
+              }),
+              nativeThreadHasTurns: n > 1,
+            });
+            yield* runtime.events.pipe(
+              Stream.tap((e) =>
+                Effect.sync(() => {
+                  if (e.type === "provider_thread.updated") thread = e.providerThread;
+                }),
+              ),
+              Stream.takeUntil((e) => e.type === "turn.terminal"),
+              Stream.runDrain,
+            );
+          }
+          assert.equal(thread.nativeMetadata?.acpInstructions?.promptsWithoutReading, 20);
+          // Turn 10 was a mode diff, not a full send.
+          assert.include(seen[9]!, "SSHCode interaction mode: Plan");
+          assert.notInclude(seen[9]!, "<runtime_info>");
+          // Post-settle reading after turn 20 holds in memory: turn 21 on same runtime is bare and clears count.
+          yield* updateHandler!({
+            sessionId: "native-r7-counter-f",
+            update: { sessionUpdate: "usage_update", used: 40_000, size: 1_048_576 },
+          });
+          const beforeTurn21 = thread;
+          // Same runtime: Turn 21 skips resend and clears promptsWithoutReading at settle.
+          yield* runtime.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: thread,
+              instanceId,
+              runtimePolicy: policy("plan"),
+              now,
+              ordinal: ++ord,
+              messageText: "Turn 21 after post-settle reading.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtime.events.pipe(
+            Stream.tap((e) =>
+              Effect.sync(() => {
+                if (e.type === "provider_thread.updated") thread = e.providerThread;
+              }),
+            ),
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.equal(seen[20], "Turn 21 after post-settle reading.");
+          assert.isUndefined(thread.nativeMetadata?.acpInstructions?.promptsWithoutReading);
+
+          // Re-attach right after turn 20's post-settle reading (before turn 21 persisted the clear):
+          // persisted record still has promptsWithoutReading: 20, so re-attached Turn 21 resends once.
+          const seenReattach: Array<string> = [];
+          const adapterReattach = yield* makeAcpAdapterV2({
+            instanceId,
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner,
+                mockAgentPath,
+                wrapRuntime: (peer) => ({
+                  ...peer,
+                  prompt: (payload, options) => {
+                    seenReattach.push(
+                      payload.prompt.map((p) => (p.type === "text" ? p.text : "")).join(""),
+                    );
+                    return peer.prompt(payload, options);
+                  },
+                }),
+              }),
+            },
+            selfInvocation,
+          });
+          const runtimeReattach = yield* adapterReattach.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("ps-r7-f-2"),
+            modelSelection,
+            runtimePolicy: policy("plan"),
+          });
+          yield* runtimeReattach.startTurn({
+            ...makeTurnInput({
+              threadId,
+              providerThread: beforeTurn21,
+              instanceId,
+              runtimePolicy: policy("plan"),
+              now,
+              ordinal: ++ord,
+              messageText: "Re-attached Turn 21.",
+            }),
+            nativeThreadHasTurns: true,
+          });
+          yield* runtimeReattach.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runDrain,
+          );
+          assert.include(seenReattach[0]!, "<t3_code_instructions>");
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.live(
     "reinjects ACP instructions after successful native compact, but not failed compact",
     () =>
       Effect.gen(function* () {
@@ -19714,4 +22843,217 @@ it.effect("keeps protocol diagnostics off unless a protocol logger is supplied",
     assert.isTrue(explicit.some((e) => e.direction === "incoming" && e.stage === "raw"));
     assert.isTrue(explicit.some((e) => e.direction === "outgoing"));
   }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect(
+  "audit: ACP forkThread preserves acpInstructions so the first forked turn does not re-send the full instruction block",
+  () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const makeRuntime = makeMockRuntime({
+        childProcessSpawner,
+        mockAgentPath,
+        protocolEvents,
+      });
+      const instanceId = ProviderInstanceId.make("acp-audit-fork");
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime,
+        },
+        selfInvocation,
+      });
+      const sourceThreadId = ThreadId.make("thread-acp-audit-fork-source");
+      const targetThreadId = ThreadId.make("thread-acp-audit-fork-target");
+      for (const threadId of [sourceThreadId, targetThreadId]) {
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("env-acp-audit-fork"),
+          threadId,
+          providerSessionId: `mcp-${threadId}`,
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer acp-audit-fork-token",
+          browserToolsAvailable: true,
+        });
+      }
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtime = yield* adapter.openSession({
+        threadId: sourceThreadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-audit-fork"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const sourceThread = yield* runtime.ensureThread({
+        threadId: sourceThreadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId: sourceThreadId,
+          providerThread: sourceThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "Initial turn on source.",
+        }),
+      );
+      let persistedSource = sourceThread;
+      yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "provider_thread.updated") persistedSource = event.providerThread;
+          }),
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      assert.isDefined(persistedSource.nativeMetadata?.acpInstructions?.blocks);
+
+      const forkedThread = yield* runtime.forkThread({
+        sourceProviderThread: persistedSource,
+        targetThreadId,
+      });
+      // Drain earlier protocol events before prompting the forked session.
+      yield* Queue.takeAll(protocolEvents);
+      yield* runtime.startTurn(
+        makeTurnInput({
+          threadId: targetThreadId,
+          providerThread: forkedThread,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 1,
+          messageText: "First turn on forked session.",
+        }),
+      );
+      yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      const events = yield* Queue.takeAll(protocolEvents);
+      const promptEvent = events.find(
+        (event) => event.direction === "outgoing" && rawProtocolMethod(event) === "session/prompt",
+      );
+      assert.isDefined(promptEvent);
+      assert.notInclude(
+        rawProtocolPromptText(promptEvent!),
+        "<t3_code_instructions>",
+        "a natively forked ACP session already holds the parent's instructions and must not re-send them on turn 1",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
+it.effect(
+  "audit: ACP ignores used=0 placeholder usage_update instead of false-firing silent compaction",
+  () =>
+    Effect.gen(function* () {
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const path = yield* Path.Path;
+      const selfInvocation = yield* resolveSelfInvocation();
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const instanceId = ProviderInstanceId.make("acp-audit-zero-usage");
+      const threadId = ThreadId.make("thread-acp-audit-zero-usage");
+      const modelSelection = { instanceId, model: "default" } as const;
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: process.cwd(),
+      });
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("env-acp-audit-zero-usage"),
+        threadId,
+        providerSessionId: "mcp-acp-audit-zero-usage",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer acp-audit-zero-usage-token",
+        browserToolsAvailable: true,
+      });
+
+      const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
+      const makeRuntime = makeMockRuntime({
+        childProcessSpawner,
+        mockAgentPath,
+        protocolEvents,
+        environment: { T3_ACP_USAGE_USED_TOKENS: "511423,0" },
+        wrapRuntime: (runtime) => ({
+          ...runtime,
+          prompt: (payload, options) =>
+            runtime.prompt(payload, options).pipe(Effect.tap(() => runtime.drainEvents)),
+        }),
+      });
+      const adapter = yield* makeAcpAdapterV2({
+        instanceId,
+        flavor: {
+          driver: ACP_TEST_DRIVER,
+          capabilities: AcpProviderCapabilitiesV2,
+          makeRuntime,
+        },
+        selfInvocation,
+      });
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-acp-audit-zero-usage"),
+        modelSelection,
+        runtimePolicy,
+      });
+      const created = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+      const now = yield* DateTime.now;
+      const runTurn = Effect.fnUntraced(function* (
+        providerThread: OrchestrationV2ProviderThread,
+        ordinal: number,
+        messageText: string,
+      ) {
+        yield* runtime.startTurn({
+          ...makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal,
+            messageText,
+          }),
+          nativeThreadHasTurns: ordinal > 1,
+        });
+        let latest = providerThread;
+        yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            Effect.sync(() => {
+              if (event.type === "provider_thread.updated") latest = event.providerThread;
+            }),
+          ),
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runDrain,
+        );
+        return latest;
+      });
+      const afterTurn1 = yield* runTurn(created, 1, "Turn 1 fills context to 511K.");
+      assert.equal(afterTurn1.contextUsage?.usedTokens, 511_423);
+      assert.isUndefined(afterTurn1.nativeMetadata?.acpInstructions?.compacted);
+
+      // A placeholder usage_update { used: 0 } (e.g. on config change) must not false-fire compaction.
+      const afterZero = yield* runTurn(afterTurn1, 2, "Turn 2 receives used=0 placeholder.");
+      assert.isUndefined(
+        afterZero.nativeMetadata?.acpInstructions?.compacted,
+        "a placeholder usage_update with used=0 must not mark acpInstructions.compacted=true",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
 );

@@ -14,6 +14,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import { type McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 import * as Host from "./QaSandboxHost.ts";
+import * as PreviewBrowser from "./PreviewBrowser.ts";
 
 export const QaSandboxInput = Schema.Struct({
   action: Schema.Literals(["start", "stop", "status"]),
@@ -58,6 +59,9 @@ export class QaSandbox extends Context.Service<
 
 export const make = Effect.gen(function* () {
   const host = yield* Host.QaSandboxHost;
+  const previewBrowser = Option.getOrUndefined(
+    yield* Effect.serviceOption(PreviewBrowser.PreviewBrowser),
+  );
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projects = yield* ProjectService.ProjectService;
@@ -129,9 +133,11 @@ export const make = Effect.gen(function* () {
         for (const sandbox of targets) yield* stop(sandbox);
         return { stopped: targets.map((sandbox) => sandbox.files.id) };
       }
+      if (previewBrowser?.systemChrome && Option.isNone(yield* previewBrowser.systemChrome))
+        return { error: PreviewBrowser.MISSING_SYSTEM_CHROME };
       const startedAt = yield* Clock.currentTimeMillis;
       const id = yield* crypto.randomUUIDv4();
-      const logPath = `/private/tmp/t3-qa-${id}.log`;
+      const logPath = `${Host.sandboxDirectory(id)}.log`;
       let stage = "checkout";
       const start = Effect.gen(function* () {
         let repositoryPath = input.repositoryPath;
@@ -260,7 +266,7 @@ export const make = Effect.gen(function* () {
           const failed = [...sandboxes.values()].find(
             (sandbox) => sandbox.owner === ownerKey(scope),
           );
-          const logPath = failed?.files.logPath ?? "/private/tmp/t3-qa-cleanup.log";
+          const logPath = failed?.files.logPath ?? `${Host.sandboxDirectory("cleanup")}.log`;
           yield* fs.writeFileString(logPath, String(cause), { flag: "a" }).pipe(Effect.ignore);
           return { error: "QA sandbox cleanup failed; retry stop.", logPath };
         }),

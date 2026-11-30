@@ -3,8 +3,10 @@ import { createPortal } from "react-dom";
 
 export const SplitChatPaneContext = createContext<{
   focused: boolean;
+  splitShown: boolean;
   dock: HTMLElement | null;
   controls: ReactNode;
+  splitMenuControl?: ReactNode;
 } | null>(null);
 
 export function useSplitChatPane() {

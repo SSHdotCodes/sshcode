@@ -23,6 +23,10 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
+
+export const DESKTOP_BOOTSTRAP_SUBJECT = "desktop-bootstrap";
+const desktopGrant = Symbol("Validated desktop bootstrap grant");
 
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
@@ -31,6 +35,22 @@ export interface BootstrapGrant {
   readonly label?: string;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt: DateTime.DateTime;
+  readonly [desktopGrant]?: true;
+}
+
+type DesktopBootstrapGrant = BootstrapGrant & { readonly [desktopGrant]: true };
+
+// Only credentials received from the desktop's bootstrap channel get this proof.
+export const isDesktopBootstrapGrant = (grant: object): grant is DesktopBootstrapGrant =>
+  desktopGrant in grant && grant[desktopGrant] === true;
+
+export class ReservedDesktopBootstrapSubjectError extends Schema.TaggedError<ReservedDesktopBootstrapSubjectError>()(
+  "ReservedDesktopBootstrapSubjectError",
+  {},
+) {
+  override get message(): string {
+    return "The desktop-bootstrap subject is reserved for desktop bootstrap.";
+  }
 }
 
 export class UnknownBootstrapCredentialError extends Schema.TaggedError<UnknownBootstrapCredentialError>()(
@@ -169,6 +189,7 @@ export class BootstrapCredentialLookupError extends Schema.TaggedError<Bootstrap
 }
 
 export const BootstrapCredentialInternalError = Schema.Union([
+  ReservedDesktopBootstrapSubjectError,
   ActivePairingLinksLoadError,
   PairingLinkRevokeError,
   PairingCredentialIssueError,
@@ -290,6 +311,9 @@ export const make = Effect.gen(function* () {
   const pairingLinks = yield* AuthPairingLinks.AuthPairingLinkRepository;
   const seededGrantsRef = yield* Ref.make(new Map<string, StoredBootstrapGrant>());
   const changesPubSub = yield* PubSub.unbounded<BootstrapCredentialChange>();
+  // Require mode (A-E7a.2). Absent (tests, CLI processes): off.
+  const requireService = Option.getOrUndefined(yield* Effect.serviceOption(E2eRequire.E2eRequire));
+  const policy = () => E2eRequire.currentOf(requireService);
   const generatePairingToken = Effect.gen(function* () {
     let credential = "";
     while (credential.length < PAIRING_TOKEN_LENGTH) {
@@ -346,7 +370,8 @@ export const make = Effect.gen(function* () {
     yield* seedGrant(config.desktopBootstrapToken, {
       method: "desktop-bootstrap",
       scopes: AuthAdministrativeScopes,
-      subject: "desktop-bootstrap",
+      subject: DESKTOP_BOOTSTRAP_SUBJECT,
+      [desktopGrant]: true,
       expiresAt: DateTime.add(now, {
         milliseconds: Duration.toMillis(DESKTOP_BOOTSTRAP_TTL_HOURS),
       }),
@@ -407,6 +432,18 @@ export const make = Effect.gen(function* () {
   const issueOneTimeToken: PairingGrantStore["Service"]["issueOneTimeToken"] = Effect.fn(
     "PairingGrantStore.issueOneTimeToken",
   )(function* (input) {
+    const subject = input?.subject ?? "one-time-token";
+    if (subject === DESKTOP_BOOTSTRAP_SUBJECT) {
+      return yield* new ReservedDesktopBootstrapSubjectError({});
+    }
+    // A relay mint (`cloud-connect`), guest links with guests off: never under require.
+    if (E2eRequire.refusesSubject(policy(), subject)) {
+      return yield* new PairingCredentialIssueError({
+        pairingLinkId: "",
+        subject,
+        cause: new Error("Refused while this Mac requires end-to-end encryption."),
+      });
+    }
     const id = yield* crypto
       .randomUUIDv4()
       .pipe(
@@ -429,7 +466,6 @@ export const make = Effect.gen(function* () {
       ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
       expiresAt,
     };
-    const subject = input?.subject ?? "one-time-token";
     yield* pairingLinks
       .create({
         id,
@@ -453,10 +489,26 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
+    if (policy().enforced) {
+      // Allow-listed durably before the credential leaves (A-E7a.2).
+      yield* requireService!
+        .recordLink({
+          id,
+          subject,
+          issuedAt: DateTime.formatIso(now),
+          expiresAt: DateTime.formatIso(expiresAt),
+        })
+        .pipe(
+          Effect.tapError(() => pairingLinks.revoke({ id, revokedAt: now }).pipe(Effect.ignore)),
+          Effect.mapError(
+            (cause) => new PairingCredentialIssueError({ pairingLinkId: id, subject, cause }),
+          ),
+        );
+    }
     yield* emitUpsert({
       id,
       scopes: input?.scopes ?? AuthStandardClientScopes,
-      subject: input?.subject ?? "one-time-token",
+      subject,
       ...(input?.label ? { label: input.label } : {}),
       createdAt: now,
       expiresAt,
@@ -468,17 +520,18 @@ export const make = Effect.gen(function* () {
     function* (typed, input) {
       const now = yield* DateTime.now;
       if (consumeRotatingDesktopToken(typed, now.epochMilliseconds)) {
-        if (input?.subjectPrefix && !"desktop-bootstrap".startsWith(input.subjectPrefix))
+        if (input?.subjectPrefix && !DESKTOP_BOOTSTRAP_SUBJECT.startsWith(input.subjectPrefix))
           return yield* new UnknownBootstrapCredentialError({});
         if (
           input?.excludedSubjectPrefix &&
-          "desktop-bootstrap".startsWith(input.excludedSubjectPrefix)
+          DESKTOP_BOOTSTRAP_SUBJECT.startsWith(input.excludedSubjectPrefix)
         )
           return yield* new UnknownBootstrapCredentialError({});
         return {
           method: "desktop-bootstrap",
           scopes: AuthAdministrativeScopes,
-          subject: "desktop-bootstrap",
+          subject: DESKTOP_BOOTSTRAP_SUBJECT,
+          [desktopGrant]: true,
           expiresAt: DateTime.add(now, {
             milliseconds: DESKTOP_BOOTSTRAP_TOKEN_WINDOW_MS,
           }),
@@ -570,6 +623,7 @@ export const make = Effect.gen(function* () {
                 method: grant.method,
                 scopes: grant.scopes,
                 subject: grant.subject,
+                ...(grant[desktopGrant] ? { [desktopGrant]: true as const } : {}),
                 ...(grant.label ? { label: grant.label } : {}),
                 ...(grant.proofKeyThumbprint
                   ? { proofKeyThumbprint: grant.proofKeyThumbprint }
@@ -610,6 +664,16 @@ export const make = Effect.gen(function* () {
 
       if (Option.isSome(consumed)) {
         yield* emitRemoved(consumed.value.id);
+        if (
+          consumed.value.subject === DESKTOP_BOOTSTRAP_SUBJECT ||
+          consumed.value.method === "desktop-bootstrap" ||
+          !E2eRequire.allowsLink(policy(), {
+            id: consumed.value.id,
+            createdAt: consumed.value.createdAt.epochMilliseconds,
+          })
+        ) {
+          return yield* new UnknownBootstrapCredentialError({});
+        }
         return {
           method: consumed.value.method,
           scopes: consumed.value.scopes,

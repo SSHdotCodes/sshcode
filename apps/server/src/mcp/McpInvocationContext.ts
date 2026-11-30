@@ -58,6 +58,7 @@ export interface McpInvocationScope {
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
+  readonly acknowledgeBoardRead?: (settle: (accepted: boolean) => Effect.Effect<void>) => void;
 }
 
 export class McpInvocationContext extends Context.Service<

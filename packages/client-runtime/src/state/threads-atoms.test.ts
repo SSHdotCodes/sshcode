@@ -59,6 +59,8 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
   readonly snapshotUnavailable?: boolean;
   readonly firstScreen?: OrchestrationV2ThreadDetailSnapshot;
   readonly loadCached?: Effect.Effect<Option.Option<OrchestrationV2ThreadDetailSnapshot>>;
+  readonly eventBatchMs?: number;
+  readonly observeStream?: (item: OrchestrationV2ThreadStreamItem) => Effect.Effect<unknown>;
 }) {
   const subscriptions = yield* Queue.unbounded<{
     readonly afterSequence: number | undefined;
@@ -92,7 +94,8 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
               }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
           );
           yield* Queue.offer(subscriptions, { afterSequence: input.afterSequence, events, closed });
-          return Stream.fromQueue(events);
+          const stream = Stream.fromQueue(events);
+          return options?.observeStream ? stream.pipe(Stream.tap(options.observeStream)) : stream;
         }),
       ),
   } as unknown as WsRpcProtocolClient;
@@ -218,7 +221,10 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
       ),
     ),
   );
-  const raw = createEnvironmentThreadStateAtoms(runtime);
+  const raw = createEnvironmentThreadStateAtoms(
+    runtime,
+    options?.eventBatchMs === undefined ? undefined : { eventBatchMs: options.eventBatchMs },
+  );
   const details = createEnvironmentThreadDetailAtoms(raw.stateAtom);
   const ref = { environmentId: TARGET.environmentId, threadId: THREAD_ID };
   const stateAtom = details.stateAtom(ref);
@@ -736,5 +742,47 @@ it.effect("keeps snapshot boundaries and completion markers ordered inside a rep
     expect(next.afterSequence).toBe(21);
     remount();
     yield* Deferred.await(next.closed);
+  }),
+);
+
+it.effect("publishes one update for a full burst arriving in separate frames", () =>
+  Effect.gen(function* () {
+    const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+    const h = yield* makeHarness({
+      eventBatchMs: 60_000,
+      observeStream: (item) => Queue.offer(received, item),
+    });
+    const unmount = h.registry.mount(h.stateAtom);
+    const subscription = yield* Queue.take(h.subscriptions);
+    const published: number[] = [];
+    const stop = h.registry.subscribe(h.stateAtom, (state) => {
+      if (state.appliedSequence !== undefined) published.push(state.appliedSequence);
+    });
+    for (let index = 0; index < 64; index++) {
+      const sequence = 8 + index;
+      yield* Queue.offer(subscription.events, {
+        kind: "event",
+        sequence,
+        event: {
+          id: EventId.make(`separate-frame-${sequence}`),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: THREAD.thread.createdAt,
+          payload: { ...THREAD.thread, title: `Title ${sequence}` },
+        },
+      });
+      yield* Queue.take(received);
+    }
+
+    const state = yield* observeState(
+      h.registry,
+      h.stateAtom,
+      (value) => value.appliedSequence === 71,
+    );
+    expect(Option.getOrThrow(state.data).thread.title).toBe("Title 71");
+    expect(published).toEqual([71]);
+    stop();
+    unmount();
+    yield* Deferred.await(subscription.closed);
   }),
 );

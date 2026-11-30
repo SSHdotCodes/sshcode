@@ -1,5 +1,9 @@
 import { markLoad } from "@t3tools/client-runtime/load-marks";
-import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSettingsWriteScope,
+  REMEMBER_CHAT_RUNTIME_MODE,
+} from "@t3tools/contracts";
 import { readEnvironmentScope } from "./session";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
 import { useAtomValue } from "@effect/atom-react";
@@ -124,6 +128,7 @@ import { enqueueThreadOutboxMessage } from "./thread-outbox";
 import { dispatchingMessageByThreadAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { threadEnvironment } from "./threads";
 import { useAtomCommand } from "./use-atom-command";
+import { serverEnvironment } from "./server";
 
 const EMPTY_QUEUE_WORKFLOW_ATOM = Atom.make<null>(null).pipe(
   Atom.withLabel("mobile-thread-queue-workflow:empty"),
@@ -222,6 +227,7 @@ export function useThreadComposerState() {
   >({});
   const pickThreadModel = useAtomCommand(threadEnvironment.updateMetadata);
   const pickThreadRuntimeMode = useAtomCommand(threadEnvironment.setRuntimeMode);
+  const rememberChatRuntimeMode = useAtomCommand(serverEnvironment.updateSettings);
   const pickThreadInteractionMode = useAtomCommand(threadEnvironment.setInteractionMode);
   const uploadThreadFeedback = useAtomCommand(threadEnvironment.uploadFeedback, {
     reportFailure: false,
@@ -1151,18 +1157,30 @@ export function useThreadComposerState() {
   );
 
   const onUpdateRuntimeMode = useCallback(
-    (value: RuntimeMode) => {
+    async (value: RuntimeMode, options?: { readonly remember?: boolean }) => {
       if (
         !selectedThread ||
         !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope)
       )
         return;
-      void pickThreadRuntimeMode({
-        environmentId: selectedThread.environmentId,
-        input: { threadId: selectedThread.id, runtimeMode: value },
+      const { environmentId, id: threadId, projectId } = selectedThread;
+      const result = await pickThreadRuntimeMode({
+        environmentId,
+        input: { threadId, runtimeMode: value },
       });
+      if (
+        result._tag === "Success" &&
+        REMEMBER_CHAT_RUNTIME_MODE &&
+        options?.remember !== false &&
+        readEnvironmentScope(environmentId, AuthSettingsWriteScope)
+      ) {
+        await rememberChatRuntimeMode({
+          environmentId,
+          input: { patch: { rememberChatRuntimeMode: { mode: value, projectId } } },
+        });
+      }
     },
-    [pickThreadRuntimeMode, selectedThread],
+    [pickThreadRuntimeMode, rememberChatRuntimeMode, selectedThread],
   );
 
   const onUpdateInteractionMode = useCallback(

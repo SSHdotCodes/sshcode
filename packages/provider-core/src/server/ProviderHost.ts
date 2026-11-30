@@ -21,6 +21,7 @@ import type {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Option from "effect/Option";
+import type * as Redacted from "effect/Redacted";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
@@ -79,6 +80,8 @@ export class ProviderHost extends Context.Service<
       namespace: string,
       bindingId: string,
     ) => Effect.Effect<ProviderCredentials>;
+    /** A key saved for all sessions, for server-side provider requests. */
+    readonly savedApiKey?: (name: string) => Effect.Effect<Redacted.Redacted<string> | undefined>;
   }
 >()("@t3tools/provider-core/server/ProviderHost") {}
 

@@ -1,4 +1,5 @@
 import { makeThreadSearchContextMatcher } from "@t3tools/shared/threadSearch";
+import { TEAM_BOARD_NOTE_PREFIX } from "@t3tools/shared/teamBoardNote";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -39,6 +40,7 @@ export interface SearchThread {
 // must never hold the orchestration connection or occupy the server event loop.
 const source = String.raw`
 const makeThreadSearchContextMatcher = ${makeThreadSearchContextMatcher.toString()};
+const boardNotePrefix = ${JSON.stringify(TEAM_BOARD_NOTE_PREFIX)};
 const { parentPort, workerData } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
 const fs = require('node:fs');
@@ -209,6 +211,7 @@ function appendMessageHits(table, expression, candidates, priority, cancel) {
     ' JOIN documents d ON d.rowid = ' + table + '.rowid WHERE ' + table + ' MATCH ? AND d.createdAt IS NOT NULL');
   for (const row of rows.iterate(expression)) {
     if (cancel && Atomics.load(cancel, 0)) return;
+    if (row.messageId.startsWith(boardNotePrefix)) continue;
     const metadata = threadMetadata.get(row.threadId);
     let candidate = candidates.get(row.threadId);
     const opening = metadata?.firstUserMessageId === row.messageId;
@@ -279,6 +282,7 @@ function semantic(vector, limit, cancel) {
   let count = 0, sum = 0, squares = 0;
   for (const [id, row] of vectors) {
     if (cancel && Atomics.load(cancel, 0)) return [];
+    if (row.messageId.startsWith(boardNotePrefix)) continue;
     if(row.vector.length !== vector.length) continue;
     let score = 0;
     for(let i=0;i<vector.length;i++) score += vector[i]*row.vector[i];

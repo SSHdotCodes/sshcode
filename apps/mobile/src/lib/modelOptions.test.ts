@@ -17,6 +17,7 @@ import {
   describeUnavailableModelSelection,
   groupByProvider,
   isModelSelectionUnavailable,
+  matchNewTaskModelOnComputer,
   providerDisplayLabel,
   resolveDefaultableModelSelection,
   resolveNewTaskModelSelection,
@@ -24,6 +25,97 @@ import {
   resolveSelectableModelSelection,
   type ModelOption,
 } from "./modelOptions";
+
+describe("moving a new chat to another computer", () => {
+  const codex = ProviderInstanceId.make("codex");
+  const otherAccount = ProviderInstanceId.make("codex_work");
+  const project = ProjectId.make("tower-scratch");
+  const selection = {
+    instanceId: codex,
+    model: "gpt",
+    options: [
+      { id: "reasoningEffort", value: "xhigh" },
+      { id: "fastMode", value: true },
+    ],
+  };
+  const capabilities = {
+    optionDescriptors: [
+      {
+        id: "reasoningEffort",
+        label: "Effort",
+        type: "select",
+        options: [
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Extra high" },
+        ],
+      },
+      { id: "fastMode", label: "Fast", type: "boolean" },
+    ],
+  };
+  const provider = (instanceId: ProviderInstanceId, driver = "codex", enabled = true) => ({
+    instanceId,
+    driver,
+    enabled,
+    installed: true,
+    auth: { status: "authenticated" },
+    models: [{ slug: "gpt", name: "GPT", capabilities }],
+  });
+  const config = (...providers: ReadonlyArray<ReturnType<typeof provider>>) =>
+    ({ providers }) as unknown as ServerConfig;
+
+  it("keeps the exact instance and supported options even when another account comes first", () => {
+    expect(
+      matchNewTaskModelOnComputer(
+        config(provider(otherAccount), provider(codex)),
+        project,
+        selection,
+        "codex",
+      ),
+    ).toEqual(selection);
+  });
+
+  it("matches another account by driver and model and drops unsupported options", () => {
+    const target = provider(otherAccount);
+    const targetCapabilities = { optionDescriptors: [capabilities.optionDescriptors[0]!] };
+    expect(
+      matchNewTaskModelOnComputer(
+        config(provider(codex, "codex", false), {
+          ...target,
+          models: [{ slug: "gpt", name: "GPT", capabilities: targetCapabilities }],
+        }),
+        project,
+        selection,
+        "codex",
+      ),
+    ).toEqual({
+      instanceId: otherAccount,
+      model: "gpt",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+    });
+  });
+
+  it("uses the target default when Muse is turned off, even if another driver has the same ID", () => {
+    const muse = ProviderInstanceId.make("muse");
+    const claude = ProviderInstanceId.make("claudeAgent");
+    const target = config(provider(muse, "muse", false), provider(claude, "claudeAgent"));
+    const unavailable = matchNewTaskModelOnComputer(
+      target,
+      project,
+      { instanceId: muse, model: "gpt" },
+      "muse",
+    );
+    const targetDefault = { instanceId: claude, model: "claude-opus-5-5" };
+    expect(unavailable).toBeNull();
+    expect(
+      resolveNewTaskModelSelection({
+        draftSelection: unavailable,
+        projectDefaultSelection: targetDefault,
+        stickySelection: null,
+        modelOptions: [],
+      }),
+    ).toEqual(targetDefault);
+  });
+});
 
 describe("mobile model options", () => {
   it("groups models by provider and flags legacy entries", () => {

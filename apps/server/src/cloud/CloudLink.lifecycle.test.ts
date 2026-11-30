@@ -27,6 +27,7 @@ import {
   type ServiceUpdateRecord,
 } from "./serviceProtocol.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
 import { CLOUD_CLI_DESIRED_LINK_SECRET } from "./CliState.ts";
 import * as CliTokenManager from "./CliTokenManager.ts";
@@ -119,6 +120,11 @@ it("preserves messages surfaced by cloud 500 responses", () => {
   ]);
 });
 
+// Link proofs read the require state; nothing here links, so require stays off.
+const requireOff = {
+  requireState: Effect.succeed("off"),
+} as unknown as E2eDeviceStore.E2eDeviceStore["Service"];
+
 describe("consumeCloudReplayGuards", () => {
   it.effect("reports already-created guards as replay conflicts", () =>
     Effect.gen(function* () {
@@ -157,6 +163,7 @@ describe("reconcileDesiredCloudLink", () => {
       expect(error._tag).toBe("CloudLinkAuthorizationMissingError");
     }).pipe(
       Effect.provide(CloudLink.layer),
+      Effect.provideService(E2eDeviceStore.E2eDeviceStore, requireOff),
       Effect.provideService(HttpServer.HttpServer, idleHttpServer),
       Effect.provideService(
         ServerConfigModule.ServerConfig,
@@ -181,6 +188,7 @@ describe("reconcileDesiredCloudLink", () => {
           requestRecovery: () => Effect.void,
           tunnelConnected: Stream.empty,
           withLinkStateLock: (effect) => effect,
+          confinementStatus: Effect.succeed(null),
         } satisfies ManagedEndpointRuntime.CloudManagedEndpointRuntime["Service"]),
       ),
       Effect.provideService(
@@ -282,6 +290,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
     <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       effect.pipe(
         Effect.provide(CloudLink.layer),
+        Effect.provideService(E2eDeviceStore.E2eDeviceStore, requireOff),
         Effect.provideService(HttpServer.HttpServer, idleHttpServer),
         Effect.provideService(ServerSecretStore.ServerSecretStore, harness.store),
         Effect.provideService(AgentAwarenessRelay.AgentAwarenessRelay, idleAwarenessRelay),
@@ -312,6 +321,7 @@ describe("releaseManagedTunnelOnShutdown", () => {
             requestRecovery: () => Effect.void,
             tunnelConnected: Stream.empty,
             withLinkStateLock: (effect) => effect,
+            confinementStatus: Effect.succeed(null),
           }),
         ),
         Effect.provideService(

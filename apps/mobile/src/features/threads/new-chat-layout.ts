@@ -1,3 +1,14 @@
+/** Top inset of the hero's scroll content under the sheet's see-through header (`ios:pt-[72px]`). */
+const HERO_TOP_INSET = 72;
+/** Below this the mascot is unreadable, so it leaves instead. */
+const SMALLEST_HERO_MASCOT = 44;
+/** The hero's `gap-2`, which goes away with the mascot. */
+export const HERO_GAP = 8;
+
+/** The scratch hero's height without its mascot, the same whether the mascot shows or not. */
+export const scratchHeroTextHeight = (heroHeight: number, heroSize: number) =>
+  Math.ceil(heroSize > 0 ? heroHeight - heroSize : heroHeight + HERO_GAP);
+
 export function resolveNewChatLayout(input: {
   readonly platform: string;
   readonly windowHeight: number;
@@ -5,6 +16,8 @@ export function resolveNewChatLayout(input: {
   readonly fontScale?: number;
   readonly composerTop?: number | null;
   readonly isProjectDraft?: boolean;
+  /** Measured height of the scratch hero without its mascot: heading, computer row and gaps. */
+  readonly scratchHeroTextHeight?: number | null;
 }) {
   const ios = input.platform === "ios";
   const compactNewChatLayout = ios && input.windowHeight < 740;
@@ -18,6 +31,22 @@ export function resolveNewChatLayout(input: {
     (input.fontScale ?? 1) >= 1.25 || (restingHeroHeight !== null && restingHeroHeight < 250)
       ? 0
       : 60;
+  const baseHeroSize = compactNewChatLayout ? 70 : 96;
+  // The computer row under the heading must never slide behind the composer. A taller composer
+  // (a note above its controls, larger text) leaves less room, and the mascot gives way first.
+  const heroRoom =
+    input.showsDashboard &&
+    input.isProjectDraft !== true &&
+    restingHeroHeight !== null &&
+    input.scratchHeroTextHeight != null
+      ? Math.floor(restingHeroHeight - HERO_TOP_INSET - input.scratchHeroTextHeight)
+      : null;
+  const scratchHeroSize =
+    heroRoom === null || heroRoom >= baseHeroSize
+      ? baseHeroSize
+      : heroRoom >= SMALLEST_HERO_MASCOT
+        ? heroRoom
+        : 0;
   return {
     compactNewChatLayout,
     compactDashboard: input.showsDashboard && compactNewChatLayout,
@@ -25,7 +54,7 @@ export function resolveNewChatLayout(input: {
     editorMinHeight: compactNewChatLayout ? 40 : 72,
     composerMinHeight: compactNewChatLayout ? 104 : 140,
     composerPaddingTop: compactNewChatLayout ? 12 : 14,
-    heroSize: compactProjectHero ? compactProjectMascotSize : compactNewChatLayout ? 70 : 96,
+    heroSize: compactProjectHero ? compactProjectMascotSize : scratchHeroSize,
     heroViewportHeight: input.showsDashboard ? restingHeroHeight : null,
   };
 }

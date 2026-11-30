@@ -1,26 +1,26 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off - Node CLI integration tests launch an independent process against timestamped SQLite fixtures.
-import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { afterAll, describe, it } from "vite-plus/test";
+import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeTest from "node:test";
 import { parseArgs, UsageError } from "./cli.ts";
 import { readRows } from "./db.ts";
 import { renderJson, renderText } from "./render.ts";
 import { buildReport } from "./report.ts";
 
-const CLI = join(import.meta.dirname, "cli.ts");
+const CLI = NodePath.join(import.meta.dirname, "cli.ts");
 const SAMPLE_DIR = "/private/tmp/fusion-test";
 const cli = (...args: string[]) =>
-  spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
+  NodeChildProcess.spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8" });
 
-const tmp = mkdtempSync(join(tmpdir(), "usage-report-"));
-afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "usage-report-"));
+NodeTest.after(() => NodeFS.rmSync(tmp, { recursive: true, force: true }));
 
-function createDb(path: string): DatabaseSync {
-  const db = new DatabaseSync(path);
+function createDb(path: string): NodeSqlite.DatabaseSync {
+  const db = new NodeSqlite.DatabaseSync(path);
   db.exec(`
     CREATE TABLE orchestration_v2_projection_threads (
       thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, runtime_mode TEXT,
@@ -32,10 +32,10 @@ function createDb(path: string): DatabaseSync {
   return db;
 }
 
-describe("parseArgs", () => {
-  it("applies defaults and reads flags in both forms", () => {
+NodeTest.describe("parseArgs", () => {
+  NodeTest.it("applies defaults and reads flags in both forms", () => {
     const now = Date.parse("2026-01-01T00:00:00Z");
-    assert.deepEqual(parseArgs(["--db", "x.sqlite"], now), {
+    NodeAssert.deepEqual(parseArgs(["--db", "x.sqlite"], now), {
       db: "x.sqlite",
       days: 14,
       until: now,
@@ -52,13 +52,13 @@ describe("parseArgs", () => {
       "2026-11-10T12:00:00Z",
       "--json",
     ]);
-    assert.equal(o.days, 3);
-    assert.equal(o.top, 0);
-    assert.equal(o.until, Date.parse("2026-11-10T12:00:00Z"));
-    assert.equal(o.json, true);
+    NodeAssert.equal(o.days, 3);
+    NodeAssert.equal(o.top, 0);
+    NodeAssert.equal(o.until, Date.parse("2026-11-10T12:00:00Z"));
+    NodeAssert.equal(o.json, true);
   });
 
-  it("rejects bad arguments", () => {
+  NodeTest.it("rejects bad arguments", () => {
     for (const argv of [
       [],
       ["--db"],
@@ -67,50 +67,53 @@ describe("parseArgs", () => {
       ["--db", "x", "--until", "soon"],
       ["--db", "x", "extra"],
     ]) {
-      assert.throws(() => parseArgs(argv), UsageError, argv.join(" "));
+      NodeAssert.throws(() => parseArgs(argv), UsageError, argv.join(" "));
     }
   });
 });
 
-describe("cli", () => {
-  it("exits 2 with one line on stderr for bad arguments and unreadable databases", () => {
+NodeTest.describe("cli", () => {
+  NodeTest.it("exits 2 with one line on stderr for bad arguments and unreadable databases", () => {
     for (const args of [
       [],
       ["--days", "x", "--db", "a"],
-      ["--db", join(tmp, "missing.sqlite")],
+      ["--db", NodePath.join(tmp, "missing.sqlite")],
       ["--db", CLI],
     ]) {
       const result = cli(...args);
-      assert.equal(result.status, 2, args.join(" "));
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, /^usage-report: [^\n]+\n$/);
+      NodeAssert.equal(result.status, 2, args.join(" "));
+      NodeAssert.equal(result.stdout, "");
+      NodeAssert.match(result.stderr, /^usage-report: [^\n]+\n$/);
     }
   });
 
-  it("exits 2 when the tables are missing", () => {
-    const path = join(tmp, "empty.sqlite");
-    new DatabaseSync(path).close();
-    assert.equal(cli("--db", path).status, 2);
+  NodeTest.it("exits 2 when the tables are missing", () => {
+    const path = NodePath.join(tmp, "empty.sqlite");
+    new NodeSqlite.DatabaseSync(path).close();
+    NodeAssert.equal(cli("--db", path).status, 2);
   });
 
-  it(
+  NodeTest.it(
     "matches the expected sample output exactly",
-    { skip: !existsSync(join(SAMPLE_DIR, "sample.sqlite")) },
+    { skip: !NodeFS.existsSync(NodePath.join(SAMPLE_DIR, "sample.sqlite")) },
     () => {
       const result = cli(
         "--db",
-        join(SAMPLE_DIR, "sample.sqlite"),
+        NodePath.join(SAMPLE_DIR, "sample.sqlite"),
         "--until",
         "2026-11-10T12:00:00.000Z",
         "--json",
       );
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(result.stdout, readFileSync(join(SAMPLE_DIR, "sample-expected.json"), "utf8"));
+      NodeAssert.equal(result.status, 0, result.stderr);
+      NodeAssert.equal(
+        result.stdout,
+        NodeFS.readFileSync(NodePath.join(SAMPLE_DIR, "sample-expected.json"), "utf8"),
+      );
     },
   );
 
-  it("handles 200,000 runs in under 3 seconds", () => {
-    const path = join(tmp, "big.sqlite");
+  NodeTest.it("handles 200,000 runs in under 3 seconds", () => {
+    const path = NodePath.join(tmp, "big.sqlite");
     const db = createDb(path);
     db.exec("BEGIN");
     const insertThread = db.prepare(
@@ -162,13 +165,13 @@ describe("cli", () => {
     renderJson(report);
     renderText(report);
     const elapsed = performance.now() - started;
-    assert.equal(rows.runs.length, 200_000);
-    assert.equal(report.totals.subagentTasks, 1500);
-    assert.ok(elapsed < 3000, `took ${Math.round(elapsed)} ms`);
+    NodeAssert.equal(rows.runs.length, 200_000);
+    NodeAssert.equal(report.totals.subagentTasks, 1500);
+    NodeAssert.ok(elapsed < 3000, `took ${Math.round(elapsed)} ms`);
   });
 });
 
-describe("render", () => {
+NodeTest.describe("render", () => {
   const report = buildReport(
     [
       {
@@ -191,16 +194,16 @@ describe("render", () => {
     { until: Date.parse("2026-11-10T00:00:00Z"), days: 14, top: 15 },
   );
 
-  it("prints decimal fields with a fractional part and escapes non-ASCII", () => {
+  NodeTest.it("prints decimal fields with a fractional part and escapes non-ASCII", () => {
     const json = renderJson(report);
-    assert.match(json, /"leadHours": 1\.0,/);
-    assert.match(json, /"subagentHours": 0\.0,/);
-    assert.match(json, /"concurrency": 0\n/);
-    assert.match(json, /"\\u00dcn\\u00efcode/);
-    assert.deepEqual(JSON.parse(json), report);
+    NodeAssert.match(json, /"leadHours": 1\.0,/);
+    NodeAssert.match(json, /"subagentHours": 0\.0,/);
+    NodeAssert.match(json, /"concurrency": 0\n/);
+    NodeAssert.match(json, /"\\u00dcn\\u00efcode/);
+    NodeAssert.deepEqual(JSON.parse(json), report);
   });
 
-  it("keeps text tables within 100 columns", () => {
+  NodeTest.it("keeps text tables within 100 columns", () => {
     const text = renderText(report);
     for (const heading of [
       "Totals",
@@ -209,8 +212,8 @@ describe("render", () => {
       "Top chats",
       "Subagent tasks by day",
     ]) {
-      assert.ok(text.includes(`\n${heading}\n`), heading);
+      NodeAssert.ok(text.includes(`\n${heading}\n`), heading);
     }
-    for (const line of text.split("\n")) assert.ok(line.length <= 100, line);
+    for (const line of text.split("\n")) NodeAssert.ok(line.length <= 100, line);
   });
 });

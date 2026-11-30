@@ -21,9 +21,9 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  ScheduledTaskMcpUpsertSchedule,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
-  ScheduledTaskUpsertSchedule,
 } from "./scheduledTask.ts";
 import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 import { ThreadLinkedPullRequest } from "./threadPullRequest.ts";
@@ -63,15 +63,16 @@ const OrchestratorMcpClientRequestId = describeInput(
  * strings. Keep the structured object as the documented form while accepting
  * that compatibility shape at the tool boundary and decoding it immediately.
  */
+// `showUnsignedRequestParts` is Mac owner-only (A-E7b.4); keep it off the agent tool input schema.
 const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
-  ScheduledTaskUpsertSchedule,
+  ScheduledTaskMcpUpsertSchedule,
 ).annotate({
   description:
     "Compatibility-only JSON encoding of the schedule object. Prefer a structured object.",
 });
 
 const OrchestratorMcpSchedule = Schema.Union([
-  ScheduledTaskUpsertSchedule,
+  ScheduledTaskMcpUpsertSchedule,
   OrchestratorMcpScheduleFromJsonString,
 ]).annotate({
   description:
@@ -402,6 +403,15 @@ export const OrchestratorMcpTaskCancelResult = Schema.Struct({
   status: Schema.Literals(["cancel_requested", "completed", "failed", "cancelled", "interrupted"]),
 });
 export type OrchestratorMcpTaskCancelResult = typeof OrchestratorMcpTaskCancelResult.Type;
+
+export const OrchestratorMcpMergeTaskInput = Schema.Struct({
+  taskId: NodeId,
+  message: Schema.optional(Schema.String),
+});
+export type OrchestratorMcpMergeTaskInput = typeof OrchestratorMcpMergeTaskInput.Type;
+
+export const OrchestratorMcpMergeTaskResult = Schema.Struct({ text: Schema.String });
+export type OrchestratorMcpMergeTaskResult = typeof OrchestratorMcpMergeTaskResult.Type;
 
 export const OrchestratorMcpCreateThreadRequest = Schema.Struct({
   prompt: Schema.optional(OrchestratorMcpPrompt),
@@ -778,6 +788,9 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   dataUse: Schema.optionalKey(Schema.String),
   /** Its latest run failed: a usage limit (until it resets) or a provider error. Pick another. */
   recentFailure: Schema.optional(Schema.String),
+  /** Open incident on the provider's public status feed. */
+  incident: Schema.optional(Schema.String),
+  balance: Schema.optionalKey(Schema.String),
 });
 export type OrchestratorMcpProviderCapability = typeof OrchestratorMcpProviderCapability.Type;
 
@@ -1000,9 +1013,12 @@ const OrchestratorMcpAskUserQuestion = Schema.Struct({
   multiSelect: Schema.optional(Schema.Boolean).annotate({
     description: "Let the user pick more than one option.",
   }),
+  when: Schema.optional(Schema.String).annotate({
+    description: "Show only if an earlier answer is this option label.",
+  }),
   important: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Set when the decision is important enough that the user should make it themselves, such as spending beyond what they approved, one that is hard to undo, or one only they can make. It waits for their answer however long it takes; otherwise an unanswered question takes the recommended option after 10 minutes.",
+      "Set when the decision is important enough that the user should make it themselves, such as spending beyond approval, one hard to undo, or one only they can make. It waits for their answer however long it takes; otherwise an unanswered question takes the recommended option after 10 minutes.",
   }),
 });
 

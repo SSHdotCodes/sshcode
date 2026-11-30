@@ -16,7 +16,16 @@ export interface SplitChat {
 export const SPLIT_CHAT_STORAGE_KEY = "sshcode:split-chat:v1";
 export const SPLIT_MIN_WIDTH = 360;
 export const SPLIT_MIN_HEIGHT = 240;
+export const SPLIT_AUTO_STACK_MIN_HEIGHT = 280;
 export const SPLIT_DIVIDER_SIZE = 6;
+
+export type SplitLayoutResolution =
+  | {
+      readonly kind: "split";
+      readonly orientation: SplitOrientation;
+      readonly autoStacked: boolean;
+    }
+  | { readonly kind: "collapsed" };
 
 export function sameSplitThread(a: ScopedThreadRef, b: ScopedThreadRef): boolean {
   return scopedThreadKey(a) === scopedThreadKey(b);
@@ -43,6 +52,29 @@ export function canShowSplit(width: number, height: number, orientation: SplitOr
       (orientation === "horizontal" ? SPLIT_MIN_WIDTH * 2 + SPLIT_DIVIDER_SIZE : SPLIT_MIN_WIDTH) &&
     (orientation === "horizontal" || height >= SPLIT_MIN_HEIGHT * 2 + SPLIT_DIVIDER_SIZE)
   );
+}
+
+/**
+ * Resolves how a split pair fits the current viewport without mutating the saved orientation.
+ * When side by side is too narrow, stacks automatically if each pane has at least 280px;
+ * otherwise collapses to the focused pane alone until the window widens again.
+ */
+export function resolveSplitLayout(
+  width: number,
+  height: number,
+  savedOrientation: SplitOrientation,
+): SplitLayoutResolution {
+  if (canShowSplit(width, height, savedOrientation)) {
+    return { kind: "split", orientation: savedOrientation, autoStacked: false };
+  }
+  if (
+    savedOrientation === "horizontal" &&
+    width >= SPLIT_MIN_WIDTH &&
+    height >= SPLIT_AUTO_STACK_MIN_HEIGHT * 2 + SPLIT_DIVIDER_SIZE
+  ) {
+    return { kind: "split", orientation: "vertical", autoStacked: true };
+  }
+  return { kind: "collapsed" };
 }
 
 const isThreadRef = Schema.is(ScopedThreadRef);

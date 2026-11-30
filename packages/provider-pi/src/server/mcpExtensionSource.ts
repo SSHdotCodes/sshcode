@@ -24,6 +24,10 @@ export const T3_PI_SUBAGENT_ENV = "T3_PI_SUBAGENT";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 /** Set to `1` when this chat has subagents off. Unset keeps the full rules. */
 export const T3_SUBAGENTS_OFF_ENV = "T3_SUBAGENTS_OFF";
+/** The rules at this chat's Settings > Agents levels; unset keeps the baked rules. */
+export const T3_PI_INSTRUCTIONS_ENV = "T3_PI_INSTRUCTIONS";
+/** Set to `1` at Token use Low, where `t3_tool` already carries the tool index. */
+export const T3_PI_TOKENS_LOW_ENV = "T3_PI_TOKENS_LOW";
 
 /**
  * Pi tools whose confirmations the bridge raises as file-change approvals.
@@ -43,6 +47,8 @@ const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const SUBAGENTS_OFF_ENV = ${JSON.stringify(T3_SUBAGENTS_OFF_ENV)};
 const SUBAGENT_ENV = ${JSON.stringify(T3_PI_SUBAGENT_ENV)};
+const INSTRUCTIONS_ENV = ${JSON.stringify(T3_PI_INSTRUCTIONS_ENV)};
+const TOKENS_LOW_ENV = ${JSON.stringify(T3_PI_TOKENS_LOW_ENV)};
 const SUBAGENT_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT.trim())};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const ORCHESTRATION_INSTRUCTIONS_SOLO = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO.trim())};
@@ -465,7 +471,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // with "/" and silently break slash-command expansion.
   pi.on("before_agent_start", (event) => {
     reconcileDiscovery();
-    const toolNames = deferTools
+    const toolNames = deferTools && process.env[TOKENS_LOW_ENV] !== "1"
       ? new Set(pi.getAllTools().filter(isBridgeTool).map((tool) => tool.name))
       : undefined;
     const entries = toolNames === undefined ? [] : catalog.flatMap((tool) => {
@@ -477,10 +483,10 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     const discovery = entries.length > 0
       ? "\\n\\nAvailable t3-code MCP tools. For a tool absent from your current definitions, use tool_search with its exact name and limit 1, then call it.\\n" + entries.join("\\n")
       : "";
-    const instructions = process.env[SUBAGENT_ENV] === "1" ? SUBAGENT_INSTRUCTIONS :
+    const instructions = process.env[INSTRUCTIONS_ENV] || (process.env[SUBAGENT_ENV] === "1" ? SUBAGENT_INSTRUCTIONS :
       process.env[SUBAGENTS_OFF_ENV] === "1"
         ? ORCHESTRATION_INSTRUCTIONS_SOLO
-        : ORCHESTRATION_INSTRUCTIONS;
+        : ORCHESTRATION_INSTRUCTIONS);
     return { systemPrompt: event.systemPrompt + discovery + "\\n\\n" + instructions };
   });
 }

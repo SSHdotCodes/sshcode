@@ -57,7 +57,8 @@ export function IndexDraftLanding() {
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const primaryPending = usePrimaryEnvironmentPending();
-  const { scratchEnvironmentId, openScratchProject } = useScratchProject();
+  const { newChatScratchEnvironmentId, preferredNewChatEnvironmentId, openScratchProject } =
+    useScratchProject();
   const router = useRouter();
   // Read at effect time: this page stays mounted while a navigation away from
   // "/" is still loading, but the router already points at the new location.
@@ -69,7 +70,7 @@ export function IndexDraftLanding() {
   const startingRef = useRef(false);
   const [startState, setStartState] = useState({ failed: false, retryRequest: 0 });
 
-  const scratchTargetEnvironmentId = scratchEnvironmentId(primaryEnvironmentId);
+  const scratchTargetEnvironmentId = newChatScratchEnvironmentId(primaryEnvironmentId);
   const bootstrapped = landingReady({
     scratchEnvironmentId: scratchTargetEnvironmentId,
     scratchShellLoaded: useEnvironmentShellLoaded(scratchTargetEnvironmentId),
@@ -86,13 +87,24 @@ export function IndexDraftLanding() {
         (environment) =>
           environment.environmentId === primaryEnvironmentId && environment.serverConfig != null,
       ));
-  const mostRecentProject = useMemo(
-    () =>
-      bootstrapped && scratchKnown && scratchTargetEnvironmentId === null
-        ? (sortScopedProjectsForSidebar(projects, threads, "updated_at")[0] ?? null)
-        : null,
-    [bootstrapped, projects, scratchKnown, scratchTargetEnvironmentId, threads],
-  );
+  const mostRecentProject = useMemo(() => {
+    if (!bootstrapped || !scratchKnown || scratchTargetEnvironmentId !== null) return null;
+    const ordered = sortScopedProjectsForSidebar(projects, threads, "updated_at");
+    return (
+      ordered.find(
+        (project) => project.environmentId === preferredNewChatEnvironmentId && !project.isScratch,
+      ) ??
+      ordered[0] ??
+      null
+    );
+  }, [
+    bootstrapped,
+    preferredNewChatEnvironmentId,
+    projects,
+    scratchKnown,
+    scratchTargetEnvironmentId,
+    threads,
+  ]);
 
   useEffect(() => {
     // Starting a draft after the user has left would replace the page they picked.

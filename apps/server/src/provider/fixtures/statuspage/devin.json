@@ -1,0 +1,65 @@
+{
+  "page": {
+    "updated_at": "2026-11-30T02:44:05.320Z"
+  },
+  "components": [
+    {
+      "name": "Cloud Web Client",
+      "status": "operational"
+    },
+    {
+      "name": "Cloud Web Client (Enterprise)",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Agent (Fedstart)",
+      "status": "operational"
+    },
+    {
+      "name": "Cloud Agent",
+      "status": "operational"
+    },
+    {
+      "name": "Cloud Agent (Enterprise)",
+      "status": "operational"
+    },
+    {
+      "name": "Enterprise Portal (Fedstart)",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Agent",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Agent (Enterprise)",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Tab (Fedstart)",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Tab",
+      "status": "operational"
+    },
+    {
+      "name": "Desktop Tab (Enterprise)",
+      "status": "operational"
+    },
+    {
+      "name": "Integrations",
+      "status": "operational"
+    },
+    {
+      "name": "Enterprise",
+      "status": "operational"
+    },
+    {
+      "name": "Federal",
+      "status": "operational"
+    }
+  ],
+  "incidents": [],
+  "scheduled_maintenances": []
+}

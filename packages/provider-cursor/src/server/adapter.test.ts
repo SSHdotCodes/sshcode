@@ -8,6 +8,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ProviderSessionId,
+  type ProviderThreadId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -1063,4 +1064,435 @@ describe("CursorAdapterV2", () => {
       },
     );
   });
+
+  it.effect(
+    "Cursor sends standing orchestration instructions on first turn after model handoff (runOrdinal > 1)",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-handoff-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-handoff-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-env"),
+          threadId,
+          providerSessionId: "cursor-handoff-mcp",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer cursor-handoff-token",
+          browserToolsAvailable: true,
+        });
+        const sentMessages: Array<string> = [];
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          settings: yield* decodeCursorSettings({}),
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "cursor-handoff-agent",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: ({ message }) =>
+                  Effect.sync(() => {
+                    sentMessages.push(typeof message === "string" ? message : message.text);
+                    return {
+                      agentId: "cursor-handoff-agent",
+                      runId: "cursor-handoff-run-1",
+                      wait: Effect.succeed({
+                        id: "cursor-handoff-run-1",
+                        requestId: "req-1",
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-handoff-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const appThread = {
+          id: threadId,
+          projectId: ProjectId.make("cursor-handoff-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Cursor handoff",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        // Chat ran turn 1 on another model, then handed off to a fresh Cursor provider thread (providerTurnOrdinal=1, runOrdinal=2).
+        yield* runtime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          runId: RunId.make("cursor-handoff-run"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 1,
+          nativeThreadHasTurns: false,
+          attemptId: RunAttemptId.make("cursor-handoff-attempt"),
+          rootNodeId: NodeId.make("cursor-handoff-root"),
+          appThread,
+          message: {
+            messageId: MessageId.make("cursor-handoff-message"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "Take over from here.",
+            attachments: [],
+          },
+        });
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        assert.include(
+          sentMessages[0]!,
+          "<t3_code_orchestration_instructions>",
+          "first turn on a fresh Cursor native session after handoff must deliver standing orchestration instructions",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect(
+    "Cursor re-sends standing orchestration instructions after explicit compaction (/compress)",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-compact-rules-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-compact-rules-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-env"),
+          threadId,
+          providerSessionId: "cursor-compact-mcp",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer cursor-compact-token",
+          browserToolsAvailable: true,
+        });
+        const sentMessages: Array<string> = [];
+        let calls = 0;
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          settings: yield* decodeCursorSettings({}),
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "cursor-compact-agent",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: ({ message }) =>
+                  Effect.sync(() => {
+                    calls += 1;
+                    sentMessages.push(typeof message === "string" ? message : message.text);
+                    return {
+                      agentId: "cursor-compact-agent",
+                      runId: `cursor-compact-run-${calls}`,
+                      wait: Effect.succeed({
+                        id: `cursor-compact-run-${calls}`,
+                        requestId: `req-${calls}`,
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-compact-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const appThread = {
+          id: threadId,
+          projectId: ProjectId.make("cursor-compact-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Cursor compact rules",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const turn = (ordinal: number, text: string) => ({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          appThread,
+          runId: RunId.make(`cursor-compact-${ordinal}`),
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`cursor-compact-attempt-${ordinal}`),
+          rootNodeId: NodeId.make(`cursor-compact-root-${ordinal}`),
+          message: {
+            messageId: MessageId.make(`cursor-compact-msg-${ordinal}`),
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            text,
+            attachments: [],
+          },
+        });
+        yield* runtime.startTurn(turn(1, "Start work."));
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        assert.include(sentMessages[0]!, "<t3_code_orchestration_instructions>");
+
+        yield* runtime.compactThread!(turn(2, "/compress"));
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        assert.equal(sentMessages[1], "/compress");
+
+        yield* runtime.startTurn(turn(3, "Continue after compress."));
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        assert.include(
+          sentMessages[2]!,
+          "<t3_code_orchestration_instructions>",
+          "Cursor must re-send standing orchestration instructions after /compress, not only runtime_info",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
+  it.effect(
+    "Cursor re-sends its instructions after re-attach, which cannot tell whether Cursor compressed meanwhile",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-reattach-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-reattach-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const sentMessages: Array<string> = [];
+        let calls = 0;
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          settings: yield* decodeCursorSettings({}),
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "cursor-reattach-agent",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: ({ message }) =>
+                  Effect.sync(() => {
+                    calls += 1;
+                    sentMessages.push(typeof message === "string" ? message : message.text);
+                    return {
+                      agentId: "cursor-reattach-agent",
+                      runId: `cursor-reattach-run-${calls}`,
+                      wait: Effect.succeed({
+                        id: `cursor-reattach-run-${calls}`,
+                        requestId: `req-${calls}`,
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const now = yield* DateTime.now;
+        const makeAppThread = (providerThreadId: typeof ProviderThreadId.Type) => ({
+          id: threadId,
+          projectId: ProjectId.make("cursor-reattach-project"),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          title: "Cursor reattach",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThreadId,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        });
+
+        const firstRuntime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-reattach-session-1"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* firstRuntime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* firstRuntime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          appThread: makeAppThread(providerThread.id),
+          runId: RunId.make("cursor-reattach-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("cursor-reattach-a1"),
+          rootNodeId: NodeId.make("cursor-reattach-r1"),
+          message: {
+            messageId: MessageId.make("cursor-reattach-m1"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "First turn.",
+            attachments: [],
+          },
+        });
+        yield* firstRuntime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        assert.include(sentMessages[0]!, "<runtime_info>");
+
+        // Fresh session runtime resuming the same Cursor agentId after restart / idle release.
+        const secondRuntime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-reattach-session-2"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const resumed = yield* secondRuntime.resumeThread({ providerThread });
+        yield* secondRuntime.startTurn({
+          threadId,
+          providerThread: resumed,
+          modelSelection,
+          runtimePolicy,
+          appThread: makeAppThread(resumed.id),
+          runId: RunId.make("cursor-reattach-2"),
+          runOrdinal: 2,
+          providerTurnOrdinal: 2,
+          nativeThreadHasTurns: true,
+          attemptId: RunAttemptId.make("cursor-reattach-a2"),
+          rootNodeId: NodeId.make("cursor-reattach-r2"),
+          message: {
+            messageId: MessageId.make("cursor-reattach-m2"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "After restart.",
+            attachments: [],
+          },
+        });
+        yield* secondRuntime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+        // Cursor reports no compaction, so a re-opened agent gets one fresh copy.
+        assert.include(sentMessages[1]!, "<runtime_info>");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
 });

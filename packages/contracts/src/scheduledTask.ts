@@ -116,12 +116,14 @@ const ScheduledTaskWebhookSchedule = Schema.Struct({
   signature: Schema.NullOr(ScheduledTaskWebhookSignature),
   // Optional so rows saved before this setting existed still decode.
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
+  /** Pass unsigned headers, query, method and path into the prompt under required encryption (owner-only). */
+  showUnsignedRequestParts: Schema.optional(Schema.Boolean),
 }).annotate({
   description:
     "Run on each request to the task's webhook URL. The prompt may use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} and {{request}} placeholders.",
 });
 
-const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
+const ScheduledTaskUpsertWebhookBaseFields = {
   type: Schema.Literal("webhook").annotate({
     description: "Run when the task's webhook URL receives a request.",
   }),
@@ -142,10 +144,20 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
     description: "Signature check; omit or null to accept requests by URL token only.",
   }),
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
-}).annotate({
-  description:
-    "Run on each request to the task's webhook URL. The prompt may use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} and {{request}} placeholders.",
-});
+};
+
+const WEBHOOK_UPSERT_DESCRIPTION =
+  "Run on each request to the task's webhook URL. The prompt may use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}} and {{request}} placeholders.";
+
+const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
+  ...ScheduledTaskUpsertWebhookBaseFields,
+  /** Pass unsigned headers, query, method and path into the prompt under required encryption (owner-only). */
+  showUnsignedRequestParts: Schema.optional(Schema.Boolean),
+}).annotate({ description: WEBHOOK_UPSERT_DESCRIPTION });
+
+const ScheduledTaskMcpUpsertWebhookSchedule = Schema.Struct(
+  ScheduledTaskUpsertWebhookBaseFields,
+).annotate({ description: WEBHOOK_UPSERT_DESCRIPTION });
 
 /**
  * Read model for persisted schedules. Keep accepting legacy sub-minute rows so
@@ -162,20 +174,22 @@ export const ScheduledTaskSchedule = Schema.Union([
 });
 export type ScheduledTaskSchedule = typeof ScheduledTaskSchedule.Type;
 
+const ScheduledTaskUpsertIntervalSchedule = Schema.Struct({
+  type: Schema.Literal("interval").annotate({
+    description: "Select interval scheduling.",
+  }),
+  everyMs: ScheduledTaskIntervalMs.check(
+    Schema.isGreaterThanOrEqualTo(MIN_SCHEDULED_TASK_INTERVAL_MS),
+  ).annotate({
+    description: "Interval in milliseconds, with a minimum of 60000 (one minute).",
+  }),
+}).annotate({
+  description: "Run repeatedly after a fixed number of milliseconds.",
+});
+
 /** Mutation model: newly created or updated interval schedules run at most once per minute. */
 export const ScheduledTaskUpsertSchedule = Schema.Union([
-  Schema.Struct({
-    type: Schema.Literal("interval").annotate({
-      description: "Select interval scheduling.",
-    }),
-    everyMs: ScheduledTaskIntervalMs.check(
-      Schema.isGreaterThanOrEqualTo(MIN_SCHEDULED_TASK_INTERVAL_MS),
-    ).annotate({
-      description: "Interval in milliseconds, with a minimum of 60000 (one minute).",
-    }),
-  }).annotate({
-    description: "Run repeatedly after a fixed number of milliseconds.",
-  }),
+  ScheduledTaskUpsertIntervalSchedule,
   ScheduledTaskFixedTimeSchedule,
   ScheduledTaskOnceSchedule,
   ScheduledTaskUpsertWebhookSchedule,
@@ -184,6 +198,18 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
     "Writable trigger. Pass an object with type 'interval', 'fixed_time', 'once' or 'webhook'.",
 });
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;
+
+/** MCP tool input schedule model: omits Mac-owner-only `showUnsignedRequestParts`. */
+export const ScheduledTaskMcpUpsertSchedule = Schema.Union([
+  ScheduledTaskUpsertIntervalSchedule,
+  ScheduledTaskFixedTimeSchedule,
+  ScheduledTaskOnceSchedule,
+  ScheduledTaskMcpUpsertWebhookSchedule,
+]).annotate({
+  description:
+    "Writable trigger. Pass an object with type 'interval', 'fixed_time', 'once' or 'webhook'.",
+});
+export type ScheduledTaskMcpUpsertSchedule = typeof ScheduledTaskMcpUpsertSchedule.Type;
 
 export const ScheduledTaskRunStatus = Schema.Literals(["never", "running", "succeeded", "failed"]);
 export type ScheduledTaskRunStatus = typeof ScheduledTaskRunStatus.Type;

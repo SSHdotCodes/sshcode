@@ -41,6 +41,7 @@ import {
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
 } from "./antigravityAuthSupport.ts";
+import { AGY_USAGE_ARGS } from "./antigravityCliUsageLimits.ts";
 
 const authorizationUrl =
   "https://accounts.google.com/o/oauth2/v2/auth?response_type=code" +
@@ -125,6 +126,45 @@ describe("Antigravity process environment", () => {
     expect(spawn.args).toEqual(["acp"]);
     expect(spawn.env).not.toHaveProperty("ANTIGRAVITY_HARNESS_PATH");
     expect(spawn.env).toMatchObject({ GEMINI_HOME: profile.geminiHome, PATH: "/usr/bin" });
+  });
+
+  // agy 1.5.17+ bills sessions under a custom agent (`--agent`) at four times the normal rate.
+  // Passing one needs an explicit decision; update this test only together with that decision.
+  it("never starts agy with a custom agent", () => {
+    const methods: ReadonlyArray<AntigravityAuthConfig> = [
+      ANTIGRAVITY_PERSONAL_AUTH,
+      {
+        ...ANTIGRAVITY_PERSONAL_AUTH,
+        authMethod: "oauth-business",
+        gcpProject: "p",
+        gcpLocation: "l",
+      },
+      { ...ANTIGRAVITY_PERSONAL_AUTH, authMethod: "gemini-api-key", apiKey: "k" },
+      {
+        ...ANTIGRAVITY_PERSONAL_AUTH,
+        authMethod: "agent-platform",
+        gcpProject: "p",
+        gcpLocation: "l",
+      },
+    ];
+    const argvs = [
+      ...methods.flatMap((auth) =>
+        [null, "/release/harness"].map(
+          (harnessPath) =>
+            buildAntigravityAcpSpawnInput({
+              installation: { executablePath: "/usr/bin/agy", harnessPath },
+              profile,
+              cwd: "/project",
+              baseEnv: { PATH: "/usr/bin" },
+              auth,
+            }).args,
+        ),
+      ),
+      AGY_USAGE_ARGS,
+    ];
+    for (const args of argvs) {
+      expect(args.some((arg) => arg === "--agent" || arg.startsWith("--agent="))).toBe(false);
+    }
   });
 
   it("gives the agy CLI its Agent Platform project and location in the environment", () => {

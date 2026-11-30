@@ -10,21 +10,27 @@ import { environmentShell } from "../../state/shell";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { ThreadRouteView } from "../ThreadRouteView";
 import { Button } from "../ui/button";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { SidebarInset } from "../ui/sidebar";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { useResizeDrag } from "../../hooks/useResizeDrag";
 import { useThreadShell, useThreadStatus } from "../../state/entities";
 import { useThreadFamilyResult } from "../../state/threads";
 import { buildThreadRouteParams, type ThreadRouteTarget } from "../../threadRoutes";
 import {
-  canShowSplit,
   clampSplitRatio,
+  resolveSplitLayout,
   sameSplitThread,
   splitPaneIndex,
+  SPLIT_AUTO_STACK_MIN_HEIGHT,
   SPLIT_DIVIDER_SIZE,
   SPLIT_MIN_HEIGHT,
   SPLIT_MIN_WIDTH,
+  type SplitLayoutResolution,
+  type SplitOrientation,
   useSplitChatStore,
 } from "../../splitChatStore";
 import { SplitChatPaneContext } from "./SplitChatPaneContext";
@@ -98,6 +104,93 @@ const ChatPaneView = memo(function ChatPaneView(props: {
   return <ThreadRouteView target={props.target} embedded redirectMissing={props.redirectMissing} />;
 });
 
+function SplitViewMenuButton({
+  orientation,
+  autoStacked,
+  collapsed,
+  onCloseSplit,
+}: {
+  orientation: SplitOrientation;
+  autoStacked: boolean;
+  collapsed: boolean;
+  onCloseSplit: () => void;
+}) {
+  const horizontal = orientation === "horizontal";
+  return (
+    <Menu>
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <MenuTrigger
+              render={
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Split view"
+                  className="shrink-0 [-webkit-app-region:no-drag]"
+                />
+              }
+            />
+          }
+        >
+          <Columns2Icon />
+        </TooltipTrigger>
+        <TooltipPopup side="bottom">Split view</TooltipPopup>
+      </Tooltip>
+      <MenuPopup align="end">
+        <MenuItem onClick={() => useSplitChatStore.getState().swap()}>
+          <ArrowLeftRightIcon />
+          Swap sides
+        </MenuItem>
+        <MenuItem
+          disabled={autoStacked || collapsed}
+          onClick={() => useSplitChatStore.getState().toggleOrientation()}
+        >
+          {horizontal ? <Rows2Icon /> : <Columns2Icon />}
+          {horizontal ? "Stack" : "Side by side"}
+        </MenuItem>
+        <MenuItem onClick={onCloseSplit}>
+          <XIcon />
+          Close split
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function CollapsedSplitHeaderControl({
+  otherRef,
+  onShowOther,
+}: {
+  otherRef: ScopedThreadRef;
+  onShowOther: () => void;
+}) {
+  const otherThread = useThreadShell(otherRef);
+  const privateLabel = usePrivacyLabel();
+  const title = privateLabel("Chat", otherRef.threadId, otherThread?.title || "Other chat");
+  const label = `Show “${title}”`;
+  return (
+    <div
+      data-split-controls
+      data-split-collapsed-control
+      className="flex min-w-0 shrink items-center [-webkit-app-region:no-drag]"
+      style={{ marginRight: WORKSPACE_CONTROLS_ROOM }}
+    >
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Button variant="ghost" size="xs" className="max-w-48" onClick={onShowOther}>
+              <ArrowLeftRightIcon />
+              <span className="truncate">{label}</span>
+            </Button>
+          }
+        />
+        <TooltipPopup side="bottom">{label}</TooltipPopup>
+      </Tooltip>
+    </div>
+  );
+}
+
 export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
   const [keptViews, setKeptViews] = useState<ReadonlyArray<KeptChatView>>([]);
   const split = useSplitChatStore((state) => state.split);
@@ -128,19 +221,25 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
           ? { threadKey: scopedThreadKey(active), key: promotedDraftId }
           : null;
   if (nextDraftMount !== draftMount) setDraftMount(nextDraftMount);
-  const orientation = remembered?.orientation ?? "horizontal";
-  const horizontal = orientation === "horizontal";
+  const savedOrientation = remembered?.orientation ?? "horizontal";
   const container = useRef<HTMLDivElement>(null);
   const divider = useRef<HTMLDivElement>(null);
-  const [fits, setFits] = useState(false);
+  const [layout, setLayout] = useState<SplitLayoutResolution>({ kind: "collapsed" });
   const [dock, setDock] = useState<HTMLDivElement | null>(null);
   const desktopSize = useMediaQuery("md");
   const dockMaximized = useRightPanelStore((state) => {
     const panel = selectThreadRightPanelState(state.byThreadKey, active);
     return remembered !== null && panel.isOpen && panel.maximized === true;
   });
-  const shown = remembered !== null && fits && desktopSize;
-  const minimum = horizontal ? SPLIT_MIN_WIDTH : SPLIT_MIN_HEIGHT;
+  const shown = remembered !== null && layout.kind === "split" && desktopSize;
+  const orientation = layout.kind === "split" ? layout.orientation : savedOrientation;
+  const autoStacked = layout.kind === "split" && layout.autoStacked;
+  const horizontal = orientation === "horizontal";
+  const minimum = horizontal
+    ? SPLIT_MIN_WIDTH
+    : autoStacked
+      ? SPLIT_AUTO_STACK_MIN_HEIGHT
+      : SPLIT_MIN_HEIGHT;
   const ratio = remembered?.ratio ?? 0.5;
 
   // Only the grid's CSS property changes during a drag. Neither chat receives
@@ -174,14 +273,28 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
     const node = container.current;
     if (!node) return;
     const update = () => {
-      if (node.clientWidth > 0)
-        setFits(canShowSplit(node.clientWidth, node.clientHeight, orientation));
+      if (node.clientWidth > 0) {
+        const nextLayout = resolveSplitLayout(
+          node.clientWidth,
+          node.clientHeight,
+          savedOrientation,
+        );
+        setLayout((current) =>
+          current.kind === nextLayout.kind &&
+          (current.kind === "collapsed" ||
+            (nextLayout.kind === "split" &&
+              current.orientation === nextLayout.orientation &&
+              current.autoStacked === nextLayout.autoStacked))
+            ? current
+            : nextLayout,
+        );
+      }
       applyRatio(ratio);
       refresh();
     };
     update();
     return observeResize(node, update);
-  }, [orientation, ratio, refresh, applyRatio]);
+  }, [savedOrientation, ratio, refresh, applyRatio]);
 
   const focus = (ref: ScopedThreadRef) => {
     if (active && sameSplitThread(active, ref)) return;
@@ -289,6 +402,16 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
             }
             const focused =
               pane.kind !== "server" || !active || sameSplitThread(pane.threadRef, active);
+            const splitMenuControl = remembered ? (
+              <SplitViewMenuButton
+                orientation={orientation}
+                autoStacked={autoStacked}
+                collapsed={!shown}
+                onCloseSplit={() => useSplitChatStore.getState().close()}
+              />
+            ) : null;
+            const otherSplitRef =
+              remembered && activeIndex !== -1 ? remembered.panes[activeIndex === 0 ? 1 : 0] : null;
             const controls =
               shown && pane.kind === "server" ? (
                 <div
@@ -302,38 +425,31 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                       : undefined
                   }
                 >
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    title="Swap panes"
-                    aria-label="Swap panes"
-                    onClick={() => useSplitChatStore.getState().swap()}
-                  >
-                    <ArrowLeftRightIcon />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    title={horizontal ? "Stack panes" : "Place panes side by side"}
-                    aria-label="Switch split orientation"
-                    onClick={() => useSplitChatStore.getState().toggleOrientation()}
-                  >
-                    {horizontal ? <Rows2Icon /> : <Columns2Icon />}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    title="Close pane"
-                    aria-label="Close pane"
-                    onClick={() => {
-                      const survivor = remembered?.panes[index === 0 ? 1 : 0];
-                      useSplitChatStore.getState().close();
-                      if (survivor) focus(survivor);
-                    }}
-                  >
-                    <XIcon />
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          aria-label="Close pane"
+                          onClick={() => {
+                            const survivor = remembered?.panes[index === 0 ? 1 : 0];
+                            useSplitChatStore.getState().close();
+                            if (survivor) focus(survivor);
+                          }}
+                        />
+                      }
+                    >
+                      <XIcon />
+                    </TooltipTrigger>
+                    <TooltipPopup side="bottom">Close pane</TooltipPopup>
+                  </Tooltip>
                 </div>
+              ) : remembered && !shown && otherSplitRef ? (
+                <CollapsedSplitHeaderControl
+                  otherRef={otherSplitRef}
+                  onShowOther={() => focus(otherSplitRef)}
+                />
               ) : null;
             return (
               <KeptChatPane key={key} hidden={false}>
@@ -357,7 +473,7 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                     "before:pointer-events-none before:absolute before:inset-0 before:z-40 before:hidden before:bg-primary/6 before:ring-2 before:ring-inset before:ring-primary/60 data-[thread-context-over=split]:before:block",
                     shown &&
                       focused &&
-                      "after:pointer-events-none after:absolute after:inset-0 after:z-30 after:ring-1 after:ring-inset after:ring-primary/35",
+                      "after:pointer-events-none after:absolute after:inset-0 after:z-30 after:ring-2 after:ring-inset after:ring-primary/60",
                   )}
                   style={{
                     gridColumn: shown && horizontal ? index * 2 + 1 : 1,
@@ -384,7 +500,13 @@ export function SplitChatSurface({ target }: { target: ThreadRouteTarget }) {
                       focus(pane.threadRef);
                   }}
                 >
-                  <SplitChatPaneContext value={remembered ? { focused, dock, controls } : null}>
+                  <SplitChatPaneContext
+                    value={
+                      remembered
+                        ? { focused, splitShown: shown, dock, controls, splitMenuControl }
+                        : null
+                    }
+                  >
                     <ChatPaneView target={viewTarget} redirectMissing={remembered === null} />
                   </SplitChatPaneContext>
                 </section>

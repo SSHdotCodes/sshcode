@@ -1,3 +1,4 @@
+import { useEnvironmentFile } from "../lib/useEnvironmentFile";
 import { SymbolView } from "./AppSymbol";
 import { AppText } from "./AppText";
 import { Image } from "expo-image";
@@ -50,10 +51,17 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
           faviconPath: props.faviconPath,
         }),
   );
-  const renderableFaviconUrl = useMemo(
-    () => (isProjectFaviconFallbackUrl(faviconUrl) ? null : faviconUrl),
-    [faviconUrl],
+  const favicon = useEnvironmentFile(
+    isProjectFaviconFallbackUrl(faviconUrl) ? null : faviconUrl,
+    props.workspaceRoot == null
+      ? null
+      : {
+          _tag: "project-favicon",
+          cwd: props.workspaceRoot,
+          ...(props.faviconPath == null ? {} : { path: props.faviconPath }),
+        },
   );
+  const renderableFaviconUrl = favicon.uri;
   // Inline images are self-contained; remote URLs key on their revision so signed-token
   // rotation reuses the disk cache while a changed icon starts from the loading state.
   const cacheKey = useMemo(
@@ -68,10 +76,10 @@ export const ProjectFavicon = memo(function ProjectFavicon(props: {
           : getProjectFaviconCacheKey(
               props.environmentId,
               props.workspaceRoot,
-              renderableFaviconUrl,
+              faviconUrl ?? renderableFaviconUrl,
             )
         : null,
-    [renderableFaviconUrl, props.environmentId, props.workspaceRoot, props.faviconPath],
+    [renderableFaviconUrl, faviconUrl, props.environmentId, props.workspaceRoot, props.faviconPath],
   );
 
   if (glyph !== null) {

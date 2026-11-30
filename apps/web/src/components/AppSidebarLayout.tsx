@@ -287,10 +287,7 @@ function PeekableSidebar({ className, ...props }: ComponentProps<typeof Sidebar>
         {...props}
         {...peek.sidebarHandlers}
         data-peek={peek.peeking ? "true" : undefined}
-        className={cn(
-          "data-[peek=true]:z-40 data-[peek=true]:translate-x-0! data-[peek=true]:shadow-[0_0_0_1px_rgb(0_0_0/0.05),16px_0_40px_-20px_rgb(0_0_0/0.5)]",
-          className,
-        )}
+        className={className}
       />
       {canPeek ? (
         <div

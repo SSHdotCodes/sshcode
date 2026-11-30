@@ -13,6 +13,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -93,7 +94,7 @@ const fixture = Effect.fn("fixture")(function* (
   let shutDown = false;
   const ready: DeviceHost.DeviceHostReady = {
     nodePath: process.execPath,
-    hub: { origin: "http://device.test" },
+    hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
     helpers: { serveSimAxSettings: null, serveSimCli: null },
     run: () => Effect.succeed({ code: 0, stdout: "Pixel_API_35\n", stderr: "" }),
   };
@@ -472,7 +473,7 @@ it.effect.each(["shutdown", "close"] as const)(
       let generation = 0;
       const ready: DeviceHost.DeviceHostReady = {
         nodePath: process.execPath,
-        hub: { origin: "http://device.test" },
+        hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
         helpers: { serveSimAxSettings: null, serveSimCli: null },
         run: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
       };
@@ -561,7 +562,7 @@ it.effect.each([
       let listed: "booted" | "off" | "missing" = "booted";
       const ready: DeviceHost.DeviceHostReady = {
         nodePath: process.execPath,
-        hub: { origin: "http://device.test" },
+        hub: { origin: "http://device.test", token: Redacted.make("hub-token") },
         helpers: { serveSimAxSettings: null, serveSimCli: null },
         run: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
       };

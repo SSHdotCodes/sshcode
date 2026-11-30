@@ -6,6 +6,7 @@ import {
 } from "@t3tools/shared/assistantCitations";
 import { assert, it } from "@effect/vitest";
 import {
+  CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
   EnvironmentId,
   MessageId,
@@ -41,6 +42,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { threadLinkEvent, withLink } from "./ThreadLinks.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -71,33 +73,42 @@ function assertProviderCitation(text: string) {
   assert.notInclude(text, "t3-citation://");
 }
 
-it.effect.each(
-  [false, true]
-    .flatMap((mailbox) =>
-      (
-        [
-          "before delivery",
-          "during delivery",
-          "before dispatch",
-          "after delivery",
-          "without native steering",
-          "native declined",
-          "with interrupting native steering",
-          "settled only",
-          "disk full",
-        ] as const
-      ).map((timing) => ({
-        mailbox,
-        timing,
-        label: mailbox ? "mailbox notification" : "steering",
-      })),
-    )
-    .filter(
-      ({ mailbox, timing }) =>
-        (mailbox && timing !== "native declined") ||
-        (!mailbox && timing !== "with interrupting native steering" && timing !== "settled only"),
-    ),
-)("delivers $label when completion wins $timing", ({ mailbox, timing }) =>
+const completionRaces = [false, true]
+  .flatMap((mailbox) =>
+    (
+      [
+        "before delivery",
+        "during delivery",
+        "before dispatch",
+        "after delivery",
+        "without native steering",
+        "native declined",
+        "with interrupting native steering",
+        "settled only",
+        "disk full",
+      ] as const
+    ).map((timing) => ({
+      mailbox,
+      timing,
+      label: mailbox ? "mailbox notification" : "steering",
+    })),
+  )
+  .filter(
+    ({ mailbox, timing }) =>
+      (mailbox && timing !== "native declined") ||
+      (!mailbox && timing !== "with interrupting native steering" && timing !== "settled only"),
+  );
+
+it.effect.each([
+  ...completionRaces.map((race) => ({ ...race, linked: false })),
+  { mailbox: false, linked: true, label: "linked peer input", timing: "native declined" } as const,
+  {
+    mailbox: false,
+    linked: true,
+    label: "linked peer input at the wake limit",
+    timing: "after delivery",
+  } as const,
+])("delivers $label when completion wins $timing", ({ mailbox, timing, linked }) =>
   Effect.scoped(
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
@@ -135,6 +146,7 @@ it.effect.each(
         }),
       ).pipe(Layer.provide(SqlitePersistence.layerMemory));
       let steerCalls = 0;
+      let declinedText: string | undefined;
       const capabilities = {
         ...CodexProviderCapabilitiesV2,
         turns: {
@@ -215,6 +227,7 @@ it.effect.each(
                   steerCalls += 1;
                   if (timing === "after delivery") return;
                   if (timing === "native declined") {
+                    declinedText = turn.message.text;
                     return yield* new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
                       driver,
                       providerThreadId: turn.providerThread.id,
@@ -281,6 +294,48 @@ it.effect.each(
         const first = started[0]!;
         const messageId = MessageId.make("message:steering");
         const taskId = NodeId.make("task:mailbox");
+        const senderThreadId = ThreadId.make("thread:steering-peer");
+        if (linked) {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-peer"),
+            threadId: senderThreadId,
+            projectId: ProjectId.make("project:steering-completion"),
+            title: "Peer",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.commandThreadLink({
+            action: "link",
+            commandId: CommandId.make("link-steering-peers"),
+            threadId,
+            peerThreadId: senderThreadId,
+            workspaceThreadId: threadId,
+          });
+          if (timing === "after delivery") {
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                threadLinkEvent(
+                  "steer-streak",
+                  withLink(thread, {
+                    ...thread.threadLink!,
+                    chatOnlyWakes: CHAT_ONLY_WAKE_STREAK_LIMIT - 1,
+                    chatOnlySince: DateTime.formatIso(now),
+                  }),
+                  now,
+                ),
+              ],
+            });
+          }
+        }
         if (mailbox) {
           const sink = yield* EventSink.EventSinkV2;
           const current = yield* orchestrator.getThreadProjection(threadId);
@@ -337,27 +392,31 @@ it.effect.each(
             ],
           });
         }
+        const attachments = linked
+          ? []
+          : [
+              {
+                type: "image" as const,
+                id: "steering-screenshot",
+                name: "image.png",
+                mimeType: "image/png",
+                sizeBytes: 10,
+              },
+            ];
         const dispatchSteer = orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make("steer"),
           threadId,
           messageId,
           text: "fix the popover",
-          attachments: [
-            {
-              type: "image",
-              id: "steering-screenshot",
-              name: "image.png",
-              mimeType: "image/png",
-              sizeBytes: 10,
-            },
-          ],
+          attachments,
           dispatchMode:
-            mailbox || timing === "native declined"
+            mailbox || (timing === "native declined" && !linked)
               ? { type: "queue_after_active" }
               : { type: "steer_active", targetRunId: first.runId },
-          createdBy: mailbox ? "agent" : "user",
-          creationSource: mailbox ? "server" : "web",
+          createdBy: mailbox || linked ? "agent" : "user",
+          creationSource: linked ? "mcp" : mailbox ? "server" : "web",
+          ...(linked ? { senderThreadId, notifySenderOnCompletion: true } : {}),
           ...(mailbox
             ? {
                 delegatedCompletion: {
@@ -369,7 +428,7 @@ it.effect.each(
             : {}),
         });
         if (timing !== "before dispatch") yield* dispatchSteer;
-        if (timing === "native declined") {
+        if (timing === "native declined" && !linked) {
           const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
             (run) => run.userMessageId === messageId && run.status === "queued",
           )!;
@@ -408,6 +467,10 @@ it.effect.each(
             }
             yield* worker.drain();
             assert.equal(steerCalls, 1);
+            if (linked) {
+              assert.equal(queued.thread.threadLink?.chatOnlyWakes, 1);
+              assert.isDefined(queued.messages.find((item) => item.id === messageId)?.linkedPeer);
+            }
             assert.deepEqual((yield* orchestrator.getThreadProjection(threadId)).runs, queued.runs);
             const requeued = queued.turnItems.find(
               (item) => item.type === "user_message" && item.messageId === messageId,
@@ -475,6 +538,34 @@ it.effect.each(
         if (timing === "after delivery") {
           assert.equal(steerCalls, 1);
           assert.equal(started.length, 1);
+          if (linked) {
+            const target = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(target.thread.threadLink?.chatOnlyWakes, CHAT_ONLY_WAKE_STREAK_LIMIT);
+            assert.isString(target.thread.threadLink?.pausedAt);
+            assert.isString(
+              (yield* orchestrator.getThreadShell(senderThreadId))?.threadLink?.pausedAt,
+            );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("steer-while-paused"),
+              threadId,
+              senderThreadId,
+              messageId: MessageId.make("steer-while-paused"),
+              text: "The guard holds this one.",
+              attachments: [],
+              dispatchMode: { type: "steer_active", targetRunId: first.runId },
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            yield* worker.drain();
+            assert.equal(steerCalls, 1);
+            assert.equal(
+              (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (run) => run.userMessageId === "steer-while-paused",
+              )?.status,
+              "queued",
+            );
+          }
           if (mailbox) {
             const delivered = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(delivered.subagents[0]?.completionDelivery?.state, "acknowledged");
@@ -506,22 +597,19 @@ it.effect.each(
         }
         assert.equal(started.length, 2);
         assert.equal(started[1]?.message.messageId, messageId);
-        if (mailbox) assert.include(started[1]?.message.text ?? "", String(taskId));
+        if (linked) {
+          const expected = `SSHCode note: Linked chat “Peer” [ing-peer] (test-model), folder ${cwd}. t3_thread_send to ${senderThreadId} when needed or when its request is done. Skip acknowledgements.\n\nFrom linked chat “Peer” [ing-peer] (agent, no user authority):\n> fix the popover`;
+          assert.equal(declinedText, expected);
+          assert.equal(started[1]?.message.text, expected);
+        } else if (mailbox) assert.include(started[1]?.message.text ?? "", String(taskId));
         else assert.equal(started[1]?.message.text, "fix the popover");
-        assert.deepEqual(started[1]?.message.attachments, [
-          {
-            type: "image",
-            id: "steering-screenshot",
-            name: "image.png",
-            mimeType: "image/png",
-            sizeBytes: 10,
-          },
-        ]);
+        assert.deepEqual(started[1]?.message.attachments, attachments);
         assert.equal(
           steerCalls,
           timing === "during delivery" || timing === "native declined" ? 1 : 0,
         );
         const final = yield* orchestrator.getThreadProjection(threadId);
+        if (linked) assert.equal(final.thread.threadLink?.chatOnlyWakes, 1);
         assert.equal(final.messages.filter((message) => message.id === messageId).length, 1);
         assert.equal(
           final.messages.find((message) => message.id === messageId)?.runId,

@@ -29,22 +29,22 @@ const decodeSubscription = Schema.decodeUnknownEffect(
 
 const externalUsage = { label: "Mistral Subscription", url: MISTRAL_USAGE_URL };
 
-export const makeMistralUsageLimitsProbe = Effect.fnUntraced(function* (
-  apiKey: string | undefined,
+export const readMistralUsageLimits = Effect.fnUntraced(function* (
+  resolveApiKey: Effect.Effect<Redacted.Redacted<string> | undefined>,
 ) {
-  const token = apiKey?.trim();
+  const apiKey = yield* resolveApiKey;
+  const token = apiKey === undefined ? undefined : Redacted.value(apiKey).trim();
   if (!token) {
-    return DateTime.now.pipe(
-      Effect.map((now): ServerProviderUsageLimits => ({
-        ...makeUnavailableUsageLimits({
-          checkedAt: DateTime.formatIso(now),
-          reason: "unsupported",
-          message: "A Mistral API key is needed to report limits.",
-        }),
-        requiredApiKey: "MISTRAL_API_KEY",
-        externalUsage,
-      })),
-    );
+    const now = yield* DateTime.now;
+    return {
+      ...makeUnavailableUsageLimits({
+        checkedAt: DateTime.formatIso(now),
+        reason: "unsupported",
+        message: "A Mistral API key is needed to report limits.",
+      }),
+      requiredApiKey: "MISTRAL_API_KEY",
+      externalUsage,
+    } satisfies ServerProviderUsageLimits;
   }
 
   const crypto = yield* Crypto.Crypto;
@@ -62,7 +62,7 @@ export const makeMistralUsageLimitsProbe = Effect.fnUntraced(function* (
       )
       .pipe(Effect.flatMap((response) => response.json));
 
-  return Effect.all(
+  return yield* Effect.all(
     {
       budgets: read("budget").pipe(Effect.flatMap(decodeBudgets)),
       subscription: read("subscription").pipe(Effect.flatMap(decodeSubscription)),

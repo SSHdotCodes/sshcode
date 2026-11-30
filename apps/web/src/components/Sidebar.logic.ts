@@ -139,6 +139,9 @@ export function sidebarLastMessagePreview(items: readonly OrchestrationV2Project
       role: item.type === "user_message" ? "user" : "assistant",
       text: item.text,
       ...(item.type === "user_message" ? { id: item.messageId } : {}),
+      ...(item.type === "user_message" && item.linkedPeer !== undefined
+        ? { linkedPeerTitle: item.linkedPeer.title }
+        : {}),
     });
     if (preview) return preview;
   }

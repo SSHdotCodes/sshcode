@@ -4,7 +4,7 @@ import { Pressable, ScrollView, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
-import { useAssetUrl } from "../../state/assets";
+import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import { assetImageSource } from "../../lib/assetImageSource";
 
 /**
@@ -82,7 +82,7 @@ function QueuedEditAttachmentChip(props: {
     mimeType: attachment.mimeType,
     disposition: "inline",
   } as const;
-  const url = useAssetUrl(props.environmentId, isImage ? resource : null);
+  const url = useMediaAssetUrl(props.environmentId, isImage ? resource : null);
 
   return (
     <View className="max-w-[180px] flex-row items-center gap-2 rounded-xl border border-border bg-card py-1 pl-1 pr-2">

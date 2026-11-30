@@ -69,13 +69,35 @@ export function redactQuery(query: string): string {
     .join("&");
 }
 
+export type WebhookUnsignedPartsMode = "allow" | "strip" | "mark";
+
+/** Agent-facing prefix applied to individual unsigned header/query values when opted in (A-E7b.4). */
+export const WEBHOOK_UNSIGNED_VALUE_PREFIX = "[unsigned, may have been changed in transit] ";
+
+/** Agent-facing header line applied to `{{headers}}`, `{{query}}`, and `{{request}}` when opted in (A-E7b.4). */
+export const WEBHOOK_UNSIGNED_BLOCK_HEADER = "Not signed; may have been changed in transit:";
+
+/** Reports whether a webhook prompt template references any unsigned request part (headers, query, or full request). */
+export function templateUsesUnsignedRequestParts(template: string): boolean {
+  for (const match of template.matchAll(PLACEHOLDER)) {
+    const root = match[1]!.trim().split(".")[0];
+    if (root === "headers" || root === "query" || root === "request") {
+      return true;
+    }
+  }
+  return false;
+}
+
 // Trim after matching so unclosed placeholders cannot backtrack over whitespace partitions.
 const PLACEHOLDER = /\{\{([^{}]*)\}\}/g;
 
-function parseBody(request: WebhookRequest): unknown {
-  const contentType = (request.headers["content-type"] ?? "").toLowerCase();
-  if (contentType.includes("application/x-www-form-urlencoded")) {
-    return Object.fromEntries(new URLSearchParams(request.bodyText));
+function parseBody(request: WebhookRequest, unsignedMode: WebhookUnsignedPartsMode): unknown {
+  // Under required E2E encryption, unsigned headers (including content-type) must not steer parsing.
+  if (unsignedMode === "allow") {
+    const contentType = (request.headers["content-type"] ?? "").toLowerCase();
+    if (contentType.includes("application/x-www-form-urlencoded")) {
+      return Object.fromEntries(new URLSearchParams(request.bodyText));
+    }
   }
   // Senders are inconsistent about content types, so any body that parses
   // as JSON is addressable.
@@ -118,33 +140,64 @@ function formatWebhookRequest(request: WebhookRequest): string {
 export function renderWebhookPrompt(
   template: string,
   request: WebhookRequest,
+  unsignedMode: WebhookUnsignedPartsMode = "allow",
 ): RenderedWebhookPrompt {
-  const { prompt, missing } = previewWebhookPrompt(template, request, Number.MAX_SAFE_INTEGER);
+  const { prompt, missing } = previewWebhookPrompt(
+    template,
+    request,
+    Number.MAX_SAFE_INTEGER,
+    unsignedMode,
+  );
   return { prompt, missing };
 }
 
 /** Counts the full expansion while retaining only the requested prefix. */
-export function previewWebhookPrompt(template: string, request: WebhookRequest, limit: number) {
+export function previewWebhookPrompt(
+  template: string,
+  request: WebhookRequest,
+  limit: number,
+  unsignedMode: WebhookUnsignedPartsMode = "allow",
+) {
   const missing: string[] = [];
   let body: { parsed: unknown } | undefined;
-  const parsedBody = () => (body ??= { parsed: parseBody(request) }).parsed;
+  const parsedBody = () => (body ??= { parsed: parseBody(request, unsignedMode) }).parsed;
 
   const resolve = (expression: string): unknown => {
     const [root, ...segments] = expression.split(".");
     switch (root) {
-      case "request":
-        return segments.length === 0 ? formatWebhookRequest(request) : undefined;
+      case "request": {
+        if (segments.length !== 0) return undefined;
+        if (unsignedMode === "strip") return request.bodyText;
+        const formatted = formatWebhookRequest(request);
+        return unsignedMode === "mark"
+          ? `${WEBHOOK_UNSIGNED_BLOCK_HEADER}\n${formatted}`
+          : formatted;
+      }
       case "body":
         return segments.length === 0 ? request.bodyText : lookup(parsedBody(), segments);
-      case "headers":
-        return segments.length === 0
-          ? redactHeaders(request.headers)
-          : request.headers[segments.join(".").toLowerCase()];
-      case "query": {
+      case "headers": {
+        if (unsignedMode === "strip") return undefined;
         if (segments.length === 0) {
-          return Object.fromEntries(new URLSearchParams(redactQuery(request.query)));
+          const redacted = redactHeaders(request.headers);
+          return unsignedMode === "mark"
+            ? `${WEBHOOK_UNSIGNED_BLOCK_HEADER}\n${stringify(redacted)}`
+            : redacted;
         }
-        return new URLSearchParams(request.query).get(segments.join(".")) ?? undefined;
+        const value = request.headers[segments.join(".").toLowerCase()];
+        if (value === undefined) return undefined;
+        return unsignedMode === "mark" ? `${WEBHOOK_UNSIGNED_VALUE_PREFIX}${value}` : value;
+      }
+      case "query": {
+        if (unsignedMode === "strip") return undefined;
+        if (segments.length === 0) {
+          const redacted = Object.fromEntries(new URLSearchParams(redactQuery(request.query)));
+          return unsignedMode === "mark"
+            ? `${WEBHOOK_UNSIGNED_BLOCK_HEADER}\n${stringify(redacted)}`
+            : redacted;
+        }
+        const value = new URLSearchParams(request.query).get(segments.join(".")) ?? undefined;
+        if (value === undefined) return undefined;
+        return unsignedMode === "mark" ? `${WEBHOOK_UNSIGNED_VALUE_PREFIX}${value}` : value;
       }
       default:
         return undefined;

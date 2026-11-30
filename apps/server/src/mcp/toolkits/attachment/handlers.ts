@@ -11,6 +11,7 @@ import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { isLinkedMember, LINK_PEER_TEXT_ONLY } from "../../../orchestration-v2/ThreadLinks.ts";
 import { newCommandId, readThread, unavailable } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
 
@@ -87,6 +88,15 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
+            if (
+              caller !== undefined &&
+              caller.id !== projection.thread.id &&
+              isLinkedMember(projection.thread, caller.id)
+            )
+              return yield* new OrchestratorMcpFailure({
+                code: "capability_denied",
+                message: LINK_PEER_TEXT_ONLY,
+              });
             const attachments = yield* resolveAttachmentReferences(
               input.attachments,
               projection.messages.flatMap((message) => message.attachments),
@@ -104,6 +114,7 @@ export const layer = McpToolAccess.toLayer(
               mode: "auto",
               createdBy: "agent",
               creationSource: "mcp",
+              mcpAttachmentSend: true,
             }).pipe(
               Effect.mapError((error) =>
                 error._tag === "AttachmentClaimError"

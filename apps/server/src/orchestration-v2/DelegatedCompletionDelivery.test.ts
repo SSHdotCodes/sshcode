@@ -4212,7 +4212,19 @@ it.layer(layerTest)("delegated tasks whose wait ends without a run", (it) => {
         ],
       });
       yield* Fiber.join(settled);
-      assert.equal((yield* taskRow(continued.threadId, continued.taskId))?.result, "Tests pass.");
+      // The wake reply is shorter than the report it followed, so the lead gets both.
+      assert.equal(
+        (yield* taskRow(continued.threadId, continued.taskId))?.result,
+        "Tests pass.\n\nEarlier reply in this task:\n\nReview: no blockers.",
+      );
+      const transfer = (yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.getThreadProjection(continued.threadId),
+      )).contextTransfers.find(
+        (candidate) =>
+          candidate.type === "subagent_result" &&
+          candidate.sourceThreadId === continued.childThreadId,
+      );
+      assert.equal(transfer?.sourcePoint.runId, nextRunId);
 
       // The other never does: once the grace passes, its turn's own report is the result.
       assert.equal((yield* taskRow(ended.threadId, ended.taskId))?.status, "running");

@@ -35,6 +35,11 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  registerBotInstructions,
+  registerBotThreadCheck,
+  SubagentsEnabled,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import type { MuseItem } from "./protocol.ts";
 import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1712,4 +1717,979 @@ describe("MuseAdapterV2", () => {
       assert.strictEqual(child.subagent.result, "budget_exhausted");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "Muse does not re-send standing orchestration instructions after re-attach (restart / idle release)",
+    () =>
+      Effect.gen(function* () {
+        // After the cut-off, so only the record (never adoption) can explain a skipped send.
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-01T00:00:00Z")),
+        );
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-environment"),
+          threadId: THREAD_ID,
+          providerSessionId: "test-session-reattach",
+          providerInstanceId: INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43210/mcp",
+          authorizationHeader: "Bearer thread-scoped-test-token",
+          browserToolsAvailable: true,
+        });
+        const firstFake = yield* makeFakeMuse("first");
+        firstFake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+        const firstHarness = yield* makeHarness(firstFake);
+        yield* firstHarness.runtime.startTurn(yield* turnInput(firstHarness.providerThread, 1));
+        const firstCall = yield* firstFake.takeCall("turn/start");
+        assert.include(
+          JSON.stringify(firstCall.params.input),
+          "<t3_code_orchestration_instructions>",
+        );
+        yield* firstFake.emit("turn/completed", {
+          turnId: firstCall.commandId!,
+          terminal: "completed",
+        });
+        yield* firstHarness.takeEvent("turn.terminal");
+        const persistedThread =
+          firstHarness.allEvents.findLast((event) => event.type === "provider_thread.updated")
+            ?.providerThread ?? firstHarness.providerThread;
+
+        // Fresh session runtime (simulating app restart or 30-min idle release) resuming the same native Muse session.
+        const secondFake = yield* makeFakeMuse("second");
+        secondFake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+        const secondHarness = yield* makeHarness(
+          secondFake,
+          INSTANCE_ID,
+          persistedThread.nativeThreadRef?.nativeId ?? undefined,
+          undefined,
+          persistedThread,
+        );
+        const resumed = yield* secondHarness.runtime.resumeThread({
+          providerThread: persistedThread,
+        });
+        yield* secondHarness.runtime.startTurn({
+          ...(yield* turnInput(resumed, 2)),
+          nativeThreadHasTurns: true,
+        });
+        const secondCall = yield* secondFake.takeCall("turn/start");
+        const secondInput = JSON.stringify(secondCall.params.input);
+        assert.notInclude(
+          secondInput,
+          "<t3_code_orchestration_instructions>",
+          "re-attaching to the same native Muse conversation must not re-send standing instructions",
+        );
+        assert.notInclude(
+          secondInput,
+          "<runtime_info>",
+          "re-attaching to the same native Muse conversation must not re-send runtime_info",
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "Muse re-sends standing orchestration instructions after harness auto-compaction during a normal turn",
+    () =>
+      Effect.gen(function* () {
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-environment"),
+          threadId: THREAD_ID,
+          providerSessionId: "test-session-autocompact",
+          providerInstanceId: INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43210/mcp",
+          authorizationHeader: "Bearer thread-scoped-test-token",
+          browserToolsAvailable: true,
+        });
+        const fake = yield* makeFakeMuse();
+        fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+        const harness = yield* makeHarness(fake);
+
+        yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 1));
+        const turn1 = yield* fake.takeCall("turn/start");
+        assert.include(JSON.stringify(turn1.params.input), "<t3_code_orchestration_instructions>");
+        yield* fake.emit("turn/completed", { turnId: turn1.commandId!, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+
+        // Turn 2: Muse compacts autonomously mid-turn (not via compactThread / session/compact).
+        yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 2));
+        const turn2 = yield* fake.takeCall("turn/start");
+        assert.notInclude(
+          JSON.stringify(turn2.params.input),
+          "<t3_code_orchestration_instructions>",
+        );
+        yield* fake.emit("item/completed", {
+          turnId: turn2.commandId!,
+          item: {
+            itemId: "auto-compact-2",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            turnId: turn2.commandId!,
+            outcome: "compacted",
+            text: "Summary of earlier conversation",
+          },
+        });
+        yield* fake.emit("turn/completed", { turnId: turn2.commandId!, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+
+        // Turn 3 after autonomous compaction must restore standing instructions and runtime_info.
+        yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 3));
+        const turn3 = yield* fake.takeCall("turn/start");
+        const turn3Input = JSON.stringify(turn3.params.input);
+        assert.include(
+          turn3Input,
+          "<t3_code_orchestration_instructions>",
+          "Muse must restore standing instructions after harness auto-compaction",
+        );
+        assert.include(
+          turn3Input,
+          "<runtime_info>",
+          "Muse must restore runtime_info after harness auto-compaction",
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  // A /compact is marked before it is sent, so even a noop costs one extra copy (accepted).
+  it.effect("a noop session/compact still resends the instructions once", () =>
+    Effect.gen(function* () {
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test-environment"),
+        threadId: THREAD_ID,
+        providerSessionId: "test-session-noop-compact",
+        providerInstanceId: INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43210/mcp",
+        authorizationHeader: "Bearer thread-scoped-test-token",
+        browserToolsAvailable: true,
+      });
+      const fake = yield* makeFakeMuse();
+      fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+      const harness = yield* makeHarness(fake);
+
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 1));
+      const turn1 = yield* fake.takeCall("turn/start");
+      assert.include(JSON.stringify(turn1.params.input), "<t3_code_orchestration_instructions>");
+      yield* fake.emit("turn/completed", { turnId: turn1.commandId!, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+
+      fake.queueResponse("session/compact", {
+        status: "noop",
+        reason: "Muse has no context to compact.",
+      });
+      yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread, 2));
+      yield* fake.takeCall("session/compact");
+      const compactTerminal = yield* harness.takeEvent("turn.terminal");
+      assert.strictEqual(compactTerminal.status, "failed");
+
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 3));
+      const turn3 = yield* fake.takeCall("turn/start");
+      assert.include(JSON.stringify(turn3.params.input), "<t3_code_orchestration_instructions>");
+      yield* fake.emit("turn/completed", { turnId: turn3.commandId!, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 4));
+      const turn4 = yield* fake.takeCall("turn/start");
+      assert.notInclude(JSON.stringify(turn4.params.input), "<t3_code_orchestration_instructions>");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  describe("standing instructions across runtimes", () => {
+    type Fake = Effect.Success<ReturnType<typeof makeFakeMuse>>;
+    type Harness = Effect.Success<ReturnType<typeof makeHarness>>;
+    const lastThread = (harness: Harness) =>
+      harness.allEvents.findLast((event) => event.type === "provider_thread.updated")
+        ?.providerThread ?? harness.providerThread;
+    const record = (thread: OrchestrationV2ProviderThread) =>
+      thread.nativeMetadata?.museInstructions;
+    /** A fresh runtime (app restart, idle release) built from the thread an earlier one emitted. */
+    const reattach = Effect.fnUntraced(function* (
+      persisted: OrchestrationV2ProviderThread,
+      prefix: string,
+    ) {
+      const fake = yield* makeFakeMuse(prefix);
+      const harness = yield* makeHarness(
+        fake,
+        INSTANCE_ID,
+        persisted.nativeThreadRef?.nativeId ?? undefined,
+        undefined,
+        persisted,
+      );
+      return { fake, harness };
+    });
+    const sendTurn = Effect.fnUntraced(function* (
+      harness: Harness,
+      fake: Fake,
+      ordinal: number,
+      nativeThreadHasTurns = ordinal > 1,
+      providerThread = harness.providerThread,
+    ) {
+      yield* harness.runtime.startTurn({
+        ...(yield* turnInput(providerThread, ordinal)),
+        nativeThreadHasTurns,
+      });
+      const call = yield* fake.takeCall("turn/start");
+      return { call, sent: JSON.stringify(call.params.input).includes("<runtime_info>") };
+    });
+    const complete = Effect.fnUntraced(function* (harness: Harness, fake: Fake, call: NativeCall) {
+      yield* fake.emit("turn/completed", { turnId: call.commandId!, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+    });
+    const compactionItem = (itemId: string, turnId?: string) => ({
+      item: {
+        itemId,
+        kind: "compaction",
+        revision: 1,
+        status: "completed",
+        outcome: "compacted",
+        trigger: "auto",
+        ...(turnId ? { turnId } : {}),
+      },
+    });
+
+    it.effect("a second runtime on the same session reads the first one's record", () =>
+      Effect.gen(function* () {
+        // After the cut-off, so only the record (never adoption) can explain a skipped send.
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-01T00:00:00Z")),
+        );
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        // A new session is marked known before any prompt.
+        assert.deepStrictEqual(record(harness.providerThread), { sessionId: "first-1" });
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        assert.isTrue(turn1.sent);
+        yield* complete(harness, fake, turn1.call);
+        const persisted = lastThread(harness);
+        assert.strictEqual(record(persisted)?.sessionId, "first-1");
+        assert.match(record(persisted)?.digest ?? "", /^[0-9a-f]{32}$/);
+        assert.isUndefined(record(persisted)?.compacted);
+
+        const second = yield* reattach(persisted, "second");
+        const turn2 = yield* sendTurn(second.harness, second.fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* complete(second.harness, second.fake, turn2.call);
+        // Nothing new was sent, so the record stays as delivered.
+        assert.deepStrictEqual(record(lastThread(second.harness)), record(persisted));
+        const turn3 = yield* sendTurn(second.harness, second.fake, 3);
+        assert.isFalse(turn3.sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a conversation without the instructions always gets them", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+        const persisted = lastThread(harness);
+
+        // A record for another native session.
+        const foreign = yield* reattach(
+          {
+            ...persisted,
+            nativeMetadata: { museInstructions: { ...record(persisted)!, sessionId: "other" } },
+          },
+          "foreign",
+        );
+        assert.isTrue((yield* sendTurn(foreign.harness, foreign.fake, 2)).sent);
+
+        // A record that says no text was delivered yet.
+        const undelivered = yield* reattach(
+          { ...persisted, nativeMetadata: { museInstructions: { sessionId: "first-1" } } },
+          "undelivered",
+        );
+        assert.isTrue((yield* sendTurn(undelivered.harness, undelivered.fake, 2)).sent);
+
+        // A replacement session after a failed resume keeps the old row and record.
+        const replacementFake = yield* makeFakeMuse("replacement");
+        const replacement = yield* makeHarness(replacementFake, INSTANCE_ID, undefined, undefined, {
+          ...persisted,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+        });
+        assert.deepStrictEqual(record(replacement.providerThread), {
+          sessionId: "replacement-1",
+        });
+        // Even if the turn count were wrong, the seeded record forbids adopting.
+        assert.isTrue((yield* sendTurn(replacement, replacementFake, 2, true)).sent);
+
+        // No record on a thread from after the cut-off: it only lost its record.
+        const recent = yield* reattach(
+          {
+            ...persisted,
+            nativeMetadata: {},
+            createdAt: DateTime.makeUnsafe("2026-12-01T00:00:00Z"),
+          },
+          "recent",
+        );
+        assert.isTrue((yield* sendTurn(recent.harness, recent.fake, 2)).sent);
+
+        // Text that changed since delivery, here T3's tools arriving later.
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-environment"),
+          threadId: THREAD_ID,
+          providerSessionId: "test-session-later-tools",
+          providerInstanceId: INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43210/mcp",
+          authorizationHeader: "Bearer thread-scoped-test-token",
+          browserToolsAvailable: true,
+        });
+        const toolsFake = yield* makeFakeMuse("tools");
+        toolsFake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+        const tools = yield* makeHarness(toolsFake, INSTANCE_ID, "first-1", undefined, persisted);
+        const withTools = yield* sendTurn(tools, toolsFake, 2);
+        assert.include(
+          JSON.stringify(withTools.call.params.input),
+          "<t3_code_orchestration_instructions>",
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("adopts a conversation from before the record and records it", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+        // An older build's thread: no record, earlier turns, created before the cut-off.
+        const legacy = { ...lastThread(harness), nativeMetadata: {} };
+        assert.isTrue(DateTime.isLessThan(legacy.createdAt, DateTime.makeUnsafe("2026-11-29")));
+
+        const adopted = yield* reattach(legacy, "adopted");
+        const turn2 = yield* sendTurn(adopted.harness, adopted.fake, 2);
+        assert.isFalse(turn2.sent);
+        const running = yield* adopted.harness.takeEvent(
+          "provider_thread.updated",
+          (event) => record(event.providerThread)?.digest !== undefined,
+        );
+        assert.strictEqual(
+          record(running.providerThread)?.digest,
+          record(lastThread(harness))?.digest,
+        );
+        yield* complete(adopted.harness, adopted.fake, turn2.call);
+
+        const later = yield* reattach(lastThread(adopted.harness), "later");
+        assert.isFalse((yield* sendTurn(later.harness, later.fake, 3)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("Muse's own compaction mid-turn survives a restart before the next prompt", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+
+        const second = yield* reattach(lastThread(harness), "second");
+        const turn2 = yield* sendTurn(second.harness, second.fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* second.fake.emit("item/completed", compactionItem("auto-1", turn2.call.commandId));
+        // Published at once through the live turn's run, not around it.
+        const marked = yield* second.harness.takeEvent(
+          "provider_thread.updated",
+          (event) => record(event.providerThread)?.compacted === true,
+        );
+        assert.isUndefined(marked.sessionScoped);
+        // The runtime goes away mid-turn; the next one starts from the marked thread.
+        const third = yield* reattach(marked.providerThread, "third");
+        const turn3 = yield* sendTurn(third.harness, third.fake, 3);
+        assert.isTrue(turn3.sent);
+        yield* complete(third.harness, third.fake, turn3.call);
+        const delivered = record(lastThread(third.harness));
+        assert.isDefined(delivered?.digest);
+        assert.isUndefined(delivered?.compacted);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("T3's compaction is marked before it is sent, even one that fails", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+
+        yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread, 2));
+        yield* fake.takeCall("session/compact");
+        yield* fake.emit("item/completed", {
+          item: { ...compactionItem("failed-1").item, outcome: "failed", status: "failed" },
+        });
+        assert.strictEqual((yield* harness.takeEvent("turn.terminal")).status, "failed");
+        assert.isTrue(record(lastThread(harness))?.compacted);
+
+        yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread, 3));
+        yield* fake.takeCall("session/compact");
+        yield* fake.emit("item/completed", compactionItem("compact-1"));
+        yield* harness.takeEvent("turn.terminal");
+        const persisted = lastThread(harness);
+        assert.isTrue(record(persisted)?.compacted);
+
+        const second = yield* reattach(persisted, "second");
+        assert.isTrue((yield* sendTurn(second.harness, second.fake, 4)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a sharp drop in reported context counts as a compaction", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        // Small contexts, zero placeholders and mild drops do not fire.
+        for (const usedTokens of [10_000, 2_000, 100_000, 0, 80_000])
+          yield* fake.emit("session/contextUsage", { usedTokens, windowTokens: 400_000 });
+        yield* complete(harness, fake, turn1.call);
+        const turn2 = yield* sendTurn(harness, fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* complete(harness, fake, turn2.call);
+        assert.isUndefined(record(lastThread(harness))?.compacted);
+
+        // Below 75% of the previous reading, between turns: persisted session-scoped.
+        yield* fake.emit("session/contextUsage", { usedTokens: 59_000, windowTokens: 400_000 });
+        const marked = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (event) => record(event.providerThread)?.compacted === true,
+        );
+        assert.isTrue(marked.sessionScoped);
+        const second = yield* reattach(marked.providerThread, "second");
+        assert.isTrue((yield* sendTurn(second.harness, second.fake, 3)).sent);
+        // The same runtime resends too.
+        assert.isTrue((yield* sendTurn(harness, fake, 3)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("the drop is measured against the reading persisted before a restart", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* fake.emit("session/contextUsage", { usedTokens: 300_000, windowTokens: 400_000 });
+        yield* complete(harness, fake, turn1.call);
+        const persisted = lastThread(harness);
+        assert.strictEqual(persisted.contextUsage?.usedTokens, 300_000);
+
+        const second = yield* reattach(persisted, "second");
+        const turn2 = yield* sendTurn(second.harness, second.fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* second.fake.emit("session/contextUsage", { usedTokens: 40_000 });
+        yield* complete(second.harness, second.fake, turn2.call);
+        assert.isTrue(record(lastThread(second.harness))?.compacted);
+        assert.isTrue((yield* sendTurn(second.harness, second.fake, 3)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("the reading after a reported compaction does not fire again", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* fake.emit("session/contextUsage", { usedTokens: 300_000 });
+        yield* fake.emit("item/completed", compactionItem("auto-1", turn1.call.commandId));
+        yield* complete(harness, fake, turn1.call);
+        const turn2 = yield* sendTurn(harness, fake, 2);
+        assert.isTrue(turn2.sent);
+        yield* fake.emit("session/contextUsage", { usedTokens: 45_000 });
+        yield* complete(harness, fake, turn2.call);
+        assert.isUndefined(record(lastThread(harness))?.compacted);
+        assert.isFalse((yield* sendTurn(harness, fake, 3)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect(
+      "a compaction that lands while the instructions are being admitted keeps its mark",
+      () =>
+        Effect.gen(function* () {
+          const fake = yield* makeFakeMuse("first");
+          const harness = yield* makeHarness(fake);
+          const admitted = pendingPromise<Record<string, unknown>>();
+          fake.queueResponse("turn/start", admitted.promise);
+          const starting = yield* harness.runtime
+            .startTurn(yield* turnInput(harness.providerThread, 1))
+            .pipe(Effect.forkScoped);
+          const call = yield* fake.takeCall("turn/start");
+          assert.include(JSON.stringify(call.params.input), "<runtime_info>");
+          yield* fake.emit("item/completed", compactionItem("race-1", call.commandId));
+          yield* harness.takeEvent(
+            "provider_thread.updated",
+            (event) => record(event.providerThread)?.compacted === true,
+          );
+          admitted.resolve({ turnId: call.commandId });
+          yield* Fiber.join(starting);
+          const delivered = yield* harness.takeEvent(
+            "provider_thread.updated",
+            (event) => record(event.providerThread)?.digest !== undefined,
+          );
+          const after = record(delivered.providerThread);
+          assert.isDefined(after?.digest);
+          assert.isTrue(after?.compacted);
+          yield* complete(harness, fake, call);
+          assert.isTrue((yield* sendTurn(harness, fake, 2)).sent);
+        }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a refused prompt is not a delivery", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        fake.queueResponse("turn/start", new Error("Muse rejected the turn"));
+        const refused = yield* harness.runtime
+          .startTurn(yield* turnInput(harness.providerThread, 1))
+          .pipe(Effect.exit);
+        assert.strictEqual(refused._tag, "Failure");
+        yield* harness.takeEvent("turn.terminal");
+        assert.isUndefined(record(lastThread(harness))?.digest);
+        const retry = yield* sendTurn(harness, fake, 2, false);
+        assert.isTrue(retry.sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    const providerTurnOf = (harness: Harness, ordinal: number) =>
+      harness.allEvents.flatMap((event) =>
+        event.type === "provider_turn.updated" && event.providerTurn.ordinal === ordinal
+          ? [event.providerTurn]
+          : [],
+      );
+
+    it.effect("a steer after a compaction in the turn carries the text", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+        const turn2 = yield* sendTurn(harness, fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* fake.emit("item/completed", compactionItem("auto-1", turn2.call.commandId));
+        yield* harness.takeEvent(
+          "provider_thread.updated",
+          (event) => record(event.providerThread)?.compacted === true,
+        );
+        const input = yield* turnInput(harness.providerThread, 2);
+        yield* harness.runtime.steerTurn!({
+          threadId: THREAD_ID,
+          runId: input.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: providerTurnOf(harness, 2)[0]!.id,
+          message: { ...input.message, text: "Also check the parser" },
+        });
+        const steer = yield* fake.takeCall("turn/steer");
+        assert.include(JSON.stringify(steer.params.input), "<runtime_info>");
+        yield* complete(harness, fake, turn2.call);
+        assert.isUndefined(record(lastThread(harness))?.compacted);
+        assert.isFalse((yield* sendTurn(harness, fake, 3)).sent);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a bot's own memory edit is not resent live, but is after a re-attach", () =>
+      Effect.gen(function* () {
+        let memory = "Remember: tea";
+        registerBotThreadCheck(() => true);
+        registerBotInstructions(() => `<bot_memory>${memory}</bot_memory>`);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            registerBotThreadCheck(() => false);
+            registerBotInstructions(() => null);
+          }),
+        );
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test-environment"),
+          threadId: THREAD_ID,
+          providerSessionId: "test-session-bot",
+          providerInstanceId: INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43210/mcp",
+          authorizationHeader: "Bearer thread-scoped-test-token",
+          browserToolsAvailable: true,
+        });
+        const withTools = Effect.fnUntraced(function* (prefix: string) {
+          const fake = yield* makeFakeMuse(prefix);
+          fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+          return fake;
+        });
+        const fake = yield* withTools("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        assert.include(JSON.stringify(turn1.call.params.input), "Remember: tea");
+        yield* complete(harness, fake, turn1.call);
+
+        // The bot wrote this memory in this conversation; the live session has it.
+        memory = "Remember: coffee";
+        const turn2 = yield* sendTurn(harness, fake, 2);
+        assert.isFalse(turn2.sent);
+        yield* complete(harness, fake, turn2.call);
+
+        // A fresh runtime cannot tell, so it sends the current text.
+        const persisted = lastThread(harness);
+        const secondFake = yield* withTools("second");
+        const second = yield* makeHarness(
+          secondFake,
+          INSTANCE_ID,
+          persisted.nativeThreadRef?.nativeId ?? undefined,
+          undefined,
+          persisted,
+        );
+        const turn3 = yield* sendTurn(second, secondFake, 3);
+        assert.include(JSON.stringify(turn3.call.params.input), "Remember: coffee");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a notification for the turn before Muse answers turn/start marks it taken", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const admitted = pendingPromise<Record<string, unknown>>();
+        fake.queueResponse("turn/start", admitted.promise);
+        const starting = yield* harness.runtime
+          .startTurn(yield* turnInput(harness.providerThread, 1))
+          .pipe(Effect.forkScoped);
+        const call = yield* fake.takeCall("turn/start");
+        yield* fake.emit("turn/started", { turnId: call.commandId });
+        const taken = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (event) => event.providerTurn.ordinal === 1 && event.providerTurn.promptDropped !== true,
+        );
+        assert.strictEqual(taken.providerTurn.status, "running");
+        admitted.resolve({ turnId: call.commandId });
+        yield* Fiber.join(starting);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    it.effect("a prompt counts as taken only once Muse accepts it", () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("first");
+        const harness = yield* makeHarness(fake);
+        const turn1 = yield* sendTurn(harness, fake, 1);
+        yield* complete(harness, fake, turn1.call);
+        const updates = providerTurnOf(harness, 1);
+        assert.isTrue(updates[0]?.promptDropped);
+        assert.isUndefined(updates.at(-1)?.promptDropped);
+        assert.strictEqual(updates.at(-1)?.status, "completed");
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+    );
+
+    describe("instruction holes found in review", () => {
+      it.effect(
+        "a zero session/contextUsage after re-attach does not erase the persisted baseline and hide a drop",
+        () =>
+          Effect.gen(function* () {
+            const fake = yield* makeFakeMuse("first");
+            const harness = yield* makeHarness(fake);
+            const turn1 = yield* sendTurn(harness, fake, 1);
+            yield* fake.emit("session/contextUsage", {
+              usedTokens: 300_000,
+              windowTokens: 400_000,
+            });
+            yield* complete(harness, fake, turn1.call);
+            const persisted = lastThread(harness);
+            assert.strictEqual(persisted.contextUsage?.usedTokens, 300_000);
+
+            const second = yield* reattach(persisted, "second");
+            const turn2 = yield* sendTurn(second.harness, second.fake, 2);
+            assert.isFalse(turn2.sent);
+            // Placeholder zero reading emitted at turn start before any positive reading.
+            yield* second.fake.emit("session/contextUsage", {
+              usedTokens: 0,
+              windowTokens: 400_000,
+            });
+            // Real silent compaction: 300,000 -> 40,000.
+            yield* second.fake.emit("session/contextUsage", {
+              usedTokens: 40_000,
+              windowTokens: 400_000,
+            });
+            yield* complete(second.harness, second.fake, turn2.call);
+            assert.isTrue(
+              record(lastThread(second.harness))?.compacted,
+              "zero reading must not overwrite persisted contextUsage and blind drop detection",
+            );
+            assert.isTrue((yield* sendTurn(second.harness, second.fake, 3)).sent);
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      it.effect(
+        "standing instruction changes in the same live runtime are sent on the next turn",
+        () =>
+          Effect.gen(function* () {
+            let subagentsAllowed = true;
+            yield* (yield* McpProviderSessions.McpProviderSessions).set({
+              environmentId: EnvironmentId.make("test-environment"),
+              threadId: THREAD_ID,
+              providerSessionId: "test-session-live-change",
+              providerInstanceId: INSTANCE_ID,
+              endpoint: "http://127.0.0.1:43210/mcp",
+              authorizationHeader: "Bearer thread-scoped-test-token",
+              browserToolsAvailable: true,
+            });
+            const fake = yield* makeFakeMuse("live");
+            fake.host.initializeResult.grantedCapabilities.push("sessionMcp");
+            const harness = yield* makeHarness(fake).pipe(
+              Effect.provideService(SubagentsEnabled, () => subagentsAllowed),
+            );
+            const turn1 = yield* sendTurn(harness, fake, 1).pipe(
+              Effect.provideService(SubagentsEnabled, () => subagentsAllowed),
+            );
+            assert.include(JSON.stringify(turn1.call.params.input), "delegate_task");
+            yield* complete(harness, fake, turn1.call);
+
+            // Toggle per-chat Subagents off while the same Muse runtime stays alive.
+            subagentsAllowed = false;
+            const turn2 = yield* sendTurn(harness, fake, 2).pipe(
+              Effect.provideService(SubagentsEnabled, () => subagentsAllowed),
+            );
+            const turn2Input = JSON.stringify(turn2.call.params.input);
+            assert.include(
+              turn2Input,
+              "<t3_code_orchestration_instructions>",
+              "changed standing instructions must be sent even without a runtime restart",
+            );
+            assert.notInclude(turn2Input, "delegate_task");
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      it.effect(
+        "the first context reading after a reported compaction does not false-fire across a restart",
+        () =>
+          Effect.gen(function* () {
+            const fake = yield* makeFakeMuse("first");
+            const harness = yield* makeHarness(fake);
+            const turn1 = yield* sendTurn(harness, fake, 1);
+            yield* fake.emit("session/contextUsage", {
+              usedTokens: 300_000,
+              windowTokens: 400_000,
+            });
+            yield* fake.emit("item/completed", compactionItem("auto-1", turn1.call.commandId));
+            yield* complete(harness, fake, turn1.call);
+            const persisted = lastThread(harness);
+            assert.isTrue(record(persisted)?.compacted);
+
+            // Restart between the reported compaction and the next prompt's context reading.
+            const second = yield* reattach(persisted, "second");
+            const turn2 = yield* sendTurn(second.harness, second.fake, 2);
+            assert.isTrue(turn2.sent);
+            yield* second.fake.emit("session/contextUsage", {
+              usedTokens: 45_000,
+              windowTokens: 400_000,
+            });
+            yield* complete(second.harness, second.fake, turn2.call);
+            assert.isUndefined(
+              record(lastThread(second.harness))?.compacted,
+              "first post-compaction reading after restart must not fire a second compaction",
+            );
+            assert.isFalse((yield* sendTurn(second.harness, second.fake, 3)).sent);
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      it.effect(
+        "a refused turn/start marks the provider turn promptDropped so legacy adoption never counts it",
+        () =>
+          Effect.gen(function* () {
+            const fake = yield* makeFakeMuse("first");
+            const harness = yield* makeHarness(fake);
+            fake.queueResponse("turn/start", new Error("Muse rejected the turn"));
+            const refused = yield* harness.runtime
+              .startTurn(yield* turnInput(harness.providerThread, 1))
+              .pipe(Effect.exit);
+            assert.strictEqual(refused._tag, "Failure");
+            yield* harness.takeEvent("turn.terminal");
+            const failedTurn = harness.allEvents.findLast(
+              (event) =>
+                event.type === "provider_turn.updated" && event.providerTurn.status === "failed",
+            );
+            assert.isDefined(failedTurn);
+            assert.strictEqual(
+              failedTurn?.type === "provider_turn.updated"
+                ? failedTurn.providerTurn.promptDropped
+                : undefined,
+              true,
+              "a turn Muse refused must be marked promptDropped so nativeContextState does not treat it as accepted",
+            );
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      it.effect(
+        "a drop first seen in the first turn after resume is measured against the stored reading",
+        () =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(
+              DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-01T00:00:00Z")),
+            );
+            const fake = yield* makeFakeMuse("first");
+            const harness = yield* makeHarness(fake);
+            const turn1 = yield* sendTurn(harness, fake, 1);
+            yield* fake.emit("session/contextUsage", {
+              usedTokens: 300_000,
+              windowTokens: 400_000,
+            });
+            yield* complete(harness, fake, turn1.call);
+            const persisted = lastThread(harness);
+            assert.strictEqual(persisted.contextUsage?.usedTokens, 300_000);
+            assert.isUndefined(record(persisted)?.compacted);
+
+            // Second runtime resumes; Muse pushes a post-compaction contextUsage while session/resume is in flight.
+            const secondFake = yield* makeFakeMuse("second");
+            const resumeReply = pendingPromise<Record<string, unknown>>();
+            secondFake.queueResponse("session/resume", resumeReply.promise);
+            const adapter = yield* makeMuseAdapterV2({
+              instanceId: INSTANCE_ID,
+              settings: museSettings,
+              environment: { PATH: "/fake/bin" },
+              createHost: async () => secondFake.host,
+            });
+            const runtime = yield* adapter.openSession({
+              threadId: THREAD_ID,
+              providerSessionId: ProviderSessionId.make("session-resume-drop"),
+              modelSelection: modelSelection(INSTANCE_ID),
+              runtimePolicy,
+              initialNativeThreadId: persisted.nativeThreadRef!.nativeId!,
+            });
+            const events: ProviderAdapter.ProviderAdapterV2Event[] = [];
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+              Effect.forkScoped,
+            );
+            const resuming = yield* runtime
+              .resumeThread({ providerThread: persisted })
+              .pipe(Effect.forkScoped);
+            const resumeCall = yield* secondFake.takeCall("session/resume");
+            assert.strictEqual(resumeCall.params.sessionId, persisted.nativeThreadRef!.nativeId);
+            // Muse reports the compacted context size during session/resume before returning.
+            yield* secondFake.emit("session/contextUsage", {
+              usedTokens: 40_000,
+              windowTokens: 400_000,
+            });
+            yield* Effect.yieldNow;
+            resumeReply.resolve({
+              session: {
+                sessionId: persisted.nativeThreadRef!.nativeId,
+                modelId: MODEL,
+                activeTurnId: null,
+              },
+              history: { items: [] },
+            });
+            const resumed = yield* Fiber.join(resuming);
+
+            yield* runtime.startTurn({
+              ...(yield* turnInput(resumed, 2)),
+              nativeThreadHasTurns: true,
+            });
+            // The resume-time reading changed nothing, so the session still holds the text.
+            const turn2Call = yield* secondFake.takeCall("turn/start");
+            assert.notInclude(JSON.stringify(turn2Call.params.input), "<runtime_info>");
+            // The first live reading, against the stored 300,000, is the drop.
+            yield* secondFake.emit("session/contextUsage", {
+              usedTokens: 40_000,
+              windowTokens: 400_000,
+            });
+            yield* secondFake.emit("turn/completed", {
+              turnId: turn2Call.commandId!,
+              terminal: "completed",
+            });
+            while (!events.some((event) => event.type === "turn.terminal")) {
+              yield* Effect.yieldNow;
+            }
+            yield* runtime.startTurn({
+              ...(yield* turnInput(resumed, 3)),
+              nativeThreadHasTurns: true,
+            });
+            const turn3Call = yield* secondFake.takeCall("turn/start");
+            assert.include(
+              JSON.stringify(turn3Call.params.input),
+              "<runtime_info>",
+              "a 300k -> 40k drop seen in the first turn after resume must resend the instructions",
+            );
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+
+      it.effect(
+        "a reading during resume changes nothing; the first turn's readings set the baseline",
+        () =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(
+              DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-01T00:00:00Z")),
+            );
+            const fake = yield* makeFakeMuse("first");
+            const harness = yield* makeHarness(fake);
+            const turn1 = yield* sendTurn(harness, fake, 1);
+            yield* fake.emit("session/contextUsage", {
+              usedTokens: 300_000,
+              windowTokens: 400_000,
+            });
+            yield* fake.emit("item/completed", compactionItem("auto-1", turn1.call.commandId));
+            yield* complete(harness, fake, turn1.call);
+            const persisted = lastThread(harness);
+            assert.isTrue(record(persisted)?.compacted);
+
+            const secondFake = yield* makeFakeMuse("second");
+            const resumeReply = pendingPromise<Record<string, unknown>>();
+            secondFake.queueResponse("session/resume", resumeReply.promise);
+            const adapter = yield* makeMuseAdapterV2({
+              instanceId: INSTANCE_ID,
+              settings: museSettings,
+              environment: { PATH: "/fake/bin" },
+              createHost: async () => secondFake.host,
+            });
+            const runtime = yield* adapter.openSession({
+              threadId: THREAD_ID,
+              providerSessionId: ProviderSessionId.make("session-resume-compacted-baseline"),
+              modelSelection: modelSelection(INSTANCE_ID),
+              runtimePolicy,
+              initialNativeThreadId: persisted.nativeThreadRef!.nativeId!,
+            });
+            const events: ProviderAdapter.ProviderAdapterV2Event[] = [];
+            yield* runtime.events.pipe(
+              Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+              Effect.forkScoped,
+            );
+            const resuming = yield* runtime
+              .resumeThread({ providerThread: persisted })
+              .pipe(Effect.forkScoped);
+            yield* secondFake.takeCall("session/resume");
+            // A reading during session/resume is not live: it is neither stored nor a baseline.
+            yield* secondFake.emit("session/contextUsage", {
+              usedTokens: 200_000,
+              windowTokens: 400_000,
+            });
+            yield* Effect.yieldNow;
+            resumeReply.resolve({
+              session: {
+                sessionId: persisted.nativeThreadRef!.nativeId,
+                modelId: MODEL,
+                activeTurnId: null,
+              },
+              history: { items: [] },
+            });
+            const resumed = yield* Fiber.join(resuming);
+
+            yield* runtime.startTurn({
+              ...(yield* turnInput(resumed, 2)),
+              nativeThreadHasTurns: true,
+            });
+            const turn2Call = yield* secondFake.takeCall("turn/start");
+            assert.include(JSON.stringify(turn2Call.params.input), "<runtime_info>");
+            assert.isFalse(
+              events.some(
+                (event) =>
+                  event.type === "provider_thread.updated" &&
+                  event.providerThread.contextUsage?.usedTokens === 200_000,
+              ),
+            );
+            // During turn 2 the live size is 200,000, then Muse silently compacts to 40,000.
+            yield* secondFake.emit("session/contextUsage", {
+              usedTokens: 200_000,
+              windowTokens: 400_000,
+            });
+            yield* secondFake.emit("session/contextUsage", {
+              usedTokens: 40_000,
+              windowTokens: 400_000,
+            });
+            yield* secondFake.emit("turn/completed", {
+              turnId: turn2Call.commandId!,
+              terminal: "completed",
+            });
+            while (!events.some((event) => event.type === "turn.terminal")) {
+              yield* Effect.yieldNow;
+            }
+            const afterTurn2 = events.findLast((event) => event.type === "provider_thread.updated");
+            assert.strictEqual(
+              afterTurn2?.type === "provider_thread.updated"
+                ? record(afterTurn2.providerThread)?.compacted
+                : undefined,
+              true,
+              "a 200k -> 40k drop within the first turn marks the compaction",
+            );
+          }).pipe(Effect.scoped, Effect.provide(testLayer)),
+      );
+    });
+  });
 });

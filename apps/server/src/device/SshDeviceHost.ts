@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
@@ -33,6 +34,7 @@ const Probe = Schema.Struct({
 const Started = Schema.Struct({
   ...Probe.fields,
   hubPort: Schema.Int,
+  hubToken: Schema.String,
   daemonPort: Schema.optionalKey(Schema.Int),
   token: Schema.optionalKey(Schema.String),
   entryPath: Schema.optionalKey(Schema.String),
@@ -200,7 +202,8 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
           new DeviceHost.DeviceHostError({
             hostId: config.id,
             step: "reading host endpoints",
-            cause,
+            // A JSON parse error quotes the output, which holds the hub token.
+            cause: new Error(String(cause).replace(/("hubToken"\s*:\s*")[^"]*/g, "$1<redacted>")),
           }),
       ),
     );
@@ -276,7 +279,10 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
     );
     const next = {
       nodePath: remote.nodePath,
-      hub: { origin: `http://127.0.0.1:${hubPort}` },
+      hub: {
+        origin: `http://127.0.0.1:${hubPort}`,
+        token: Redacted.make(remote.hubToken, { label: "device hub token" }),
+      },
       ...(remote.daemonPort !== undefined &&
       remote.token !== undefined &&
       remote.entryPath !== undefined

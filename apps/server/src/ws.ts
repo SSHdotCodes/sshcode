@@ -1,3 +1,4 @@
+import * as EventSink from "./orchestration-v2/EventSink.ts";
 import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
@@ -91,7 +92,12 @@ import {
   type ProjectEntriesFailure,
   type ProjectFileFailure,
   type ProjectFileOperation,
+  type ProjectListEntriesInput,
   type ProjectMutation,
+  type ProjectReadFileInput,
+  type ProjectSearchContentsInput,
+  type ProjectSearchEntriesInput,
+  type ProjectWriteFileInput,
   ProjectListEntriesError,
   ProjectReadFileError,
   ProjectSearchContentsError,
@@ -108,9 +114,12 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
   type FilesystemBrowseFailure,
+  type FilesystemGetMetadataInput,
   FilesystemBrowseError,
+  type AssetCreateUrlInput,
   AssetWorkspaceContextNotFoundError,
   AssetWorkspaceContextResolutionError,
+  AssetWorkspacePathValidationError,
   ChatAttachmentId,
   PersistChatAttachmentsError,
   RpcClientId,
@@ -128,16 +137,12 @@ import {
   WsRpcGroup,
   WsServerRpcGroups,
 } from "@t3tools/contracts";
-import {
-  HttpRouter,
-  HttpServerRequest,
-  HttpServerRespondable,
-  HttpServerResponse,
-} from "effect/http";
+import { HttpServerRequest, HttpServerRespondable, HttpServerResponse } from "effect/http";
 import { RpcServer } from "effect/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as ServerConfig from "./config.ts";
+import { registerRoute } from "./http/routeRegistry.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -151,6 +156,7 @@ import { SubagentRankings } from "./subagentRankings/SubagentRankings.ts";
 import { rankedRunTaskIds } from "./subagentRankings/runTaskIds.ts";
 import * as TeamBoard from "./teamBoard/TeamBoard.ts";
 import * as SharedSkills from "./sharedSkills/SharedSkills.ts";
+import * as NeedsYou from "./overview/NeedsYou.ts";
 import * as WorkflowsService from "./workflows/WorkflowsService.ts";
 import * as BotService from "./bots/BotService.ts";
 import * as SideChatService from "./sideChat/SideChatService.ts";
@@ -233,6 +239,7 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import { withTerminalOutputWindow } from "./terminal/OutputProtocol.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as AgentToolPolicy from "./mcp/AgentToolPolicy.ts";
+import * as AgentTokenCost from "./provider/AgentTokenCost.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { remoteSshDeviceHosts } from "./device/localSshDeviceHost.ts";
@@ -248,6 +255,9 @@ import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/Atta
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
+import * as WorkspaceScope from "./workspace/WorkspaceScope.ts";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
@@ -272,6 +282,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
+import * as OwnerSession from "./auth/OwnerSession.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -297,6 +308,7 @@ import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
+import * as SessionInvalidation from "./auth/SessionInvalidation.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import { httpRequestProvenance } from "./requestProvenance.ts";
@@ -615,7 +627,334 @@ export const nativeSessionRpcHandlers = (
   [WS_METHODS.nativeSessionsOpen]: importer.openNative,
 });
 
-const AllWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation);
+export const workspaceFileRpcHandlers = (deps: {
+  readonly sessionScopes: ReadonlyArray<AuthEnvironmentScope>;
+  readonly workspaceScope: WorkspaceScope.WorkspaceScope["Service"];
+  readonly workspaceEntries: Pick<
+    WorkspaceEntries.WorkspaceEntries["Service"],
+    "search" | "searchContents" | "list"
+  >;
+  readonly workspaceFileSystem: Pick<
+    WorkspaceFileSystem.WorkspaceFileSystem["Service"],
+    "readFile" | "writeFile" | "getMetadata"
+  >;
+  readonly projectStore: Pick<ProjectStore.ProjectStoreV2["Service"], "findActiveByWorkspaceRoot">;
+  readonly projectCloneTracker: Pick<ProjectCloneTracker.ProjectCloneTracker["Service"], "get">;
+  readonly threadManagement: Pick<
+    ThreadManagementService.ThreadManagementService["Service"],
+    "getThreadRecords"
+  >;
+  readonly projectService: Pick<ProjectService.ProjectService["Service"], "getById">;
+}) => {
+  const canAccessOutsideWorkspace = deps.sessionScopes.includes(AuthOrchestrationOperateScope);
+  return {
+    [WS_METHODS.projectsSearchEntries]: (input: ProjectSearchEntriesInput) => {
+      const search = deps.workspaceEntries.search(input).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProjectSearchEntriesError({
+              cwd: input.cwd,
+              queryLength: input.query.length,
+              limit: input.limit,
+              ...projectEntriesFailureContext(cause),
+              cause,
+            }),
+        ),
+      );
+      return canAccessOutsideWorkspace
+        ? search
+        : deps.workspaceScope.assertWorkspaceCwd(input.cwd, { expandHome: true }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectSearchEntriesError({
+                  cwd: input.cwd,
+                  queryLength: input.query.length,
+                  limit: input.limit,
+                  failure: "directory_list_failed",
+                  ...(cause.resolvedCwd !== undefined ? { normalizedCwd: cause.resolvedCwd } : {}),
+                  detail: cause.message,
+                  cause,
+                }),
+            ),
+            Effect.andThen(search),
+          );
+    },
+    [WS_METHODS.projectsSearchContents]: (input: ProjectSearchContentsInput) => {
+      const searchContents = deps.workspaceEntries.searchContents(input).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProjectSearchContentsError({
+              cwd: input.cwd,
+              queryLength: input.query.length,
+              limit: input.limit,
+              ...projectEntriesFailureContext(cause),
+              cause,
+            }),
+        ),
+      );
+      return canAccessOutsideWorkspace
+        ? searchContents
+        : deps.workspaceScope.assertWorkspaceCwd(input.cwd, { expandHome: true }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectSearchContentsError({
+                  cwd: input.cwd,
+                  queryLength: input.query.length,
+                  limit: input.limit,
+                  failure: "directory_list_failed",
+                  ...(cause.resolvedCwd !== undefined ? { normalizedCwd: cause.resolvedCwd } : {}),
+                  detail: cause.message,
+                  cause,
+                }),
+            ),
+            Effect.andThen(searchContents),
+          );
+    },
+    [WS_METHODS.projectsListEntries]: (input: ProjectListEntriesInput) => {
+      const list = deps.workspaceEntries.list(input).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProjectListEntriesError({
+              ...input,
+              ...projectEntriesFailureContext(cause),
+              cause,
+            }),
+        ),
+      );
+      return canAccessOutsideWorkspace
+        ? list
+        : deps.workspaceScope.assertWorkspaceCwd(input.cwd, { expandHome: true }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectListEntriesError({
+                  ...input,
+                  failure: "directory_list_failed",
+                  ...(cause.resolvedCwd !== undefined ? { normalizedCwd: cause.resolvedCwd } : {}),
+                  detail: cause.message,
+                  cause,
+                }),
+            ),
+            Effect.andThen(list),
+          );
+    },
+    [WS_METHODS.projectsReadFile]: (input: ProjectReadFileInput) =>
+      Effect.gen(function* () {
+        if (!canAccessOutsideWorkspace) {
+          const path = yield* Path.Path;
+          const requestedPath = input.relativePath.trim();
+          const targetToCheck = path.isAbsolute(requestedPath) ? requestedPath : input.cwd;
+          if (!(yield* deps.workspaceScope.isReadPathAllowed(targetToCheck))) {
+            return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+          }
+        }
+        return yield* deps.workspaceFileSystem.readFile(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectReadFileError({
+                ...input,
+                ...projectFileFailureContext(cause),
+                cause,
+              }),
+          ),
+        );
+      }),
+    [WS_METHODS.projectsWriteFile]: (input: ProjectWriteFileInput) => {
+      const write = deps.workspaceFileSystem.writeFile(input).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProjectWriteFileError({
+              cwd: input.cwd,
+              relativePath: input.relativePath,
+              ...projectFileFailureContext(cause),
+              cause,
+            }),
+        ),
+      );
+      return canAccessOutsideWorkspace
+        ? write
+        : deps.workspaceScope.assertWorkspaceCwd(input.cwd).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProjectWriteFileError({
+                  cwd: input.cwd,
+                  relativePath: input.relativePath,
+                  failure:
+                    cause.resolvedCwd !== undefined
+                      ? "resolved_path_outside_root"
+                      : "workspace_path_outside_root",
+                  ...(cause.resolvedCwd !== undefined
+                    ? { resolvedWorkspaceRoot: cause.resolvedCwd }
+                    : {}),
+                  cause,
+                }),
+            ),
+            Effect.andThen(write),
+          );
+    },
+    [WS_METHODS.filesystemGetMetadata]: (input: FilesystemGetMetadataInput) =>
+      canAccessOutsideWorkspace
+        ? deps.workspaceFileSystem.getMetadata(input)
+        : Effect.gen(function* () {
+            const uniquePaths = [...new Set(input.paths)];
+            const allowedFlags = yield* Effect.forEach(
+              uniquePaths,
+              (requestedPath) =>
+                deps.workspaceScope.isReadPathAllowed(requestedPath, { expandHome: true }),
+              { concurrency: 8 },
+            );
+            const allowedPaths = uniquePaths.filter((_, index) => allowedFlags[index] === true);
+            if (allowedPaths.length === 0) {
+              return { entries: input.paths.map(() => null) };
+            }
+            const allowedResult = yield* deps.workspaceFileSystem.getMetadata({
+              paths: allowedPaths,
+            });
+            const byPath = new Map(
+              allowedPaths.map((requestedPath, index) => [
+                requestedPath,
+                allowedResult.entries[index] ?? null,
+              ]),
+            );
+            return {
+              entries: input.paths.map((requestedPath) => byPath.get(requestedPath) ?? null),
+            };
+          }),
+    [WS_METHODS.assetsCreateUrl]: (input: AssetCreateUrlInput) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        if (
+          input.resource._tag === "attachment" ||
+          input.resource._tag === "native-app-icon" ||
+          input.resource._tag === "tool-output-image" ||
+          input.resource._tag === "message-inline-image" ||
+          // GitHub media names the repository it authenticates through itself.
+          input.resource._tag === "github-media"
+        ) {
+          return yield* issueAssetUrl({ resource: input.resource });
+        }
+        if (input.resource._tag === "media-file") {
+          const expandedPath = expandHomePath(
+            input.resource.path,
+            yield* HostProcess.HomeDirectory,
+          );
+          const isAbsolute = path.isAbsolute(expandedPath);
+          // An absolute media path can be linked from a thread on another environment.
+          if (
+            isAbsolute &&
+            !(input.resource.hostOnly && isWorkspaceImagePreviewPath(expandedPath))
+          ) {
+            if (
+              !canAccessOutsideWorkspace &&
+              !(yield* deps.workspaceScope.isReadPathAllowed(expandedPath))
+            ) {
+              return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+            }
+            return yield* issueAssetUrl({ resource: input.resource });
+          }
+        }
+        if (input.resource._tag === "draft-workspace-file") {
+          if (!canAccessOutsideWorkspace) {
+            if (path.isAbsolute(input.resource.path)) {
+              if (!(yield* deps.workspaceScope.isReadPathAllowed(input.resource.path))) {
+                return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+              }
+            } else {
+              yield* deps.workspaceScope
+                .assertWorkspaceCwd(input.resource.cwd, { expandHome: true })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new AssetWorkspacePathValidationError({
+                        resource: input.resource,
+                        cause,
+                      }),
+                  ),
+                );
+            }
+          }
+          // A project draft names its workspace directly; there is no
+          // thread to resolve one from.
+          return yield* issueAssetUrl({
+            resource: input.resource,
+            workspaceRoot: input.resource.cwd,
+          });
+        }
+        if (input.resource._tag === "project-favicon") {
+          const project = yield* deps.projectStore
+            .findActiveByWorkspaceRoot(input.resource.cwd)
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AssetWorkspaceContextResolutionError({
+                    resource: input.resource,
+                    cause,
+                  }),
+              ),
+            );
+          if (Option.isNone(project)) {
+            return yield* new AssetWorkspaceContextNotFoundError({
+              resource: input.resource,
+            });
+          }
+          // A cloned project exists before its files do. Clients ask again
+          // when the clone lands (see createProjectFaviconUrlAtomFamily).
+          const clone = yield* deps.projectCloneTracker.get(project.value.projectId);
+          return yield* issueAssetUrl({
+            resource: input.resource,
+            ...(project.value.faviconPath ? { projectFaviconPath: project.value.faviconPath } : {}),
+            projectCheckoutPending:
+              clone !== null &&
+              clone.phase !== "done" &&
+              clone.destinationPath === project.value.workspaceRoot,
+          });
+        }
+        const thread = yield* deps.threadManagement
+          .getThreadRecords(input.resource.threadId, [])
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetWorkspaceContextResolutionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+        const project = yield* deps.projectService.getById(thread.thread.projectId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new AssetWorkspaceContextResolutionError({
+                resource: input.resource,
+                cause,
+              }),
+          ),
+        );
+        if (Option.isNone(project)) {
+          return yield* new AssetWorkspaceContextNotFoundError({
+            resource: input.resource,
+          });
+        }
+        const workspaceRoot = thread.thread.worktreePath ?? project.value.workspaceRoot;
+        if (input.resource._tag === "media-file" && !canAccessOutsideWorkspace) {
+          const expandedPath = expandHomePath(
+            input.resource.path,
+            yield* HostProcess.HomeDirectory,
+          );
+          const candidatePath = path.isAbsolute(expandedPath)
+            ? expandedPath
+            : path.resolve(workspaceRoot, expandedPath);
+          if (!(yield* deps.workspaceScope.isReadPathAllowed(candidatePath))) {
+            return yield* RpcAuthorization.rpcAuthorizationError(AuthOrchestrationOperateScope);
+          }
+        }
+        return yield* issueAssetUrl({
+          resource: input.resource,
+          workspaceRoot,
+        });
+      }),
+  };
+};
+
+export const AllWsRpcGroup = WsRpcGroup.middleware(RpcInstrumentation);
 const ServerOperationsRpcGroup = WsServerRpcGroups[0].middleware(RpcInstrumentation);
 const ServerWorkspaceRpcGroup = WsServerRpcGroups[1].middleware(RpcInstrumentation);
 const ServerSessionRpcGroup = WsServerRpcGroups[2].middleware(RpcInstrumentation);
@@ -1502,6 +1841,7 @@ export const layerWsRpc = (
       const notes = yield* NotesService.NotesService;
       const subagentRankings = yield* SubagentRankings;
       const teamBoard = yield* Effect.serviceOption(TeamBoard.TeamBoard);
+      const needsYou = yield* NeedsYou.make;
       const sharedSkills = yield* SharedSkills.SharedSkills;
       const workflows = yield* WorkflowsService.WorkflowsService;
       const bots = yield* BotService.BotService;
@@ -1537,6 +1877,7 @@ export const layerWsRpc = (
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
       const crypto = yield* Crypto.Crypto;
       const serverCommandId = (tag: string) =>
         crypto.randomUUIDv4().pipe(
@@ -1556,6 +1897,7 @@ export const layerWsRpc = (
               );
       const usage = yield* UsageService.UsageService;
       const threadUsage = yield* ThreadUsageService.ThreadUsageService;
+      const agentTokenCost = yield* AgentTokenCost.AgentTokenCost;
       const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
       const projectSetupScriptRunner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
       const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
@@ -1597,6 +1939,7 @@ export const layerWsRpc = (
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const workspaceScope = yield* WorkspaceScope.WorkspaceScope;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
@@ -2597,6 +2940,8 @@ export const layerWsRpc = (
           Option.isSome(teamBoard)
             ? teamBoard.value.postUser(input)
             : Effect.fail(new TeamBoardError({ message: "Team board is unavailable." })),
+        [WS_METHODS.overviewNeedsYou]: (input) => needsYou.list(input),
+        [WS_METHODS.threadLinksCommand]: (input) => eventSink.commandThreadLink(input),
         [WS_METHODS.sharedSkillsList]: () => sharedSkills.list,
         [WS_METHODS.sharedSkillsCommand]: (input) => sharedSkills.command(input),
         [WS_METHODS.casualVoice]: (input) => casualVoice.request(input),
@@ -2819,6 +3164,7 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetUsageSummary]: (input) =>
           usage.readSummary(input, { preferCached: true }),
         [WS_METHODS.serverGetThreadUsage]: (input) => threadUsage.read(input),
+        [WS_METHODS.serverGetAgentTokenCost]: (_input) => agentTokenCost.read,
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
@@ -3016,66 +3362,16 @@ export const layerWsRpc = (
             Effect.tap(() => repositoryIdentityResolver.resolve(input.cwd, { refresh: true })),
             Effect.tap(() => refreshGitStatus(input.cwd)),
           ),
-        [WS_METHODS.projectsSearchEntries]: (input) =>
-          workspaceEntries.search(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectSearchEntriesError({
-                  cwd: input.cwd,
-                  queryLength: input.query.length,
-                  limit: input.limit,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
-        [WS_METHODS.projectsSearchContents]: (input) =>
-          workspaceEntries.searchContents(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectSearchContentsError({
-                  cwd: input.cwd,
-                  queryLength: input.query.length,
-                  limit: input.limit,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
-        [WS_METHODS.projectsListEntries]: (input) =>
-          workspaceEntries.list(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectListEntriesError({
-                  ...input,
-                  ...projectEntriesFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
-        [WS_METHODS.projectsReadFile]: (input) =>
-          workspaceFileSystem.readFile(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectReadFileError({
-                  ...input,
-                  ...projectFileFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
-        [WS_METHODS.projectsWriteFile]: (input) =>
-          workspaceFileSystem.writeFile(input).pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectWriteFileError({
-                  cwd: input.cwd,
-                  relativePath: input.relativePath,
-                  ...projectFileFailureContext(cause),
-                  cause,
-                }),
-            ),
-          ),
+        ...workspaceFileRpcHandlers({
+          sessionScopes: currentSession.scopes,
+          workspaceScope,
+          workspaceEntries,
+          workspaceFileSystem,
+          projectStore,
+          projectCloneTracker,
+          threadManagement,
+          projectService,
+        }),
         [WS_METHODS.projectsMutate]: (mutation) =>
           startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(
@@ -3091,7 +3387,6 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
-        [WS_METHODS.filesystemGetMetadata]: (input) => workspaceFileSystem.getMetadata(input),
         [WS_METHODS.filesystemBrowse]: (input) =>
           workspaceEntries.browse(input).pipe(
             Effect.mapError(
@@ -3114,92 +3409,6 @@ export const layerWsRpc = (
         [WS_METHODS.agentSessionsScan]: () => agentSessionScanner.scan,
         [WS_METHODS.agentSessionsImport]: (input) =>
           agentSessionImporter.importRecentAgentThreads(input),
-        [WS_METHODS.assetsCreateUrl]: (input) =>
-          Effect.gen(function* () {
-            const path = yield* Path.Path;
-            // An absolute media path can be linked from a thread on another environment.
-            if (
-              input.resource._tag === "attachment" ||
-              input.resource._tag === "native-app-icon" ||
-              input.resource._tag === "tool-output-image" ||
-              input.resource._tag === "message-inline-image" ||
-              // GitHub media names the repository it authenticates through itself.
-              input.resource._tag === "github-media" ||
-              (input.resource._tag === "media-file" &&
-                path.isAbsolute(input.resource.path) &&
-                !(input.resource.hostOnly && isWorkspaceImagePreviewPath(input.resource.path)))
-            ) {
-              return yield* issueAssetUrl({ resource: input.resource });
-            }
-            if (input.resource._tag === "draft-workspace-file") {
-              // A project draft names its workspace directly; there is no
-              // thread to resolve one from.
-              return yield* issueAssetUrl({
-                resource: input.resource,
-                workspaceRoot: input.resource.cwd,
-              });
-            }
-            if (input.resource._tag === "project-favicon") {
-              const project = yield* projectStore
-                .findActiveByWorkspaceRoot(input.resource.cwd)
-                .pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new AssetWorkspaceContextResolutionError({
-                        resource: input.resource,
-                        cause,
-                      }),
-                  ),
-                );
-              if (Option.isNone(project)) {
-                return yield* new AssetWorkspaceContextNotFoundError({
-                  resource: input.resource,
-                });
-              }
-              // A cloned project exists before its files do. Clients ask again
-              // when the clone lands (see createProjectFaviconUrlAtomFamily).
-              const clone = yield* projectCloneTracker.get(project.value.projectId);
-              return yield* issueAssetUrl({
-                resource: input.resource,
-                ...(project.value.faviconPath
-                  ? { projectFaviconPath: project.value.faviconPath }
-                  : {}),
-                projectCheckoutPending:
-                  clone !== null &&
-                  clone.phase !== "done" &&
-                  clone.destinationPath === project.value.workspaceRoot,
-              });
-            }
-            const thread = yield* threadManagement
-              .getThreadRecords(input.resource.threadId, [])
-              .pipe(
-                Effect.mapError(
-                  (cause) =>
-                    new AssetWorkspaceContextResolutionError({
-                      resource: input.resource,
-                      cause,
-                    }),
-                ),
-              );
-            const project = yield* projectService.getById(thread.thread.projectId).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new AssetWorkspaceContextResolutionError({
-                    resource: input.resource,
-                    cause,
-                  }),
-              ),
-            );
-            if (Option.isNone(project)) {
-              return yield* new AssetWorkspaceContextNotFoundError({
-                resource: input.resource,
-              });
-            }
-            return yield* issueAssetUrl({
-              resource: input.resource,
-              workspaceRoot: thread.thread.worktreePath ?? project.value.workspaceRoot,
-            });
-          }),
         [WS_METHODS.assetsPersistChatAttachments]: (input) =>
           persistChatAttachments(input).pipe(Effect.map((attachments) => ({ attachments }))),
         [WS_METHODS.subscribeVcsStatus]: (input) => vcsStatusBroadcaster.streamStatus(input),
@@ -3585,7 +3794,9 @@ export const layer = Layer.unwrap(
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const sql = yield* SqlClient.SqlClient;
     const threadUsage = yield* ThreadUsageService.ThreadUsageService;
-    return HttpRouter.add(
+    const agentTokenCost = yield* AgentTokenCost.AgentTokenCost;
+    return registerRoute(
+      "rpcWebSocket",
       "GET",
       "/ws",
       Effect.gen(function* () {
@@ -3631,6 +3842,7 @@ export const layer = Layer.unwrap(
             Effect.provide(
               Layer.mergeAll(RpcAuthorization.layer(session.scopes), rpcInstrumentationLayer),
             ),
+            OwnerSession.withAuthenticatedSession(session, "plaintext"),
             Effect.provideService(RpcServer.Protocol, withTerminalOutputWindow(protocol)),
             Effect.forkScoped,
           );
@@ -3653,9 +3865,11 @@ export const layer = Layer.unwrap(
                 provenance: httpRequestProvenance(request),
                 surface: clientOrigin.surface,
                 connectionMethod: clientAnalyticsProps.connectionMethod,
+                subject: session.subject,
               }),
             ).pipe(
               Layer.provide(Layer.succeed(ThreadUsageService.ThreadUsageService, threadUsage)),
+              Layer.provide(Layer.succeed(AgentTokenCost.AgentTokenCost, agentTokenCost)),
               Layer.provideMerge(rpcSerializationLayerFor(requestUrl.value)),
               // Request fibers run in the handlers' context, so this reporter sees
               // their defects, not the rest of the server's.
@@ -3698,7 +3912,7 @@ export const layer = Layer.unwrap(
           () =>
             Effect.raceFirst(
               rpcWebSocketHttpEffect,
-              sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
+              SessionInvalidation.awaitFor(session).pipe(
                 Effect.as(HttpServerResponse.empty()),
                 Effect.catchTags({
                   SessionCredentialVerificationError: (error) =>

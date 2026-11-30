@@ -27,6 +27,8 @@ import { useAtomValue } from "@effect/atom-react";
 import { teamBoardHistory, teamBoardHistoryLabel } from "@t3tools/client-runtime/state/team-board";
 import { teamBoardEnvironment } from "../../state/teamBoard";
 import { useThreadShell } from "../../state/entities";
+import { LinkedChatHeaderTitle } from "./LinkedChatHeaderTitle";
+import { useThreadHeaderLink } from "./useThreadHeaderLink";
 import { formatTranscriptTimestamp } from "../../lib/time";
 import {
   type ThreadGitControls,
@@ -97,11 +99,14 @@ export function useThreadHeaderOptions(props: {
       ? null
       : teamBoardHistoryLabel(teamBoardPast, teamBoardSummary?.postCount ?? 0);
   const teamBoardMenuList = teamBoardPast?.kind === "pushes";
-  // The chat's overflow menu. A live push opens from its pill and presence chips; past pushes
-  // stay here, read-only, even while a new one runs.
+  const { linkPeer, linkMenu, openThread } = useThreadHeaderLink(headerThread);
+  const peerTitle = linkPeer === null ? null : privateLabel("Chat", linkPeer.id, linkPeer.title);
+  const linkLine = peerTitle === null ? null : `Linked with “${peerTitle}”`;
+  // The chat overflow menu contains linked chats and past team board pushes. A live push opens from its
+  // pill and presence chips; past pushes stay here, read-only, even while a new one runs.
   const moreHeaderItem = useMemo(
     () =>
-      teamBoardMenuLabel !== null
+      teamBoardMenuLabel !== null || linkMenu.items.length > 0
         ? {
             accessibilityLabel: "More",
             icon: { name: "ellipsis.circle", type: "sfSymbol" },
@@ -109,18 +114,31 @@ export function useThreadHeaderOptions(props: {
             label: "More",
             menu: {
               items: [
-                {
-                  description: teamBoardMenuLabel,
-                  icon: { name: "bubble.left.and.text.bubble.right", type: "sfSymbol" as const },
-                  label: "Team board",
-                  onPress: () =>
-                    navigation.navigate("ThreadTeamBoard", {
-                      environmentId: EnvironmentId.make(props.gitControls.environmentId),
-                      threadId: ThreadId.make(props.gitControls.threadId),
-                      ...(teamBoardMenuList ? { history: true } : {}),
-                    }),
+                ...linkMenu.items.map((item) => ({
+                  icon: { name: item.icon, type: "sfSymbol" as const },
+                  label: item.label,
+                  onPress: () => void linkMenu.handle(item.id),
                   type: "action" as const,
-                },
+                })),
+                ...(teamBoardMenuLabel === null
+                  ? []
+                  : [
+                      {
+                        description: teamBoardMenuLabel,
+                        icon: {
+                          name: "bubble.left.and.text.bubble.right",
+                          type: "sfSymbol" as const,
+                        },
+                        label: "Team board",
+                        onPress: () =>
+                          navigation.navigate("ThreadTeamBoard", {
+                            environmentId: EnvironmentId.make(props.gitControls.environmentId),
+                            threadId: ThreadId.make(props.gitControls.threadId),
+                            ...(teamBoardMenuList ? { history: true } : {}),
+                          }),
+                        type: "action" as const,
+                      },
+                    ]),
               ],
             },
             sharesBackground: true,
@@ -129,6 +147,7 @@ export function useThreadHeaderOptions(props: {
           }
         : null,
     [
+      linkMenu,
       teamBoardMenuLabel,
       teamBoardMenuList,
       navigation,
@@ -485,7 +504,16 @@ export function useThreadHeaderOptions(props: {
           ? () => <BotParkedHeaderTitle entry={parkedBot} maxWidth={botTitleWidth} />
           : discord
             ? `# ${title}`
-            : title,
+            : linkPeer !== null && linkLine !== null
+              ? () => (
+                  <LinkedChatHeaderTitle
+                    title={title}
+                    linkedLabel={linkLine}
+                    maxWidth={botTitleWidth}
+                    onOpenPeer={() => openThread(linkPeer)}
+                  />
+                )
+              : title,
     headerTitleStyle: props.usesNativeHeaderGlass
       ? {
           fontSize: 17,
@@ -513,7 +541,7 @@ export function useThreadHeaderOptions(props: {
           : compactRightHeaderItems,
     unstable_headerToolbarItems: () => [],
     unstable_headerSubtitle:
-      props.usesNativeHeaderGlass && bot === null && parkedBot === null
+      props.usesNativeHeaderGlass && bot === null && parkedBot === null && linkPeer === null
         ? privacy
           ? "Details hidden"
           : props.subtitle
@@ -533,6 +561,7 @@ export function useThreadHeaderOptions(props: {
       parkedBot?.bot,
       botStatus?.kind,
       botStatus?.label,
+      peerTitle,
       splitLeftHeaderItems,
       threadCenterHeaderItems,
       compactRightHeaderItems,

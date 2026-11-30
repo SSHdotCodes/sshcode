@@ -5,6 +5,11 @@ import { type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } f
 
 import { cn } from "~/lib/utils";
 import { observeResize } from "~/lib/observeResize";
+import {
+  handleHorizontalWheel,
+  horizontalScrollFadeClassName,
+  measureHorizontalScrollEdges,
+} from "../ui/horizontalScroll";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 
 const DROP_ATTRIBUTE = "data-chat-tab-drop";
@@ -71,10 +76,9 @@ export function SidebarChatTabs({
   const measure = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return;
-    const start = scroller.scrollLeft > 1;
-    const end = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
+    const next = measureHorizontalScrollEdges(scroller);
     setEdges((current) =>
-      current.start === start && current.end === end ? current : { start, end },
+      current.start === next.start && current.end === next.end ? current : next,
     );
   }, []);
   useLayoutEffect(measure, [measure, tabs, renaming]);
@@ -154,22 +158,10 @@ export function SidebarChatTabs({
         <div
           ref={scrollerRef}
           onScroll={measure}
-          onWheel={(event) => {
-            // A plain wheel scrolls the strip sideways.
-            if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-            event.currentTarget.scrollLeft += event.deltaY;
-          }}
+          onWheel={handleHorizontalWheel}
           className={cn(
             "flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto py-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
-            edges.start &&
-              edges.end &&
-              "[mask-image:linear-gradient(to_right,transparent,black_16px,black_calc(100%-16px),transparent)]",
-            edges.start &&
-              !edges.end &&
-              "[mask-image:linear-gradient(to_right,transparent,black_16px)]",
-            !edges.start &&
-              edges.end &&
-              "[mask-image:linear-gradient(to_right,black_calc(100%-16px),transparent)]",
+            horizontalScrollFadeClassName(edges),
           )}
         >
           {tabs.map((tab) =>

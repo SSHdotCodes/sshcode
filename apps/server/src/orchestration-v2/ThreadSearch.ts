@@ -33,6 +33,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { isKnownBotThread } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { compareThreadSearchOrder, threadSearchFolderName } from "@t3tools/shared/threadSearch";
+import { isTeamBoardNoteMessageId, TEAM_BOARD_NOTE_PREFIX } from "@t3tools/shared/teamBoardNote";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -178,6 +179,8 @@ const hiddenSearchMessage = (sql: SqlClient.SqlClient) => sql`EXISTS (
     )
 )`;
 
+const boardNotePattern = `${TEAM_BOARD_NOTE_PREFIX}*`;
+
 // The same activity fields as the chat list. Held queue entries do not replace
 // the displayed run, and pinning or renaming does not replace actual activity.
 const searchActivityColumns = (sql: SqlClient.SqlClient) => sql`
@@ -185,12 +188,14 @@ const searchActivityColumns = (sql: SqlClient.SqlClient) => sql`
     COALESCE(json_extract(t.payload_json, '$.unsettledAt'), ''),
     COALESCE((SELECT m.updated_at FROM orchestration_v2_projection_messages m
       WHERE m.thread_id = t.thread_id AND m.role = 'user'
+        AND m.message_id NOT GLOB ${boardNotePattern}
       ORDER BY m.updated_at DESC, m.message_id DESC LIMIT 1), ''),
     COALESCE(r.requested_at, ''), COALESCE(json_extract(r.payload_json, '$.startedAt'), ''),
     COALESCE(r.completed_at, '')
   ), ''), t.updated_at, t.created_at) AS activityAt,
   (SELECT m.message_id FROM orchestration_v2_projection_messages m
     WHERE m.thread_id = t.thread_id AND m.role = 'user' AND m.streaming = 0
+      AND m.message_id NOT GLOB ${boardNotePattern}
       AND COALESCE(json_extract(m.payload_json, '$.createdBy'), 'user') = 'user' AND NOT ${hiddenSearchMessage(sql)}
     ORDER BY m.created_at, m.message_id LIMIT 1) AS firstUserMessageId`;
 const joinSearchActivityRun = (sql: SqlClient.SqlClient) => sql`
@@ -210,6 +215,7 @@ export const readSearchBackfillBatch = (sql: SqlClient.SqlClient, cursor: number
   CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
   CROSS JOIN projection_projects p ON p.project_id = t.project_id
   WHERE m.rowid > ${cursor} AND m.streaming = 0 AND m.role IN ('user', 'assistant')
+    AND m.message_id NOT GLOB ${boardNotePattern}
     AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND ${visibleSearchThread(sql)}
   ORDER BY m.rowid LIMIT 100
 `;
@@ -336,7 +342,7 @@ export const make = Effect.gen(function* () {
     read(
       sql<{
         count: number;
-      }>`SELECT count(*) AS count FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND t.thread_id NOT GLOB ${`${MODEL_MANAGER_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${OVERVIEW_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${BOT_THREAD_ID_PREFIX}*`} AND m.streaming=0 AND m.role IN ('user','assistant') AND ${visibleThread}`,
+      }>`SELECT count(*) AS count FROM orchestration_v2_projection_messages m JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id JOIN projection_projects p ON p.project_id=t.project_id WHERE t.deleted_at IS NULL AND p.deleted_at IS NULL AND t.thread_id NOT GLOB ${`${MODEL_MANAGER_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${OVERVIEW_THREAD_ID_PREFIX}*`} AND t.thread_id NOT GLOB ${`${BOT_THREAD_ID_PREFIX}*`} AND m.streaming=0 AND m.role IN ('user','assistant') AND m.message_id NOT GLOB ${boardNotePattern} AND ${visibleThread}`,
     ).pipe(Effect.map((rows) => rows[0]?.count ?? 0)),
     Exit.match({ onSuccess: () => Duration.infinity, onFailure: () => Duration.zero }),
   );
@@ -419,6 +425,7 @@ export const make = Effect.gen(function* () {
           FROM orchestration_v2_projection_messages m
           WHERE m.thread_id = ${threadId} AND (m.created_at, m.message_id) > (${createdAt}, ${messageId})
             AND m.streaming = 0 AND m.role IN ('user','assistant') AND NOT ${hiddenMessage}
+            AND m.message_id NOT GLOB ${boardNotePattern}
           ORDER BY m.created_at, m.message_id LIMIT 100
         `).pipe(Effect.flatMap(decodeMessages));
             if (knownThreads.has(threadId)) yield* index.upsert(rows);
@@ -438,6 +445,7 @@ export const make = Effect.gen(function* () {
         JOIN projection_projects p ON p.project_id = t.project_id
         WHERE m.message_id IN ${sql.in(ids)} AND m.streaming = 0
           AND m.role IN ('user','assistant') AND t.deleted_at IS NULL
+          AND m.message_id NOT GLOB ${boardNotePattern}
           AND p.deleted_at IS NULL AND ${visibleThread} AND NOT ${hiddenMessage}
       `).pipe(Effect.flatMap(decodeMessages));
           const present = new Set(
@@ -594,6 +602,10 @@ export const make = Effect.gen(function* () {
           if (event.type === "message.updated") {
             const m = event.payload;
             if (isExcludedSearchThreadId(m.threadId)) return;
+            if (isTeamBoardNoteMessageId(m.id)) {
+              yield* index.removeMessage(m.id);
+              return;
+            }
             if (m.streaming || (m.role !== "user" && m.role !== "assistant")) {
               if (!streamingMessages.has(m.id)) {
                 yield* index.removeMessage(m.id);

@@ -1,5 +1,6 @@
 import {
   type EnvironmentId,
+  ORCHESTRATION_PROTOCOL_VERSION,
   type ServerConfig,
   type ServerConfigStreamEvent,
   type ServerProvider,
@@ -27,17 +28,18 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
+import { makeE2eRpcSocket } from "@t3tools/shared/e2e/client/rpcSocket";
 
 import { inflatingJson, withMessageCompression } from "./messageCompression.ts";
+import { E2eClient } from "../e2e/client.ts";
+import { e2eConnectionError } from "../e2e/failures.ts";
+import { inflateRpcBounded } from "../e2e/inflate.ts";
+import type { E2eSessionHandle } from "../e2e/registry.ts";
 import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "./protocol.ts";
 import { ConnectionTimings } from "../connection/timings.ts";
 import { NetworkTiming, RequestProgress, makeNetworkTiming } from "../connection/networkTiming.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
-import type {
-  ConnectionAttemptError,
-  ConnectionTransientError,
-  PreparedConnection,
-} from "../connection/model.ts";
+import type { ConnectionAttemptError, PreparedConnection } from "../connection/model.ts";
 import {
   ConnectionBlockedError,
   ConnectionTransientError as ConnectionTransientErrorClass,
@@ -205,6 +207,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   options: RpcSessionOptions = {},
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
+  const e2e = yield* Effect.serviceOption(E2eClient);
   const timings = yield* ConnectionTimings;
   const sharedTiming = yield* Effect.serviceOption(NetworkTiming);
   const serverConfigInput: ServerConfigSubscriptionInput = {
@@ -248,8 +251,16 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     let pingSentAt: bigint | undefined;
     let pingRoundTrip: { readonly milliseconds: number; readonly measuredAt: bigint } | undefined;
     const timeoutMs = (minimumMs: number) => network.budget(connection.httpBaseUrl, minimumMs);
+    const encrypted = connection.e2e === true;
+    if (encrypted && Option.isNone(e2e)) {
+      return yield* new ConnectionBlockedError({
+        reason: "configuration",
+        detail: `${connection.label} needs an encrypted connection, which this app can't make.`,
+      });
+    }
+    // An encrypted session carries whole, already inflated RPC messages: plain JSON (§4.4).
     const serialization =
-      options.messageCompression === true ? inflatingJson : RpcSerialization.json;
+      !encrypted && options.messageCompression === true ? inflatingJson : RpcSerialization.json;
     const layerSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
       ...serialization,
       makeUnsafe: () => {
@@ -317,7 +328,11 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       },
     });
     const connected = yield* Deferred.make<number>();
-    const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
+    const disconnected = yield* Deferred.make<never, ConnectionAttemptError>();
+    // How an encrypted connection ended, set before its socket reports the close.
+    let e2eFailure: ConnectionAttemptError | undefined;
+    // This connection's session, so its end never removes a newer one (H4).
+    let e2eSession: E2eSessionHandle | undefined;
     // Set when the socket closes because the server stopped answering, so the failure says so
     // instead of looking like the server closed the connection.
     const pingTimedOut = yield* Ref.make(false);
@@ -335,30 +350,69 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Effect.flatMap(([wasConnected, timedOut]) =>
           Deferred.fail(
             disconnected,
-            new ConnectionTransientErrorClass({
-              reason: "transport",
-              detail: `${
-                !wasConnected
-                  ? `${connection.label} could not establish a WebSocket connection.`
-                  : timedOut
-                    ? `${connection.label} stopped responding.`
-                    : `${connection.label} disconnected.`
-              }${networkHint}`,
-            }),
+            e2eFailure ??
+              new ConnectionTransientErrorClass({
+                reason: "transport",
+                detail: `${
+                  !wasConnected
+                    ? `${connection.label} could not establish a WebSocket connection.`
+                    : timedOut
+                      ? `${connection.label} stopped responding.`
+                      : `${connection.label} disconnected.`
+                }${networkHint}`,
+              }),
           ),
         ),
         Effect.asVoid,
       ),
     });
-    const socketUrl =
-      options.messageCompression === true
-        ? withMessageCompression(connection.socketUrl)
-        : connection.socketUrl;
-    const layerSocket = Socket.layerWebSocket(socketUrl, {
-      openTimeout: timeoutMs(
-        Duration.toMillis(Duration.fromInputUnsafe(timings.socketOpenTimeout)),
-      ),
-    }).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)));
+    const openTimeout = timeoutMs(
+      Duration.toMillis(Duration.fromInputUnsafe(timings.socketOpenTimeout)),
+    );
+    const layerSocket =
+      encrypted && Option.isSome(e2e)
+        ? Layer.effect(
+            Socket.Socket,
+            makeE2eRpcSocket({
+              address: connection.socketUrl,
+              environmentId: connection.environmentId,
+              primitives: e2e.value.platform.primitives,
+              trust: e2e.value.platform.trust,
+              clock: e2e.value.clock,
+              enrolledAt: e2e.value.platform.enrolledAt,
+              openSocket: e2e.value.platform.openSocket,
+              orchestrationProtocol: ORCHESTRATION_PROTOCOL_VERSION,
+              client: e2e.value.platform.client,
+              ...(e2e.value.platform.textCodec ? { textCodec: e2e.value.platform.textCodec } : {}),
+              inflateRpc: inflateRpcBounded,
+              // The supervisor owns reconnects.
+              retryDelay: () => undefined,
+              openTimeout,
+              // §5.7: each ciphertext record feeds the watchdog before it is decrypted.
+              onActivity: () => {
+                receivedAt = clock.monotonicTimeNanosUnsafe();
+                progress?.received();
+              },
+              onEvent: (event) => {
+                if (event.type === "open") {
+                  e2eSession = event.session;
+                  e2e.value.sessions.opened(connection.environmentId, event.session);
+                } else if ("stream" in event) {
+                  e2e.value.sessions.dispatch(connection.environmentId, event);
+                }
+              },
+              onEnd: (outcome) => {
+                e2eFailure = e2eConnectionError(outcome, connection.label) ?? undefined;
+                e2e.value.sessions.ended(connection.environmentId, e2eFailure, e2eSession);
+              },
+            }),
+          )
+        : Socket.layerWebSocket(
+            options.messageCompression === true
+              ? withMessageCompression(connection.socketUrl)
+              : connection.socketUrl,
+            { openTimeout },
+          ).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)));
     const layerProtocol = Layer.effect(
       RpcClient.Protocol,
       RpcClient.makeProtocolSocket({

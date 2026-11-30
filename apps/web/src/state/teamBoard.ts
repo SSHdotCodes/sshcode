@@ -2,6 +2,7 @@ import {
   createTeamBoardAtoms,
   createTeamBoardViewAtoms,
   teamBoardHistory,
+  teamBoardPill,
   type TeamBoardSeenStorage,
 } from "@t3tools/client-runtime/state/team-board";
 import {
@@ -104,9 +105,14 @@ export function openTeamBoard(ref: ScopedThreadRef, taskId: NodeId | null) {
   });
 }
 
-/** The header menu's entry: past pushes, or the one ended board a server without history keeps. */
+/** The header menu's entry: the live board while one is open, else past pushes (or the one ended board a server without history keeps). */
 export function openTeamBoardHistory(ref: ScopedThreadRef) {
-  const history = teamBoardHistory(appAtomRegistry.get(teamBoardEnvironment.summaryAtom(ref)));
+  const summary = appAtomRegistry.get(teamBoardEnvironment.summaryAtom(ref));
+  if (teamBoardPill(summary, null) !== null) {
+    openTeamBoard(ref, null);
+    return;
+  }
+  const history = teamBoardHistory(summary);
   if (history === null) return;
   appAtomRegistry.set(teamBoardOpenAtom(threadKey(ref)), {
     view: history.kind === "pushes" ? { kind: "history" } : { kind: "live", taskId: null },

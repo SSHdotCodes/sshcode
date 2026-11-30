@@ -1,6 +1,9 @@
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
 import { parseModelRef } from "@t3tools/shared/modelRefs";
-import type { ProviderInstanceId } from "@t3tools/contracts";
+export {
+  favoriteModelOptions,
+  planModelFavoriteToggle,
+} from "@t3tools/client-runtime/model-favorites";
 
 /** Current-model controls lead browsing; an active search leads with its results. */
 export function threadSettingsListItems<T>(catalogItems: ReadonlyArray<T>, searchQuery: string) {
@@ -9,10 +12,6 @@ export function threadSettingsListItems<T>(catalogItems: ReadonlyArray<T>, searc
     ...catalogItems,
     { kind: "catalogSettings", key: "catalogSettings" } as const,
   ];
-}
-
-export function modelFavoriteKey(provider: ProviderInstanceId, model: string): string {
-  return `${provider}:${model}`;
 }
 
 /** Keep catalog order within each group when favorites move to the front. */

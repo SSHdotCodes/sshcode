@@ -426,6 +426,7 @@ export function resolveScratchStart(input: {
     readonly isEnabled: boolean;
   }>;
   readonly usualEnvironmentId: EnvironmentId | null;
+  readonly preferredEnvironmentId?: EnvironmentId | null;
   readonly selectedEnvironmentId: EnvironmentId | null;
   /** Connected now and offering threads without a project. */
   readonly offersScratch: (environmentId: EnvironmentId) => boolean;
@@ -436,6 +437,19 @@ export function resolveScratchStart(input: {
     input.projects.find(
       (project) => project.environmentId === environmentId && input.isScratchProject(project),
     ) ?? null;
+  const preferred = input.preferredEnvironmentId;
+  if (
+    preferred &&
+    input.environments.some(
+      (environment) => environment.isEnabled && environment.environmentId === preferred,
+    ) &&
+    input.offersScratch(preferred)
+  ) {
+    const project = knownScratch(preferred);
+    return project
+      ? { kind: "open", project, refresh: true }
+      : { kind: "create", environmentId: preferred };
+  }
   const usual = input.environments.find(
     (environment) =>
       environment.isEnabled && environment.environmentId === input.usualEnvironmentId,

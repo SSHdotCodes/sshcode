@@ -332,6 +332,10 @@ it.live("signs in with a pairing code and issues a token only /mcp accepts", () 
         ),
       );
       expect(client).toMatchObject({ label: "Claude Code", access: "auto" });
+      const sessions = yield* auth.listSessions();
+      expect(sessions.find((session) => session.sessionId === client.sessionId)?.subject).toBe(
+        "mcp-client",
+      );
 
       // The same token is refused by the rest of the environment.
       const session = yield* handler(

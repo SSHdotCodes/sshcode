@@ -15,6 +15,7 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import { LINK_PEER_WRITE_DENIED, LINK_SUBAGENT_DENIED } from "../orchestration-v2/ThreadLinks.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegationModes.ts";
 import {
@@ -22,7 +23,10 @@ import {
   assertLiveCaller,
   assertTargetWithinLimits,
   type Caller,
+  linkOwner,
+  LinkOwnerCache,
   loadCaller,
+  peerSideOf,
   readCaller,
   resolveTaskThreadReference,
   unavailable,
@@ -95,7 +99,9 @@ export class Declaration<out Handler> {
   static {
     declare = (handle) =>
       new Declaration(builtHere, (params) =>
-        Effect.suspend(() => handle(params)).pipe(
+        Effect.suspend(() =>
+          handle(params).pipe(Effect.provideService(LinkOwnerCache, new Map())),
+        ).pipe(
           Effect.catchDefect((defect) =>
             Effect.logError("MCP tool handler failed", defect).pipe(
               Effect.andThen(Effect.fail(unavailable())),
@@ -204,10 +210,15 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<OrchestratorMcpThreadReference | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
+  options?: { readonly linkedPeerSend: true },
 ) =>
   declare((params: P) =>
     Effect.gen(function* () {
       const caller = yield* writingCaller;
+      // A linked chat's subagents, at any depth, are bound by its link, and only the linked
+      // chat itself sends across it.
+      const owner = yield* linkOwner(caller.threads, caller.caller);
+      const peerSend = options?.linkedPeerSend === true && owner?.id === caller.caller?.id;
       for (const threadReference of threads(params)) {
         if (threadReference === undefined || threadReference === caller.scope.thread?.threadId)
           continue;
@@ -217,6 +228,16 @@ export const writesThreads = <P, A, E, R>(
           threadReference,
         );
         if (threadId === caller.scope.thread?.threadId) continue;
+        // The peer's whole tree counts as the peer; the linked chat may only send to the peer.
+        const side = yield* peerSideOf(caller.threads, owner, threadId);
+        if (side !== undefined && !(peerSend && threadId === side))
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message:
+              options?.linkedPeerSend === true && !peerSend
+                ? LINK_SUBAGENT_DENIED
+                : LINK_PEER_WRITE_DENIED,
+          });
         const target = yield* caller.threads
           .getThreadShell(threadId)
           .pipe(Effect.mapError(unavailable));
@@ -229,7 +250,12 @@ export const writesThreads = <P, A, E, R>(
       // refusal here, since handlers wrap dispatch errors their own way.
       const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
       return yield* handle(params).pipe(
-        Effect.provideService(DispatchModeLimit, { ...caller.limits, refused }),
+        Effect.provideService(DispatchModeLimit, {
+          ...caller.limits,
+          refused,
+          ...(caller.caller === undefined ? {} : { callerThreadId: owner?.id ?? caller.caller.id }),
+          ...(peerSend || owner === undefined ? options : {}),
+        }),
         Effect.catch((error) =>
           Effect.flatMap(Ref.get(refused), (refusal) =>
             Effect.fail<E | OrchestratorMcpFailure>(

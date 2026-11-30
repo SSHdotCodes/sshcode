@@ -4,6 +4,24 @@ import * as NodeURL from "node:url";
 
 import { expect, it } from "vite-plus/test";
 
+import { relayPathMatches } from "./DesktopBrowserChannel.ts";
+
+it("opens the CDP relay only for its exact secret path", () => {
+  const secret = "test-relay-secret-0001".padEnd(32, "0");
+  expect(relayPathMatches(`/${secret}`, secret)).toBe(true);
+  expect(relayPathMatches(`/${secret}?x=1`, secret)).toBe(true);
+  for (const url of [
+    "/",
+    "",
+    `/${secret}x`,
+    `/${secret.slice(0, -1)}`,
+    `/x/${secret}`,
+    `${secret}`,
+  ]) {
+    expect(relayPathMatches(url, secret)).toBe(false);
+  }
+});
+
 it("receives desktop messages and exits while the parent keeps both input pipes open", async () => {
   const child = NodeChildProcess.spawn(
     process.execPath,

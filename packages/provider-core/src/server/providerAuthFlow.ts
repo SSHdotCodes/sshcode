@@ -73,6 +73,9 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   ) => Effect.Effect<void, ProviderSetupError, Scope.Scope>;
   readonly logout: Effect.Effect<void | string, ProviderSetupError>;
   readonly timeoutMs?: number;
+  readonly timeoutMessage?: string;
+  /** Device codes are useful only while the initiating settings view is open. */
+  readonly cancelWhenUnobserved?: boolean;
 }) {
   const scope = yield* Scope.Scope;
   const crypto = yield* Crypto.Crypto;
@@ -92,6 +95,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
   let active: Flow | undefined;
   let operation: "idle" | "auth" | "stopping" | "closed" = "idle";
   const sessions = new Set<Scope.Closeable>();
+  const observers = new Map<string, number>();
   const stopOwnedSessions = Effect.suspend(() =>
     Effect.forEach(Array.from(sessions), (session) => Scope.close(session, Exit.void), {
       discard: true,
@@ -234,6 +238,12 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
     start: (owner, stopSessions = Effect.void, selectedMethodId, returnUrl, callbackMode) =>
       lock.withPermit(
         Effect.gen(function* () {
+          if (options.cancelWhenUnobserved && !observers.has(owner))
+            return yield* new ProviderSetupError({
+              instanceId: options.instanceId,
+              operation: "start",
+              detail: "Open the provider settings to start sign-in.",
+            });
           if (operation === "auth" && active?.owner === owner) return snapshot.value.state;
           if (operation !== "idle")
             return yield* new ProviderSetupError({
@@ -319,7 +329,7 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                   new ProviderSetupError({
                     instanceId: options.instanceId,
                     operation: "start",
-                    detail: "Sign-in expired. Start again.",
+                    detail: options.timeoutMessage ?? "Sign-in expired. Start again.",
                   }),
                 ),
             }),
@@ -492,8 +502,8 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
         if (Exit.isFailure(result)) return yield* Effect.failCause(result.cause);
         return state;
       }).pipe(Effect.uninterruptible),
-    subscribe: (owner) =>
-      SubscriptionRef.changes(snapshot).pipe(
+    subscribe: (owner) => {
+      const changes = SubscriptionRef.changes(snapshot).pipe(
         Stream.map((current) =>
           current.owner === null || current.owner === owner
             ? current.state
@@ -508,7 +518,26 @@ export const make = Effect.fn("ProviderAuthFlow.make")(function* (options: {
                   : current.state.message,
               },
         ),
-      ),
+      );
+      if (!options.cancelWhenUnobserved) return changes;
+      return Stream.unwrap(
+        Effect.acquireRelease(
+          Effect.sync(() => observers.set(owner, (observers.get(owner) ?? 0) + 1)),
+          () =>
+            Effect.gen(function* () {
+              const remaining = (observers.get(owner) ?? 1) - 1;
+              if (remaining > 0) {
+                observers.set(owner, remaining);
+                return;
+              }
+              observers.delete(owner);
+              const flow = active;
+              if (flow?.owner === owner)
+                yield* controller.cancel(owner, flow.id).pipe(Effect.ignore);
+            }),
+        ).pipe(Effect.as(changes)),
+      );
+    },
   };
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {

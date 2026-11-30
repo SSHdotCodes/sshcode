@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DeviceHostUnavailableError,
   DeviceOperationError,
@@ -174,7 +175,7 @@ it.effect("registers the device tools and returns the screenshot as image conten
         .pipe(callWith(["preview"]), Effect.provideService(McpSchema.McpServerClient, client));
       expect(denied.isError).toBe(true);
     }),
-  ).pipe(Effect.provide(layerTest)),
+  ).pipe(Effect.provide(layerTest), Effect.provideService(HostProcess.Platform, "darwin")),
 );
 
 it.effect.each([
@@ -215,6 +216,7 @@ it.effect.each([
     expect(JSON.stringify(result)).not.toContain("private command output");
   }).pipe(
     Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provide(
       McpHttpServer.layerDeviceToolkit.pipe(
         Layer.provideMerge(McpServer.McpServer.layer),
@@ -255,6 +257,7 @@ it.effect("rejects unavailable agent access before booting or opening a device",
     );
   }).pipe(
     Effect.scoped,
+    Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provide(
       McpHttpServer.layerDeviceToolkit.pipe(
         Layer.provideMerge(McpServer.McpServer.layer),

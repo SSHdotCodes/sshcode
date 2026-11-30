@@ -1,3 +1,4 @@
+import { threadLinkShell, withLinkStateOf } from "./ThreadLinks.ts";
 import { makeMessageDispatchHistory, javascriptTrimWhitespace } from "./MessageDispatchHistory.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import { isShownRunItem } from "./modelSwitch.ts";
@@ -1252,7 +1253,6 @@ export function applyToProjection(
         ...base,
         thread: applyThreadPullRequestLinkUpdate(projection.thread, event.payload),
       };
-    case "thread.created":
     case "thread.archived":
     case "thread.unarchived":
     case "thread.deleted":
@@ -1273,15 +1273,20 @@ export function applyToProjection(
     case "thread.provider-switched":
       return {
         ...base,
-        thread: event.payload,
+        thread:
+          event.threadLinkChanged === true
+            ? event.payload
+            : withLinkStateOf(event.payload, projection.thread),
       };
+    case "thread.created":
+      return { ...base, thread: withLinkStateOf(event.payload, undefined) };
     // Visited tracking is read state, not activity: skip the updatedAt bump so
     // viewing a thread does not surface it as recently active.
     case "thread.visited":
     case "thread.marked-unread":
       return {
         ...projection,
-        thread: event.payload,
+        thread: withLinkStateOf(event.payload, projection.thread),
       };
     case "run.created":
     case "run.updated":
@@ -1840,7 +1845,8 @@ const decodeSubagentPayload = Schema.decodeUnknownEffect(
 const decodeProviderSessionPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderSessionJsonSchema),
 );
-const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
+/** Decodes a provider thread's projection row `payload_json`. */
+export const decodeProviderThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderThreadJsonSchema),
 );
 const decodeProviderTurnPayload = Schema.decodeUnknownEffect(
@@ -2366,6 +2372,7 @@ export function threadShellFromProjection(
     interactionMode: projection.thread.interactionMode,
     branch: projection.thread.branch,
     worktreePath: projection.thread.worktreePath,
+    ...threadLinkShell(projection.thread),
     pullRequests: threadPullRequestsOf(projection.thread),
     ...((projection.thread.pinnedMessages?.length ?? 0) === 0
       ? {}
@@ -2707,6 +2714,7 @@ function shellFromState(input: {
     interactionMode: input.state.thread.interactionMode,
     branch: input.state.thread.branch,
     worktreePath: input.state.thread.worktreePath,
+    ...threadLinkShell(input.state.thread),
     pullRequests: threadPullRequestsOf(input.state.thread),
     ...((input.state.thread.pinnedMessages?.length ?? 0) === 0
       ? {}
@@ -3025,7 +3033,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           case "thread.interaction-mode-updated":
           case "thread.model-selection-updated":
           case "thread.provider-switched": {
-            const payloadJson = yield* encodeThreadPayload(event.payload);
+            const payloadJson = yield* encodeThreadPayload(
+              event.type === "thread.created"
+                ? withLinkStateOf(event.payload, undefined)
+                : event.payload,
+            );
             const payload = parseEncodedPayload(payloadJson);
             yield* sql`
               INSERT INTO orchestration_v2_projection_threads (
@@ -3071,7 +3083,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 updated_at = excluded.updated_at,
                 archived_at = excluded.archived_at,
                 deleted_at = excluded.deleted_at,
-                payload_json = excluded.payload_json
+                payload_json = CASE
+                  WHEN ${event.type !== "thread.created" && event.threadLinkChanged === true ? 1 : 0} THEN excluded.payload_json
+                  -- Routine updates keep the stored link state: every link, the mirror and the guard.
+                  WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLink') IS NOT NULL
+                    OR json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinks') IS NOT NULL
+                    OR json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard') IS NOT NULL
+                    OR json_type(excluded.payload_json, '$.threadLink') IS NOT NULL
+                    OR json_type(excluded.payload_json, '$.threadLinks') IS NOT NULL
+                    OR json_type(excluded.payload_json, '$.threadLinkGuard') IS NOT NULL
+                    THEN json_remove(
+                      json_set(
+                        json_remove(excluded.payload_json, '$.threadLink', '$.threadLinks', '$.threadLinkGuard'),
+                        '$.threadLink', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLink'),
+                        '$.threadLinks', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLinks'),
+                        '$.threadLinkGuard', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard')
+                      ),
+                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLink') IS NULL THEN '$.threadLink' ELSE '$.__kept' END,
+                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinks') IS NULL THEN '$.threadLinks' ELSE '$.__kept' END,
+                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard') IS NULL THEN '$.threadLinkGuard' ELSE '$.__kept' END
+                    )
+                  ELSE excluded.payload_json
+                END
             `;
             if (event.type === "thread.created" || event.type === "thread.deleted") {
               yield* invalidateMessageBoxesIfCommitted(event.payload.id);
@@ -8132,15 +8165,54 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       sql
         .withTransaction(
           Effect.gen(function* () {
-            const records = yield* getThreadRecords(threadId, ["runs", "attempts"]);
+            const threadRows = yield* sql<{ readonly fork_type: string | null }>`
+              SELECT json_extract(payload_json, '$.forkedFrom.type') AS fork_type
+              FROM orchestration_v2_projection_threads
+              WHERE thread_id = ${threadId}
+              LIMIT 1
+            `;
             // Non-forked threads (the common case) seek directly on the covering
             // (thread_id, ordinal, turn_item_id) index and walk bounded chunks
             // instead of scanning every item in the thread.
-            if (records.thread.forkedFrom?.type !== "run" && options.limit > 0) {
-              const { hiddenItems, hiddenIdSet } = yield* readHiddenTimelineItems(
-                threadId,
-                records,
-              );
+            if (
+              threadRows[0] !== undefined &&
+              threadRows[0].fork_type !== "run" &&
+              options.limit > 0
+            ) {
+              // Hiding needs only rolled-back/cancelled runs and superseded attempts.
+              // Decoding every run instead cost ~400 ms per page on a 3,000-run thread.
+              const hiddenRuns = yield* sql<{
+                readonly run_id: string;
+                readonly status: OrchestrationV2Run["status"];
+                readonly retain: number | null;
+              }>`
+                SELECT run_id, status,
+                  json_extract(payload_json, '$.retainQueuedMessage') AS retain
+                FROM orchestration_v2_projection_runs
+                  INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+                WHERE thread_id = ${threadId} AND status IN ('rolled_back', 'cancelled')
+              `;
+              const supersededAttempts = yield* sql<{
+                readonly run_id: string;
+                readonly root_node_id: string;
+              }>`
+                SELECT run_id, root_node_id
+                FROM orchestration_v2_projection_run_attempts
+                  INDEXED BY orchestration_v2_projection_run_attempts_thread_idx
+                WHERE thread_id = ${threadId} AND status = 'superseded'
+              `;
+              const { hiddenItems, hiddenIdSet } = yield* readHiddenTimelineItems(threadId, {
+                runs: hiddenRuns.map((run) => ({
+                  id: RunId.make(run.run_id),
+                  status: run.status,
+                  ...(run.retain === 1 ? { retainQueuedMessage: true as const } : {}),
+                })),
+                attempts: supersededAttempts.map((attempt) => ({
+                  runId: RunId.make(attempt.run_id),
+                  rootNodeId: NodeId.make(attempt.root_node_id),
+                  status: "superseded" as const,
+                })),
+              });
               const countRows = yield* sql<{ readonly count: number }>`
                 SELECT COUNT(*) AS count
                 FROM orchestration_v2_projection_turn_items

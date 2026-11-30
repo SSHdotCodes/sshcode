@@ -69,6 +69,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -84,7 +85,11 @@ import {
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import { SubagentsEnabled } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  currentAgentBehavior,
+  orchestrationInstructionsFor,
+  SubagentsEnabled,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   makePiRpcConnection,
   parsePiModelSlug,
@@ -559,6 +564,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
     driver: PI_PROVIDER,
     getCapabilities: () => Effect.succeed(PiProviderCapabilitiesV2),
     planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+    ignoresInteractionMode: true,
     openSession: Effect.fn("PiAdapterV2.openSession")(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) {
@@ -600,6 +606,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
         subagentsOff: !subagentsEnabledFor(input.threadId),
+        // Settings > Agents levels at launch, as other harnesses read them per session;
+        // a bot home chat also gets its bot block.
+        instructions: `${orchestrationInstructionsFor(
+          input.threadId,
+          subagentsEnabledFor,
+          input.isSubagent === true,
+        ).trim()}\n\n${buildRuntimeInstructions({ harness: "Pi" })}`,
+        lowTokens: currentAgentBehavior().tokens === "low",
         ...(input.isSubagent ? { isSubagent: true } : {}),
       });
       const scopedLaunch = yield* agentScope.wrap({

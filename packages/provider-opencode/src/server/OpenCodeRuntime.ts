@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Random server password for a spawned OpenCode 1.x server.
+import * as NodeCrypto from "node:crypto";
 import * as NodeURL from "node:url";
 
 import type { ChatAttachment, ProviderApprovalDecision, RuntimeMode } from "@t3tools/contracts";
@@ -729,11 +731,16 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         env: input.environment,
       });
       const spawnCommand = yield* resolveCommand(launch.command, launch.args, input.environment);
-      const serverPassword = resolveOpenCodeServerPassword({
-        external: false,
-        ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
-        ...(input.environment !== undefined ? { environment: input.environment } : {}),
-      });
+      // OpenCode 1.x serves without a password unless given one, and loopback
+      // alone keeps out neither another local program nor a browser page. A
+      // server T3 starts always has one: the configured one, or a fresh one
+      // that only this process and the child's environment hold.
+      const serverPassword =
+        resolveOpenCodeServerPassword({
+          external: false,
+          ...(input.serverPassword !== undefined ? { serverPassword: input.serverPassword } : {}),
+          ...(input.environment !== undefined ? { environment: input.environment } : {}),
+        }) || NodeCrypto.randomBytes(32).toString("base64url");
 
       // Scopes close in reverse order. Forking this before the group kill is
       // registered forgets the ledger entry only once the group is stopped.
@@ -745,7 +752,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             shell: spawnCommand.shell,
             env: {
               ...input.environment,
-              ...(serverPassword !== undefined ? { OPENCODE_SERVER_PASSWORD: serverPassword } : {}),
+              OPENCODE_SERVER_PASSWORD: serverPassword,
               // Respect an OPENCODE_CONFIG_CONTENT provided by the caller or
               // the inherited process environment, only falling back to the
               // empty config when neither is set. Setting it unconditionally
@@ -918,14 +925,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
             createOpenCodeSdkClient({
               baseUrl: url,
               directory: input.directory,
-              ...(serverPassword !== undefined ? { serverPassword } : {}),
+              serverPassword,
             }),
           )
       );
 
       return {
         url,
-        ...(serverPassword !== undefined ? { serverPassword } : {}),
+        serverPassword,
         version,
         isRunning: child.isRunning.pipe(Effect.orElseSucceed(() => false)),
         exitCode: child.exitCode.pipe(

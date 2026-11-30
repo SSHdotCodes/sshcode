@@ -225,6 +225,9 @@ describe("UnansweredQuestionReactor", () => {
           answers: {
             q1: "No answer after 10 minutes, so going with the recommended option: Wake after 2 minutes (Recommended)",
           },
+          selectedOptionLabelsByQuestionId: {
+            q1: ["Wake after 2 minutes (Recommended)"],
+          },
         } as unknown as OrchestrationV2Command);
 
         yield* TestClock.adjust("2 hours");

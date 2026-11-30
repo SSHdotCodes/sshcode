@@ -1,3 +1,5 @@
+import * as EventSink from "./EventSink.ts";
+import { linkById, linkedPeerPrompt, prepareThreadLinkAwareness } from "./ThreadLinks.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
   MessageId,
@@ -93,6 +95,7 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
 
     const load = (input: {
       readonly threadId: ThreadId;
@@ -356,6 +359,41 @@ export const layer: Layer.Layer<
               cause: "The persisted steering message or target run is missing.",
             });
           }
+          const linkedThread =
+            message.linkedPeer === undefined
+              ? undefined
+              : yield* projections.getThread(input.threadId);
+          if (
+            message.linkedPeer !== undefined &&
+            linkById(linkedThread, message.linkedPeer.linkId) === undefined
+          )
+            return;
+          if (linkedThread !== undefined) {
+            const { runtimeRequests } = yield* projections.getThreadRecords(
+              input.threadId,
+              ["runtimeRequests"],
+              {
+                pendingRuntimeRequestsOnly: true,
+              },
+            );
+            if (runtimeRequests.length > 0) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "steer",
+                providerTurnId: input.providerTurnId,
+                queueFollowUp: true,
+                cause: "A user request needs an answer before peer delivery.",
+              });
+            }
+          }
+          const awareness =
+            linkedThread === undefined
+              ? []
+              : yield* prepareThreadLinkAwareness(
+                  linkedThread,
+                  projections,
+                  loaded.providerThread.id,
+                );
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -364,10 +402,16 @@ export const layer: Layer.Layer<
               providerTurnId: loaded.providerTurn.id,
               message: {
                 messageId: message.id,
-                text: projectComposerContextForProvider({
-                  text: message.text,
-                  records: message.context?.records ?? [],
-                }),
+                text:
+                  awareness.map((note) => note.text).join("") +
+                  linkedPeerPrompt(
+                    message.linkedPeer,
+                    projectComposerContextForProvider({
+                      text: message.text,
+                      records: message.context?.records ?? [],
+                    }),
+                    message.senderThreadId,
+                  ),
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -380,6 +424,17 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              Effect.tap(() =>
+                awareness.length === 0 || Option.isNone(eventSink)
+                  ? Effect.void
+                  : eventSink.value
+                      .acknowledgeThreadLink({
+                        threadId: input.threadId,
+                        receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
+                        messageId: message.id,
+                      })
+                      .pipe(Effect.ignore),
+              ),
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   const current = yield* projections.getProviderControlContext(

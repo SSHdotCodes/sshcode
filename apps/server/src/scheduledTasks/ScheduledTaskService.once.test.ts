@@ -10,6 +10,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -59,6 +60,7 @@ const makeHarness = (
           }),
       }),
       Layer.mock(SecretRequests.SecretRequests)({}),
+      Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         sendToThread: (send) =>
           Effect.sync(() => {
@@ -373,6 +375,7 @@ it.effect(
                 NodeCrypto.layer,
                 Layer.mock(Scheduler.Scheduler)({ register: () => Effect.void }),
                 Layer.mock(SecretRequests.SecretRequests)({}),
+                Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
                 Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
                 Layer.mock(ThreadManagement.ThreadManagementService)({
                   sendToThread: () => Effect.die("fixture dispatch failure"),

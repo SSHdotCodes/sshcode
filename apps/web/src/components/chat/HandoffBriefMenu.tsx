@@ -40,10 +40,7 @@ export function HandoffBriefMenu(props: {
 
   return (
     <Menu>
-      <MenuTrigger
-        className="inline-flex min-w-0 items-center gap-0.5 rounded-sm px-1 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        aria-label="Who writes the handoff brief"
-      >
+      <MenuTrigger aria-label="Who writes the handoff brief" className="min-w-0" variant="inline">
         <span className="truncate">{triggerLabel}</span>
         <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0" />
       </MenuTrigger>

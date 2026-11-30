@@ -24,6 +24,8 @@ export interface DispatchModeRefusal extends DispatchModes {
  * report it however the code in between wrapped the dispatch error.
  */
 export interface DispatchModeLimitValue extends DispatchModes {
+  readonly callerThreadId?: ThreadId;
+  readonly linkedPeerSend?: true;
   readonly refused?: Ref.Ref<DispatchModeRefusal | undefined>;
 }
 

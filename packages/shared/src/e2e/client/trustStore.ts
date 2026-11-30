@@ -1,0 +1,375 @@
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Result from "effect/Result";
+
+import type { MacPin } from "../keyStores.ts";
+import {
+  checkX25519Secret,
+  KEY_BYTES,
+  noblePrimitives,
+  type X25519KeyPair,
+} from "../primitives.ts";
+
+export const DEVICE_KEY_ITEM = "t3code.e2e.device-key";
+export const PIN_ITEM_PREFIX = "t3code.e2e.pin.";
+export const PLAIN_CHOICE_ITEM_PREFIX = "t3code.e2e.plain.";
+
+/** Explicit per-server plaintext choice in the public build (§13.3, A-E17.2). */
+export interface PlaintextChoice {
+  readonly v: 1;
+  /** Canonical normalized `hostname:port` the choice is bound to. */
+  readonly hostPort: string;
+  readonly chosenAt: string;
+}
+
+export class ClientTrustError extends Error {
+  readonly reason: "corrupt" | "unavailable" | "changed";
+
+  constructor(reason: ClientTrustError["reason"]) {
+    super(`Client E2E storage: ${reason}`);
+    this.reason = reason;
+  }
+}
+
+export interface ClientTrustStore {
+  readonly readDeviceKey: () => Promise<X25519KeyPair | undefined>;
+  readonly readPin: (environmentId: string) => Promise<MacPin | undefined>;
+  /** The caller retains this key across attempts and clears it when enrollment ends. */
+  readonly prepareEnrollment: (
+    environmentId: string,
+    makeKey: () => X25519KeyPair,
+  ) => Promise<PreparedEnrollment>;
+  /** An authenticated removal supplies the pin it authenticated against. A local forget omits it. */
+  readonly removePin: (environmentId: string, expected?: MacPin) => Promise<void>;
+  /** Returns the stored plaintext choice only when the environment has no pin (§13.3). */
+  readonly readPlaintextChoice: (environmentId: string) => Promise<PlaintextChoice | undefined>;
+  /** Stores an explicit user plaintext choice; refuses if a pin exists (§13.3). */
+  readonly setPlaintextChoice: (environmentId: string, choice: PlaintextChoice) => Promise<void>;
+  /** Removes any stored plaintext choice ("Stop connecting without encryption", §13.3). */
+  readonly clearPlaintextChoice: (environmentId: string) => Promise<void>;
+  readonly watchPin: (environmentId: string, onChange: () => void) => () => void;
+}
+
+export interface PreparedEnrollment {
+  readonly key: X25519KeyPair;
+  readonly pin: MacPin | undefined;
+  /** Call only after the first encrypted record validates as ready. */
+  readonly commit: (pin: MacPin) => Promise<void>;
+}
+
+interface TrustTransaction {
+  get(key: string): unknown;
+  /** Take a snapshot of byte values before returning. */
+  set(key: string, value: string | Uint8Array): void;
+  delete(key: string): void;
+}
+
+export interface ClientTrustStorage {
+  readonly keyFormat: "base64url" | "bytes";
+  /** The operation is synchronous so IndexedDB can queue writes from its last read callback. */
+  readonly transact: <A>(
+    keys: ReadonlyArray<string>,
+    mode: "readonly" | "readwrite",
+    operation: (items: TrustTransaction) => A,
+  ) => Promise<A>;
+  readonly announcePinChange: (environmentId: string) => void;
+  readonly watchPin: ClientTrustStore["watchPin"];
+}
+
+function keyBytes(value: string): Uint8Array {
+  if (value.length !== 43 || !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value)) {
+    throw new ClientTrustError("corrupt");
+  }
+  return Result.getOrThrow(Base64Url.decode(value));
+}
+
+function readKey(raw: unknown, format: ClientTrustStorage["keyFormat"]): X25519KeyPair | undefined {
+  if (raw === undefined) return undefined;
+  let privateKey: Uint8Array | undefined;
+  try {
+    if (format === "bytes" && raw instanceof Uint8Array) privateKey = Uint8Array.from(raw);
+    if (format === "base64url" && typeof raw === "string") privateKey = keyBytes(raw);
+    if (!privateKey) throw new ClientTrustError("corrupt");
+    return { privateKey, publicKey: noblePrimitives.publicKey(privateKey) };
+  } catch {
+    privateKey?.fill(0);
+    throw new ClientTrustError("corrupt");
+  }
+}
+
+function readPin(raw: unknown): MacPin | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    if (typeof raw !== "string") throw new ClientTrustError("corrupt");
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("v" in value) ||
+      value.v !== 1 ||
+      !("s" in value) ||
+      typeof value.s !== "string" ||
+      !("enrolledAt" in value) ||
+      typeof value.enrolledAt !== "string" ||
+      !("deviceId" in value) ||
+      typeof value.deviceId !== "string" ||
+      value.deviceId.length === 0 ||
+      value.enrolledAt.length === 0
+    ) {
+      throw new ClientTrustError("corrupt");
+    }
+    const publicKey = keyBytes(value.s);
+    checkX25519Secret(noblePrimitives.equal, publicKey);
+    return { v: 1, publicKey, enrolledAt: value.enrolledAt, deviceId: value.deviceId };
+  } catch {
+    throw new ClientTrustError("corrupt");
+  }
+}
+
+function pinValue(pin: MacPin): string {
+  checkX25519Secret(noblePrimitives.equal, pin.publicKey);
+  if (pin.v !== 1 || !pin.enrolledAt.length || !pin.deviceId.length)
+    throw new ClientTrustError("corrupt");
+  return JSON.stringify({
+    v: pin.v,
+    s: Base64Url.encode(pin.publicKey),
+    enrolledAt: pin.enrolledAt,
+    deviceId: pin.deviceId,
+  });
+}
+
+function pinStamp(raw: unknown): string | undefined | false {
+  // Other IndexedDB value types are corrupt and can never replace a valid pin.
+  return typeof raw === "string" || raw === undefined ? raw : false;
+}
+
+function keyStamp(raw: unknown): string | undefined | false {
+  if (raw === undefined) return undefined;
+  if (!(raw instanceof Uint8Array) && typeof raw !== "string") return false;
+  const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : raw;
+  const digest = noblePrimitives.hash(bytes);
+  try {
+    return Base64Url.encode(digest);
+  } finally {
+    digest.fill(0);
+    if (typeof raw === "string") bytes.fill(0);
+  }
+}
+
+function pinItem(id: string): string {
+  if (!id.length) throw new ClientTrustError("corrupt");
+  return PIN_ITEM_PREFIX + id;
+}
+
+function plainItem(id: string): string {
+  if (!id.length) throw new ClientTrustError("corrupt");
+  return PLAIN_CHOICE_ITEM_PREFIX + id;
+}
+
+function readPlaintextChoiceValue(raw: unknown): PlaintextChoice | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    if (typeof raw !== "string") throw new ClientTrustError("corrupt");
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("v" in value) ||
+      value.v !== 1 ||
+      !("hostPort" in value) ||
+      typeof value.hostPort !== "string" ||
+      value.hostPort.length === 0 ||
+      /\s/.test(value.hostPort) ||
+      !("chosenAt" in value) ||
+      typeof value.chosenAt !== "string" ||
+      value.chosenAt.length === 0
+    ) {
+      throw new ClientTrustError("corrupt");
+    }
+    return { v: 1, hostPort: value.hostPort, chosenAt: value.chosenAt };
+  } catch {
+    throw new ClientTrustError("corrupt");
+  }
+}
+
+function plainChoiceValue(choice: PlaintextChoice): string {
+  if (
+    choice.v !== 1 ||
+    !choice.hostPort.length ||
+    /\s/.test(choice.hostPort) ||
+    !choice.chosenAt.length
+  ) {
+    throw new ClientTrustError("corrupt");
+  }
+  return JSON.stringify({
+    v: choice.v,
+    hostPort: choice.hostPort,
+    chosenAt: choice.chosenAt,
+  });
+}
+
+export function createClientTrustStore(storage: ClientTrustStorage): ClientTrustStore {
+  async function transact<A>(
+    keys: ReadonlyArray<string>,
+    mode: "readonly" | "readwrite",
+    operation: (items: TrustTransaction) => A,
+  ): Promise<A> {
+    try {
+      return await storage.transact(keys, mode, operation);
+    } catch (error) {
+      if (error instanceof ClientTrustError) throw error;
+      throw new ClientTrustError("unavailable");
+    }
+  }
+
+  function encodeKey(privateKey: Uint8Array) {
+    try {
+      checkX25519Secret(noblePrimitives.equal, privateKey);
+    } catch {
+      throw new ClientTrustError("corrupt");
+    }
+    return storage.keyFormat === "bytes" ? privateKey : Base64Url.encode(privateKey);
+  }
+
+  return {
+    async readDeviceKey() {
+      let key: X25519KeyPair | undefined;
+      try {
+        return await transact(
+          [DEVICE_KEY_ITEM],
+          "readonly",
+          (items) => (key = readKey(items.get(DEVICE_KEY_ITEM), storage.keyFormat)),
+        );
+      } catch (error) {
+        key?.privateKey.fill(0);
+        throw error;
+      }
+    },
+    readPin(id) {
+      const item = pinItem(id);
+      return transact([item], "readonly", (items) => readPin(items.get(item)));
+    },
+    async prepareEnrollment(id, makeKey) {
+      const item = pinItem(id);
+      const plain = plainItem(id);
+      const keys = [DEVICE_KEY_ITEM, item];
+      const commitKeys = [DEVICE_KEY_ITEM, item, plain];
+      let ownedKey: X25519KeyPair | undefined;
+      try {
+        return await transact(keys, "readwrite", (items) => {
+          const rawKey = items.get(DEVICE_KEY_ITEM);
+          const rawPin = items.get(item);
+          let originalPin = pinStamp(rawPin);
+          let storedPin: MacPin | undefined;
+          try {
+            storedPin = readPin(rawPin);
+          } catch {
+            // Explicit enrollment may repair a corrupt pin after ready.
+          }
+          let existing: X25519KeyPair | undefined;
+          let repairing = false;
+          try {
+            existing = readKey(rawKey, storage.keyFormat);
+          } catch (error) {
+            if (!(error instanceof ClientTrustError) || error.reason !== "corrupt") throw error;
+            repairing = true;
+          }
+          const key = (ownedKey = existing ?? makeKey());
+          const encoded = encodeKey(key.privateKey);
+          if (!existing) {
+            const publicKey = noblePrimitives.publicKey(key.privateKey);
+            if (
+              !noblePrimitives.equal(publicKey, key.publicKey) ||
+              publicKey.length !== KEY_BYTES
+            ) {
+              throw new ClientTrustError("corrupt");
+            }
+            if (!repairing) items.set(DEVICE_KEY_ITEM, encoded);
+          }
+          const desiredKey = keyStamp(encoded);
+          const originalKey = repairing ? keyStamp(rawKey) : desiredKey;
+          return {
+            key,
+            get pin() {
+              return storedPin;
+            },
+            async commit(pin) {
+              const nextPin = pinValue(pin);
+              // The socket can release the enrollment key before this transaction gets its lock.
+              const repairKey = repairing ? Uint8Array.from(key.privateKey) : undefined;
+              try {
+                const repairValue = repairKey ? encodeKey(repairKey) : undefined;
+                if (repairValue !== undefined && keyStamp(repairValue) !== desiredKey) {
+                  throw new ClientTrustError("changed");
+                }
+                await transact(commitKeys, "readwrite", (current) => {
+                  const currentKey = keyStamp(current.get(DEVICE_KEY_ITEM));
+                  if (
+                    (currentKey !== originalKey && currentKey !== desiredKey) ||
+                    pinStamp(current.get(item)) !== originalPin
+                  ) {
+                    throw new ClientTrustError("changed");
+                  }
+                  if (repairValue !== undefined && currentKey !== desiredKey) {
+                    current.set(DEVICE_KEY_ITEM, repairValue);
+                  }
+                  current.set(item, nextPin);
+                  // Enrolling a Mac atomically deletes any public-build plaintext choice (§13.3).
+                  if (current.get(plain) !== undefined) current.delete(plain);
+                });
+              } finally {
+                repairKey?.fill(0);
+              }
+              originalPin = nextPin;
+              storedPin = readPin(nextPin);
+              storage.announcePinChange(id);
+            },
+          };
+        });
+      } catch (error) {
+        ownedKey?.privateKey.fill(0);
+        throw error;
+      }
+    },
+    async removePin(id, expected) {
+      const item = pinItem(id);
+      const removed = await transact([item], "readwrite", (items) => {
+        const current = items.get(item);
+        if (current === undefined) return false;
+        if (expected && pinValue(readPin(current)!) !== pinValue(expected)) return false;
+        items.delete(item);
+        return true;
+      });
+      if (removed) storage.announcePinChange(id);
+    },
+    readPlaintextChoice(id) {
+      const pin = pinItem(id);
+      const plain = plainItem(id);
+      return transact([pin, plain], "readonly", (items) => {
+        const storedPin = readPin(items.get(pin));
+        if (storedPin !== undefined) return undefined;
+        return readPlaintextChoiceValue(items.get(plain));
+      });
+    },
+    async setPlaintextChoice(id, choice) {
+      const pin = pinItem(id);
+      const plain = plainItem(id);
+      const encoded = plainChoiceValue(choice);
+      await transact([pin, plain], "readwrite", (items) => {
+        // Never allow storing a plaintext choice while any pin entry exists (§13.3).
+        if (items.get(pin) !== undefined) throw new ClientTrustError("changed");
+        items.set(plain, encoded);
+      });
+      storage.announcePinChange(id);
+    },
+    async clearPlaintextChoice(id) {
+      const plain = plainItem(id);
+      const removed = await transact([plain], "readwrite", (items) => {
+        if (items.get(plain) === undefined) return false;
+        items.delete(plain);
+        return true;
+      });
+      if (removed) storage.announcePinChange(id);
+    },
+    watchPin: storage.watchPin,
+  };
+}

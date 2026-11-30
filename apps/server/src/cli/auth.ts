@@ -8,9 +8,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
-import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
+import { Argument, CliError, Command, Flag, GlobalFlag } from "effect/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { DESKTOP_BOOTSTRAP_SUBJECT } from "../auth/PairingGrantStore.ts";
 
 import {
   formatIssuedPairingCredential,
@@ -172,27 +173,33 @@ const sessionIssueCommand = Command.make("issue", {
 }).pipe(
   Command.withDescription("Issue a scoped bearer access token for headless or remote clients."),
   Command.withHandler((flags) =>
-    runWithEnvironmentAuth(
-      flags,
-      (environmentAuth) =>
-        Effect.gen(function* () {
-          const issued = yield* environmentAuth.issueSession({
-            scopes: flags.scopes,
-            ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
-            ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
-            ...(Option.isSome(flags.subject) ? { subject: flags.subject.value } : {}),
-          });
-          yield* Console.log(
-            formatIssuedSession(issued, {
-              json: flags.json,
-              tokenOnly: flags.tokenOnly,
+    Option.getOrUndefined(flags.subject) === DESKTOP_BOOTSTRAP_SUBJECT
+      ? Effect.fail(
+          new CliError.UserError({
+            cause: "The desktop-bootstrap subject is reserved for desktop bootstrap.",
+          }),
+        )
+      : runWithEnvironmentAuth(
+          flags,
+          (environmentAuth) =>
+            Effect.gen(function* () {
+              const issued = yield* environmentAuth.issueSession({
+                scopes: flags.scopes,
+                ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
+                ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
+                ...(Option.isSome(flags.subject) ? { subject: flags.subject.value } : {}),
+              });
+              yield* Console.log(
+                formatIssuedSession(issued, {
+                  json: flags.json,
+                  tokenOnly: flags.tokenOnly,
+                }),
+              );
             }),
-          );
-        }),
-      {
-        quietLogs: flags.json || flags.tokenOnly,
-      },
-    ),
+          {
+            quietLogs: flags.json || flags.tokenOnly,
+          },
+        ),
   ),
 );
 

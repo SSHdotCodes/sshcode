@@ -26,7 +26,7 @@ import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { NativeStackScreenOptions, nativeHeaderScrollEdgeEffects } from "../../native/StackHeader";
-import { useAssetUrl } from "../../state/assets";
+import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import { assetImageSource } from "../../lib/assetImageSource";
 import { beginQueuedRunEdit, useQueuedRunEdit } from "../../state/queued-run-edit";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
@@ -653,7 +653,7 @@ function QueueAttachmentThumbnail(props: {
     mimeType: props.attachment.mimeType,
     disposition: "inline",
   } as const;
-  const url = useAssetUrl(props.environmentId, resource);
+  const url = useMediaAssetUrl(props.environmentId, resource);
   if (url === null) {
     return <View className="h-6 w-6 rounded bg-subtle" />;
   }

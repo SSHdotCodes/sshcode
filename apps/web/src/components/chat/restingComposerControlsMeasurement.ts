@@ -92,7 +92,7 @@ function controlBlockWidths(block: HTMLElement): { natural: number; iconOnly: nu
  */
 export function measureRestingComposerControls(
   controls: HTMLElement,
-): RestingComposerControlsMeasurement | null {
+): (RestingComposerControlsMeasurement & { readonly blockIds: readonly string[] }) | null {
   const gap = Number.parseFloat(getComputedStyle(controls).columnGap) || 0;
   const picker = controls.querySelector<HTMLElement>("[data-chat-provider-model-picker]");
   const leadingControl =
@@ -115,6 +115,7 @@ export function measureRestingComposerControls(
       separatorAndGapWidth,
     blockWidths: widths.map((width) => width.natural),
     iconOnlyBlockWidths: widths.map((width) => width.iconOnly),
+    blockIds: blocks.map((block) => block.dataset.restingBlock ?? ""),
     overflowWidth: overflow ? elementOuterWidth(overflow) : 0,
   };
 }

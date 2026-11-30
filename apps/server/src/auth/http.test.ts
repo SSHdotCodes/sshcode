@@ -10,6 +10,7 @@ import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
+  AuthAdministrativeScopes,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthInvalidError,
   EnvironmentHttpApi,
@@ -33,6 +34,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -61,20 +63,22 @@ const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
 );
-const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
-  Layer.provide(AuthHttp.layer),
-  Layer.provide(layerTransportSecurity),
-  Layer.provide(AuthHttp.layerAuthenticatedAuth),
-  Layer.provideMerge(layerEnvironmentAuth),
-  Layer.provide(layerConfig),
-  Layer.provideMerge(
-    HttpPlatform.layer.pipe(
-      Layer.provideMerge(NodeServices.layer),
-      Layer.provideMerge(Etag.layerWeak),
+const makeRoutes = (authLayer = layerEnvironmentAuth) =>
+  HttpApiBuilder.layer(AuthTestApi).pipe(
+    Layer.provide(AuthHttp.layer),
+    Layer.provide(layerTransportSecurity),
+    Layer.provide(AuthHttp.layerAuthenticatedAuth),
+    Layer.provideMerge(authLayer),
+    Layer.provide(layerConfig),
+    Layer.provideMerge(
+      HttpPlatform.layer.pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(Etag.layerWeak),
+      ),
     ),
-  ),
-  Layer.provide(NodeServices.layer),
-);
+    Layer.provide(NodeServices.layer),
+  );
+const layerRoutes = makeRoutes();
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
@@ -84,19 +88,108 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
     body: encodeJson(body),
   });
 
-it.effect("sets the selected browser session cookies through the HTTP route", () =>
-  Effect.gen(function* () {
-    const crypto = yield* Crypto.Crypto;
-    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
+const authRequestContext = Effect.map(Crypto.Crypto, (crypto) =>
+  Context.make(Crypto.Crypto, crypto).pipe(
+    Context.add(ServerSecretStore.ServerSecretStore, {
       get: () => Effect.succeedNone,
       set: () => Effect.void,
       create: () => Effect.void,
       getOrCreateRandom: () => Effect.die("Not used by these routes."),
       remove: () => Effect.void,
-    });
-    const requestContext = Context.make(Crypto.Crypto, crypto).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+    }),
+  ),
+);
+
+it.effect("rejects persisted links using the desktop subject at both HTTP exchange routes", () =>
+  Effect.gen(function* () {
+    const requestContext = yield* authRequestContext;
+    const authLayer = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const links = yield* AuthPairingLinks.AuthPairingLinkRepository;
+        const now = yield* DateTime.now;
+        yield* Effect.forEach(
+          ["ABCDEFGH", "BCDEFGHJ"],
+          (credential) =>
+            links.create({
+              id: credential,
+              credential,
+              subject: "desktop-bootstrap",
+              method: "one-time-token",
+              scopes: AuthAdministrativeScopes,
+              label: null,
+              proofKeyThumbprint: null,
+              createdAt: now,
+              expiresAt: DateTime.add(now, { hours: 1 }),
+            }),
+          { discard: true },
+        );
+      }).pipe(Effect.orDie),
+    ).pipe(Layer.provideMerge(layerEnvironmentAuth));
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(makeRoutes(authLayer), { disableLogger: true })),
+      ({ handler }) =>
+        Effect.promise(async () => {
+          const cookie = await handler(
+            postJson("/api/auth/browser-session", { credential: "ABCDEFGH" }),
+            requestContext,
+          );
+          expect(cookie.status).toBe(401);
+          expect(cookie.headers.has("set-cookie")).toBe(false);
+          const bearer = await handler(
+            new Request("http://127.0.0.1/oauth/token", {
+              method: "POST",
+              body: new URLSearchParams({
+                grant_type: AuthTokenExchangeGrantType,
+                subject_token: "BCDEFGHJ",
+                subject_token_type: AuthEnvironmentBootstrapTokenType,
+                requested_token_type: AuthAccessTokenType,
+              }),
+            }),
+            requestContext,
+          );
+          expect(bearer.status).toBe(401);
+          expect(await bearer.json()).toMatchObject({ code: "auth_invalid" });
+        }),
+      ({ dispose }) => Effect.promise(dispose),
     );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "keeps HTTP pairing issuance on the one-time subject even with a supplied desktop subject",
+  () =>
+    Effect.gen(function* () {
+      const requestContext = yield* authRequestContext;
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+        ({ handler }) =>
+          Effect.promise(async () => {
+            const headers = { authorization: `Bearer ${DEV_TOKEN}` };
+            const response = await handler(
+              postJson("/api/auth/pairing-token", { subject: "desktop-bootstrap" }, headers),
+              requestContext,
+            );
+            expect(response.status).toBe(200);
+            const issued = (await response.json()) as { readonly id: string };
+            const list = await handler(
+              new Request("http://127.0.0.1/api/auth/pairing-links", { headers }),
+              requestContext,
+            );
+            expect(list.status).toBe(200);
+            const links = (await list.json()) as ReadonlyArray<{
+              readonly id: string;
+              readonly subject: string;
+            }>;
+            expect(links.find((link) => link.id === issued.id)?.subject).toBe("one-time-token");
+          }),
+        ({ dispose }) => Effect.promise(dispose),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("sets the selected browser session cookies through the HTTP route", () =>
+  Effect.gen(function* () {
+    const requestContext = yield* authRequestContext;
     return yield* Effect.acquireUseRelease(
       Effect.sync(
         () =>

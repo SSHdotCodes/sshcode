@@ -40,7 +40,10 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
   threadFamilies.snapshotAtom,
 );
-const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
+// Publish bursts of chat updates together so React can paint between socket batches.
+const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime, {
+  eventBatchMs: 16,
+});
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );

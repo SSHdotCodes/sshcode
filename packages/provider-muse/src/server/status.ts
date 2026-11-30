@@ -1,4 +1,4 @@
-import { ServerProviderModel } from "@t3tools/contracts";
+import type { ServerProviderModel } from "@t3tools/contracts";
 import { MuseSettings } from "../settings.ts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as DateTime from "effect/DateTime";
@@ -10,6 +10,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import { createMuseSdkHost, makeMuseEnvironment } from "./sdk.ts";
 import { parseMuseVersion } from "./maintenance.ts";
 import { discoverMuseModels, museModelCapabilities } from "./modelCatalog.ts";
+import { isMuseSignedOut } from "./usageLimits.ts";
 import {
   buildServerProvider,
   COMPACT_SLASH_COMMAND,
@@ -18,6 +19,7 @@ import {
   providerModelsFromSettings,
   spawnAndCollect,
   type ProviderProbeResult,
+  type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 const MUSE_PRESENTATION = {
@@ -30,6 +32,14 @@ const MUSE_PRESENTATION = {
 } as const;
 
 const FALLBACK_CAPABILITIES = museModelCapabilities();
+
+export const withMuseSignInRequired = (provider: ServerProviderDraft): ServerProviderDraft => ({
+  ...provider,
+  status: "error",
+  auth: { status: "unauthenticated", canLogout: false },
+  setup: { canAuthenticate: true, canInstall: false },
+  message: "Muse isn't signed in on this computer. Sign in from its card in Settings › Providers.",
+});
 
 export const makePendingMuseProvider = Effect.fn("makePendingMuseProvider")(function* (
   settings: MuseSettings,
@@ -124,7 +134,38 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
     Effect.timeoutOption(12_000),
     Effect.result,
   );
-  if (Result.isFailure(catalog) || Option.isNone(catalog.success)) {
+  const models = Result.isSuccess(catalog) ? Option.getOrUndefined(catalog.success) : undefined;
+  if (!models?.length) {
+    // A missing catalog alone could be an SDK, network, or installation failure.
+    const signedOut = yield* Effect.gen(function* () {
+      const spawn = yield* resolveSpawnCommand(settings.binaryPath, ["usage"], {
+        env: museEnvironment,
+      });
+      const output = yield* spawnAndCollect(
+        settings.binaryPath,
+        ChildProcess.make(spawn.command, spawn.args, {
+          env: museEnvironment,
+          extendEnv: false,
+          shell: spawn.shell,
+          ...(cwd ? { cwd } : {}),
+        }),
+      );
+      return isMuseSignedOut(output);
+    }).pipe(
+      Effect.timeout(DEFAULT_TIMEOUT_MS),
+      Effect.orElseSucceed(() => false),
+    );
+    if (signedOut)
+      return withMuseSignInRequired(
+        snapshot({
+          installed: true,
+          version,
+          status: "error",
+          auth: { status: "unauthenticated" },
+        }),
+      );
+  }
+  if (models === undefined) {
     return snapshot({
       installed: true,
       version,
@@ -135,7 +176,6 @@ export const checkMuseProviderStatus = Effect.fn("checkMuseProviderStatus")(func
         "Muse Code SDK could not read the model catalog. Check your Muse installation and run `muse login` on this SSHCode server host.",
     });
   }
-  const models = catalog.success.value;
   // MSP has no auth signal, and model/list answers from Muse's cache even when logged out.
   // Auth failures surface on the first turn instead.
   if (models.length > 0) {

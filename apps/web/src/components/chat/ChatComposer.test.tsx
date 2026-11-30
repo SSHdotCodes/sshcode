@@ -46,7 +46,8 @@ vi.mock("../workflows/useWorkflows", async (importOriginal) => {
 });
 
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
-import { ChatComposer, type ChatComposerProps } from "./ChatComposer";
+import { ChatComposer, ComposerFooterModeControls, type ChatComposerProps } from "./ChatComposer";
+import { runtimeModeConfig } from "./runtimeModeConfig";
 import { KeptChatPane } from "./KeptChatPane";
 
 const environmentId = EnvironmentId.make("local");
@@ -246,6 +247,36 @@ it("offers a workflow in the @ menu as soon as the workflows load", async () => 
 
   expect(editor()?.getAttribute("aria-activedescendant") ?? "").toContain("workflow%3Adeploy");
   expect(document.body.textContent).toContain("Deploy review");
+});
+
+it("names the permission mode only when the chat is not in the default mode", async () => {
+  const modes = (["approval-required", "auto", "full-access"] as const).map((mode) => ({
+    mode,
+    ...runtimeModeConfig[mode],
+  }));
+  const render = (runtimeMode: (typeof modes)[number]["mode"]) =>
+    act(async () =>
+      root.render(
+        <ComposerFooterModeControls
+          showInteractionModeToggle={false}
+          interactionMode="default"
+          runtimeMode={runtimeMode}
+          defaultRuntimeMode="full-access"
+          runtimeModeOptions={modes}
+          onToggleInteractionMode={() => undefined}
+          onRuntimeModeChange={() => undefined}
+        />,
+      ),
+    );
+  const control = () => host.querySelector('[data-composer-shortcut="composer.mode"]');
+  const label = () => control()?.querySelector("[data-composer-control-label]") ?? null;
+
+  await render("full-access");
+  expect(control()).not.toBeNull();
+  expect(label()).toBeNull();
+
+  await render("approval-required");
+  expect(label()?.textContent).toBe(runtimeModeConfig["approval-required"].label);
 });
 
 it("opens for a live question without replaying the entrance when switching back", async () => {

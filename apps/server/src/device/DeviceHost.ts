@@ -17,6 +17,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import type { NodeRuntimeUnavailableError } from "@t3tools/shared/nodeRuntime";
 
@@ -75,7 +76,29 @@ export class AgentDeviceStartError extends Schema.TaggedError<AgentDeviceStartEr
 export interface DeviceHubEndpoint {
   /** Loopback origin of expo-device-hub, e.g. `http://127.0.0.1:3400`. */
   readonly origin: string;
+  /**
+   * The hub's per-start session token. The hub refuses every route but
+   * `/readyz` without it, so nothing else on this machine's loopback can use
+   * the hub. It stays in this process and never goes to a client.
+   */
+  readonly token: Redacted.Redacted;
 }
+
+/** Headers that authenticate a server-side request to the hub. */
+export const hubAuthorization = (hub: DeviceHubEndpoint) => ({
+  authorization: `Bearer ${Redacted.value(hub.token)}`,
+});
+
+/**
+ * The session token in a hub's startup output, which prints it once as
+ * `http://localhost:<port>/?token=<token>`.
+ */
+export const hubTokenFromOutput = (output: string): string | undefined =>
+  /\/\?token=([A-Za-z0-9._~-]{32,})/.exec(output)?.[1];
+
+/** Hub output with the session token removed, safe to log. */
+export const redactHubOutput = (output: string): string =>
+  output.replace(/([?&]token=)[A-Za-z0-9._~-]+/g, "$1<redacted>");
 
 export interface AgentDeviceEndpoint {
   readonly baseUrl: string;

@@ -2184,6 +2184,7 @@ it.live.each(["thread.settled", "stopped", "ready"] as const)(
           settledAt: at(0),
         });
         fixture.setThreads([thread]);
+        const { threadLink: _linkSummary, threadLinks: _linkSummaries, ...appThread } = thread;
         const handled = yield* Deferred.make<void>();
         yield* fixture.activate(
           Stream.fromEffect(Deferred.await(fixture.measuring)).pipe(
@@ -2195,7 +2196,7 @@ it.live.each(["thread.settled", "stopped", "ready"] as const)(
                     type: "thread.settled",
                     threadId: thread.id,
                     occurredAt: at(0),
-                    payload: { ...thread, lastVisitedAt: null },
+                    payload: { ...appThread, lastVisitedAt: null },
                   }
                 : sessionUpdated(index, trigger),
             ),

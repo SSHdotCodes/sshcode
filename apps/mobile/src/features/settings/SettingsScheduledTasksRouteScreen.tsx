@@ -2,6 +2,7 @@ import {
   mergeScheduledMessagePickerValue,
   scheduledMessagePickerValue,
 } from "../../lib/scheduledMessagePicker";
+import { displayBaseUrl } from "@t3tools/client-runtime/connection";
 import { scheduledMessageUnavailableReason } from "@t3tools/client-runtime/scheduled-message";
 import { scheduledMessageLocalDateTime } from "@t3tools/client-runtime/scheduled-message";
 import { useAtomValue } from "@effect/atom-react";
@@ -1159,8 +1160,9 @@ function WebhookScheduleDetails({
     reportFailure: false,
   });
   const preparedConnection = usePreparedConnection(environmentId);
+  // The real address, never the encrypted session's pseudo-origin (§8.4).
   const httpBaseUrl =
-    preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null;
+    preparedConnection._tag === "Some" ? displayBaseUrl(preparedConnection.value) : null;
   const webhook = task?.schedule.type === "webhook" ? task.webhook : undefined;
   // Without T3 Connect, the path is resolved on the address this phone uses.
   const resolved = webhook ? webhookAddress(webhook, httpBaseUrl) : null;

@@ -11,6 +11,7 @@
  * @module ServerSettings
  */
 import {
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   ModelSelection,
   ModelRankings,
@@ -24,8 +25,10 @@ import {
   isProviderDriverKind,
   ProviderDriverKind,
   ProviderInstanceId,
+  REMEMBER_CHAT_RUNTIME_MODE,
   resolveProviderInstanceEnabled,
   ResponseStreamingMode,
+  RuntimeMode,
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
@@ -234,9 +237,19 @@ export class ServerSettingsService extends Context.Service<
     /** Read the current settings. */
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
-    /** Instance enablement uses config flags and project overrides without reading provider secrets. */
+    /**
+     * Settings read without provider secrets, so a secret read never fails it: instance
+     * enablement (config flags, project overrides) and the levels that shape agent rules.
+     */
     readonly getProviderPolicy: Effect.Effect<
-      Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
+      Pick<
+        ServerSettings,
+        | "providerInstances"
+        | "projectSettingsOverrides"
+        | "subagentGrading"
+        | "agentBehavior"
+        | "modelRankings"
+      >,
       ServerSettingsError
     >;
 
@@ -381,6 +394,7 @@ const PersistedResponseStreamingMode = Schema.Union([
 const ServerSettingsJson = fromLenientJson(
   Schema.Struct({
     ...ServerSettings.fields,
+    defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
     responseStreamingMode: PersistedResponseStreamingMode.pipe(
       Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
     ),
@@ -394,6 +408,10 @@ const ServerSettingsJson = fromLenientJson(
   }),
 );
 const decodeServerSettingsJsonExit = Schema.decodeUnknownExit(ServerSettingsJson);
+// Keep the initialized value explicit even when it matches this build's default.
+const sparseServerSettingsDefaults = REMEMBER_CHAT_RUNTIME_MODE
+  ? { ...DEFAULT_SERVER_SETTINGS, defaultRuntimeMode: undefined }
+  : DEFAULT_SERVER_SETTINGS;
 /**
  * The retired `providers.<kind>` map, read without its old schemas. Before
  * `providerInstances` existed each built-in driver had one blob there; it
@@ -736,16 +754,18 @@ const make = Effect.gen(function* () {
   const emitChange = (settings: ServerSettings) =>
     PubSub.publish(changesPubSub, settings).pipe(Effect.asVoid);
 
-  const readConfigExists = fs.exists(settingsPath).pipe(
-    Effect.mapError(
-      (cause) =>
-        new ServerSettingsError({
-          settingsPath,
-          operation: "check-exists",
-          cause,
-        }),
-    ),
-  );
+  const settingsFileExists = (filePath: string) =>
+    fs.exists(filePath).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ServerSettingsError({
+            settingsPath: filePath,
+            operation: "check-exists",
+            cause,
+          }),
+      ),
+    );
+  const readConfigExists = settingsFileExists(settingsPath);
 
   const readRawConfig = fs.readFileString(settingsPath).pipe(
     Effect.mapError(
@@ -761,7 +781,7 @@ const make = Effect.gen(function* () {
   const writeSettingsAtomically = Effect.fnUntraced(
     function* (settings: ServerSettings) {
       const sparseSettingsJson = yield* encodeServerSettingsJson(
-        stripDefaultServerSettings(settings, DEFAULT_SERVER_SETTINGS) ?? {},
+        stripDefaultServerSettings(settings, sparseServerSettingsDefaults) ?? {},
       );
 
       return yield* writeFileStringAtomically({
@@ -796,6 +816,7 @@ const make = Effect.gen(function* () {
         return secret;
       });
       const moved = new Set<string>();
+      let allMoved = true;
       for (const secret of pending) {
         const stored = yield* secretStore
           .set(secret.secretName, textEncoder.encode(secret.value))
@@ -808,18 +829,24 @@ const make = Effect.gen(function* () {
             ),
           );
         if (stored) moved.add(secret.secretName);
+        else allMoved = false;
       }
-      if (moved.size === 0) return settings;
-      return mapSettingsSecrets(settings, (secret) =>
-        moved.has(secret.secretName) ? { value: "", redacted: true } : secret,
-      );
+      return {
+        settings:
+          moved.size === 0
+            ? settings
+            : mapSettingsSecrets(settings, (secret) =>
+                moved.has(secret.secretName) ? { value: "", redacted: true } : secret,
+              ),
+        allMoved,
+      };
     });
 
+  const clientSettingsPath = pathService.join(stateDir, "client-settings.json");
   let legacyWorkflowsBeta: { readonly workflowsBeta?: boolean | undefined } | undefined;
   const readLegacyWorkflowsBeta = Effect.gen(function* () {
     if (legacyWorkflowsBeta !== undefined) return legacyWorkflowsBeta;
-    const legacyPath = pathService.join(stateDir, "client-settings.json");
-    const legacy = yield* fs.readFileString(legacyPath).pipe(
+    const legacy = yield* fs.readFileString(clientSettingsPath).pipe(
       Effect.flatMap(decodeLegacyWorkflowsBeta),
       Effect.catchIf(
         (e) => e._tag === "PlatformError" && e.reason._tag === "NotFound",
@@ -827,20 +854,39 @@ const make = Effect.gen(function* () {
       ),
       Effect.mapError(
         (cause) =>
-          new ServerSettingsError({ settingsPath: legacyPath, operation: "read-file", cause }),
+          new ServerSettingsError({
+            settingsPath: clientSettingsPath,
+            operation: "read-file",
+            cause,
+          }),
       ),
     );
     legacyWorkflowsBeta = legacy;
     return legacy;
   });
 
+  const hasExistingChats = sql<{ readonly present: number }>`
+    SELECT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_threads
+      UNION ALL
+      SELECT 1 FROM projection_threads
+    ) AS present
+  `.pipe(
+    Effect.map(([row]) => row?.present === 1),
+    Effect.mapError(
+      (cause) => new ServerSettingsError({ settingsPath, operation: "check-exists", cause }),
+    ),
+  );
+
   const loadSettingsFromDisk = Effect.gen(function* () {
     let settings = DEFAULT_SERVER_SETTINGS;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
+    let hasDefaultRuntimeMode = false;
+    const hasSettingsFile = yield* readConfigExists;
 
-    if (yield* readConfigExists) {
+    if (hasSettingsFile) {
       const raw = yield* readRawConfig;
       const decoded = decodeServerSettingsJsonExit(raw);
       const legacySettings = decodeLegacyProviderSettingsJsonExit(raw);
@@ -864,8 +910,25 @@ const make = Effect.gen(function* () {
           });
         }
       } else {
-        settings = decoded.value;
+        hasDefaultRuntimeMode = decoded.value.defaultRuntimeMode !== undefined;
+        settings = {
+          ...decoded.value,
+          defaultRuntimeMode: decoded.value.defaultRuntimeMode ?? DEFAULT_RUNTIME_MODE,
+        };
       }
+    }
+
+    // Recognize upgrades before startup creates a bootstrap chat or rewrites settings.
+    // Saving both outcomes makes subsequent loads independent of the install signals.
+    const initializeDefaultRuntimeMode =
+      REMEMBER_CHAT_RUNTIME_MODE && !hasDefaultRuntimeMode && Option.isNone(parseFailure);
+    if (
+      initializeDefaultRuntimeMode &&
+      (hasSettingsFile ||
+        (yield* settingsFileExists(clientSettingsPath)) ||
+        (yield* hasExistingChats))
+    ) {
+      settings = { ...settings, defaultRuntimeMode: "full-access" };
     }
 
     const beforeWorkflowsMigration = settings;
@@ -969,12 +1032,14 @@ const make = Effect.gen(function* () {
       ? migrateLegacySourceControlSettings(folded, legacySourceControl)
       : { settings: folded, secretMoves: [] };
     // Only rewrite a file that decoded cleanly; an untrusted one stays for the user to repair.
-    const migrated = settingsFileTrusted
+    const inlineMigration = settingsFileTrusted
       ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
-      : folded;
+      : { settings: folded, allMoved: false };
+    const migrated = inlineMigration.settings;
     // A file still carrying the retired `providers`, `bitbucket`, or `github` keys is rewritten
     // once so the migrated values persist and the old keys disappear.
     if (
+      (initializeDefaultRuntimeMode && legacySecretsCopied && inlineMigration.allMoved) ||
       (settings !== beforeWorkflowsMigration && legacySecretsCopied) ||
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
@@ -985,7 +1050,7 @@ const make = Effect.gen(function* () {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure };
+    return { settings: migrated, parseFailure, fromFile: hasSettingsFile };
   });
 
   // A failed read is not kept: the next read retries instead of replaying the failure.
@@ -996,9 +1061,6 @@ const make = Effect.gen(function* () {
 
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
-  );
-  const reloadSettings = Cache.invalidate(settingsCache, cacheKey).pipe(
-    Effect.andThen(Cache.get(settingsCache, cacheKey)),
   );
 
   const materializeSettingsSecrets = (
@@ -1218,7 +1280,9 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<ServerSettings, E | ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
-        const { settings: current, parseFailure } = yield* reloadSettings;
+        // Read past the cache: a file that does not parse refuses the save and
+        // leaves the cached last good settings in place.
+        const { settings: current, parseFailure } = yield* loadSettingsFromDisk;
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1245,7 +1309,11 @@ const make = Effect.gen(function* () {
             return materializedExit.value;
           }),
         );
-        yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
+        yield* Cache.set(settingsCache, cacheKey, {
+          settings: next,
+          parseFailure: Option.none(),
+          fromFile: true,
+        });
         yield* emitChange(next);
         return resolveTextGenerationProvider(materialized);
       }),
@@ -1261,11 +1329,32 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  // The watcher can catch a file mid-write (an editor saving in place). While
+  // the server runs, a file that does not parse keeps the last good settings:
+  // falling back to defaults and back would restart every live agent process.
+  // The next valid write is picked up as usual. Returns the settings it cached.
+  const reloadKeepingLastGood = Effect.gen(function* () {
+    const previous = yield* Cache.getSuccess(settingsCache, cacheKey);
+    const loaded = yield* loadSettingsFromDisk;
+    if (
+      Option.isSome(loaded.parseFailure) &&
+      Option.isSome(previous) &&
+      previous.value.fromFile &&
+      Option.isNone(previous.value.parseFailure)
+    ) {
+      yield* Effect.logWarning("settings.json does not parse; keeping the last good settings", {
+        path: settingsPath,
+      });
+      return Option.none<ServerSettings>();
+    }
+    yield* Cache.set(settingsCache, cacheKey, loaded);
+    return Option.some(loaded.settings);
+  });
+
   const revalidateAndEmit = writeSemaphore.withPermits(1)(
-    Effect.gen(function* () {
-      const { settings } = yield* reloadSettings;
-      yield* emitChange(settings);
-    }),
+    reloadKeepingLastGood.pipe(
+      Effect.flatMap((cached) => (Option.isSome(cached) ? emitChange(cached.value) : Effect.void)),
+    ),
   );
 
   const watchFileChanges = (filePath: string) => {
@@ -1348,6 +1437,8 @@ const make = Effect.gen(function* () {
     }
 
     const startup = Effect.gen(function* () {
+      // Write the first-run default before its own file event can reach subscribers.
+      if (REMEMBER_CHAT_RUNTIME_MODE) yield* getSettingsFromCache;
       yield* startWatcher;
       if (isCloudMachine)
         yield* writeSemaphore
@@ -1365,8 +1456,7 @@ const make = Effect.gen(function* () {
             Effect.repeat(Schedule.spaced("5 seconds")),
             Effect.forkIn(watcherScope),
           );
-      yield* Cache.invalidate(settingsCache, cacheKey);
-      yield* getSettingsFromCache;
+      yield* writeSemaphore.withPermits(1)(reloadKeepingLastGood);
     });
 
     const startupExit = yield* Effect.exit(startup);

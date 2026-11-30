@@ -1,3 +1,4 @@
+import { downloadEnvironmentFile, environmentFileIdentity } from "../../lib/environmentFileCache";
 import { useNavigation } from "@react-navigation/native";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -206,9 +207,10 @@ export function MessageWorkflowProvider(props: {
           const directory = new Directory(Paths.document, COMPOSER_ATTACHMENT_DIRECTORY);
           directory.create({ idempotent: true, intermediates: true });
           for (const attachment of props.message.attachments) {
+            const resource = { _tag: "attachment", attachmentId: attachment.id } as const;
             const result = await createAssetUrl({
               environmentId: props.environmentId,
-              input: { resource: { _tag: "attachment", attachmentId: attachment.id } },
+              input: { resource },
             });
             if (result._tag !== "Success") throw new Error(`Could not load ${attachment.name}.`);
             const url = resolveAssetUrl(
@@ -218,7 +220,7 @@ export function MessageWorkflowProvider(props: {
             if (!url) throw new Error(`Could not load ${attachment.name}.`);
             const file = new File(directory, `${uuidv4()}-attachment`);
             preparedPaths.push(file.uri);
-            await File.downloadFileAsync(url, file);
+            await downloadEnvironmentFile(url, file, environmentFileIdentity(resource));
             const common = {
               id: attachment.id,
               name: attachment.name,

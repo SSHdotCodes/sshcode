@@ -23,6 +23,7 @@ export interface TestProviderHostOptions {
   readonly settings?: ServerSettings;
   /** Whether background work such as status probes may run. Defaults to `true`. */
   readonly runBackgroundWork?: boolean;
+  readonly savedApiKey?: ProviderHost.ProviderHost["Service"]["savedApiKey"];
 }
 
 /** Lets a test change the settings its `layer` reports. */
@@ -68,6 +69,7 @@ export const layer = (
           subscribe: Effect.succeed(Stream.empty),
         },
         shouldRunBackgroundWork: () => Effect.succeed(options.runBackgroundWork ?? true),
+        ...(options.savedApiKey === undefined ? {} : { savedApiKey: options.savedApiKey }),
         // Tests store attachments flat under the attachments directory by id.
         resolveAttachmentPath: (attachment) => path.join(attachmentsDir, attachment.id),
         // Credentials live in memory for the layer's lifetime.

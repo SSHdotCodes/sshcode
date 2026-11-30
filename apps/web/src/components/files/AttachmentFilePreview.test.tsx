@@ -1,11 +1,20 @@
 import { EnvironmentId } from "@t3tools/contracts";
+import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import { act, type ReactNode } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 
-const { refresh } = vi.hoisted(() => ({ refresh: vi.fn<() => Promise<string | null>>() }));
+const { refresh, environmentFetch } = vi.hoisted(() => ({
+  refresh: vi.fn<() => Promise<string | null>>(),
+  environmentFetch: vi.fn<typeof globalThis.fetch>(),
+}));
+
+vi.mock("~/lib/environmentFetch", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/lib/environmentFetch")>()),
+  environmentFetch,
+}));
 
 vi.mock("~/assets/assetUrls", () => ({ useAssetUrlRefresh: () => refresh }));
 vi.mock("~/hooks/useCopyToClipboard", () => ({
@@ -44,6 +53,7 @@ describe("attachment HTML preview recovery", () => {
       "fetch",
       vi.fn(async () => new Response("<p>Captured HTML</p>")),
     );
+    environmentFetch.mockReset().mockImplementation((...args) => globalThis.fetch(...args));
   });
 
   afterEach(async () => {
@@ -83,6 +93,25 @@ describe("attachment HTML preview recovery", () => {
     expect(refresh).toHaveBeenCalledTimes(2);
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([renewedUrl, renewedUrl]);
+  });
+
+  it("never navigates an iframe to the encrypted origin and revokes its blob on unmount", async () => {
+    const url = `${pseudoOrigin("test-environment")}/api/assets/signed/document.html`;
+    refresh.mockReset().mockResolvedValue(url);
+    environmentFetch.mockResolvedValue(new Response("<p>Encrypted HTML</p>"));
+    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:document");
+    const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL");
+
+    await openRemote();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(environmentFetch).toHaveBeenCalledWith(
+      url,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(renderer.root.findByType("iframe").props.src).toBe("blob:document");
+    await act(() => renderer.unmount());
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith("blob:document");
   });
 
   it("does not fetch or mark an expired URL fresh when reauthorization is unavailable", async () => {

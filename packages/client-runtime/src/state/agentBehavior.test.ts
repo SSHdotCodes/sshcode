@@ -7,11 +7,8 @@ import {
   DEFAULT_AGENT_BEHAVIOR,
   ServerSettingsPatch,
   type AgentBehaviorLevels,
+  type AgentTokenCost,
 } from "@t3tools/contracts";
-import {
-  AGENT_TOKEN_ESTIMATES,
-  AGENT_TOKEN_ESTIMATES_SHOWN,
-} from "@t3tools/shared/agentTokenEstimates";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -23,11 +20,12 @@ import {
   agentBehaviorSliderState,
   agentBehaviorSummary,
   agentBehaviorSyncPatch,
+  aboutTokens,
   agentTokenCostLine,
   agentTokenHarness,
+  shareText,
   subagentsOffInSettings,
   syncedAgentBehavior,
-  weeklyChatsByHarness,
 } from "./agentBehavior.ts";
 
 const decodePatch = Schema.decodeUnknownSync(ServerSettingsPatch);
@@ -188,90 +186,156 @@ describe("Settings > Agents sliders", () => {
   });
 });
 
+const level = (fixedTextBytes: number, toolsLoadOnLookup = true) => ({
+  fixedTextBytes,
+  toolsLoadOnLookup,
+});
+
+const report = (harnesses: AgentTokenCost["harnesses"]): AgentTokenCost => ({
+  readAt: "2026-11-28T12:00:00.000Z",
+  harnesses,
+});
+
 describe("Token use cost line", () => {
-  it("shows nothing until a level has a measured number", () => {
-    for (const level of AGENT_TOKEN_LEVELS) {
-      expect(agentTokenCostLine(level, { codex: 3 }, {})).toBeNull();
-      // The shipped table only names levels it measured, and shows nothing while hidden.
-      expect(agentTokenCostLine(level, {}) === null).toBe(
-        !AGENT_TOKEN_ESTIMATES_SHOWN ||
-          Object.keys(AGENT_TOKEN_ESTIMATES[level] ?? {}).length === 0,
-      );
-    }
+  it("rounds tokens to two significant digits and percents to one decimal under 10%", () => {
+    expect(aboutTokens(6_537)).toBe("1,600");
+    expect(aboutTokens(3_250)).toBe("810");
+    expect(aboutTokens(57_754)).toBe("14,000");
+    expect(aboutTokens(20)).toBe("5");
+    expect(shareText(0.0128)).toBe("1.3%");
+    expect(shareText(0.0996)).toBe("10%");
+    expect(shareText(0.214)).toBe("21%");
   });
 
-  it("appears once entries exist, naming the harness with the most chats this week", () => {
-    const measured = (tokensPct: number, usagePct: number, runs = 6) => ({
-      tokensPct,
-      usagePct,
-      measuredAt: "2026-11-26",
-      runs,
-    });
-    const estimates = {
-      high: {
-        claudeCode: measured(38, 25, 15),
-        codex: measured(9, 4.6, 6),
-        grok: measured(20, 14, 8),
+  it("weights harnesses by this week's turns and names the share of a typical request", () => {
+    const harnesses = report([
+      {
+        harness: "claudeCode",
+        low: level(1_000),
+        default: level(6_400),
+        high: level(6_800),
+        turns: 3,
+        typicalRequestTokens: 200_000,
       },
-      low: { codex: measured(-8, -22, 6), antigravity: measured(15, 10, 6) },
-    };
-    const nowMs = Date.parse("2026-11-26T20:00:00Z");
-    const chats = weeklyChatsByHarness(
-      [
-        { harness: agentTokenHarness("codex"), activeAt: "2026-11-25T12:00:00Z" },
-        { harness: agentTokenHarness("codex"), activeAt: "2026-11-24T12:00:00Z" },
-        { harness: agentTokenHarness("claudeAgent"), activeAt: "2026-11-26T12:00:00Z" },
-        // Older than a week, or a harness without numbers, never counts.
-        { harness: agentTokenHarness("claudeAgent"), activeAt: "2026-11-10T12:00:00Z" },
-        { harness: agentTokenHarness("claudeAgent"), activeAt: "2026-11-01T12:00:00Z" },
-        { harness: agentTokenHarness("cursor"), activeAt: "2026-11-26T12:00:00Z" },
-      ],
-      nowMs,
+      {
+        harness: "antigravity",
+        low: level(4_000),
+        default: level(40_000, false),
+        high: level(44_000, false),
+        turns: 1,
+        typicalRequestTokens: 100_000,
+      },
+    ]);
+    const view = agentTokenCostLine("default", harnesses);
+    // (3 × 1,600 + 10,000) / 4 = 3,700 tokens; (3 × 0.8% + 10%) / 4 = 3.1%.
+    expect(view?.line).toBe(
+      "Adds about 3,700 tokens to each request: about 3.1% of a typical one in your chats.",
     );
-    expect(chats).toEqual({ codex: 2, claudeCode: 1 });
-
-    // Both within ±10% collapses to "About the same as <harness> alone".
-    const high = agentTokenCostLine("high", chats, estimates);
-    expect(high?.shown).toMatchObject({
-      harness: "codex",
-      label: "Codex",
-      tokens: "about the same",
-      usage: "about the same",
-      summary: "About the same as Codex alone",
-      measuredLabel: "6 runs · 2026-11-26",
-    });
-    expect(high?.rows.map((row) => `${row.label} | ${row.summary} | ${row.measuredLabel}`)).toEqual(
-      [
-        "Claude Code | About +38% tokens vs Claude Code alone · about +25% of plan usage | 15 runs · 2026-11-26",
-        "Codex | About the same as Codex alone | 6 runs · 2026-11-26",
-        "Grok | About +20% tokens vs Grok alone · about +14% of plan usage | 8 runs · 2026-11-26",
-      ],
-    );
-    // With no chats this week the first measured harness is named.
-    expect(agentTokenCostLine("high", {}, estimates)?.shown.harness).toBe("claudeCode");
-
-    // Clearly negative usage reads "about 22% less plan usage", while ±10% tokens reads "about the same".
-    const low = agentTokenCostLine("low", chats, estimates);
-    expect(low?.shown).toMatchObject({
-      tokens: "about the same",
-      usage: "22% less",
-      summary: "About the same tokens vs Codex alone · about 22% less plan usage",
-      measuredLabel: "6 runs · 2026-11-26",
-    });
-    // Positive tokens (>10%) with usage within ±10% reads "about the same plan usage".
-    expect(low?.rows[1]).toMatchObject({
-      label: "Antigravity",
-      tokens: "+15%",
-      usage: "about the same",
-      summary: "About +15% tokens vs Antigravity alone · about the same plan usage",
-    });
-    expect(agentTokenCostLine("default", chats, estimates)).toBeNull();
+    expect(view?.rows.map((row) => row.text)).toEqual([
+      "Claude Code · about 1,600 tokens · 0.8%",
+      "Antigravity · about 10,000 tokens · 10%",
+    ]);
+    expect(view?.footer).toBe("Tool details load when an agent looks them up.");
+    // The number follows the slider: (3 × 250 + 1,000) / 4 = 440 tokens.
+    expect(agentTokenCostLine("low", harnesses)?.line).toMatch(/^Adds about 440 tokens/);
   });
 
-  it("names Devin only for its registry agent", () => {
+  it("drops the percent without request sizes, and the footer when no shown harness defers", () => {
+    const view = agentTokenCostLine(
+      "high",
+      report([
+        {
+          harness: "antigravity",
+          low: level(4_000),
+          default: level(40_000, false),
+          high: level(44_000, false),
+          turns: 5,
+        },
+      ]),
+    );
+    expect(view).toEqual({
+      line: "Adds about 11,000 tokens to each request.",
+      rows: [{ harness: "antigravity", text: "Antigravity · about 11,000 tokens" }],
+      footer: null,
+    });
+  });
+
+  it("without history weighs every measured harness alike and lists none", () => {
+    const view = agentTokenCostLine(
+      "low",
+      report([
+        { harness: "claudeCode", low: level(1_000), default: level(1), high: level(1), turns: 0 },
+        { harness: "codex", low: level(3_000), default: level(1), high: level(1), turns: 0 },
+      ]),
+    );
+    expect(view).toEqual({
+      line: "Adds about 500 tokens to each request.",
+      rows: [],
+      footer: null,
+    });
+  });
+
+  it("leaves out harnesses it does not know and shows nothing with none measured", () => {
+    const unknown = {
+      harness: "unknownFutureHarness",
+      low: level(9_000),
+      default: level(9_000),
+      high: level(9_000),
+      turns: 50,
+      typicalRequestTokens: 10_000,
+    };
+    expect(agentTokenCostLine("default", report([unknown]))).toBeNull();
+    expect(agentTokenCostLine("default", undefined)).toBeNull();
+    const view = agentTokenCostLine(
+      "default",
+      report([
+        unknown,
+        {
+          harness: "codex",
+          low: level(1),
+          default: level(10_000),
+          high: level(1),
+          turns: 2,
+          typicalRequestTokens: 250_000,
+        },
+      ]),
+    );
+    expect(view?.line).toBe(
+      "Adds about 2,500 tokens to each request: about 1.0% of a typical one in your chats.",
+    );
+    expect(view?.rows).toHaveLength(1);
+  });
+
+  it("names Devin only for its registry agent and maps the measured direct drivers", () => {
     expect(agentTokenHarness("acpRegistry", "devin")).toBe("devin");
     expect(agentTokenHarness("acpRegistry", "kimi")).toBeNull();
     expect(agentTokenHarness("antigravity")).toBe("antigravity");
+    expect(agentTokenHarness("opencode")).toBe("opencode");
+    expect(agentTokenHarness("muse")).toBe("muse");
+    expect(agentTokenHarness("pi")).toBe("pi");
+    expect(agentTokenHarness("cursor")).toBe("cursor");
     expect(agentTokenHarness(undefined)).toBeNull();
+  });
+
+  it("includes a harness measurement detail in its breakdown row", () => {
+    const view = agentTokenCostLine(
+      "default",
+      report([
+        {
+          harness: "cursor",
+          low: level(1),
+          default: level(4_000, false),
+          high: level(1),
+          turns: 1,
+          detail: "what SSHCode sends; Cursor adds its own",
+        },
+      ]),
+    );
+    expect(view?.rows).toEqual([
+      {
+        harness: "cursor",
+        text: "Cursor · about 1,000 tokens · what SSHCode sends; Cursor adds its own",
+      },
+    ]);
   });
 });

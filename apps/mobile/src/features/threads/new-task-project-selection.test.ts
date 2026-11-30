@@ -751,6 +751,33 @@ describe("the machine a new chat starts on", () => {
     expect(start([scratchOn("tower")])).toEqual({ kind: "create", environmentId: mac });
   });
 
+  it("starts the next scratch chat on the remembered computer while it is connected", () => {
+    const start = (connected: ReadonlySet<EnvironmentId>, knownProjects = projects) =>
+      resolveScratchStart({
+        environments: paired(["tower"], ["mac"]),
+        usualEnvironmentId: mac,
+        preferredEnvironmentId: tower,
+        selectedEnvironmentId: mac,
+        offersScratch: (environmentId) => connected.has(environmentId),
+        projects: knownProjects,
+        isScratchProject,
+      });
+    expect(start(new Set([mac, tower]))).toEqual({
+      kind: "open",
+      project: scratchOn("tower"),
+      refresh: true,
+    });
+    expect(start(new Set([mac, tower]), [scratchOn("mac")])).toEqual({
+      kind: "create",
+      environmentId: tower,
+    });
+    expect(start(new Set([mac]))).toEqual({
+      kind: "open",
+      project: scratchOn("mac"),
+      refresh: true,
+    });
+  });
+
   it("falls back when the usual machine is gone or its project is unknown here", () => {
     const fallback = (input: {
       readonly environments: ReturnType<typeof paired>;

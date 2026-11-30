@@ -4,6 +4,7 @@ import {
   createContext,
   isValidElement,
   use,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -112,15 +113,58 @@ interface LazyTooltipContextValue {
 const LazyTooltipContext = createContext<LazyTooltipContextValue | null>(null);
 const LazyTooltipOpenContext = createContext<LazyOpenState | null>(null);
 
+type TooltipCloser = () => void;
+
 const trackedDocuments = new WeakSet<Document>();
 let hadKeyboardModality = false;
+let activeTooltipClose: TooltipCloser | null = null;
+const pendingTooltipCancelers = new Set<TooltipCloser>();
 
-function ensureKeyboardModalityTracking(doc: Document | null | undefined) {
+function cancelPendingTooltips(except?: TooltipCloser) {
+  for (const cancel of Array.from(pendingTooltipCancelers)) {
+    if (cancel !== except) {
+      pendingTooltipCancelers.delete(cancel);
+      cancel();
+    }
+  }
+}
+
+function registerActiveTooltip(close: TooltipCloser) {
+  cancelPendingTooltips();
+  if (activeTooltipClose && activeTooltipClose !== close) {
+    const previous = activeTooltipClose;
+    activeTooltipClose = null;
+    previous();
+  }
+  activeTooltipClose = close;
+}
+
+function unregisterActiveTooltip(close: TooltipCloser) {
+  if (activeTooltipClose === close) {
+    activeTooltipClose = null;
+  }
+}
+
+/** Dismisses any currently open tooltip and cancels pending delayed hover opens. */
+function dismissActiveTooltip() {
+  cancelPendingTooltips();
+  if (activeTooltipClose) {
+    const close = activeTooltipClose;
+    activeTooltipClose = null;
+    close();
+  }
+}
+
+function ensureDocumentTooltipListeners(doc: Document | null | undefined) {
   if (!doc || trackedDocuments.has(doc)) return;
   trackedDocuments.add(doc);
   doc.addEventListener(
     "keydown",
     (event) => {
+      if (event.key === "Escape") {
+        dismissActiveTooltip();
+        return;
+      }
       if (event.metaKey || event.altKey || event.ctrlKey) return;
       hadKeyboardModality = true;
     },
@@ -131,6 +175,11 @@ function ensureKeyboardModalityTracking(doc: Document | null | undefined) {
   };
   doc.addEventListener("pointerdown", clearKeyboardModality, { capture: true, passive: true });
   doc.addEventListener("mousedown", clearKeyboardModality, { capture: true, passive: true });
+  const win = doc.defaultView;
+  if (win) {
+    win.addEventListener("popstate", dismissActiveTooltip);
+    win.addEventListener("hashchange", dismissActiveTooltip);
+  }
 }
 
 function matchesFocusVisible(element: HTMLElement): boolean {
@@ -160,11 +209,16 @@ function createLazyTooltipController(
   let pointerType: string | undefined;
   let nestedHoverSuppressed = false;
 
-  const clearTimers = () => {
+  const cancelPendingOpen = () => {
     if (openTimer !== null) {
       clearTimeout(openTimer);
       openTimer = null;
     }
+    pendingTooltipCancelers.delete(cancelPendingOpen);
+  };
+
+  const clearTimers = () => {
+    cancelPendingOpen();
     if (closeTimer !== null) {
       clearTimeout(closeTimer);
       closeTimer = null;
@@ -173,6 +227,7 @@ function createLazyTooltipController(
 
   const close = (recordGroupClose = false) => {
     clearTimers();
+    unregisterActiveTooltip(closeNow);
     const wasOpen = currentOpen !== null;
     currentOpen = null;
     if (currentHovered?.current?.actionsRef === actionsRef) {
@@ -206,7 +261,9 @@ function createLazyTooltipController(
     provider: TooltipProviderSettings | null,
   ) => {
     clearTimers();
+    if (!anchor.isConnected) return;
     currentProvider = provider;
+    registerActiveTooltip(closeNow);
     if (provider) {
       if (provider.group.activeClose && provider.group.activeClose !== closeNow) {
         provider.group.activeClose();
@@ -243,18 +300,18 @@ function createLazyTooltipController(
       open(input.trigger, "hover", input.provider);
       return;
     }
+    pendingTooltipCancelers.add(cancelPendingOpen);
     openTimer = setTimeout(() => {
       openTimer = null;
+      pendingTooltipCancelers.delete(cancelPendingOpen);
+      if (!input.trigger.isConnected) return;
       open(input.trigger, "hover", input.provider);
     }, effectiveDelay);
   };
 
   const cancelOrCloseOnClick = (closeOnClick: boolean) => {
     if (!closeOnClick) return;
-    if (openTimer !== null) {
-      clearTimeout(openTimer);
-      openTimer = null;
-    }
+    cancelPendingOpen();
     if (currentOpen !== null) {
       close(false);
     }
@@ -270,7 +327,7 @@ function createLazyTooltipController(
       cancelOrCloseOnClick(closeOnClick);
     },
     onMouseEnter({ trigger, target, disabled, delay, provider, hovered }) {
-      ensureKeyboardModalityTracking(trigger.ownerDocument);
+      ensureDocumentTooltipListeners(trigger.ownerDocument);
       if (disabled || pointerType === "touch") return;
       if (isInsideNestedTrigger(target, trigger)) {
         nestedHoverSuppressed = true;
@@ -284,10 +341,7 @@ function createLazyTooltipController(
       const nested = isInsideNestedTrigger(target, trigger);
       if (nested) {
         nestedHoverSuppressed = true;
-        if (openTimer !== null) {
-          clearTimeout(openTimer);
-          openTimer = null;
-        }
+        cancelPendingOpen();
         if (currentOpen?.reason === "hover") {
           close(false);
         }
@@ -299,10 +353,7 @@ function createLazyTooltipController(
     onMouseLeave({ closeDelay, provider, disableHoverablePopup, relatedTarget }) {
       nestedHoverSuppressed = false;
       pointerType = undefined;
-      if (openTimer !== null) {
-        clearTimeout(openTimer);
-        openTimer = null;
-      }
+      cancelPendingOpen();
       if (currentOpen === null || currentOpen.reason !== "hover") {
         if (currentHovered?.current?.actionsRef === actionsRef) {
           currentHovered.current = null;
@@ -329,10 +380,12 @@ function createLazyTooltipController(
       }, effectiveCloseDelay);
     },
     onFocus({ trigger, target, disabled, provider }) {
-      ensureKeyboardModalityTracking(trigger.ownerDocument);
+      ensureDocumentTooltipListeners(trigger.ownerDocument);
       if (disabled) return;
       if (isInsideNestedTrigger(target, trigger)) return;
-      if (!matchesFocusVisible(trigger)) return;
+      const focusedElement =
+        target instanceof HTMLElement && trigger.contains(target) ? target : trigger;
+      if (!matchesFocusVisible(trigger) && !matchesFocusVisible(focusedElement)) return;
       open(trigger, "focus", provider);
     },
     onBlur(relatedTarget) {
@@ -429,34 +482,54 @@ function EagerTooltip<Payload>(props: TooltipPrimitive.Root.Props<Payload>) {
   const hovered = use(TooltipScrollContext);
   const localActionsRef = useRef<TooltipPrimitive.Root.Actions | null>(null);
   const actionsRef = props.actionsRef ?? localActionsRef;
-  useEffect(
-    () => () => {
+  const closeSelf = useCallback(() => {
+    actionsRef.current?.close();
+  }, [actionsRef]);
+  const initialDefaultOpen = props.defaultOpen === true;
+
+  useEffect(() => {
+    if (props.open === true) {
+      ensureDocumentTooltipListeners(typeof document !== "undefined" ? document : null);
+      registerActiveTooltip(closeSelf);
+    } else if (props.open === false) {
+      unregisterActiveTooltip(closeSelf);
+    }
+  }, [closeSelf, props.open]);
+
+  useEffect(() => {
+    if (initialDefaultOpen) {
+      ensureDocumentTooltipListeners(typeof document !== "undefined" ? document : null);
+      registerActiveTooltip(closeSelf);
+    }
+    return () => {
+      unregisterActiveTooltip(closeSelf);
       if (hovered?.current?.actionsRef === actionsRef) hovered.current = null;
-    },
-    [actionsRef, hovered],
-  );
+    };
+  }, [actionsRef, closeSelf, hovered, initialDefaultOpen]);
 
   // Inside a lazy tooltip's subtree, this tooltip's trigger and popup must not
   // pick up the outer lazy controller.
   return (
     <LazyTooltipContext value={null}>
       <LazyTooltipOpenContext value={null}>
-        {hovered ? (
-          <TooltipHoverContext value={actionsRef}>
-            <TooltipPrimitive.Root
-              {...props}
-              actionsRef={actionsRef}
-              onOpenChange={(open, details) => {
-                props.onOpenChange?.(open, details);
-                if (!open && !details.isCanceled && hovered.current?.actionsRef === actionsRef) {
+        <TooltipHoverContext value={actionsRef}>
+          <TooltipPrimitive.Root
+            {...props}
+            actionsRef={actionsRef}
+            onOpenChange={(open, details) => {
+              props.onOpenChange?.(open, details);
+              if (open && !details.isCanceled) {
+                ensureDocumentTooltipListeners(typeof document !== "undefined" ? document : null);
+                registerActiveTooltip(closeSelf);
+              } else if (!open && !details.isCanceled) {
+                unregisterActiveTooltip(closeSelf);
+                if (hovered?.current?.actionsRef === actionsRef) {
                   hovered.current = null;
                 }
-              }}
-            />
-          </TooltipHoverContext>
-        ) : (
-          <TooltipPrimitive.Root {...props} />
-        )}
+              }
+            }}
+          />
+        </TooltipHoverContext>
       </LazyTooltipOpenContext>
     </LazyTooltipContext>
   );
@@ -606,6 +679,7 @@ function LazyTooltipTrigger({
   useEffect(() => {
     if (disabled) lazy.controller.close(false);
   }, [disabled, lazy.controller]);
+  useEffect(() => () => lazy.controller.close(false), [lazy.controller]);
   // A lazy root has one trigger, so its open state is this trigger's.
   const open = use(LazyTooltipOpenContext) !== null;
   const state = { open };
@@ -736,13 +810,15 @@ function LazyTooltipTrigger({
   );
 }
 
-function TooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
-  const lazy = use(LazyTooltipContext);
-  if (lazy !== null) {
-    return <LazyTooltipTrigger lazy={lazy} props={props} />;
-  }
+function EagerTooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
   const hovered = use(TooltipScrollContext);
   const actionsRef = use(TooltipHoverContext);
+  useEffect(
+    () => () => {
+      actionsRef?.current?.close();
+    },
+    [actionsRef],
+  );
   if (!hovered || !actionsRef) {
     return <TooltipPrimitive.Trigger data-slot="tooltip-trigger" {...props} />;
   }
@@ -756,6 +832,14 @@ function TooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
       }}
     />
   );
+}
+
+function TooltipTrigger(props: TooltipPrimitive.Trigger.Props) {
+  const lazy = use(LazyTooltipContext);
+  if (lazy !== null) {
+    return <LazyTooltipTrigger lazy={lazy} props={props} />;
+  }
+  return <EagerTooltipTrigger {...props} />;
 }
 
 /**
@@ -857,15 +941,25 @@ function LazyTooltipPopupOpen({
 }) {
   const provider = use(TooltipProviderContext);
   useEffect(() => {
-    const doc = openState.anchor.ownerDocument;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        lazy.controller.close(false);
-      }
-    };
-    doc.addEventListener("keydown", onKeyDown, true);
+    const anchor = openState.anchor;
+    if (!anchor.isConnected) {
+      lazy.controller.close(false);
+      return;
+    }
+    const doc = anchor.ownerDocument;
+    ensureDocumentTooltipListeners(doc);
+    let observer: MutationObserver | null = null;
+    const rootNode = doc.body ?? doc.documentElement;
+    if (typeof MutationObserver !== "undefined" && rootNode) {
+      observer = new MutationObserver(() => {
+        if (!anchor.isConnected) {
+          lazy.controller.close(false);
+        }
+      });
+      observer.observe(rootNode, { childList: true, subtree: true });
+    }
     return () => {
-      doc.removeEventListener("keydown", onKeyDown, true);
+      observer?.disconnect();
       lazy.controller.registerPopupElement(null);
     };
   }, [lazy.controller, openState.anchor]);
@@ -912,4 +1006,11 @@ function TooltipPopup(props: TooltipPopupProps) {
   return <TooltipPopupContent {...props} />;
 }
 
-export { TooltipProvider, Tooltip, TooltipTrigger, TooltipPopup, TooltipScrollDismissArea };
+export {
+  TooltipProvider,
+  Tooltip,
+  TooltipTrigger,
+  TooltipPopup,
+  TooltipScrollDismissArea,
+  dismissActiveTooltip,
+};

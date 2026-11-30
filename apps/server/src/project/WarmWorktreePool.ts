@@ -30,7 +30,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as ServerConfig from "../config.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { freeDiskBytes } from "../phoneAlerts/diskSpace.ts";
+import { freeDiskBytes } from "./diskSpace.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";

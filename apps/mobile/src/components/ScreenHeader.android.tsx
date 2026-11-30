@@ -154,6 +154,7 @@ export function ScreenHeader(props: ScreenHeaderProps) {
   const header = (
     <AndroidScreenHeader
       title={props.title}
+      titleContent={props.titleContent}
       subtitle={props.subtitle}
       onBack={props.onBack}
       leading={props.sidebar !== false ? <AndroidWorkspaceSidebarButton /> : undefined}

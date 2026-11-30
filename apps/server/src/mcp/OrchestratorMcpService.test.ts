@@ -151,6 +151,7 @@ const makeHeldParentHarness = Effect.gen(function* () {
   const layerDependencies = Layer.mergeAll(
     NodeServices.layer,
     Layer.mock(ThreadManagementService.ThreadManagementService)({
+      mayHaveThreadLink: () => Effect.succeed(false),
       getThreadRecords: (threadId) =>
         Effect.succeed(threadId === childThreadId ? childProjection : parentProjection),
       getThreadShell: () => Effect.succeed(parentShell),
@@ -500,6 +501,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection()),
         }),
@@ -600,6 +602,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -745,6 +748,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           recoverDelegatedTask: () => Effect.void,
@@ -825,6 +829,557 @@ describe("OrchestratorMcpService", () => {
     }),
   );
 
+  it.effect("task_status keeps the report when a watch's wake reply comes after it", () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:mcp-wake-reply-parent");
+      const childThreadId = ThreadId.make("thread:mcp-wake-reply-child");
+      const taskId = NodeId.make("node:mcp-wake-reply-task");
+      const reportRunId = RunId.make("run:mcp-wake-reply-report");
+      const wakeRunId = RunId.make("run:mcp-wake-reply-wake");
+      const wakeMessageId = MessageId.make("message:mcp-wake-reply-wake");
+      const report = "Report: ".padEnd(300, "x");
+      const parentProjection = {
+        thread: { id: parentThreadId },
+        runs: [],
+        contextTransfers: [],
+        subagents: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            driver: "codex",
+            model: "gpt-5.6-terra",
+            status: "running",
+            result: null,
+            completionDelivery: { state: "pending" },
+          },
+        ],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const assistant = (runId: RunId, text: string, at: number) =>
+        ({
+          id: MessageId.make(`message:${runId}:reply`),
+          role: "assistant",
+          runId,
+          text,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(at),
+          updatedAt: DateTime.makeUnsafe(at),
+        }) as unknown as OrchestrationV2ThreadProjection["messages"][number];
+      const childProjection = {
+        thread: { id: childThreadId },
+        runs: [
+          {
+            id: reportRunId,
+            userMessageId: MessageId.make("message:mcp-wake-reply-prompt"),
+            ordinal: 1,
+            status: "completed",
+            delegatedTaskId: taskId,
+            startedAt: DateTime.makeUnsafe("2026-11-28T10:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+          },
+          {
+            id: wakeRunId,
+            userMessageId: wakeMessageId,
+            ordinal: 2,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-11-28T10:30:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-11-28T10:31:00Z"),
+          },
+        ],
+        contextTransfers: [],
+        messages: [
+          {
+            id: wakeMessageId,
+            role: "user",
+            runId: wakeRunId,
+            text: "Monitor ended",
+            notification: { source: { kind: "monitor" }, outcome: "unknown", summary: "Gate" },
+            createdAt: DateTime.makeUnsafe(3),
+            updatedAt: DateTime.makeUnsafe(3),
+          },
+          assistant(reportRunId, report, 1),
+          assistant(wakeRunId, "Nothing to add.", 4),
+        ],
+        subagents: [],
+        providerThreads: [],
+        runtimeRequests: [],
+        turnItems: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          // Honours the filters, so the result can only use records it asked for.
+          getThreadRecords: (threadId, _records, options) =>
+            Effect.succeed(
+              threadId === parentThreadId
+                ? parentProjection
+                : {
+                    ...childProjection,
+                    messages: childProjection.messages.filter(
+                      (message) =>
+                        (options?.messageRoles === undefined ||
+                          options.messageRoles.includes(message.role)) &&
+                        (options?.messageRunIds === undefined ||
+                          (message.runId !== null &&
+                            options.messageRunIds.includes(message.runId))),
+                    ),
+                  },
+            ),
+          recoverDelegatedTask: () => Effect.void,
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          dispatch: () => Effect.succeed({} as never),
+        }),
+        ServerSettings.layerTest(),
+        mockProviderRegistry({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment:mcp-wake-reply"),
+        requestNamespace: "provider-session:mcp-wake-reply",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:mcp-wake-reply",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const status = yield* service.taskStatus(scope, taskId);
+        assert.equal(status.status, "completed");
+        assert.equal(status.summary, `Nothing to add.\n\nEarlier reply in this task:\n\n${report}`);
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+    }),
+  );
+
+  const settledReport = "Report: ".padEnd(300, "x");
+  it.effect.each([
+    {
+      name: "review-1 defect: task_status must not emit duplicate latestTerminalSummary or fetch earlier runs when task.result is already settled",
+      settledResult: `Nothing to add.\n\nEarlier reply in this task:\n\n${settledReport}`,
+      wakeReply: "Nothing to add.",
+      latestTerminalSummary: undefined,
+    },
+    {
+      name: "task_status still shows a later wake turn's reply beside a result settled before it",
+      settledResult: settledReport,
+      wakeReply: "The watch found a new failure in suite B.",
+      latestTerminalSummary: "The watch found a new failure in suite B.",
+    },
+  ])("$name", (scenario) =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:mcp-review1-parent");
+      const childThreadId = ThreadId.make("thread:mcp-review1-child");
+      const taskId = NodeId.make("node:mcp-review1-task");
+      const reportRunId = RunId.make("run:mcp-review1-report");
+      const wakeRunId = RunId.make("run:mcp-review1-wake");
+      const wakeMessageId = MessageId.make("message:mcp-review1-wake");
+      const report = settledReport;
+      const settledResult = scenario.settledResult;
+      const queriedAssistantRunIds: Array<ReadonlyArray<RunId>> = [];
+      const parentProjection = {
+        thread: { id: parentThreadId },
+        runs: [],
+        contextTransfers: [],
+        subagents: [
+          {
+            id: taskId,
+            threadId: parentThreadId,
+            origin: "app_owned",
+            childThreadId,
+            driver: "codex",
+            model: "gpt-5.6-terra",
+            status: "completed",
+            result: settledResult,
+            completionDelivery: { state: "delivered" },
+          },
+        ],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const assistant = (runId: RunId, text: string, at: number) =>
+        ({
+          id: MessageId.make(`message:${runId}:reply`),
+          role: "assistant",
+          runId,
+          text,
+          streaming: false,
+          createdAt: DateTime.makeUnsafe(at),
+          updatedAt: DateTime.makeUnsafe(at),
+        }) as unknown as OrchestrationV2ThreadProjection["messages"][number];
+      const childProjection = {
+        thread: { id: childThreadId },
+        runs: [
+          {
+            id: reportRunId,
+            userMessageId: MessageId.make("message:mcp-review1-prompt"),
+            ordinal: 1,
+            status: "completed",
+            delegatedTaskId: taskId,
+            startedAt: DateTime.makeUnsafe("2026-11-28T10:00:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+          },
+          {
+            id: wakeRunId,
+            userMessageId: wakeMessageId,
+            ordinal: 2,
+            status: "completed",
+            startedAt: DateTime.makeUnsafe("2026-11-28T10:30:00Z"),
+            completedAt: DateTime.makeUnsafe("2026-11-28T10:31:00Z"),
+          },
+        ],
+        contextTransfers: [],
+        messages: [
+          {
+            id: wakeMessageId,
+            role: "user",
+            runId: wakeRunId,
+            text: "Monitor ended",
+            notification: { source: { kind: "monitor" }, outcome: "unknown", summary: "Gate" },
+            createdAt: DateTime.makeUnsafe(3),
+            updatedAt: DateTime.makeUnsafe(3),
+          },
+          assistant(reportRunId, report, 1),
+          assistant(wakeRunId, scenario.wakeReply, 4),
+        ],
+        subagents: [],
+        providerThreads: [],
+        runtimeRequests: [],
+        turnItems: [],
+      } as unknown as OrchestrationV2ThreadProjection;
+      const layerDependencies = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          getThreadRecords: (threadId, _records, options) =>
+            Effect.sync(() => {
+              if (
+                threadId === childThreadId &&
+                options?.messageRoles?.includes("assistant") &&
+                options.messageRunIds !== undefined
+              ) {
+                queriedAssistantRunIds.push(options.messageRunIds);
+              }
+              return threadId === parentThreadId
+                ? parentProjection
+                : {
+                    ...childProjection,
+                    messages: childProjection.messages.filter(
+                      (message) =>
+                        (options?.messageRoles === undefined ||
+                          options.messageRoles.includes(message.role)) &&
+                        (options?.messageRunIds === undefined ||
+                          (message.runId !== null &&
+                            options.messageRunIds.includes(message.runId))),
+                    ),
+                  };
+            }),
+          recoverDelegatedTask: () => Effect.void,
+          delegatedTaskResultPending: () => Effect.succeed(false),
+          dispatch: () => Effect.succeed({} as never),
+        }),
+        ServerSettings.layerTest(),
+        mockProviderRegistry({ getProviders: Effect.succeed([]) }),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment:mcp-review1"),
+        requestNamespace: "provider-session:mcp-review1",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:mcp-review1",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const status = yield* service.taskStatus(scope, taskId);
+        assert.equal(status.summary, settledResult);
+        // task.result is already settled: no need to query earlier runs' assistant messages,
+        // and terminalRun IS taskResultRun so latestTerminalSummary must not repeat the wake line.
+        assert.deepEqual(
+          {
+            latestTerminalSummary: status.latestTerminalSummary,
+            queriedReportRun: queriedAssistantRunIds.some((runIds) => runIds.includes(reportRunId)),
+          },
+          {
+            latestTerminalSummary: scenario.latestTerminalSummary,
+            queriedReportRun: false,
+          },
+        );
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+    }),
+  );
+
+  it.effect(
+    "review-1 defect: t3_thread_read must not acknowledge a task when the page contains only the short wake reply and omits the earlier report",
+    () =>
+      Effect.gen(function* () {
+        const parentThreadId = ThreadId.make("thread:mcp-review1-ack-parent");
+        const childThreadId = ThreadId.make("thread:mcp-review1-ack-child");
+        const taskId = NodeId.make("node:mcp-review1-ack-task");
+        const reportRunId = RunId.make("run:mcp-review1-ack-report");
+        const wakeRunId = RunId.make("run:mcp-review1-ack-wake");
+        const wakeMessageId = MessageId.make("message:mcp-review1-ack-wake");
+        const wakeReplyMessageId = MessageId.make("message:mcp-review1-ack-wake-reply");
+        const wakeReplyItemId = TurnItemId.make("item:mcp-review1-ack-wake-reply");
+        const report = "Report: ".padEnd(300, "x");
+        const now = DateTime.makeUnsafe("2026-11-28T10:31:00Z");
+        const acknowledgements: NodeId[] = [];
+        const parentProjection = {
+          thread: {
+            id: parentThreadId,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: parentThreadId,
+            },
+          },
+          runs: [
+            {
+              id: RunId.make("run:mcp-review1-ack-parent"),
+              ordinal: 1,
+              status: "running",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+          ],
+          contextTransfers: [
+            {
+              id: ContextTransferId.make("transfer:mcp-review1-ack"),
+              type: "subagent_result",
+              sourceThreadId: childThreadId,
+              targetThreadId: parentThreadId,
+              sourcePoint: { runId: wakeRunId, turnItemId: wakeReplyItemId },
+            },
+          ],
+          subagents: [
+            {
+              id: taskId,
+              threadId: parentThreadId,
+              origin: "app_owned",
+              childThreadId,
+              driver: "codex",
+              model: "gpt-5.6-terra",
+              status: "completed",
+              result: `Nothing to add.\n\nEarlier reply in this task:\n\n${report}`,
+              completionDelivery: { state: "pending", observedByRunId: null },
+            },
+          ],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const childProjection = {
+          thread: {
+            id: childThreadId,
+            title: "Child",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.6-terra",
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            archivedAt: null,
+            deletedAt: null,
+            createdAt: now,
+            updatedAt: now,
+            forkedFrom: { type: "node", nodeId: taskId },
+            lineage: {
+              parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentThreadId,
+            },
+          },
+          runs: [
+            {
+              id: reportRunId,
+              userMessageId: MessageId.make("message:mcp-review1-ack-prompt"),
+              ordinal: 1,
+              status: "completed",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.6-terra",
+              },
+              requestedAt: DateTime.makeUnsafe("2026-11-28T10:00:00Z"),
+              startedAt: DateTime.makeUnsafe("2026-11-28T10:00:00Z"),
+              completedAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+            },
+            {
+              id: wakeRunId,
+              userMessageId: wakeMessageId,
+              ordinal: 2,
+              status: "completed",
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "gpt-5.6-terra",
+              },
+              requestedAt: DateTime.makeUnsafe("2026-11-28T10:30:00Z"),
+              startedAt: DateTime.makeUnsafe("2026-11-28T10:30:00Z"),
+              completedAt: now,
+            },
+          ],
+          contextTransfers: [],
+          messages: [
+            {
+              id: wakeMessageId,
+              role: "user",
+              runId: wakeRunId,
+              text: "Monitor ended",
+              notification: { source: { kind: "monitor" }, outcome: "completed", summary: "Gate" },
+              createdAt: now,
+              updatedAt: now,
+            },
+            {
+              id: MessageId.make("message:mcp-review1-ack-report-reply"),
+              role: "assistant",
+              runId: reportRunId,
+              text: report,
+              streaming: false,
+              createdAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+              updatedAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+            },
+            {
+              id: wakeReplyMessageId,
+              role: "assistant",
+              runId: wakeRunId,
+              text: "Nothing to add.",
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+            },
+          ],
+          turnItems: [
+            {
+              id: TurnItemId.make("item:mcp-review1-ack-report-reply"),
+              type: "assistant_message",
+              runId: reportRunId,
+              ordinal: 1,
+              messageId: MessageId.make("message:mcp-review1-ack-report-reply"),
+              text: report,
+              updatedAt: DateTime.makeUnsafe("2026-11-28T10:05:00Z"),
+            },
+            {
+              id: wakeReplyItemId,
+              type: "assistant_message",
+              runId: wakeRunId,
+              ordinal: 2,
+              messageId: wakeReplyMessageId,
+              text: "Nothing to add.",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          ],
+          subagents: [],
+          providerThreads: [],
+          runtimeRequests: [],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const layerDependencies = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getThreadShell: (threadId) =>
+              Effect.succeed(
+                threadId === childThreadId
+                  ? ({
+                      id: childThreadId,
+                      deletedAt: null,
+                      lineage: childProjection.thread.lineage,
+                    } as never)
+                  : null,
+              ),
+            getThreadRecords: (threadId, _records, options) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection
+                  : {
+                      ...childProjection,
+                      messages: childProjection.messages.filter(
+                        (message) =>
+                          (options?.messageRoles === undefined ||
+                            options.messageRoles.includes(message.role)) &&
+                          (options?.messageRunIds === undefined ||
+                            (message.runId !== null &&
+                              options.messageRunIds.includes(message.runId))),
+                      ),
+                      turnItems: childProjection.turnItems.filter(
+                        (item) =>
+                          options?.turnItemRunIds === undefined ||
+                          (item.runId !== null && options.turnItemRunIds.includes(item.runId)),
+                      ),
+                    },
+              ),
+            getProjectThreadRecords: () => Effect.succeed(childProjection),
+            getTimelinePage: () =>
+              Effect.succeed({
+                // Only the tail wake reply was returned; the earlier report from Run 1 is NOT in this page.
+                items: [
+                  {
+                    position: 1,
+                    visibility: "local",
+                    sourceThreadId: childThreadId,
+                    sourceItemId: wakeReplyItemId,
+                    item: childProjection.turnItems[1],
+                  },
+                ],
+                totalItems: 2,
+                hasMore: true,
+              } as never),
+            recoverDelegatedTask: () => Effect.void,
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                if (command.type === "delegated_task.completion-delivery.acknowledge")
+                  acknowledgements.push(command.taskId);
+                return {} as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          mockProviderRegistry({ getProviders: Effect.succeed([]) }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-review1-ack"),
+          requestNamespace: "provider-session:mcp-review1-ack",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-review1-ack",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.readThread(scope, { threadId: childThreadId, limit: 1, fromEnd: true });
+          assert.deepEqual(acknowledgements, []);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
+      }),
+  );
+
   it.effect.each(["monitor", "nested", "background"] as const)(
     "keeps task_status waiting for %s work",
     (kind) =>
@@ -876,6 +1431,7 @@ describe("OrchestratorMcpService", () => {
             hasOpenWork: () => kind === "monitor" && open,
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -972,7 +1528,15 @@ describe("OrchestratorMcpService", () => {
         const projectId = ProjectId.make("project:recovered");
         const acknowledgements: NodeId[] = [];
         const parent = {
-          thread: { id: parentThreadId, projectId },
+          thread: {
+            id: parentThreadId,
+            projectId,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: parentThreadId,
+            },
+          },
           runs: [],
           subagents: [
             { ...task, id: originalId, result: "Original result." },
@@ -1050,6 +1614,7 @@ describe("OrchestratorMcpService", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId, _fields, filter) =>
               Effect.succeed(
                 threadId === parentThreadId
@@ -1092,8 +1657,22 @@ describe("OrchestratorMcpService", () => {
                       updatedAt: now,
                     },
                   },
+                  {
+                    position: 1,
+                    visibility: "local",
+                    sourceThreadId: childThreadId,
+                    sourceItemId: TurnItemId.make("item:legacy-board-note"),
+                    item: {
+                      id: TurnItemId.make("item:legacy-board-note"),
+                      type: "user_message",
+                      runId: resultRunId,
+                      messageId: MessageId.make("team-board:legacy-note"),
+                      text: "A sibling posted on the board.",
+                      updatedAt: now,
+                    },
+                  },
                 ],
-                totalItems: 1,
+                totalItems: 2,
                 hasMore: false,
               } as never),
             dispatch: (command) =>
@@ -1149,6 +1728,10 @@ describe("OrchestratorMcpService", () => {
           );
           acknowledgements.length = 0;
           const read = yield* service.readThread(scope, { threadId: childThreadId });
+          const boardNote = read.items.find(
+            ({ messageId }) => messageId === "team-board:legacy-note",
+          );
+          assert.equal(boardNote?.type, "notification");
           if (process.env.T3_AGENT_QUALITY_DIR)
             yield* Effect.promise(() =>
               writeAgentQualityArtifact(
@@ -1196,6 +1779,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           // The child still runs within the parent's modes.
@@ -1274,6 +1858,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           // The child still runs within the parent's modes.
@@ -1367,6 +1952,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           // The child still runs within the parent's modes.
@@ -1469,6 +2055,7 @@ describe("OrchestratorMcpService", () => {
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
             getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
@@ -1558,6 +2145,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
@@ -1642,6 +2230,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(threadId === parentThreadId ? parentProjection : childProjection),
           // Its user has since raised the child to full access.
@@ -1760,6 +2349,7 @@ describe("OrchestratorMcpService", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) => Effect.succeed(projections.get(threadId)!),
           // The child still runs Supervised; its user has since raised the task under it
           // to full access.
@@ -1944,6 +2534,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       thread: {
         id: parentThreadId,
         projectId,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: parentThreadId },
         title: "MCP parent",
         createdBy: "user",
         creationSource: "web",
@@ -1975,6 +2566,60 @@ describe("OrchestratorMcpService provider resolution", () => {
     runtimeRequests: [],
     turnItems: [],
   } as unknown as OrchestrationV2ThreadProjection;
+
+  it.effect("keeps capabilities byte-identical without an incident and measures one incident", () =>
+    Effect.gen(function* () {
+      const incident = {
+        title: "STATUSPAGE_MARKER_DO_NOT_LEAK",
+        since: "2026-11-10T20:35:00.000Z",
+        url: "https://status.example/incident",
+        impact: "major",
+      } as const;
+      const baseProvider = providerSnapshot({
+        instanceId: codexInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        model: "gpt-5.4",
+      });
+      const dependenciesFor = (providers: ReadonlyArray<ServerProvider>) =>
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getThreadRecords: () => Effect.succeed(parentProjection([])),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer(providers),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+      const capabilitiesFor = (providers: ReadonlyArray<ServerProvider>) =>
+        Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.capabilities(scope, { providerInstanceId: codexInstanceId });
+        }).pipe(
+          Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependenciesFor(providers)))),
+        );
+      const bytes = (value: string) => new TextEncoder().encode(value).length;
+      const withoutIncident = yield* capabilitiesFor([baseProvider]);
+      const baselineJson = JSON.stringify(withoutIncident);
+      assert.isFalse(baselineJson.includes('"incident"'));
+      assert.isFalse("incident" in withoutIncident.providers[0]!);
+
+      const withIncident = yield* capabilitiesFor([{ ...baseProvider, incident }]);
+      const note = withIncident.providers[0]?.incident;
+      assert.equal(note, "major incident since Nov 10, 8:35 PM UTC");
+      assert.isFalse(JSON.stringify(withIncident).includes("STATUSPAGE_MARKER_DO_NOT_LEAK"));
+      const addedBytes = bytes(JSON.stringify(withIncident)) - bytes(baselineJson);
+      assert.equal(
+        addedBytes,
+        bytes(',"incident":') + bytes(JSON.stringify(note)),
+        `incident field overhead plus its note (${addedBytes} bytes)`,
+      );
+      assert.equal(addedBytes, 54);
+    }),
+  );
 
   it.effect.each([
     {
@@ -2018,6 +2663,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             }),
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: (id) => Effect.sync(() => created.has(id)),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadEventSequence: () => Effect.succeed(0),
@@ -2131,6 +2777,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             ...input.settings,
           }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(input.replay ?? false),
           isProviderInstanceEnabledForProject: ({ instanceId }) =>
             Effect.succeed(instanceId !== peerId || input.siblingEnabledForProject !== false),
@@ -2886,6 +3533,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         adapterRegistryLayer([codexInstanceId, peer]),
         ServerSettings.layerTest(),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
           assertProviderInstanceEnabled: () => Effect.void,
@@ -2970,6 +3618,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadEventSequence: () => Effect.succeed(0),
@@ -3065,6 +3714,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed(parentProjection([])),
             hasReceipt: () => Effect.succeed(false),
             dispatch: () => Effect.die("Unavailable accounts must fail before dispatch"),
@@ -3148,6 +3798,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   }),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.sync(() =>
                 threadId === parentThreadId
@@ -3336,6 +3987,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             })),
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -3373,6 +4025,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: (id) =>
               Effect.succeed(
                 intent === "promoted_queued_to_steer" && id.includes(`${prefix}%3Acouncil-`),
@@ -3538,6 +4191,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadEventSequence: () => Effect.succeed(0),
             getThreadShell: (id) =>
               Effect.succeed(liveThreadShell(id, { activeRunId: parentRunId })),
@@ -3725,6 +4379,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
@@ -3920,6 +4575,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed(parentProjection([])),
           }),
           ServerSettings.layerTest(),
@@ -4084,6 +4740,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
             Layer.mock(GitVcsDriver.GitVcsDriver)({}),
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              mayHaveThreadLink: () => Effect.succeed(false),
               getThreadRecords: () => Effect.succeed(parentProjection([])),
             }),
             mockProviderRegistry({
@@ -4276,6 +4933,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest({
@@ -4330,6 +4988,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -4384,6 +5043,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest(),
@@ -4452,6 +5112,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
         ServerSettings.layerTest({
@@ -4502,6 +5163,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Layer.mergeAll(
                   NodeServices.layer,
                   Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadRecords: () => Effect.succeed(parentProjection([])),
                   }),
                   ServerSettings.layerTest({
@@ -4586,6 +5248,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -4744,6 +5407,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -5032,6 +5696,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: () =>
               Effect.succeed(
                 parentProjection([], { instanceId: codexInstanceId, model: oldModel }),
@@ -5092,6 +5757,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         getThreadRecords: (threadId) =>
           Effect.succeed(
@@ -5165,6 +5831,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
         }),
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: () => Effect.succeed(parentProjection([])),
@@ -5236,6 +5903,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         getThreadRecords: (threadId) =>
           Effect.succeed(
             threadId === parentThreadId
@@ -5288,6 +5956,24 @@ describe("OrchestratorMcpService provider resolution", () => {
     },
   );
 
+  const mockBaseBranchExecute =
+    (expectedCwd: string, branch: string | undefined) => (input: GitVcsDriver.ExecuteGitInput) =>
+      Effect.suspend(() => {
+        if (input.operation !== "OrchestratorMcpService.delegateTask.baseBranch") {
+          return Effect.die(new Error(`Unexpected git execute operation: ${input.operation}`));
+        }
+        assert.equal(input.cwd, expectedCwd);
+        assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        assert.equal(input.allowNonZeroExit, true);
+        return Effect.succeed({
+          exitCode: branch === undefined ? 1 : 0,
+          stdout: branch === undefined ? "" : `${branch}\n`,
+          stderr: "",
+          stdoutTruncated: false,
+          stderrTruncated: false,
+        } as never);
+      });
+
   it.effect.each(["dispatch", "admission"] as const)(
     "removes a parent edits snapshot when delegation is rejected at %s",
     (stage) =>
@@ -5317,6 +6003,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(UsageLimitSources.UsageLimitSources)({}),
           Layer.mock(GitVcsDriver.GitVcsDriver)({
+            execute: mockBaseBranchExecute("/repo", stage === "dispatch" ? "main" : undefined),
             discardParentEdits: (path) => fs.remove(path, { recursive: true }).pipe(Effect.orDie),
             captureParentEdits: () =>
               Effect.succeed({
@@ -5327,6 +6014,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               }),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed({ ...parentProjection([]), messages: [] }),
             dispatch: () =>
@@ -5385,6 +6073,10 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
           Layer.mock(UsageLimitSources.UsageLimitSources)({}),
           Layer.mock(GitVcsDriver.GitVcsDriver)({
+            execute: mockBaseBranchExecute(
+              "/repo",
+              committedDirectory === "/accepted-snapshot" ? "main" : undefined,
+            ),
             captureParentEdits: () =>
               Effect.succeed({
                 directory: "/accepted-snapshot",
@@ -5398,6 +6090,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               }),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             getThreadRecords: () => Effect.succeed({ ...parentProjection([]), messages: [] }),
             dispatch: () =>
@@ -5464,6 +6157,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         getThreadRecords: () => Effect.succeed(parentProjection([])),
         dispatch: (command) =>
           Effect.sync(() => {
@@ -5486,9 +6180,108 @@ describe("OrchestratorMcpService provider resolution", () => {
       });
       const command = commands[0];
       assert.equal(command?.type, "user_question.ask");
-      if (command?.type === "user_question.ask") assert.equal(result.requestId, command.requestId);
+      if (command?.type === "user_question.ask") {
+        assert.equal(result.requestId, command.requestId);
+        assert.equal(result.status, "asked");
+        assert.isUndefined(command.conditionalQuestions);
+        assert.isFalse("conditionalQuestions" in command);
+      }
     }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
   });
+
+  it.effect(
+    "rejects invalid ask_user when conditions and steps valid ones without sending when on the card",
+    () => {
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          getThreadRecords: () => Effect.succeed(parentProjection([])),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              return {} as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const invalidCalls = [
+          // 1. when on the first question
+          [{ question: "First?", options: [{ label: "Yes" }], when: "Yes" }],
+          // 2. blank when (including against literal "(Recommended)")
+          [
+            { question: "First?", options: [{ label: "(Recommended)" }] },
+            { question: "Second?", when: "   " },
+          ],
+          [
+            { question: "First?", options: [{ label: "Yes" }] },
+            { question: "Second?", when: "" },
+          ],
+          // 3. when names no option label of any earlier question (missing or later)
+          [
+            { question: "First?", options: [{ label: "Yes" }] },
+            { question: "Second?", when: "Maybe" },
+          ],
+          [
+            { question: "First?", options: [{ label: "Yes" }] },
+            { question: "Second?", when: "Later" },
+            { question: "Third?", options: [{ label: "Later" }] },
+          ],
+        ];
+        for (const questions of invalidCalls) {
+          const error = yield* Effect.flip(service.askUser(scope, { questions }));
+          assert.equal(error.code, "invalid_request");
+          assert.equal(error.message, "when must be an option label of an earlier question.");
+        }
+        assert.equal(commands.length, 0);
+
+        const valid = yield* service.askUser(scope, {
+          clientRequestId: "ask-when-step-1",
+          questions: [
+            {
+              question: "Deploy?",
+              options: [{ label: "Yes (Recommended)" }, { label: "No" }],
+            },
+            { question: "Which target?", when: "Yes", important: true },
+            { question: "Notes?" },
+          ],
+        });
+        assert.equal(valid.status, "asked");
+        assert.equal(commands.length, 1);
+        const command = commands[0];
+        assert.equal(command?.type, "user_question.ask");
+        if (command?.type === "user_question.ask") {
+          assert.deepEqual(
+            command.questions.map((question) => question.id),
+            ["q1", "q3"],
+          );
+          for (const cardQuestion of command.questions) {
+            assert.isFalse("when" in cardQuestion);
+          }
+          assert.deepEqual(
+            command.conditionalQuestions?.map((question) => ({
+              id: question.id,
+              when: question.when,
+              waitsForUser: question.waitsForUser,
+            })),
+            [
+              { id: "q1", when: undefined, waitsForUser: undefined },
+              { id: "q2", when: "Yes", waitsForUser: true },
+              { id: "q3", when: undefined, waitsForUser: undefined },
+            ],
+          );
+        }
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    },
+  );
 
   it.effect.each([
     "pending",
@@ -5538,6 +6331,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: () =>
             Effect.sync(() => ({ ...projection, turnItems: card ? [card] : [] })),
           dispatch: (command) =>
@@ -5615,9 +6409,12 @@ describe("OrchestratorMcpService provider resolution", () => {
           status: "running",
           result: null,
         };
+        const expectedBaseBranch =
+          fromParentWorktree || outOfCredit ? undefined : withEdits ? "feature/parent" : "main";
         const strategy = {
           type: "worktree",
           baseRef: "local-commit",
+          ...(expectedBaseBranch === undefined ? {} : { baseBranch: expectedBaseBranch }),
           startFromOrigin: false,
           sourcePath: repositoryPath,
           ...(withEdits ? { parentSnapshot: "/snapshot" } : {}),
@@ -5625,7 +6422,9 @@ describe("OrchestratorMcpService provider resolution", () => {
         let accepted = false;
         let captures = 0;
         let statusChecks = 0;
+        let baseBranchChecks = 0;
         const statusCwds: string[] = [];
+        const baseBranchCwds: string[] = [];
         const childRunId = RunId.make("run:mcp-repository-child");
         const withParentWorktree = (projection: OrchestrationV2ThreadProjection) =>
           fromParentWorktree
@@ -5661,19 +6460,41 @@ describe("OrchestratorMcpService provider resolution", () => {
                   skippedPaths: [".env"],
                 };
               }),
-            execute: (input) =>
-              Effect.sync(() => {
-                statusChecks++;
-                statusCwds.push(input.cwd);
-                assert.deepEqual(input.args, ["status", "--porcelain", "--untracked-files=no"]);
-                return {
-                  exitCode: 0,
-                  stdout: " M src/one.ts\nM  src/two.ts\n",
-                  stderr: "",
-                  stdoutTruncated: false,
-                  stderrTruncated: false,
-                } as never;
-              }),
+            execute: (input) => {
+              if (input.operation === "OrchestratorMcpService.delegateTask.trackedChanges") {
+                return Effect.sync(() => {
+                  statusChecks++;
+                  statusCwds.push(input.cwd);
+                  assert.deepEqual(input.args, ["status", "--porcelain", "--untracked-files=no"]);
+                  return {
+                    exitCode: 0,
+                    stdout: " M src/one.ts\nM  src/two.ts\n",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never;
+                });
+              }
+              if (input.operation === "OrchestratorMcpService.delegateTask.baseBranch") {
+                return Effect.suspend(() => {
+                  baseBranchChecks++;
+                  baseBranchCwds.push(input.cwd);
+                  assert.deepEqual(input.args, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+                  assert.equal(input.allowNonZeroExit, true);
+                  if (outOfCredit) {
+                    return Effect.fail(new Error("symbolic-ref unavailable") as never);
+                  }
+                  return Effect.succeed({
+                    exitCode: expectedBaseBranch === undefined ? 1 : 0,
+                    stdout: expectedBaseBranch === undefined ? "" : `${expectedBaseBranch}\n`,
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  } as never);
+                });
+              }
+              return Effect.die(new Error(`Unexpected git execute operation: ${input.operation}`));
+            },
             resolveCommit: (input) =>
               Effect.suspend(() => {
                 attempted.push(input.cwd);
@@ -5685,6 +6506,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               }),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.sync(() => accepted),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
@@ -5763,6 +6585,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(captures, withEdits ? 1 : 0);
           assert.equal(statusChecks, withEdits ? 0 : 1);
           assert.deepEqual(statusCwds, withEdits ? [] : [repositoryPath]);
+          assert.equal(baseBranchChecks, 1);
+          assert.deepEqual(baseBranchCwds, [repositoryPath]);
           const checked = fromParentWorktree ? [repositoryPath, "/scratch/chat"] : [repositoryPath];
           assert.deepEqual(attempted, checked);
           assert.deepInclude(dispatched[0], { workspaceStrategy: strategy });
@@ -5778,6 +6602,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(attempted, checked);
           assert.equal(captures, withEdits ? 1 : 0);
           assert.equal(statusChecks, withEdits ? 0 : 1);
+          assert.equal(baseBranchChecks, 1);
         }).pipe(
           Effect.provide(layerOrchestratorMcpWithoutScratch.pipe(Layer.provide(layerDependencies))),
         );
@@ -5819,6 +6644,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                   } as never),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.sync(() => accepted),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
@@ -5900,6 +6726,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         assertProviderInstanceEnabled: () => Effect.void,
         getThreadRecords: () => Effect.succeed(parentProjection([])),
@@ -5937,6 +6764,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         hasReceipt: () => Effect.succeed(false),
         assertProviderInstanceEnabled: () => Effect.void,
         getThreadRecords: () => Effect.succeed(parentProjection([])),
@@ -6004,6 +6832,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const layerDependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
             hasReceipt: () => Effect.succeed(false),
             assertProviderInstanceEnabled: () => Effect.void,
             getThreadRecords: (threadId) =>
@@ -6102,6 +6931,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           isProviderInstanceEnabledForProject: () => Effect.succeed(true),
@@ -6191,6 +7021,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
         }),
@@ -6243,6 +7074,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: () => Effect.succeed(parentProjection([])),
           // ThreadManagementService.dispatch is the chokepoint now: it is the
@@ -6312,6 +7144,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Effect.succeed(
@@ -6426,6 +7259,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (threadId) =>
             Ref.get(accepted).pipe(
               Effect.map((isAccepted) =>
@@ -6575,6 +7409,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           hasReceipt: () => Effect.succeed(false),
           assertProviderInstanceEnabled: () => Effect.void,
           getThreadRecords: (threadId) =>
@@ -6730,6 +7565,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const layerDependencies = Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              mayHaveThreadLink: () => Effect.succeed(false),
               hasReceipt: () => Effect.succeed(false),
               getThreadEventSequence: () => Effect.succeed(0),
               assertProviderInstanceEnabled: () => Effect.void,
@@ -6928,6 +7764,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              mayHaveThreadLink: () => Effect.succeed(false),
               getThreadShell: (threadId) =>
                 Effect.succeed(threadId === boundThreadId ? boundThread : null),
             }),
@@ -6964,6 +7801,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const dependencies = Layer.mergeAll(
             NodeServices.layer,
             Layer.mock(ThreadManagementService.ThreadManagementService)({
+              mayHaveThreadLink: () => Effect.succeed(false),
               getThreadRecords: () => Effect.succeed(parent),
               getThreadShell: () => Effect.succeed(parentShell),
             }),
@@ -7116,6 +7954,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Layer.mergeAll(
                   NodeServices.layer,
                   Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadShell: () => Effect.succeed(null),
                     // Its turn ended: no run is active.
                     getThreadRecords: () => Effect.succeed(idleThreadProjection(shell)),
@@ -7162,6 +8001,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Layer.mergeAll(
                   NodeServices.layer,
                   Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadShell: () => Effect.succeed(null),
                   }),
                   ServerSettings.layerTest({ defaultModelSelection: environmentDefault }),
@@ -7254,6 +8094,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                 Layer.mergeAll(
                   NodeServices.layer,
                   Layer.mock(ThreadManagementService.ThreadManagementService)({
+                    mayHaveThreadLink: () => Effect.succeed(false),
                     getThreadShell: (threadId) =>
                       Ref.getAndUpdate(lookups, (count) => count + 1).pipe(
                         Effect.flatMap((count) =>
@@ -7397,6 +8238,7 @@ it.effect("reports held sends and cancels only the owning parent's queued messag
     const dependencies = Layer.mergeAll(
       NodeServices.layer,
       Layer.mock(ThreadManagementService.ThreadManagementService)({
+        mayHaveThreadLink: () => Effect.succeed(false),
         getThreadRecords: (id) =>
           id === childId
             ? Ref.get(childState)
@@ -7692,6 +8534,7 @@ it.effect(
       const dependencies = Layer.mergeAll(
         NodeServices.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
           getThreadRecords: (id, fields, filter) =>
             store.getThreadRecords(id, fields, filter) as never,
           getThreadShell: (id) => store.getThreadShell(id) as never,

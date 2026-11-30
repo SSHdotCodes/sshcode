@@ -125,6 +125,12 @@ it.live.each(["live", "archived", "deleted"] as const)(
           const runs = (yield* orchestrator.getThreadProjection(target)).runs;
           assert.equal(runs.length, 2);
           assert.equal(runs[1]?.restartContinuationOfRunId, sourceRunId);
+          const original = (yield* orchestrator.getThreadProjection(target)).messages.find(
+            (message) => message.id === messageId,
+          );
+          assert.equal(original?.text, "Report the result.");
+          assert.isUndefined(original?.linkedPeer);
+          assert.isTrue(original?.notifySenderOnCompletion);
           const prompts = (yield* Ref.get(capturedTurns)).filter(
             (turn) => turn.threadId === sender,
           );

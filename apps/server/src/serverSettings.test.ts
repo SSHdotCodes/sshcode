@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   ModelSelection,
   ProjectId,
@@ -17,10 +18,13 @@ import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Exit from "effect/Exit";
 import * as Duration from "effect/Duration";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -101,6 +105,113 @@ const recordProviderUsage = (provider: string, instanceId: string | null = provi
   });
 
 it.layer(NodeServices.layer)("server settings", (it) => {
+  it.effect("initializes a fresh server with the build's new-chat default", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      assert.isFalse(yield* fs.exists(settingsPath));
+      assert.equal((yield* service.getSettings).defaultRuntimeMode, DEFAULT_RUNTIME_MODE);
+      if (DEFAULT_RUNTIME_MODE === "full-access") {
+        assert.isFalse(yield* fs.exists(settingsPath));
+      } else {
+        assert.equal(
+          JSON.parse(yield* fs.readFileString(settingsPath)).defaultRuntimeMode,
+          DEFAULT_RUNTIME_MODE,
+        );
+        // An ordinary settings write reloads the on-disk value and keeps it explicit.
+        assert.equal(
+          (yield* service.updateSettings({ enableProviderUpdateChecks: false })).defaultRuntimeMode,
+          DEFAULT_RUNTIME_MODE,
+        );
+        assert.equal(
+          JSON.parse(yield* fs.readFileString(settingsPath)).defaultRuntimeMode,
+          DEFAULT_RUNTIME_MODE,
+        );
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each(["settings.json", "client-settings.json"])(
+    "keeps Full access for an upgrade with %s and no saved mode",
+    (file) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath, stateDir } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.writeFileString(path.join(stateDir, file), "{}");
+        assert.equal((yield* service.getSettings).defaultRuntimeMode, "full-access");
+        if (DEFAULT_RUNTIME_MODE !== "full-access") {
+          assert.equal(
+            JSON.parse(yield* fs.readFileString(settingsPath)).defaultRuntimeMode,
+            "full-access",
+          );
+          yield* service.updateSettings({
+            rememberChatRuntimeMode: { mode: DEFAULT_RUNTIME_MODE },
+          });
+          assert.equal(
+            JSON.parse(yield* fs.readFileString(settingsPath)).defaultRuntimeMode,
+            DEFAULT_RUNTIME_MODE,
+          );
+          assert.equal(
+            (yield* service.updateSettings({})).defaultRuntimeMode,
+            DEFAULT_RUNTIME_MODE,
+          );
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each(["v1", "v2"])(
+    "keeps Full access for an upgrade with a %s chat and no settings file",
+    (version) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const sql = yield* SqlClient.SqlClient;
+        const timestamp = "2026-01-01T00:00:00.000Z";
+        if (version === "v1") {
+          yield* sql`
+            INSERT INTO projection_threads
+              (thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode, created_at, updated_at)
+            VALUES ('thread', 'project', 'Thread', '{"instanceId":"codex","model":"model"}', 'full-access', 'default', ${timestamp}, ${timestamp})
+          `;
+        } else {
+          yield* sql`
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES ('thread', 'project', 'Thread', 'codex', 'full-access', 'default', ${timestamp}, ${timestamp}, '{}')
+          `;
+        }
+        assert.isFalse(yield* fs.exists(settingsPath));
+        assert.equal((yield* service.getSettings).defaultRuntimeMode, "full-access");
+        if (DEFAULT_RUNTIME_MODE !== "full-access") {
+          assert.equal(
+            JSON.parse(yield* fs.readFileString(settingsPath)).defaultRuntimeMode,
+            "full-access",
+          );
+        }
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("retains an explicit mode and its project override when loading stored settings", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const projectId = ProjectId.make("existing-project");
+      const stored = {
+        defaultRuntimeMode: "approval-required",
+        projectSettingsOverrides: { [projectId]: { defaultRuntimeMode: "auto-accept-edits" } },
+      } as const;
+      yield* fs.writeFileString(settingsPath, JSON.stringify(stored));
+      const settings = yield* service.getSettings;
+      assert.equal(settings.defaultRuntimeMode, stored.defaultRuntimeMode);
+      assert.deepEqual(settings.projectSettingsOverrides, stored.projectSettingsOverrides);
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -462,6 +573,113 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       }),
     ).pipe(TestClock.withLive, Effect.provide(layerServerSettings())),
   );
+
+  it.effect("keeps the last good settings while the file is caught mid-write", () => {
+    let parseFailed: Deferred.Deferred<void> | undefined;
+    const logger = Logger.make(({ message }) => {
+      if (String(message).includes("failed to parse settings.json") && parseFailed !== undefined)
+        Deferred.doneUnsafe(parseFailed, Exit.void);
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        parseFailed = yield* Deferred.make<void>();
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "turn" }`);
+        yield* service.start;
+        const changes = yield* service.subscribeChanges;
+
+        // An editor saving in place: the watcher reads half a file.
+        yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "par`);
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+        assert.equal((yield* service.getSettings).responseStreamingMode, "turn");
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          `{ "responseStreamingMode": "paragraph", "keepIdleClaudeChatsWarm": false }`,
+        );
+        // The first change after "turn" is the finished file, never the defaults.
+        const change = yield* changes.pipe(
+          Stream.filter((next) => next.responseStreamingMode !== "turn"),
+          Stream.runHead,
+          Effect.timeout("10 seconds"),
+        );
+        assert.equal(Option.getOrUndefined(change)?.keepIdleClaudeChatsWarm, false);
+      }),
+    ).pipe(
+      TestClock.withLive,
+      Effect.provide(
+        Layer.merge(layerServerSettings(), Logger.layer([logger], { mergeWithExisting: true })),
+      ),
+    );
+  });
+
+  it.effect("a file that does not parse at startup still stops resuming threads", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      yield* fs.remove(config.settingsPath, { force: true });
+      // Read before the file exists: those defaults are not last good settings.
+      assert.isTrue((yield* service.getSettings).continueThreadsAfterServerUpdate);
+      yield* fs.writeFileString(config.settingsPath, `{ "continueThreadsAfterServerUpdate": fal`);
+      yield* service.start;
+      assert.isFalse((yield* service.getSettings).continueThreadsAfterServerUpdate);
+    }).pipe(Effect.scoped, TestClock.withLive, Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("a save refused while the file is mid-write keeps the last good settings", () => {
+    let parseFailed: Deferred.Deferred<void> | undefined;
+    const logger = Logger.make(({ message }) => {
+      if (String(message).includes("failed to parse settings.json") && parseFailed !== undefined)
+        Deferred.doneUnsafe(parseFailed, Exit.void);
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        parseFailed = yield* Deferred.make<void>();
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* fs.writeFileString(
+          config.settingsPath,
+          `{ "responseStreamingMode": "turn", "agentBehavior": { "tokens": "low" } }`,
+        );
+        yield* service.start;
+        const changes = yield* service.subscribeChanges;
+        yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "par`);
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+
+        const refused = yield* service
+          .updateSettings({ branchNamePrefix: "feature" })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "ServerSettingsError");
+        const afterRefusal = yield* service.getSettings;
+        assert.equal(afterRefusal.responseStreamingMode, "turn");
+        assert.equal(afterRefusal.agentBehavior.tokens, "low");
+
+        // A second partial write still sends no defaults.
+        parseFailed = yield* Deferred.make<void>();
+        yield* fs.writeFileString(config.settingsPath, `{ "responseStreamingMode": "para`);
+        yield* Deferred.await(parseFailed).pipe(Effect.timeout("10 seconds"));
+        yield* fs.writeFileString(
+          config.settingsPath,
+          `{ "responseStreamingMode": "paragraph", "keepIdleClaudeChatsWarm": false }`,
+        );
+        const change = yield* changes.pipe(
+          Stream.filter((next) => next.responseStreamingMode !== "turn"),
+          Stream.runHead,
+          Effect.timeout("10 seconds"),
+        );
+        assert.equal(Option.getOrUndefined(change)?.keepIdleClaudeChatsWarm, false);
+      }),
+    ).pipe(
+      TestClock.withLive,
+      Effect.provide(
+        Layer.merge(layerServerSettings(), Logger.layer([logger], { mergeWithExisting: true })),
+      ),
+    );
+  });
 
   it.effect("preserves context when reading a provider environment secret fails", () => {
     const platformCause = PlatformError.systemError({
@@ -1527,7 +1745,7 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("writes only non-default settings to disk", () =>
+  it.effect("writes changed settings and keeps the initialized permissions explicit", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
       const serverConfig = yield* ServerConfig.ServerConfig;
@@ -1543,6 +1761,9 @@ it.layer(NodeServices.layer)("server settings", (it) => {
 
       const raw = yield* fileSystem.readFileString(serverConfig.settingsPath);
       assert.deepEqual(JSON.parse(raw), {
+        ...(DEFAULT_RUNTIME_MODE === "full-access"
+          ? {}
+          : { defaultRuntimeMode: DEFAULT_RUNTIME_MODE }),
         addProjectBaseDirectory: "~/Development",
         observability: {
           otlpTracesUrl: "http://localhost:4318/v1/traces",
@@ -1606,7 +1827,15 @@ it.layer(NodeServices.layer)("server settings", (it) => {
       assert(error._tag === "ServerSettingsError");
       assert.equal(error.operation, "write-secret");
       assert.strictEqual(error.cause, cause);
-      assert.equal(yield* fs.readFileString(config.settingsPath), original);
+      const saved = yield* fs.readFileString(config.settingsPath);
+      if (DEFAULT_RUNTIME_MODE === "full-access") {
+        assert.equal(saved, original);
+      } else {
+        assert.deepEqual(JSON.parse(saved), {
+          ...JSON.parse(original),
+          defaultRuntimeMode: "full-access",
+        });
+      }
       const settings = yield* service.getSettings;
       assert.equal(
         settings.providerInstances[instanceId]?.environment?.[0]?.value,
@@ -2611,7 +2840,11 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
       },
       {},
     ]) {
-      const observed = yield* changes.pipe(Stream.runHead, Effect.forkChild);
+      const observed = yield* changes.pipe(
+        Stream.filter((settings) => Equal.equals(settings.providerInstances, providers)),
+        Stream.runHead,
+        Effect.forkChild,
+      );
       yield* writeFileStringAtomically({ filePath, contents: JSON.stringify(providers) });
       yield* TestClock.adjust("5 seconds");
       const next = Option.getOrThrow(yield* Fiber.join(observed));

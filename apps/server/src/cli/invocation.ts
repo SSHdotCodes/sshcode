@@ -115,11 +115,44 @@ export const resolveCliCommand = (subcommand: string, args: ReadonlyArray<string
 const shellWord = (value: string) =>
   /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
 
+/** Give subprocesses an executable entry point when this server was started with Node. */
+export const installScriptCliLauncher = Effect.fn("installScriptCliLauncher")(function* (input: {
+  readonly baseDir: string;
+  readonly stateDir: string;
+}) {
+  const env = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
+  if (env.T3CODE_CLI_PATH?.trim() || platform === "win32" || (yield* HostProcess.IsExecutable))
+    return;
+  const entry = (yield* HostProcess.Arguments)[1];
+  if (!entry) return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const node = yield* HostProcess.ExecutablePath;
+  const directory = path.join(input.stateDir, "bin");
+  const launcher = path.join(directory, "t3");
+  yield* fs.makeDirectory(directory, { recursive: true });
+  const staging = yield* fs.makeTempDirectoryScoped({ directory, prefix: ".t3-" });
+  const script = path.join(staging, "t3");
+  yield* fs.writeFileString(
+    script,
+    [
+      "#!/bin/sh",
+      'if [ "${T3CODE_HOME+x}" ]; then export T3CODE_SHIM_PRIOR_T3CODE_HOME="$T3CODE_HOME"; else export T3CODE_SHIM_UNSET_T3CODE_HOME=1; fi',
+      `export T3CODE_HOME=${shellWord(input.baseDir)}`,
+      `exec ${shellWord(node)} ${shellWord(path.resolve(entry))} "$@"`,
+      "",
+    ].join("\n"),
+    { mode: 0o700 },
+  );
+  yield* fs.rename(script, launcher);
+  env.T3CODE_CLI_PATH = launcher;
+}, Effect.scoped);
+
 /**
  * The launcher a person can type to run this install when `sshcode` is not on
  * PATH: the desktop app's `sshcode` shim, which the app and the shim itself name in
- * `T3CODE_CLI_PATH`, or a standalone binary's own path. Script installs (a
- * repo checkout) have no single launcher and keep plain `sshcode`.
+ * `T3CODE_CLI_PATH`, or a standalone binary's own path. Servers started with Node install a launcher in their state directory.
  */
 const resolveInstallLauncher = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -137,14 +170,15 @@ const resolveInstallLauncher = Effect.gen(function* () {
  * or else the absolute path of the launcher for this install, such as the one the
  * desktop app installs.
  */
-export const resolveHostCliCommand = (subcommand: string) =>
+export const resolveHostCliCommand = (subcommand: string, preferLauncher = false) =>
   Effect.gen(function* () {
     const command = yield* resolveCliCommand(subcommand);
-    if (yield* isCommandAvailable("sshcode")) return { command, launcher: false };
+    if (!preferLauncher && (yield* isCommandAvailable("sshcode")))
+      return { command, launcher: false };
     const launcher = yield* resolveInstallLauncher;
-    return Option.isSome(launcher)
-      ? { command: `${shellWord(launcher.value)} ${subcommand}`, launcher: true }
-      : { command, launcher: false };
+    return Option.isNone(launcher)
+      ? { command, launcher: false }
+      : { command: `${shellWord(launcher.value)} ${subcommand}`, launcher: true };
   });
 
 /**

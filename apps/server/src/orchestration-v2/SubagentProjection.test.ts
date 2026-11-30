@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
   type ModelSelection,
@@ -22,6 +22,8 @@ import {
   makeSubagentChildThread,
   delegatedTaskProgress,
   subagentResultForRun,
+  delegatedTaskResult,
+  delegatedTaskResultRunIds,
   makeSubagentConversationArtifacts,
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -356,6 +358,258 @@ it("holds monitor waits until the final notification run is consumed", () => {
   assert.equal(steeredExit.resultRun?.id, wake.id);
   // On a fresh server, the memory-only monitor no longer holds its old task.
   assert.equal(delegatedTaskProgress(projection).state, "result_available");
+});
+
+// A child that ends its report with a watch still open is woken when the watch ends and
+// answers in a line; on 2026-11-28 that line reached the lead in place of a 6187-char report.
+describe("a wake reply never replaces the task's report", () => {
+  const { projection, run } = taskFixture();
+  const at = (seconds: number) => DateTime.add(childCreatedAt, { seconds });
+  const taskRun = (
+    ordinal: number,
+    status: OrchestrationV2Run["status"] = "completed",
+  ): OrchestrationV2Run => ({
+    ...run,
+    id: RunId.make(`run:${ordinal}`),
+    ordinal,
+    userMessageId: MessageId.make(`prompt:${ordinal}`),
+    status,
+    completedAt: at(ordinal * 60),
+  });
+  const reply = (target: OrchestrationV2Run, text: string) => {
+    const artifacts = makeSubagentConversationArtifacts({
+      messageId: MessageId.make(`reply:${target.id}`),
+      turnItemId: TurnItemId.make(`reply:${target.id}`),
+      threadId: childThreadId,
+      rootNodeId: NodeId.make("root"),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      role: "assistant",
+      text,
+      ordinal: target.ordinal,
+      now: at(target.ordinal * 60),
+    });
+    return {
+      message: { ...artifacts.message, runId: target.id },
+      turnItem: { ...artifacts.turnItem, runId: target.id },
+    };
+  };
+  const wakeMessage = (target: OrchestrationV2Run) => ({
+    id: target.userMessageId,
+    notification: {
+      source: { kind: "monitor" as const },
+      outcome: "completed" as const,
+      summary: "Gate: exited 0",
+    },
+  });
+  const resultOf = (
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    resultRun: OrchestrationV2Run,
+    replies: ReadonlyArray<readonly [OrchestrationV2Run, string]>,
+    notified: ReadonlyArray<OrchestrationV2Run>,
+  ) => {
+    const records = replies.map(([target, text]) => reply(target, text));
+    return delegatedTaskResult(
+      {
+        ...projection,
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      resultRun,
+      { runs, messages: notified.map(wakeMessage) },
+    ).text;
+  };
+  const report = "Report: ".padEnd(400, "x");
+  const first = taskRun(1);
+  const wake = taskRun(2);
+
+  it("delivers a shorter wake reply first, then the earlier report", () => {
+    assert.equal(
+      resultOf(
+        [first, wake],
+        wake,
+        [
+          [first, report],
+          [wake, "Nothing to add."],
+        ],
+        [wake],
+      ),
+      `Nothing to add.\n\nEarlier reply in this task:\n\n${report}`,
+    );
+    assert.deepEqual(
+      delegatedTaskResultRunIds(wake, { runs: [first, wake], messages: [wakeMessage(wake)] }),
+      [wake.id, first.id],
+    );
+  });
+
+  it("keeps the longest earlier reply, from any earlier finished run", () => {
+    const interim = taskRun(2);
+    const last = taskRun(3);
+    assert.equal(
+      resultOf(
+        [first, interim, last],
+        last,
+        [
+          [first, "Started the gate."],
+          [interim, report],
+          [last, "Done."],
+        ],
+        [interim, last],
+      ),
+      `Done.\n\nEarlier reply in this task:\n\n${report}`,
+    );
+  });
+
+  it("keeps a longer final wake reply as it is", () => {
+    assert.equal(
+      resultOf(
+        [first, wake],
+        wake,
+        [
+          [first, "Waiting on the gate."],
+          [wake, report],
+        ],
+        [wake],
+      ),
+      report,
+    );
+  });
+
+  it("keeps a single run's reply, and a reply the user prompted", () => {
+    assert.equal(resultOf([first], first, [[first, "Short."]], []), "Short.");
+    assert.equal(
+      resultOf(
+        [first, wake],
+        wake,
+        [
+          [first, report],
+          [wake, "Short follow-up."],
+        ],
+        [],
+      ),
+      "Short follow-up.",
+    );
+    assert.deepEqual(delegatedTaskResultRunIds(wake, { runs: [first, wake], messages: [] }), [
+      wake.id,
+    ]);
+  });
+
+  it("keeps a failed, cancelled or interrupted wake run's result", () => {
+    for (const status of ["failed", "cancelled", "interrupted"] as const) {
+      const ended = { ...wake, status };
+      assert.notInclude(
+        resultOf(
+          [first, ended],
+          ended,
+          [
+            [first, report],
+            [ended, "Short."],
+          ],
+          [ended],
+        ),
+        "Earlier reply in this task",
+      );
+    }
+  });
+
+  it("counts the wake for the child's own subagent's result as automatic", () => {
+    const records = [reply(first, report), reply(wake, "Subagent done; nothing to add.")];
+    const result = delegatedTaskResult(
+      {
+        ...projection,
+        messages: records.map((record) => record.message),
+        turnItems: records.map((record) => record.turnItem),
+      },
+      wake,
+      {
+        runs: [first, wake],
+        messages: [
+          {
+            id: wake.userMessageId,
+            delegatedCompletion: {
+              parentRunId: first.id,
+              generation: 1,
+              taskIds: [NodeId.make("grandchild")],
+            },
+          },
+        ],
+      },
+    );
+    assert.equal(
+      result.text,
+      `Subagent done; nothing to add.\n\nEarlier reply in this task:\n\n${report}`,
+    );
+    assert.equal(result.earlierReply?.messageId, records[0]!.message.id);
+  });
+
+  describe("review-1 defects", () => {
+    it("defect: empty wake reply must not lose a short earlier report or prepend empty-result fallback", () => {
+      const shortReport = "All 42 tests pass; commit abc1234.";
+      // Wake run wrote no assistant message at all -> subagentResultForRun returns the 49-char fallback.
+      assert.equal(resultOf([first, wake], wake, [[first, shortReport]], [wake]), shortReport);
+      // Long earlier report should not be prefixed with "Child task completed without an assistant result."
+      assert.equal(resultOf([first, wake], wake, [[first, report]], [wake]), report);
+    });
+
+    it("defect: delegatedTaskResult must not resurrect a rolled_back earlier run", () => {
+      const rolledBack = taskRun(1, "rolled_back");
+      const wakeRun = taskRun(2, "completed");
+      assert.deepEqual(
+        delegatedTaskResultRunIds(wakeRun, {
+          runs: [rolledBack, wakeRun],
+          messages: [wakeMessage(wakeRun)],
+        }),
+        [wakeRun.id],
+      );
+      assert.equal(
+        resultOf(
+          [rolledBack, wakeRun],
+          wakeRun,
+          [
+            [rolledBack, report],
+            [wakeRun, "Clean final answer."],
+          ],
+          [wakeRun],
+        ),
+        "Clean final answer.",
+      );
+    });
+
+    it("defect: provider retry or restart continuation must not append pre-failure partial output", () => {
+      const failedAttempt = taskRun(1, "failed");
+      const retryRun: OrchestrationV2Run = {
+        ...taskRun(2, "completed"),
+        providerRetryContinuationOfRunId: failedAttempt.id,
+      };
+      const records = [
+        reply(failedAttempt, report),
+        reply(retryRun, "Fixed in commit abc1234; tests green."),
+      ];
+      const result = delegatedTaskResult(
+        {
+          ...projection,
+          messages: records.map((record) => record.message),
+          turnItems: records.map((record) => record.turnItem),
+        },
+        retryRun,
+        {
+          runs: [failedAttempt, retryRun],
+          messages: [
+            {
+              id: retryRun.userMessageId,
+              notification: {
+                source: { kind: "system" },
+                outcome: "updated",
+                summary: "Automatically retrying the same model",
+              },
+            },
+          ],
+        },
+      );
+      assert.equal(result.text, "Fixed in commit abc1234; tests green.");
+    });
+  });
 });
 
 it("exposes the provider failure rather than a progress message from the failed run", () => {

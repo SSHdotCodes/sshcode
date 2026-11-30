@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { DeviceActionInput } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 
 import { readDeviceDetail, runDeviceAction, supportsAction } from "./DeviceActions.ts";
 import type { DeviceHostReady } from "./DeviceHost.ts";
@@ -17,7 +18,7 @@ const makeReady = (
   const calls: Call[] = [];
   const ready: DeviceHostReady = {
     nodePath: process.execPath,
-    hub: { origin: "http://127.0.0.1:1" },
+    hub: { origin: "http://127.0.0.1:1", token: Redacted.make("hub-token") },
     helpers,
     run: (command, args, options) => {
       const call = { command, args, ...(options?.stdin ? { stdin: options.stdin } : {}) };

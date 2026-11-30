@@ -1,7 +1,6 @@
 /**
- * Measured token cost of each Settings > Agents token level against the same task in the
- * harness's own app or CLI (no SSHCode tools or instructions). Filled from measurements;
- * a level or harness without a measured entry shows no number rather than a guess.
+ * Settings > Agents token cost: the harnesses its line names, and older A/B research data.
+ * The line itself is computed by the server from the text it sends (`server.getAgentTokenCost`).
  */
 import type { AgentBehaviorLevels } from "@t3tools/contracts";
 
@@ -14,7 +13,10 @@ export type AgentTokenHarness =
   | "antigravity"
   | "grok"
   | "devin"
-  | "opencode";
+  | "opencode"
+  | "muse"
+  | "pi"
+  | "cursor";
 
 export interface AgentTokenEstimate {
   /** Extra tokens (input + cache reads + output) vs the native harness, in percent. */
@@ -27,6 +29,8 @@ export interface AgentTokenEstimate {
 }
 
 /**
+ * Research data only: Settings no longer reads this table. Six short tasks per cell were too
+ * noisy, and short tasks overstate SSHCode's share of a real chat's requests.
  * Measured on subscription plans across three 5–15 min multi-stage coding tasks
  * (ledger-engine, task-scheduler, query-engine; n=6 balanced runs/arm per harness:
  * Claude Code claude-sonnet-5-5, Codex gpt-6.2-sol medium, Antigravity Neon),
@@ -60,16 +64,32 @@ export const AGENT_TOKEN_ESTIMATES: Partial<
   },
 };
 
-/**
- * Whether Settings shows the cost line. Off until the table is re-measured on realistic-length
- * work: these rows come from 20–40 s tasks, where SSHCode's fixed prefix dominates and the
- * percentages overstate normal use (real chats measured ~1% SSHCode text on 11-18).
- */
-export const AGENT_TOKEN_ESTIMATES_SHOWN = false;
-
 export function agentTokenEstimate(
   level: AgentTokenLevel,
   harness: AgentTokenHarness,
 ): AgentTokenEstimate | null {
   return AGENT_TOKEN_ESTIMATES[level]?.[harness] ?? null;
+}
+
+/** The harness a provider instance runs, as the cost line names it; null for others. */
+export function agentTokenHarness(
+  driver: string | null | undefined,
+  agentId?: string | null,
+): AgentTokenHarness | null {
+  switch (driver) {
+    case "claudeAgent":
+      return "claudeCode";
+    case "codex":
+    case "antigravity":
+    case "grok":
+    case "opencode":
+    case "muse":
+    case "pi":
+    case "cursor":
+      return driver;
+    case "acpRegistry":
+      return agentId?.trim() === "devin" ? "devin" : null;
+    default:
+      return null;
+  }
 }

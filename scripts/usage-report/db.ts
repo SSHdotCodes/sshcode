@@ -1,9 +1,9 @@
 // Reads thread and run rows from the app's state database, read-only, in two queries.
-import { DatabaseSync } from "node:sqlite";
+import * as NodeSqlite from "node:sqlite";
 import type { RunRow, ThreadRow } from "./report.ts";
 
 export function readRows(path: string): { threads: ThreadRow[]; runs: RunRow[] } {
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
   try {
     const threads = db
       .prepare(

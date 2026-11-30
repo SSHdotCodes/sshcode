@@ -2,6 +2,8 @@ import {
   AuthOrchestrationOperateScope,
   ChatControlsError,
   CommandId,
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -52,6 +54,7 @@ const state = vi.hoisted(() => ({
     attachmentReceiptReplay: undefined as boolean | undefined,
     providers: [{ instanceId: "codex", driver: "codex" }],
     environment: { capabilities: { fileAttachments: { maxUploadBytes: 1024 } } },
+    settings: undefined as typeof DEFAULT_SERVER_SETTINGS | undefined,
   },
 }));
 vi.mock("../lib/copyTextWithHaptic", () => ({ copyTextWithHaptic: vi.fn() }));
@@ -214,6 +217,7 @@ beforeEach(() => {
   state.modelUnavailable = false;
   state.unavailableModel = null;
   state.config.attachmentReceiptReplay = undefined;
+  state.config.settings = DEFAULT_SERVER_SETTINGS;
   state.alert.mockReset();
   appAtomRegistry.set(writableShells, [state.thread] as never);
   state.draftText = "Keep this draft separate";
@@ -280,6 +284,17 @@ describe("queued PR checkout", () => {
     worktreePath: "/repo/.t3/worktrees/pr-123",
     isOnPullRequestHead: true,
   };
+
+  it("uses the edition's fallback for a legacy queued creation with no captured mode", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.config.settings = { ...DEFAULT_SERVER_SETTINGS, defaultRuntimeMode: "approval-required" };
+    state.checkout.mockResolvedValue(AsyncResult.success(preparedCheckout));
+    await state.manager.enqueue(queuedPullRequest());
+    await runDrain();
+    expect(state.start.mock.calls[0]?.[0].input.runtimeMode).toBe(
+      DEFAULT_RUNTIME_MODE === "full-access" ? "full-access" : "approval-required",
+    );
+  });
 
   it("waits for the provider's PR checkout and launches in that worktree", async () => {
     state.grantedEnvironments.add("secondary");

@@ -39,7 +39,10 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
+import { E2eRequestSession } from "./E2eRequestSession.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
+import * as OwnerSession from "./OwnerSession.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
@@ -113,6 +116,7 @@ export interface AuthenticatedSession {
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly proofKeyThumbprint?: string;
   readonly expiresAt?: DateTime.DateTime;
+  readonly desktopBootstrap?: true;
 }
 
 const serverAuthInternalErrorContext = {
@@ -468,6 +472,16 @@ export class ServerAuthMcpApprovalCodeError extends Schema.TaggedError<ServerAut
   }
 }
 
+/** While require is on, only the Mac's owner may make a pairing credential (A-E7a.5). */
+export class ServerAuthOwnerRequiredError extends Schema.TaggedError<ServerAuthOwnerRequiredError>()(
+  "ServerAuthOwnerRequiredError",
+  {},
+) {
+  override get message(): string {
+    return "Pairing links can only be made on this Mac while it requires end-to-end encryption.";
+  }
+}
+
 export class ServerAuthForbiddenOperationError extends Schema.TaggedError<ServerAuthForbiddenOperationError>()(
   "ServerAuthForbiddenOperationError",
   {},
@@ -522,7 +536,10 @@ export class EnvironmentAuth extends Context.Service<
     }) => Effect.Effect<IssuedPairingLink, ServerAuthInternalError>;
     readonly issuePairingCredential: (
       input?: AuthCreatePairingCredentialInput,
-    ) => Effect.Effect<AuthPairingCredentialResult, ServerAuthInternalError>;
+    ) => Effect.Effect<
+      AuthPairingCredentialResult,
+      ServerAuthInternalError | ServerAuthOwnerRequiredError
+    >;
     readonly issueStartupPairingCredential: () => Effect.Effect<
       AuthPairingCredentialResult,
       ServerAuthInternalError
@@ -717,7 +734,41 @@ export const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const descriptor = yield* policy.getDescriptor();
   const config = yield* ServerConfig.ServerConfig;
-  const devAuth = resolveReusableDevAuth(config);
+  // While require is on the reusable dev token is ignored everywhere (A-E7a.3).
+  const requireService = Option.getOrUndefined(yield* Effect.serviceOption(E2eRequire.E2eRequire));
+  const requirePolicy = () => E2eRequire.currentOf(requireService);
+  const configuredDevAuth = resolveReusableDevAuth(config);
+  const devAuthNow = () => (requirePolicy().enforced ? undefined : configuredDevAuth);
+  // No session column distinguishes a desktop exchange from a bearer minted
+  // before the subject was reserved. Only this server's exchanges mark an ID.
+  const desktopSessionExpiry = new Map<AuthSessionId, number>();
+
+  const issueFromBootstrapGrant = (
+    grant: object,
+    input: NonNullable<Parameters<SessionStore.SessionStore["Service"]["issue"]>[0]>,
+  ) => {
+    if (!PairingGrantStore.isDesktopBootstrapGrant(grant)) return sessions.issue(input);
+    return sessions.issue(input, grant).pipe(
+      Effect.tap((session) =>
+        Effect.map(DateTime.now, (now) => {
+          for (const [id, expiresAt] of desktopSessionExpiry) {
+            if (expiresAt <= now.epochMilliseconds) desktopSessionExpiry.delete(id);
+          }
+          desktopSessionExpiry.set(session.sessionId, session.expiresAt.epochMilliseconds);
+        }),
+      ),
+    );
+  };
+
+  const toAuthenticatedSession = (session: SessionStore.VerifiedSession): AuthenticatedSession => ({
+    sessionId: session.sessionId,
+    subject: session.subject,
+    method: session.method,
+    scopes: session.scopes,
+    ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
+    ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
+    ...(desktopSessionExpiry.has(session.sessionId) ? { desktopBootstrap: true } : {}),
+  });
 
   const authenticateToken = (
     token: string,
@@ -737,14 +788,7 @@ export const make = Effect.gen(function* () {
       ),
       mapSessionVerificationErrors,
       Effect.flatMap(rejectMcpClientAudience),
-      Effect.map((session) => ({
-        sessionId: session.sessionId,
-        subject: session.subject,
-        method: session.method,
-        scopes: session.scopes,
-        ...(session.proofKeyThumbprint ? { proofKeyThumbprint: session.proofKeyThumbprint } : {}),
-        ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-      })),
+      Effect.map(toAuthenticatedSession),
     );
 
   const resolveRequestCredential = (request: HttpServerRequest.HttpServerRequest) => {
@@ -754,6 +798,7 @@ export const make = Effect.gen(function* () {
       sessions.legacyCookieName,
     );
     const hasAuthorization = request.headers.authorization !== undefined;
+    const devAuth = devAuthNow();
     const devCookieToken = devAuth ? request.cookies[devAuth.cookieName] : undefined;
     return (
       selectedCredential ??
@@ -768,7 +813,22 @@ export const make = Effect.gen(function* () {
   // requests or sockets.
   const trustedBrowserOrigins = appBrowserOrigins(config);
 
+  // Inside an end-to-end session the session is the credential (design v3
+  // §8.1): it is read first, and no header, cookie or query is read after it.
+  const insideSession = <A, E>(
+    inside: (session: AuthenticatedSession) => Effect.Effect<A, E>,
+    outside: () => Effect.Effect<A, E>,
+  ): Effect.Effect<A, E> =>
+    Effect.flatMap(Effect.serviceOption(E2eRequestSession), (provided) =>
+      Option.isSome(provided) ? inside(provided.value.session) : outside(),
+    );
+
   const authenticateRequest = (
+    request: HttpServerRequest.HttpServerRequest,
+  ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> =>
+    insideSession(Effect.succeed, () => authenticateRequestCredential(request));
+
+  const authenticateRequestCredential = (
     request: HttpServerRequest.HttpServerRequest,
   ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> => {
     const dpopToken = parseDpopToken(request);
@@ -844,6 +904,7 @@ export const make = Effect.gen(function* () {
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
   )(function* (credential, requestMetadata, previousSessionToken) {
+    const devAuth = devAuthNow();
     if (devAuth?.matches(credential)) {
       return yield* sessions.verify(credential).pipe(
         mapSessionVerificationErrors,
@@ -879,20 +940,18 @@ export const make = Effect.gen(function* () {
       .consume(credential, { excludedSubjectPrefix: "guest:" })
       .pipe(Effect.mapError(toBootstrapExchangeError));
     if (grant.subject.startsWith("guest:")) return yield* new ServerAuthInvalidCredentialError({});
-    const session = yield* sessions
-      .issue({
-        method: "browser-session-cookie",
-        subject: grant.subject,
-        scopes: grant.scopes,
-        ...(previousSession?.method === "browser-session-cookie"
-          ? { replaceSessionId: previousSession.sessionId }
-          : {}),
-        client: {
-          ...requestMetadata,
-          ...(grant.label ? { label: grant.label } : {}),
-        },
-      })
-      .pipe(Effect.mapError((cause) => new ServerAuthAuthenticatedSessionIssueError({ cause })));
+    const session = yield* issueFromBootstrapGrant(grant, {
+      method: "browser-session-cookie",
+      subject: grant.subject,
+      scopes: grant.scopes,
+      ...(previousSession?.method === "browser-session-cookie"
+        ? { replaceSessionId: previousSession.sessionId }
+        : {}),
+      client: {
+        ...requestMetadata,
+        ...(grant.label ? { label: grant.label } : {}),
+      },
+    }).pipe(Effect.mapError((cause) => new ServerAuthAuthenticatedSessionIssueError({ cause })));
     return {
       response: {
         authenticated: true,
@@ -920,6 +979,7 @@ export const make = Effect.gen(function* () {
     ResolvedBootstrapGrant,
     ServerAuthInvalidCredentialError | ServerAuthInternalError | ServerAuthScopeNotGrantedError
   > => {
+    const devAuth = devAuthNow();
     if (!devAuth?.matches(credential)) {
       return bootstrapCredentials
         .consume(credential, { ...input, excludedSubjectPrefix: "guest:" })
@@ -928,6 +988,11 @@ export const make = Effect.gen(function* () {
             cause._tag === "BootstrapCredentialScopeNotGrantedError"
               ? new ServerAuthScopeNotGrantedError({})
               : toBootstrapExchangeError(cause),
+          ),
+          // Every exchange passes here: a relay-minted grant gets the declared 401 (A-E7a.5).
+          Effect.filterOrFail(
+            (grant) => !E2eRequire.refusesSubject(requirePolicy(), grant.subject),
+            () => new ServerAuthInvalidCredentialError({}),
           ),
         );
     }
@@ -962,30 +1027,28 @@ export const make = Effect.gen(function* () {
             if (grantedScopes.length === 0) {
               return yield* new ServerAuthScopeNotGrantedError({});
             }
-            return yield* sessions
-              .issue({
-                method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
-                subject: grant.subject,
-                scopes: grantedScopes,
-                ...(input?.proofKeyThumbprint
-                  ? {
-                      proofKeyThumbprint: input.proofKeyThumbprint,
-                      ttl: Duration.hours(1),
-                    }
-                  : {}),
-                // Desktop restarts forget the previous bearer token. Replace
-                // its session, including stale entries left by older versions.
-                replaceActiveForSubjectAndMethod: grant.method === "desktop-bootstrap",
-                client: {
-                  ...requestMetadata,
-                  ...(grant.label ? { label: grant.label } : {}),
-                },
-              })
-              .pipe(
-                Effect.mapError(
-                  (cause) => new ServerAuthAuthenticatedAccessTokenIssueError({ cause }),
-                ),
-              );
+            return yield* issueFromBootstrapGrant(grant, {
+              method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
+              subject: grant.subject,
+              scopes: grantedScopes,
+              ...(input?.proofKeyThumbprint
+                ? {
+                    proofKeyThumbprint: input.proofKeyThumbprint,
+                    ttl: Duration.hours(1),
+                  }
+                : {}),
+              // Desktop restarts forget the previous bearer token. Replace
+              // its session, including stale entries left by older versions.
+              replaceActiveForSubjectAndMethod: PairingGrantStore.isDesktopBootstrapGrant(grant),
+              client: {
+                ...requestMetadata,
+                ...(grant.label ? { label: grant.label } : {}),
+              },
+            }).pipe(
+              Effect.mapError(
+                (cause) => new ServerAuthAuthenticatedAccessTokenIssueError({ cause }),
+              ),
+            );
           }),
         ),
         Effect.flatMap((session) =>
@@ -1134,14 +1197,21 @@ export const make = Effect.gen(function* () {
     );
 
   const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (input) =>
-    issuePairingCredentialForSubject({
-      scopes: input?.scopes ?? AuthStandardClientScopes,
-      subject: "one-time-token",
-      ...(input?.label ? { label: input.label } : {}),
+    Effect.gen(function* () {
+      // Read at entry (request context). Under require an admin bearer is not enough.
+      if (requirePolicy().enforced && Option.isNone(yield* OwnerSession.current)) {
+        return yield* new ServerAuthOwnerRequiredError({});
+      }
+      return yield* issuePairingCredentialForSubject({
+        scopes: input?.scopes ?? AuthStandardClientScopes,
+        subject: "one-time-token",
+        ...(input?.label ? { label: input.label } : {}),
+      });
     }).pipe(Effect.withSpan("EnvironmentAuth.issuePairingCredential"));
 
   const issueStartupPairingCredential: EnvironmentAuth["Service"]["issueStartupPairingCredential"] =
     () => {
+      const devAuth = devAuthNow();
       const fallback = issuePairingCredentialForSubject({
         scopes: AuthAdministrativeScopes,
         subject: INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT,
@@ -1245,6 +1315,8 @@ export const make = Effect.gen(function* () {
 
   const authenticateWebSocketUpgrade: EnvironmentAuth["Service"]["authenticateWebSocketUpgrade"] =
     Effect.fn("EnvironmentAuth.authenticateWebSocketUpgrade")(function* (request, use) {
+      const inside = yield* Effect.serviceOption(E2eRequestSession);
+      if (Option.isSome(inside)) return inside.value.session;
       const requestUrl = HttpServerRequest.toURL(request);
       if (Option.isSome(requestUrl)) {
         const websocketTicket = requestUrl.value.searchParams.get(WEBSOCKET_TICKET_QUERY_PARAM);
@@ -1283,23 +1355,22 @@ export const make = Effect.gen(function* () {
               Effect.provideService(Crypto.Crypto, crypto),
             );
           }
-          return {
-            sessionId: session.sessionId,
-            subject: session.subject,
-            method: session.method,
-            scopes: session.scopes,
-            ...(session.proofKeyThumbprint
-              ? { proofKeyThumbprint: session.proofKeyThumbprint }
-              : {}),
-            ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
-          };
+          return toAuthenticatedSession(session);
         }
       }
 
       return yield* authenticateRequest(request);
     });
 
-  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) => {
+  const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) =>
+    insideSession(
+      () => Effect.fail(new ServerAuthMissingCredentialError({})),
+      () => authenticateMcpClientCredential(request),
+    );
+
+  const authenticateMcpClientCredential: EnvironmentAuth["Service"]["authenticateMcpClient"] = (
+    request,
+  ) => {
     const token = parseBearerToken(request);
     if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
     return sessions.verify(token).pipe(
@@ -1339,7 +1410,16 @@ export const make = Effect.gen(function* () {
         Effect.withSpan("EnvironmentAuth.issueMcpClientSession"),
       );
 
+  // An end-to-end session is never a browser cookie session.
   const authenticateBrowserSession: EnvironmentAuth["Service"]["authenticateBrowserSession"] = (
+    request,
+  ) =>
+    insideSession(
+      () => Effect.fail(new ServerAuthMissingCredentialError({})),
+      () => authenticateBrowserCookie(request),
+    );
+
+  const authenticateBrowserCookie: EnvironmentAuth["Service"]["authenticateBrowserSession"] = (
     request,
   ) => {
     const credential = resolveRequestCredential(request);

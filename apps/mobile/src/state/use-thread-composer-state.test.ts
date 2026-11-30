@@ -1,10 +1,14 @@
 import {
   AuthOrchestrationOperateScope,
+  AuthSettingsWriteScope,
   CommandId,
+  DEFAULT_RUNTIME_MODE,
   EnvironmentId,
+  DEFAULT_SERVER_SETTINGS,
   MessageId,
   NodeId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  ProjectId,
   RunId,
   ProviderInstanceId,
   TurnItemId,
@@ -12,6 +16,8 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { AsyncResult } from "effect/reactivity";
 import * as DateTime from "effect/DateTime";
 import { v2Projection } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures";
 import { deriveThreadFeedPresentation } from "../lib/threadActivity";
@@ -19,12 +25,14 @@ import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import type { Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { QueuedRunEdit } from "./queued-run-edit";
+import { pendingThreadCreationShell } from "./pending-thread-creation";
 
 const state = vi.hoisted(() => ({
   projection: null as OrchestrationV2ThreadProjection | null,
   visibleItems: null as OrchestrationV2ThreadProjection["visibleTurnItems"] | null,
   effects: [] as Array<() => void>,
   grantedEnvironments: new Set<string>(),
+  settingsWritable: false,
   connectionState: "connected",
   showInteractionModeToggle: true,
   draft: {
@@ -49,9 +57,11 @@ const state = vi.hoisted(() => ({
   pickModel: vi.fn(),
   rememberModel: vi.fn(),
   pickRuntime: vi.fn(),
+  saveRuntimeDefault: vi.fn(),
   pickInteraction: vi.fn(),
   thread: {
     id: "thread",
+    projectId: "mobile-project",
     environmentId: "secondary",
     modelSelection: { instanceId: "codex", model: "gpt-5.4" },
     runtimeMode: "full-access",
@@ -97,8 +107,11 @@ vi.mock("@effect/atom-react", async () => {
 vi.mock("./entities", () => ({ useServerConfigs: () => new Map() }));
 vi.mock("./session", () => ({
   readEnvironmentScope: (environmentId: string, scope: string) =>
-    scope === AuthOrchestrationOperateScope && state.grantedEnvironments.has(environmentId),
+    (scope === AuthOrchestrationOperateScope ||
+      (scope === AuthSettingsWriteScope && state.settingsWritable)) &&
+    state.grantedEnvironments.has(environmentId),
 }));
+vi.mock("./server", () => ({ serverEnvironment: { updateSettings: state.saveRuntimeDefault } }));
 vi.mock("./use-thread-selection", () => ({
   useThreadSelection: () => ({
     selectedThread: state.thread,
@@ -322,7 +335,9 @@ beforeEach(() => {
   state.draft.interactionMode = undefined;
   state.pickModel.mockClear();
   state.rememberModel.mockClear();
-  state.pickRuntime.mockClear();
+  state.pickRuntime.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  state.saveRuntimeDefault.mockReset();
+  state.settingsWritable = false;
   state.pickInteraction.mockClear();
   state.connectionState = "connected";
   state.grantedEnvironments.clear();
@@ -744,6 +759,74 @@ it.each(["queued", "cancelled", "rolled_back"] as const)(
 );
 
 describe("existing mobile chat follows shared settings", () => {
+  it.skipIf(DEFAULT_RUNTIME_MODE === "full-access")(
+    "uses the install default, then remembers iPhone permission choices for later chats",
+    async () => {
+      state.grantedEnvironments.add(environmentId);
+      state.settingsWritable = true;
+      const projectId = ProjectId.make("mobile-project");
+      const queuedChat: QueuedThreadMessage = {
+        ...steer,
+        modelSelection: v2Projection.thread.modelSelection,
+        creation: { projectId, workspaceMode: "local", branch: null, worktreePath: null },
+      };
+      let saved = DEFAULT_SERVER_SETTINGS;
+      state.saveRuntimeDefault.mockImplementation(async ({ environmentId: destination, input }) => {
+        expect(destination).toBe(environmentId);
+        saved = applyServerSettingsPatch(saved, input.patch);
+        return AsyncResult.success(saved);
+      });
+      expect(pendingThreadCreationShell(queuedChat, saved)?.runtimeMode).toBe(
+        DEFAULT_SERVER_SETTINGS.defaultRuntimeMode,
+      );
+      const composer = useThreadComposerState();
+      await composer.onUpdateRuntimeMode("full-access");
+      expect(pendingThreadCreationShell(queuedChat, saved)?.runtimeMode).toBe("full-access");
+      await composer.onUpdateRuntimeMode("auto");
+      expect(pendingThreadCreationShell(queuedChat, saved)?.runtimeMode).toBe("auto");
+      await composer.onUpdateRuntimeMode("approval-required", { remember: false });
+      expect(pendingThreadCreationShell(queuedChat, saved)?.runtimeMode).toBe("auto");
+      expect(
+        pendingThreadCreationShell({ ...queuedChat, runtimeMode: "full-access" }, saved)
+          ?.runtimeMode,
+      ).toBe("full-access");
+    },
+  );
+
+  it.skipIf(DEFAULT_RUNTIME_MODE !== "full-access")(
+    "keeps iPhone permission picks local to the chat on the Full access build",
+    async () => {
+      state.grantedEnvironments.add(environmentId);
+      state.settingsWritable = true;
+      const projectId = ProjectId.make(state.thread.projectId);
+      const original = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+        defaultRuntimeMode: "approval-required",
+        projectSettingsOverrides: { [projectId]: { defaultRuntimeMode: "auto-accept-edits" } },
+      });
+      let saved = original;
+      state.saveRuntimeDefault.mockImplementation(async ({ input }) => {
+        saved = applyServerSettingsPatch(saved, input.patch);
+        return AsyncResult.success(saved);
+      });
+      const composer = useThreadComposerState();
+      for (const mode of [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access",
+      ] as const) {
+        await composer.onUpdateRuntimeMode(mode);
+        expect(state.pickRuntime).toHaveBeenLastCalledWith({
+          environmentId,
+          input: { threadId, runtimeMode: mode },
+        });
+        expect(saved.defaultRuntimeMode).toBe(original.defaultRuntimeMode);
+        expect(saved.projectSettingsOverrides).toEqual(original.projectSettingsOverrides);
+      }
+      expect(state.saveRuntimeDefault).not.toHaveBeenCalled();
+    },
+  );
+
   it("ignores legacy settings, follows a Mac pick while open, and preserves typed text", async () => {
     state.grantedEnvironments.add("secondary");
     state.draft.modelSelection = {

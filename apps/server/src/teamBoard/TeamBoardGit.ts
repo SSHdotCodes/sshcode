@@ -16,6 +16,8 @@ import type { EditedFile, EditState } from "./model.ts";
 const MAX_FILES = 128;
 const MAX_DIFF_BYTES = 512 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
+/** How long a checkout that is not on disk is left alone before looking again. */
+const GONE_RECHECK_MS = 15_000;
 const quoteGitPath = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 const SHA = /^[a-f0-9]{40,64}$/u;
 const STATUS_ARGS = [
@@ -78,7 +80,7 @@ export class TeamBoardGit extends Context.Service<
     readonly repository: (
       cwd: string,
     ) => Effect.Effect<{ readonly id: string; readonly name: string } | undefined>;
-    readonly head: (cwd: string) => Effect.Effect<string | undefined>;
+    readonly head: (cwd: string, branch?: string) => Effect.Effect<string | undefined>;
     readonly dirty: (cwd: string) => Effect.Effect<ReadonlySet<string> | undefined>;
     readonly worktreeBase: (cwd: string) => Effect.Effect<string | undefined>;
     readonly inspect: (
@@ -87,6 +89,11 @@ export class TeamBoardGit extends Context.Service<
       previous?: EditState,
       ignored?: ReadonlySet<string>,
     ) => Effect.Effect<EditState | undefined>;
+    readonly mergeSteps: (
+      cwd: string,
+      refs: ReadonlyArray<string>,
+      target?: string,
+    ) => Effect.Effect<ReadonlyArray<ReadonlySet<string>> | undefined>;
     readonly conflicts: (
       cwd: string,
       left: string,
@@ -116,20 +123,44 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const roots = new Map<string, string>();
+  /**
+   * Checkouts that were not on disk, with the time to look again. A finished subagent's worktree
+   * is removed while its board lives on, and every refresh asked Git about it again: several
+   * failed spawns a second, each a failed trace span.
+   */
+  const gone = new Map<string, number>();
+  const present = Effect.fnUntraced(function* (cwd: string) {
+    const now = yield* Clock.currentTimeMillis;
+    const lookAgainAt = gone.get(cwd);
+    if (lookAgainAt !== undefined && now < lookAgainAt) return false;
+    if (yield* fs.exists(cwd).pipe(Effect.orElseSucceed(() => false))) {
+      gone.delete(cwd);
+      return true;
+    }
+    if (gone.size >= 256) gone.clear();
+    gone.set(cwd, now + GONE_RECHECK_MS);
+    return false;
+  });
   const execute = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
-    git
-      .execute({
-        operation: "teamBoard.git",
-        cwd,
-        args: ["--no-optional-locks", "--literal-pathspecs", ...args],
-        ...(env === undefined ? {} : { env }),
-        priority: "background",
-        allowNonZeroExit: true,
-        timeoutMs: GIT_TIMEOUT_MS,
-        maxOutputBytes: MAX_DIFF_BYTES,
-        appendTruncationMarker: true,
-      })
-      .pipe(Effect.orElseSucceed(() => undefined));
+    present(cwd).pipe(
+      Effect.flatMap((onDisk) =>
+        onDisk
+          ? git
+              .execute({
+                operation: "teamBoard.git",
+                cwd,
+                args: ["--no-optional-locks", "--literal-pathspecs", ...args],
+                ...(env === undefined ? {} : { env }),
+                priority: "background",
+                allowNonZeroExit: true,
+                timeoutMs: GIT_TIMEOUT_MS,
+                maxOutputBytes: MAX_DIFF_BYTES,
+                appendTruncationMarker: true,
+              })
+              .pipe(Effect.orElseSucceed(() => undefined))
+          : Effect.succeed(undefined),
+      ),
+    );
   const output = (cwd: string, args: ReadonlyArray<string>) =>
     execute(cwd, args).pipe(
       Effect.map((result) =>
@@ -151,8 +182,12 @@ const make = Effect.gen(function* () {
         : path.basename(canonical).replace(/\.git$/u, "");
     return id === undefined ? undefined : { id, name: name || id };
   });
-  const head = (cwd: string) =>
-    output(cwd, ["rev-parse", "HEAD"]).pipe(
+  const head = (cwd: string, branch?: string) =>
+    output(cwd, [
+      "rev-parse",
+      "--verify",
+      branch === undefined ? "HEAD" : `refs/heads/${branch}^{commit}`,
+    ]).pipe(
       Effect.map((text) => {
         const id = text?.trim();
         return id !== undefined && SHA.test(id) ? id : undefined;
@@ -359,7 +394,79 @@ const make = Effect.gen(function* () {
       return new Set(result.stdout.split("\0").slice(1).filter(Boolean));
     },
   );
-  return TeamBoardGit.of({ repository, head, dirty, worktreeBase, inspect, conflicts });
+  const mergeSteps: TeamBoardGit["Service"]["mergeSteps"] = Effect.fnUntraced(
+    function* (cwd, refs, target) {
+      if (refs.length === 0 || refs.some((ref) => !/^[a-f0-9]{7,64}$/iu.test(ref)))
+        return undefined;
+      const heads: string[] = [];
+      for (const ref of refs) {
+        const commit = (yield* output(cwd, ["rev-parse", "--verify", ref + "^{commit}"]))?.trim();
+        if (commit === undefined || !SHA.test(commit)) return undefined;
+        heads.push(commit);
+      }
+      const objects = (yield* output(cwd, [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+      ]))?.trim();
+      const initial = target ?? (yield* head(cwd));
+      if (objects === undefined || initial === undefined || !SHA.test(initial)) return undefined;
+      return yield* Effect.scoped(
+        Effect.gen(function* () {
+          // Merge results go to a scratch object store, never the repository's own.
+          const temporary = yield* fs.makeTempDirectoryScoped({ prefix: "team-board-objects-" });
+          const env = {
+            GIT_OBJECT_DIRECTORY: temporary,
+            GIT_ALTERNATE_OBJECT_DIRECTORIES: quoteGitPath(objects),
+            GIT_AUTHOR_NAME: "SSHCode",
+            GIT_AUTHOR_EMAIL: "board@localhost",
+            GIT_COMMITTER_NAME: "SSHCode",
+            GIT_COMMITTER_EMAIL: "board@localhost",
+          };
+          const steps: Array<ReadonlySet<string>> = [];
+          let accumulated = initial;
+          for (const [index, next] of heads.entries()) {
+            const result = yield* execute(
+              cwd,
+              [
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                accumulated,
+                next,
+              ],
+              env,
+            );
+            if (
+              result === undefined ||
+              result.stdoutTruncated ||
+              (result.exitCode !== 0 && result.exitCode !== 1)
+            )
+              return undefined;
+            const [written, ...paths] = result.stdout.split("\0").filter(Boolean);
+            if (written === undefined || !SHA.test(written)) return undefined;
+            steps.push(new Set(result.exitCode === 0 ? [] : paths));
+            if (result.exitCode === 1 || index === heads.length - 1) break;
+            if (accumulated === next) continue;
+            // Preserve ancestry so the next check uses the real merge base.
+            const merged = yield* execute(
+              cwd,
+              ["commit-tree", written, "-p", accumulated, "-p", next, "-m", "Board check"],
+              env,
+            );
+            const id = merged?.stdout.trim();
+            if (merged?.exitCode !== 0 || id === undefined || !SHA.test(id)) break;
+            accumulated = id;
+          }
+          return steps;
+        }),
+      ).pipe(Effect.orElseSucceed(() => undefined));
+    },
+  );
+  return TeamBoardGit.of({ repository, head, dirty, worktreeBase, inspect, conflicts, mergeSteps });
 });
 
 export const layer = Layer.effect(TeamBoardGit, make);

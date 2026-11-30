@@ -1,3 +1,5 @@
+import { downloadEnvironmentFile } from "../lib/environmentDownload";
+import { isEncryptedEnvironmentUrl } from "../lib/environmentFetch";
 import { answeredRequestsAtom, forgetResolvedAnswers } from "./chat/answeredRequests";
 import {
   canWaitForComposerConnection,
@@ -449,7 +451,7 @@ import {
 import { useDeadlineClock } from "../hooks/useDeadlineClock";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { readHarnessDefaults, useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useRemoveClonedProject } from "../hooks/useRemoveClonedProject";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
 import { resolveAppModelSelectionForInstance } from "../modelSelection";
@@ -579,6 +581,12 @@ import {
   useRelayedSubagentMessages,
 } from "./chat/relayedSubagentMessages";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
+import {
+  draftComputerModelFallbackMessage,
+  draftComputerModelLabel,
+  resolveDraftComputerModel,
+  type DraftComputerModelFallback,
+} from "./chat/draftComputerModelSwitch";
 import { resolveTimelineIsAtEnd, worktreeSetupAgentStarted } from "./chat/MessagesTimeline.logic";
 import {
   overlayComposerIsResting,
@@ -649,7 +657,7 @@ import {
 import { useLinkedThreadPullRequest } from "./ThreadStatusIndicators";
 import type { ComposerBannerStackEntry, ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { LiveProgressPanel } from "./chat/LiveProgress";
-import { TeamBoardDialog, TeamBoardPill } from "./chat/TeamBoard";
+import { TeamBoardDialog } from "./chat/TeamBoard";
 import { ThreadStatusLine } from "./chat/ThreadStatusLine";
 import { formatRelativeTimeLabel, formatRelativeTimeUntilLabel } from "../timestampFormat";
 import { ComposerSurface } from "./chat/ComposerSurface";
@@ -747,6 +755,7 @@ import { fileAttachmentCapabilityBlockReason } from "./chat/composerAttachmentFi
 import { assetEnvironment } from "../state/assets";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
+import { usePickChatRuntimeMode } from "../hooks/usePickChatRuntimeMode";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { Button, InlineButton } from "./ui/button";
@@ -1963,7 +1972,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
   const pickThreadModel = useOrchestrationCommand(threadEnvironment.updateMetadata);
-  const pickThreadRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
+  const pickChatRuntimeMode = usePickChatRuntimeMode();
   const pickThreadInteractionMode = useOrchestrationCommand(threadEnvironment.setInteractionMode);
   const switchGitRef = useAtomCommand(vcsEnvironment.switchRef, { reportFailure: false });
   const setThreadRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode, {
@@ -2341,7 +2350,7 @@ export default function ChatView(props: ChatViewProps) {
   const shouldUsePlanSidebarSheet = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
   const isMobileViewport = useMediaQuery("max-sm");
   const [workspaceLayoutElement, setWorkspaceLayoutElement] = useElementState<HTMLDivElement>();
-  const threadPanelPopoverAnchorRef = useRef<HTMLElement | null>(null);
+  const threadPanelPopoverAnchorRef = useRef<HTMLButtonElement | null>(null);
   // Tracks whether the user explicitly dismissed the sidebar for the active turn.
   // When set, the thread-change reset effect will open the sidebar instead of closing it.
   // Used by "Implement in a new thread" to carry the sidebar-open intent across navigation.
@@ -3216,7 +3225,8 @@ export default function ChatView(props: ChatViewProps) {
   const handleDisconnectActiveEnvironmentStable = useStableCallback(
     handleDisconnectActiveEnvironment,
   );
-  const { scratchWorkspaceRootFor, openScratchProject } = useScratchProject();
+  const { scratchWorkspaceRootFor, openScratchProject, rememberNewChatEnvironment } =
+    useScratchProject();
   const activeProjectIsScratch =
     activeProject !== null &&
     isScratchProject(
@@ -4420,6 +4430,10 @@ export default function ChatView(props: ChatViewProps) {
         httpBaseUrl: connection.httpBaseUrl,
         createAssetUrl: createAttachmentAssetUrl,
       });
+      if (isEncryptedEnvironmentUrl(url)) {
+        await downloadEnvironmentFile(url, attachment.name);
+        return;
+      }
       const anchor = document.createElement("a");
       anchor.href = url;
       anchor.download = attachment.name;
@@ -4454,7 +4468,9 @@ export default function ChatView(props: ChatViewProps) {
       ),
     [serverVisibleTurnItems, attachmentPreviewHandoffByMessageId],
   );
-  const serverAttachmentUrls = useAssetUrls(environmentId, serverAttachmentResources);
+  const serverAttachmentUrls = useAssetUrls(environmentId, serverAttachmentResources, {
+    signedUrlsOnly: true,
+  });
   const serverAttachmentUrlById = useMemo(
     () =>
       new Map(
@@ -4499,7 +4515,9 @@ export default function ChatView(props: ChatViewProps) {
       if (
         serverPreviewUrls.length === 0 ||
         serverPreviewUrls.length !== handoffPreviewUrls.length ||
-        serverPreviewUrls.some((previewUrl) => previewUrl.startsWith("blob:"))
+        serverPreviewUrls.some(
+          (previewUrl) => previewUrl.startsWith("blob:") || isEncryptedEnvironmentUrl(previewUrl),
+        )
       ) {
         continue;
       }
@@ -5230,6 +5248,19 @@ export default function ChatView(props: ChatViewProps) {
     getDraftSession,
     setDraftThreadContext,
   ]);
+  const [draftComputerModelSwitch, setDraftComputerModelSwitch] = useState<
+    | {
+        readonly kind: "pending";
+        readonly draftId: DraftId;
+        readonly environmentId: EnvironmentId;
+        readonly computerLabel: string;
+        readonly modelLabel: string;
+        readonly sourceDriver: ProviderDriverKind | null;
+        readonly selection: ModelSelection;
+      }
+    | ({ readonly kind: "fallback" } & DraftComputerModelFallback)
+    | null
+  >(null);
   const onAutoEnvironment = () => {
     if (envLocked || !draftId) return;
     if (composerHasAttachments) {
@@ -5242,6 +5273,7 @@ export default function ChatView(props: ChatViewProps) {
       });
       return;
     }
+    setDraftComputerModelSwitch(null);
     loadBalancing.refresh(
       logicalProjectEnvironments.map((environment) => environment.environmentId),
     );
@@ -5265,11 +5297,72 @@ export default function ChatView(props: ChatViewProps) {
 
   // The machine an in-flight switch is heading to; a newer switch replaces it.
   const environmentChangeRef = useRef<{ readonly environmentId: EnvironmentId } | null>(null);
-  const [isEnvironmentChanging, setIsEnvironmentChanging] = useState(false);
+  const [isRetargetingDraft, setIsRetargetingDraft] = useState(false);
+  const pendingDraftComputerModel =
+    draftComputerModelSwitch?.kind === "pending" && draftComputerModelSwitch.draftId === draftId
+      ? draftComputerModelSwitch
+      : null;
+  const isEnvironmentChanging = isRetargetingDraft || pendingDraftComputerModel !== null;
+  const draftComputerModelMessage = draftId
+    ? draftComputerModelFallbackMessage(
+        draftComputerModelSwitch?.kind === "fallback" ? draftComputerModelSwitch : null,
+        environmentId,
+        composerSelectedModelSelection,
+      )
+    : null;
+  useEffect(() => {
+    const pending = pendingDraftComputerModel;
+    if (!pending || environmentId !== pending.environmentId || !serverConfig || !activeProject)
+      return;
+    let canceled = false;
+    const resolve = (defaults: typeof harnessDefaultsQuery.data) =>
+      resolveDraftComputerModel(
+        serverConfig,
+        activeProject,
+        pending.selection,
+        pending.sourceDriver,
+        defaults,
+      );
+    const apply = (result: ReturnType<typeof resolve>) => {
+      if (canceled) return;
+      const selection = result.selection;
+      if (selection) {
+        setComposerDraftModelSelection(pending.draftId, selection, {
+          explicit: true,
+          accountPinned: true,
+          replaceOptions: true,
+        });
+      }
+      setDraftComputerModelSwitch(
+        result.kind === "fallback" && selection
+          ? {
+              kind: "fallback",
+              environmentId,
+              computerLabel: pending.computerLabel,
+              modelLabel: pending.modelLabel,
+              fallbackLabel: draftComputerModelLabel(serverConfig, selection),
+              selection,
+            }
+          : null,
+      );
+    };
+    const result = resolve(null);
+    if (result.kind === "matched") apply(result);
+    else void readHarnessDefaults(environmentId).then((defaults) => apply(resolve(defaults)));
+    return () => {
+      canceled = true;
+    };
+  }, [
+    activeProject,
+    environmentId,
+    pendingDraftComputerModel,
+    serverConfig,
+    setComposerDraftModelSelection,
+  ]);
   useLayoutEffect(() => {
     return () => {
       environmentChangeRef.current = null;
-      setIsEnvironmentChanging(false);
+      setIsRetargetingDraft(false);
     };
   }, [draftId, activeProjectKey]);
 
@@ -5283,7 +5376,7 @@ export default function ChatView(props: ChatViewProps) {
     if (!target) return;
     const request = { environmentId: target.environmentId };
     environmentChangeRef.current = request;
-    setIsEnvironmentChanging(false);
+    setIsRetargetingDraft(false);
     const retarget = (project: (typeof allProjects)[number]) => {
       const currentDraft = getDraftSession(draftId);
       if (
@@ -5295,7 +5388,32 @@ export default function ChatView(props: ChatViewProps) {
         currentDraft.projectId !== originalDraft.projectId
       )
         return;
+      if (currentDraft.environmentId !== target.environmentId) {
+        const composer = useComposerDraftStore.getState().getComposerDraft(draftId);
+        const pick = composer?.activeProvider
+          ? composer.modelSelectionByProvider[composer.activeProvider]
+          : null;
+        const selection = pick ?? composerSelectedModelSelection ?? activeThread?.modelSelection;
+        setDraftComputerModelSwitch(
+          selection?.model
+            ? {
+                kind: "pending",
+                draftId,
+                environmentId: target.environmentId,
+                computerLabel: target.label,
+                modelLabel: draftComputerModelLabel(serverConfig, selection),
+                sourceDriver:
+                  providerStatuses.find(({ instanceId }) => instanceId === selection.instanceId)
+                    ?.driver ??
+                  settings.providerInstances[selection.instanceId]?.driver ??
+                  null,
+                selection,
+              }
+            : null,
+        );
+      }
       carryFanoutSelections(currentDraft, target.environmentId);
+      rememberNewChatEnvironment(target.environmentId);
       const projectRef = scopeProjectRef(target.environmentId, project.id);
       if (activeProjectIsScratch) {
         // Scratch projects are machine-local, so move their logical mapping too.
@@ -5316,7 +5434,7 @@ export default function ChatView(props: ChatViewProps) {
     const finish = () => {
       if (environmentChangeRef.current === request) {
         environmentChangeRef.current = null;
-        setIsEnvironmentChanging(false);
+        setIsRetargetingDraft(false);
       }
     };
     if (target.projectId !== null) {
@@ -5329,7 +5447,7 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     // Keep send disabled until the destination Scratch project is ready.
-    setIsEnvironmentChanging(true);
+    setIsRetargetingDraft(true);
     void openScratchProject(target.environmentId, "Could not switch machine")
       .then((project) => {
         if (project) retarget(project);
@@ -6315,15 +6433,17 @@ export default function ChatView(props: ChatViewProps) {
 
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
     if (mode === runtimeMode) return;
-    if (isServerThread) {
-      void pickThreadRuntimeMode({ environmentId, input: { threadId, runtimeMode: mode } });
-    } else {
-      setComposerDraftRuntimeMode(composerDraftTarget, mode);
-    }
+    if (!isServerThread) setComposerDraftRuntimeMode(composerDraftTarget, mode);
     if (isLocalDraftThread) {
       setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
     }
     scheduleComposerFocus();
+    void pickChatRuntimeMode({
+      environmentId,
+      projectId: activeThread?.projectId ?? null,
+      threadId: isServerThread ? threadId : null,
+      mode,
+    });
   };
   const handleRuntimeModeChangeStable = useStableCallback(handleRuntimeModeChange);
 
@@ -10102,7 +10222,7 @@ export default function ChatView(props: ChatViewProps) {
     },
   ) => {
     e?.preventDefault();
-    if (terminalHandoff.blockReason) return;
+    if (terminalHandoff.blockReason || isEnvironmentChanging) return;
     // Typed out in full rather than picked from the menu. Attachments or contexts
     // mean the user is sending a prompt, so those go through as usual.
     if (
@@ -12448,6 +12568,17 @@ export default function ChatView(props: ChatViewProps) {
         });
       }
     } else {
+      if (
+        draftComputerModelSwitch?.kind === "pending" ||
+        (draftComputerModelSwitch?.kind === "fallback" &&
+          draftComputerModelFallbackMessage(
+            draftComputerModelSwitch,
+            environmentId,
+            nextModelSelection,
+          ) === null)
+      ) {
+        setDraftComputerModelSwitch(null);
+      }
       const draftRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
       const draftBefore = useComposerDraftStore.getState().getComposerDraft(draftRef);
       setComposerDraftModelSelection(draftRef, nextModelSelection, {
@@ -12585,11 +12716,13 @@ export default function ChatView(props: ChatViewProps) {
     ],
   );
   // The board renders nothing (and subscribes to nothing) unless this chat leads a team.
+  // It is the agents' tool, so it has no chip above the composer: a chip there shared
+  // the row with question cards and squeezed them. It opens from the chat's menu and
+  // from board notes in the chat.
   const teamBoardPill = useMemo(
     () =>
       isServerThread && activeThreadRef !== null ? (
         <>
-          <TeamBoardPill threadRef={activeThreadRef} />
           <TeamBoardDialog threadRef={activeThreadRef} />
           {/* A board note in a subagent's chat opens its lead's board. */}
           {parentSubagentThreadRef === null ? null : (
@@ -12913,6 +13046,7 @@ export default function ChatView(props: ChatViewProps) {
   const threadDetailsPanelProps: ThreadDetailsPanelProps = {
     // A bot chat keeps its info panel closed until asked, like a contact card.
     defaultInlineOpen: !isDraftHeroState && chatBot === undefined,
+    chatTitle: splitPane?.splitShown ? activeThread.title : undefined,
     usage: {
       providerInstanceId: activeProviderInstanceId,
       providers: providerStatuses,
@@ -12974,6 +13108,7 @@ export default function ChatView(props: ChatViewProps) {
     threadPanelOpen,
     threadPanelPresentation,
     threadPanelPopoverHandle,
+    threadPanelTriggerRef: threadPanelPopoverAnchorRef,
     threadPanelShortcutLabel: shortcutLabelForCommand(keybindings, "threadPanel.toggle"),
     rightPanelAvailable: activeProject !== null,
     rightPanelOpen,
@@ -12985,6 +13120,7 @@ export default function ChatView(props: ChatViewProps) {
   const panelToggleControls = (
     <PanelLayoutControls
       {...panelToggleControlProps}
+      splitViewControl={splitPane?.splitMenuControl}
       sideChatControl={
         <SideChatControl
           sideChat={sideChat}
@@ -13087,7 +13223,6 @@ export default function ChatView(props: ChatViewProps) {
       <ChatColumn maximized={rightPanelMaximized} panelRef={rightPanelFocusRef}>
         {/* Top bar */}
         <header
-          ref={threadPanelPopoverAnchorRef}
           data-chat-header
           className={cn(
             "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-motion",
@@ -13698,6 +13833,7 @@ export default function ChatView(props: ChatViewProps) {
                                 activeEnvironmentUnavailable ? null : threadSyncPhase
                               }
                               runtimeMode={runtimeMode}
+                              defaultRuntimeMode={defaultRuntimeMode}
                               interactionMode={interactionMode}
                               lockedProvider={modelPickerLockedProvider}
                               providerStatuses={providerStatuses as ServerProvider[]}
@@ -13852,6 +13988,14 @@ export default function ChatView(props: ChatViewProps) {
                                 composerControlsHostRef={setRestingComposerControlsHost}
                                 contextStripVisible={showComposerContextStrip}
                               />
+                              {draftComputerModelMessage ? (
+                                <p
+                                  role="status"
+                                  className="px-3 pb-1 text-xs text-muted-foreground"
+                                >
+                                  {draftComputerModelMessage}
+                                </p>
+                              ) : null}
                             </div>
                           )}
                         </div>

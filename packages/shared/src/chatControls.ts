@@ -10,6 +10,7 @@ export const SUBAGENT_ORCHESTRATION_TOOLS = [
   "council",
   "task_status",
   "task_cancel",
+  "merge_task",
   "workflow",
 ] as const;
 

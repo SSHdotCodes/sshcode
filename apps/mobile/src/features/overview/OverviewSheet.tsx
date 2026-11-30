@@ -1,9 +1,13 @@
 import { useNavigation } from "@react-navigation/native";
-import { OVERVIEW_SUGGESTIONS, type OverviewEntry } from "@t3tools/client-runtime/overview";
+import {
+  OVERVIEW_SUGGESTIONS,
+  overviewAskModel,
+  type OverviewEntry,
+} from "@t3tools/client-runtime/overview";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import * as Haptics from "expo-haptics";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -27,7 +31,15 @@ import {
   useAppearancePreferences,
 } from "../settings/appearance/AppearancePreferencesProvider";
 import { useHarnessProseStyle } from "../settings/appearance/useHarnessProseStyle";
+import { useServerConfigs } from "../../state/entities";
+import { NeedsYouList, useMinuteClock } from "./NeedsYouList";
 import { useOverview, useOverviewEnvironmentId } from "./useOverview";
+
+/**
+ * The sheet opens at 60% height: at the largest text sizes an unscaled header
+ * and footer would fill it and hide the list. Rows keep the full text size.
+ */
+const HEADER_MAX_FONT_SCALE = 1.4;
 
 /** Overview runs on Claude, so it wears Clawd and the Claude look. */
 const OVERVIEW_DRIVER = "claudeAgent";
@@ -45,7 +57,17 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const openLink = useOpenPullRequest();
-  const { entries, working, error, send } = useOverview(environmentId);
+  const configs = useServerConfigs();
+  const providers = environmentId === null ? null : (configs.get(environmentId)?.providers ?? null);
+  const now = useMinuteClock();
+  const askModel = useMemo(() => overviewAskModel(providers, now), [providers, now]);
+  const unavailable = askModel !== null && "unavailable" in askModel ? askModel.unavailable : null;
+  const { entries, working, error, failure, send } = useOverview(
+    environmentId,
+    askModel !== null && "selection" in askModel ? askModel.selection : null,
+    now,
+  );
+  const [waitingCount, setWaitingCount] = useState(0);
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<ScrollViewInstance>(null);
   // Like the side chat: follow a new question until it reaches the top, so a
@@ -98,9 +120,19 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
         >
           <HarnessMascot driver={OVERVIEW_DRIVER} size={28} still />
           <View className="min-w-0 flex-1 gap-0.5">
-            <Text className="text-lg font-t3-bold text-foreground">Overview</Text>
-            <Text className="text-xs leading-normal text-foreground-muted">
-              What your chats are up to · Prototype
+            <Text
+              maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
+              numberOfLines={1}
+              className="text-lg font-t3-bold text-foreground"
+            >
+              Overview
+            </Text>
+            <Text
+              maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
+              numberOfLines={2}
+              className="text-xs leading-normal text-foreground-muted"
+            >
+              What waits on you, and your chats
             </Text>
           </View>
           <Pressable
@@ -136,30 +168,29 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
             follow();
           }}
         >
+          <NeedsYouList onCountChange={setWaitingCount} />
           {entries.length === 0 ? (
-            <View className="items-center gap-3 pt-8">
-              <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={64} />
-              <Text className="text-lg font-t3-bold text-foreground">
-                What would you like to know?
-              </Text>
-              <Text className="max-w-[300px] text-center text-sm leading-normal text-foreground-muted">
-                I can see all your chats and tell you what's going on. I only look; I never change
-                anything.
-              </Text>
-              <View className="mt-1 flex-row flex-wrap justify-center gap-2">
-                {OVERVIEW_SUGGESTIONS.map((suggestion) => (
-                  <Pressable
-                    key={suggestion}
-                    accessibilityRole="button"
-                    disabled={environmentId === null}
-                    onPress={() => ask(suggestion)}
-                    className="rounded-full border border-border bg-card px-3.5 py-2 active:opacity-60"
-                  >
-                    <Text className="text-sm text-foreground">{suggestion}</Text>
-                  </Pressable>
-                ))}
+            waitingCount === 0 && unavailable === null ? (
+              <View className="items-center gap-3 pt-6">
+                <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={56} />
+                <Text className="max-w-[300px] text-center text-sm leading-normal text-foreground-muted">
+                  Ask what your chats are up to. I only look; I never change anything.
+                </Text>
+                <View className="mt-1 flex-row flex-wrap justify-center gap-2">
+                  {OVERVIEW_SUGGESTIONS.map((suggestion) => (
+                    <Pressable
+                      key={suggestion}
+                      accessibilityRole="button"
+                      disabled={environmentId === null}
+                      onPress={() => ask(suggestion)}
+                      className="rounded-full border border-border bg-card px-3.5 py-2 active:opacity-60"
+                    >
+                      <Text className="text-sm text-foreground">{suggestion}</Text>
+                    </Pressable>
+                  ))}
+                </View>
               </View>
-            </View>
+            ) : null
           ) : (
             entries.map((entry) =>
               entry.role === "user" ? (
@@ -185,6 +216,9 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
               <Text className="text-sm leading-normal text-danger-foreground">{error}</Text>
             </View>
           ) : null}
+          {failure && !error ? (
+            <Text className="text-sm leading-normal text-foreground-muted">{failure}</Text>
+          ) : null}
           {environmentId === null ? (
             <Text className="text-sm text-foreground-muted">
               Connect to your Mac to see what your chats are doing.
@@ -192,28 +226,42 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
           ) : null}
         </ScrollView>
 
-        <View
-          className="flex-row items-end gap-2 border-t border-border-subtle px-4 pt-2"
-          style={{ paddingBottom: Math.max(insets.bottom, 12) }}
-        >
-          <TextInput
-            multiline
-            value={draft}
-            onChangeText={setDraft}
-            placeholder="Ask about your chats"
-            accessibilityLabel="Ask about your chats"
-            className="max-h-32 min-h-11 flex-1 rounded-[22px] py-2.5"
-          />
-          <View className="pb-1">
-            <ControlPill
-              accessibilityLabel="Send"
-              icon="arrow.up"
-              variant="primary"
-              disabled={draft.trim().length === 0 || environmentId === null}
-              onPress={() => ask(draft)}
-            />
+        {unavailable !== null ? (
+          <View
+            className="border-t border-border-subtle px-4 pt-3"
+            style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+          >
+            <Text
+              maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
+              className="text-center text-sm leading-normal text-foreground-muted"
+            >
+              {unavailable}
+            </Text>
           </View>
-        </View>
+        ) : (
+          <View
+            className="flex-row items-end gap-2 border-t border-border-subtle px-4 pt-2"
+            style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+          >
+            <TextInput
+              multiline
+              value={draft}
+              onChangeText={setDraft}
+              placeholder="Ask about your chats"
+              accessibilityLabel="Ask about your chats"
+              className="max-h-32 min-h-11 flex-1 rounded-[22px] py-2.5"
+            />
+            <View className="pb-1">
+              <ControlPill
+                accessibilityLabel="Send"
+                icon="arrow.up"
+                variant="primary"
+                disabled={draft.trim().length === 0 || environmentId === null}
+                onPress={() => ask(draft)}
+              />
+            </View>
+          </View>
+        )}
       </KeyboardAvoidingView>
     </View>
   );

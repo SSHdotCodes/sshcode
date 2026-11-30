@@ -1,3 +1,4 @@
+import { displayBaseUrl } from "@t3tools/client-runtime/connection";
 import {
   scopedProjectKey,
   scopedThreadKey,
@@ -303,7 +304,7 @@ export function useFaviconForThreadUrl(threadRef: ScopedThreadRef, url: string):
   const projectRef = useFaviconProjectRefForThread(threadRef);
   const preparedConnection = usePreparedConnection(threadRef.environmentId);
   const environmentHostname = Option.isSome(preparedConnection)
-    ? new URL(preparedConnection.value.httpBaseUrl).hostname
+    ? new URL(displayBaseUrl(preparedConnection.value)).hostname
     : null;
   return useBrowserFaviconStore((state) =>
     lookupFavicon(state.byKey, projectRef, url, environmentHostname),

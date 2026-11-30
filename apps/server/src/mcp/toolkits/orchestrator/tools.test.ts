@@ -52,7 +52,7 @@ describe("orchestrator MCP tool guidance", () => {
     for (const [tool, guidance] of [
       [tools.ask_user, "'(Recommended)'"],
       [tools.ask_user, "10 minutes"],
-      [tools.ask_user, "spending beyond what they approved"],
+      [tools.ask_user, "spending beyond approval"],
       [tools.ask_user, "hard to undo"],
       [tools.monitor_start, "durable:true"],
       [tools.monitor_start, "restartable:true"],
@@ -70,7 +70,7 @@ describe("orchestrator MCP tool guidance", () => {
     assert.notInclude(JSON.stringify(schema), '"sourcePath"');
   });
 
-  it("explains tail paging and bounded all-words search", () => {
+  it("explains tail paging and whole-thread all-words search", () => {
     const tool = OrchestratorToolkit.tools.t3_thread_read;
     for (const guidance of [
       "afterPosition=nextPosition",
@@ -80,8 +80,8 @@ describe("orchestrator MCP tool guidance", () => {
       "all-words match",
       "newest first",
       "snippet",
-      "at most 1000 items",
-      "null unknown past search.scanLimitReached",
+      "whole thread",
+      "page while search.hasMoreMatches is not false",
     ]) {
       assert.include(tool.description ?? "", guidance);
     }

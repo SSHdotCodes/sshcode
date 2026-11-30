@@ -19,7 +19,7 @@ import { UltrafastIcon } from "../Icons";
 import { cn } from "~/lib/utils";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { MiddleTruncate } from "../ui/middle-truncate";
-import { Tooltip, TooltipTrigger } from "../ui/tooltip";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { StatusCrossfade } from "../StatusCrossfade";
 import { Skeleton } from "../ui/skeleton";
@@ -368,7 +368,7 @@ export function ImageGenerationCard(props: {
           onClick={() => props.onOpenThread(props.threadId!)}
           className={cn(
             headerClass,
-            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70",
+            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
           )}
         >
           {header}
@@ -504,7 +504,7 @@ export function ResearchCard(props: {
           onClick={() => props.onOpenThread(props.threadId!)}
           className={cn(
             headerClass,
-            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70",
+            "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
           )}
         >
           {header}
@@ -517,7 +517,7 @@ export function ResearchCard(props: {
               {props.progress}
             </p>
           ) : (
-            <Skeleton aria-label="Researching" className="h-2.5 w-2/5 rounded-full" />
+            <Skeleton aria-label="Researching" shape="pill" className="h-2.5 w-2/5" />
           )}
         </div>
       ) : props.failure ? (
@@ -534,18 +534,23 @@ export function ResearchCard(props: {
           {shownSites.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5" aria-label="Sources">
               {shownSites.map((source) => (
-                <a
-                  key={source.site}
-                  href={source.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={source.url}
-                  onClick={(event) => props.onOpenSource(source.url, event)}
-                  className="inline-flex max-w-48 items-center gap-1 rounded-full border border-border/60 bg-background/60 px-2 py-0.5 text-2xs text-muted-foreground no-underline transition-colors duration-120 ease-out hover:border-border hover:bg-accent/50 hover:text-foreground motion-reduce:transition-none"
-                >
-                  <GlobeIcon aria-hidden className="size-3 shrink-0 opacity-70" />
-                  <span className="truncate">{source.site}</span>
-                </a>
+                <Tooltip key={source.site}>
+                  <TooltipTrigger
+                    render={
+                      <a
+                        href={source.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(event) => props.onOpenSource(source.url, event)}
+                        className="inline-flex max-w-48 items-center gap-1 rounded-full border border-border/60 bg-background/60 px-2 py-0.5 text-2xs text-muted-foreground no-underline transition-colors duration-120 ease-out hover:border-border hover:bg-accent/50 hover:text-foreground motion-reduce:transition-none"
+                      />
+                    }
+                  >
+                    <GlobeIcon aria-hidden className="size-3 shrink-0 opacity-70" />
+                    <span className="truncate">{source.site}</span>
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">{source.url}</TooltipPopup>
+                </Tooltip>
               ))}
               {hiddenSites > 0 ? (
                 <span className="text-2xs text-muted-foreground/80">+{hiddenSites}</span>

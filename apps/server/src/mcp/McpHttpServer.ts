@@ -4,7 +4,7 @@ import * as XSearch from "../xPost/XSearch.ts";
 import { XPostToolkit } from "./toolkits/xPost/tools.ts";
 import * as XPostHandlers from "./toolkits/xPost/handlers.ts";
 import { presentXPost } from "./toolkits/xPost/result.ts";
-import { CardToolkit, cardsAreEager, registerEagerCardsCheck } from "./toolkits/cards/tools.ts";
+import { CardToolkit, registerEagerCardsCheck } from "./toolkits/cards/tools.ts";
 import * as CardHandlers from "./toolkits/cards/handlers.ts";
 import { DebugToolkit } from "./toolkits/debug/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflows/tools.ts";
@@ -51,16 +51,15 @@ import {
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
-import { T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as BrowserObservations from "../preview/BrowserObservations.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
-import { attachBoardToolResults } from "./teamBoardToolResults.ts";
+import { attachBoardToolResults, settleBoardReads } from "./teamBoardToolResults.ts";
 import {
-  agentToolListVisible,
+  agentToolListForScope,
   callerIsClaudeBot,
   callerReadsGeminiSchemas,
   rewriteToolsListBody,
@@ -69,15 +68,16 @@ import {
   withBotAlwaysLoad,
   withToolMeta,
   withTeamBoardToolMeta,
+  withTeamBoardHandOffs,
   withoutGrades,
   toolsListRequestIds,
 } from "./AgentToolCatalog.ts";
-import { callerUsesCompactCatalog, withCompactAgentCatalog } from "./EagerAgentToolCatalog.ts";
 import {
-  deferMcpCatalogFor,
-  deferredMcpHarness,
-  layerDeferredMcpDispatcher,
-} from "./DeferredMcpCatalog.ts";
+  callerIgnoresOutputSchema,
+  withCompactAgentCatalog,
+  withoutOutputSchema,
+} from "./EagerAgentToolCatalog.ts";
+import { deferMcpCatalogFor, layerDeferredMcpDispatcher } from "./DeferredMcpCatalog.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
@@ -104,7 +104,7 @@ import * as QaSandbox from "../preview/QaSandbox.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as OrchestratorHandlers from "./toolkits/orchestrator/handlers.ts";
 import * as MonitorMcpService from "./MonitorMcpService.ts";
-import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as PreviewHandlers from "./toolkits/preview/handlers.ts";
 import {
   PreviewSnapshotTool,
@@ -125,11 +125,13 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
+import { registerMcpHttp } from "../http/routeRegistry.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import { BotToolkit } from "./toolkits/bots/tools.ts";
 import { guardBotToolCall, setShowCardAvailable } from "../bots/botsRuntime.ts";
+import { registerListedAgentTools } from "./listedAgentTools.ts";
 
 /** Where an MCP client discovers how to sign in (RFC 9728), at this request's own origin. */
 const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
@@ -226,6 +228,64 @@ const withHighTokenToolMeta = withToolMeta({
   report_progress: { "anthropic/alwaysLoad": true },
 });
 
+/**
+ * How one caller's `tools/list` is filtered and rewritten: which tools it sees, the per-tool
+ * transform and the catalog transform. Settings > Agents measures its token cost line with it.
+ */
+export const agentToolsListRewrite = (
+  current: Pick<
+    Effect.Success<typeof AgentToolPolicy.currentAgentToolPolicyState>,
+    "policy" | "agentBehavior" | "providerInstances" | "grading" | "teamBoardHandOffs"
+  > & { readonly hostPlatform?: NodeJS.Platform },
+  scope: McpInvocationContext.McpInvocationScope,
+  chatControls: Pick<ChatControls.ChatControls["Service"], "subagentsEnabled">,
+  board?: Pick<TeamBoard.TeamBoard["Service"], "toolListed" | "isSubagent">,
+) => {
+  const lowTokens = current.agentBehavior.tokens === "low";
+  const instanceId = scope.thread?.providerInstanceId;
+  const instances: Readonly<Record<string, { readonly driver: string } | undefined>> =
+    current.providerInstances;
+  const claude =
+    instanceId !== undefined && (instances[instanceId]?.driver ?? instanceId) === "claudeAgent";
+  const { compact, deferred, eagerCards, visible } = agentToolListForScope(
+    current,
+    scope,
+    chatControls,
+    board?.toolListed,
+  );
+  const child = scope.thread !== undefined && board?.isSubagent(scope.thread.threadId) === true;
+  // Settings' grading switch: off removes the `grades` input, so it costs nothing.
+  const transforms = [
+    ...(claude && child ? [withTeamBoardToolMeta] : []),
+    ...(current.grading ? [] : [withoutGrades]),
+    ...(current.agentBehavior.tokens === "high" ? [withHighTokenToolMeta] : []),
+    ...(lowTokens || deferred || compact ? [withCompactAgentCatalog] : []),
+    ...(callerIgnoresOutputSchema(current.providerInstances, instanceId)
+      ? [withoutOutputSchema]
+      : []),
+    ...(callerReadsGeminiSchemas(current.providerInstances, scope.thread?.providerInstanceId)
+      ? [withGeminiSafeEnums]
+      : []),
+    ...(eagerCards ? [withEagerCardToolMeta] : []),
+    // Claude Code otherwise defers a bot's everyday tools behind ToolSearch.
+    ...(callerIsClaudeBot(current.providerInstances, scope) ? [withBotAlwaysLoad] : []),
+    withTeamBoardHandOffs(current.teamBoardHandOffs),
+  ];
+  const transform: ToolsListTransform | undefined =
+    transforms.length === 0
+      ? undefined
+      : (tool) => transforms.reduce((next, apply) => apply(next), tool);
+  const catalogTransform =
+    lowTokens || deferred
+      ? deferMcpCatalogFor({
+          low: lowTokens,
+          eagerCards,
+          eagerTeamBoard: lowTokens && child && visible(TEAM_BOARD_TOOL),
+        })
+      : undefined;
+  return { visible, transform, catalogTransform };
+};
+
 const filterToolsListResponse = (
   response: HttpServerResponse.HttpServerResponse,
   scope: McpInvocationContext.McpInvocationScope,
@@ -243,67 +303,17 @@ const filterToolsListResponse = (
         headers: { "cache-control": "no-store" },
       });
     }
-    const policy = current.policy;
     const board = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
     const chatControls = Option.getOrElse(
       yield* Effect.serviceOption(ChatControls.ChatControls),
       () => ChatControls.make().store,
     );
-    const lowTokens = current.agentBehavior.tokens === "low";
-    const deferred = deferredMcpHarness(
-      current.providerInstances,
-      scope.thread?.providerInstanceId,
+    const { visible, transform, catalogTransform } = agentToolsListRewrite(
+      current,
+      scope,
+      chatControls,
+      board,
     );
-    const instanceId = scope.thread?.providerInstanceId;
-    const instances: Readonly<Record<string, { readonly driver: string } | undefined>> =
-      current.providerInstances;
-    const claude =
-      instanceId !== undefined && (instances[instanceId]?.driver ?? instanceId) === "claudeAgent";
-    const compact = callerUsesCompactCatalog(
-      current.providerInstances,
-      scope.thread?.providerInstanceId,
-    );
-    const eagerCards = cardsAreEager(scope.thread?.threadId, current.agentBehavior);
-    const child = scope.thread !== undefined && board?.isSubagent(scope.thread.threadId) === true;
-    const visible = (name: string) => {
-      if (name === T3_MCP_DISPATCH_TOOL) return false;
-      // Compact non-deferred harnesses load every listed tool eagerly; keep show_card out unless
-      // eager. Low defers it behind t3_tool instead.
-      if (name === "show_card" && !deferred && !lowTokens && compact && !eagerCards) return false;
-      return agentToolListVisible(
-        policy,
-        name,
-        scope,
-        chatControls,
-        current.agentBehavior,
-        board?.toolListed,
-      );
-    };
-    // Settings' grading switch: off removes the `grades` input, so it costs nothing.
-    const transforms = [
-      ...(claude && child ? [withTeamBoardToolMeta] : []),
-      ...(current.grading ? [] : [withoutGrades]),
-      ...(current.agentBehavior.tokens === "high" ? [withHighTokenToolMeta] : []),
-      ...(lowTokens || deferred || compact ? [withCompactAgentCatalog] : []),
-      ...(callerReadsGeminiSchemas(current.providerInstances, scope.thread?.providerInstanceId)
-        ? [withGeminiSafeEnums]
-        : []),
-      ...(eagerCards ? [withEagerCardToolMeta] : []),
-      // Claude Code otherwise defers a bot's everyday tools behind ToolSearch.
-      ...(callerIsClaudeBot(current.providerInstances, scope) ? [withBotAlwaysLoad] : []),
-    ];
-    const transform: ToolsListTransform | undefined =
-      transforms.length === 0
-        ? undefined
-        : (tool) => transforms.reduce((next, apply) => apply(next), tool);
-    const catalogTransform =
-      lowTokens || deferred
-        ? deferMcpCatalogFor({
-            low: lowTokens,
-            eagerCards,
-            eagerTeamBoard: lowTokens && child && visible(TEAM_BOARD_TOOL),
-          })
-        : undefined;
     const rewrite = (text: string) =>
       rewriteToolsListBody(text, ids, visible, transform, catalogTransform);
     const body = response.body;
@@ -458,35 +468,47 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     // Settings are captured when this middleware is built and supplied to the
     // request. A failed read must stay inside `filterToolsListResponse` so
     // tools/list returns 503 instead of an empty catalog.
-    const authenticated = Effect.gen(function* () {
-      const response = yield* httpEffect.pipe(
-        Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
-      );
-      // Effect adds mcp-session-id inside initialize, after this effect returns,
-      // via appendPreResponseHandlerUnsafe. Appending ours now runs second and
-      // sees that header. Headers are lowercase.
-      yield* HttpEffect.appendPreResponseHandler((_request, next) => {
-        if (next.status < 200 || next.status >= 300) return Effect.succeed(next);
-        const sessionId = next.headers["mcp-session-id"];
-        if (sessionId === undefined || sessionId.length === 0) return Effect.succeed(next);
-        return live
-          .bindInitializedSession({
-            sessionId,
-            protocolVersion: next.headers["mcp-protocol-version"] ?? "2025-06-18",
-            scope: invocation,
-          })
-          .pipe(Effect.as(next));
-      });
-      if (request.method === "DELETE" && response.status === 204) {
-        const sessionId = request.headers["mcp-session-id"];
-        if (sessionId !== undefined && sessionId.length > 0) {
-          yield* live.endSession(sessionId);
+    const authenticated = Effect.suspend(() => {
+      const boardReads: Array<TeamBoard.BoardReadSettlement> = [];
+      return Effect.gen(function* () {
+        const response = yield* httpEffect.pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...invocation,
+            acknowledgeBoardRead: (settle) => boardReads.push(settle),
+          }),
+        );
+        // Effect adds mcp-session-id inside initialize, after this effect returns,
+        // via appendPreResponseHandlerUnsafe. Appending ours now runs second and
+        // sees that header. Headers are lowercase.
+        yield* HttpEffect.appendPreResponseHandler((_request, next) => {
+          if (next.status < 200 || next.status >= 300) return Effect.succeed(next);
+          const sessionId = next.headers["mcp-session-id"];
+          if (sessionId === undefined || sessionId.length === 0) return Effect.succeed(next);
+          return live
+            .bindInitializedSession({
+              sessionId,
+              protocolVersion: next.headers["mcp-protocol-version"] ?? "2025-06-18",
+              scope: invocation,
+            })
+            .pipe(Effect.as(next));
+        });
+        if (request.method === "DELETE" && response.status === 204) {
+          const sessionId = request.headers["mcp-session-id"];
+          if (sessionId !== undefined && sessionId.length > 0) {
+            yield* live.endSession(sessionId);
+          }
         }
-      }
-      const board = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
-      return yield* filterToolsListResponse(response, invocation).pipe(
-        Effect.flatMap((filtered) => attachBoardToolResults(filtered, invocation, board)),
-        Effect.map(normalizeMcpHttpResponse),
+        const board = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
+        return yield* filterToolsListResponse(response, invocation).pipe(
+          Effect.flatMap((filtered) =>
+            attachBoardToolResults(filtered, invocation, board, boardReads),
+          ),
+          Effect.map(normalizeMcpHttpResponse),
+        );
+      }).pipe(
+        Effect.onExit((exit) =>
+          exit._tag === "Success" ? Effect.void : settleBoardReads(boardReads, false),
+        ),
       );
     });
     return yield* authenticated.pipe(
@@ -1181,14 +1203,37 @@ const layerProgressToolkit = toolkitRegistration(ProgressToolkit, ProgressHandle
   Layer.provide(LiveProgress.layer),
 );
 
+const layerOrchestratorMcpService = OrchestratorMcpService.layer.pipe(
+  Layer.provide(LocalFiles.layer),
+);
+
+const presentOrchestratorResult = (
+  toolName: string,
+  result: McpSchema.CallToolResult,
+): McpSchema.CallToolResult | undefined => {
+  if (toolName !== "t3_link_files") return undefined;
+  const structured = result.structuredContent as { readonly text?: unknown } | undefined;
+  if (typeof structured?.text !== "string") return undefined;
+  return new McpSchema.CallToolResult({
+    isError: false,
+    structuredContent: structured,
+    content: [{ type: "text", text: structured.text }],
+  });
+};
+
 export const layerOrchestratorToolkit = toolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
 ).pipe(
-  Layer.provide(OrchestratorMcpService.layer.pipe(Layer.provide(LocalFiles.layer))),
+  Layer.provide(layerOrchestratorMcpService),
   Layer.provide(ThreadMetadataMcpService.layer),
   Layer.provide(MonitorMcpService.layer.pipe(Layer.provide(ThreadCommandExecutor.layer))),
 );
+
+export const layerMergeTaskToolkit = toolkitRegistration(
+  MergeTaskToolkit,
+  OrchestratorHandlers.layerMergeTask,
+).pipe(Layer.provide(layerOrchestratorMcpService));
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 export const layerPendingRequestToolkit = toolkitRegistration(
@@ -1247,7 +1292,7 @@ const layerComputerToolkit = Layer.mergeAll(
   imageToolRegistration(registerComputerScreenshot(), ComputerHandlers.layerScreenshot),
 );
 
-export const layerMcpTransport = McpServer.layerHttp({
+export const layerMcpTransport = registerMcpHttp({
   name: "SSHCode",
   version: packageJson.version,
   path: MCP_HTTP_PATH,
@@ -1286,6 +1331,7 @@ export const layerAllTools = Layer.mergeAll(
   layerWorkflowToolkit,
   layerPreviewToolkit,
   layerOrchestratorToolkit,
+  layerMergeTaskToolkit,
   layerModelPreferencesToolkit,
   layerProgressToolkit,
   layerThreadToolkit,
@@ -1337,6 +1383,9 @@ const layerAgentToolListNotifications = Layer.effectDiscard(
     const server = yield* McpServer.McpServer;
     // Bot instructions mention cards only when a card tool is registered.
     setShowCardAvailable(server.tools.some(({ tool }) => tool.name === "show_card"));
+    registerListedAgentTools(() =>
+      server.tools.map(({ tool }) => ({ ...tool }) as Record<string, unknown>),
+    );
     const live = yield* McpLiveNotifications.McpLiveNotifications;
     const board = yield* Effect.serviceOption(TeamBoard.TeamBoard);
     if (Option.isSome(board)) {
@@ -1390,8 +1439,11 @@ const layerAgentToolListNotifications = Layer.effectDiscard(
 
 export const layer = layerAgentToolListNotifications.pipe(
   Layer.provideMerge(
-    Layer.mergeAll(layerAgentTools, layerBotToolkit, layerDeferredMcpDispatcher).pipe(
-      Layer.provideMerge(layerMcpTransport),
-    ),
+    Layer.mergeAll(
+      layerAgentTools,
+      layerMergeTaskToolkit,
+      layerBotToolkit,
+      layerDeferredMcpDispatcher,
+    ).pipe(Layer.provideMerge(layerMcpTransport)),
   ),
 );

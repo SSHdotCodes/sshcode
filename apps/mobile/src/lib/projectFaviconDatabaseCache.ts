@@ -1,3 +1,5 @@
+import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import { environmentFetch } from "./environmentFetch";
 import {
   createProjectFaviconCache as createSharedProjectFaviconCache,
   createProjectFaviconImageLoader,
@@ -6,6 +8,7 @@ import {
   type ProjectFaviconEntry,
 } from "@t3tools/client-runtime/project-favicon-cache";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 
 import * as MobileDatabase from "../persistence/mobile-database";
 
@@ -36,16 +39,24 @@ const runDatabase = <A, E>(
  * exposes; the temporary entry is removed once its bytes are read.
  */
 export async function downscaleProjectFavicon(
-  image: { readonly url: string },
+  image: {
+    readonly url: string;
+    readonly mimeType: string;
+    readonly bytes: Uint8Array<ArrayBuffer>;
+  },
   signal: AbortSignal,
 ) {
   const [{ Image }, { File }] = await Promise.all([
     import("expo-image"),
     import("expo-file-system"),
   ]);
+  const uri =
+    pseudoOriginTarget(image.url) === null
+      ? image.url
+      : `data:${image.mimeType};base64,${Base64.encode(image.bytes)}`;
   for (const size of [PROJECT_FAVICON_THUMBNAIL_SIZE, PROJECT_FAVICON_THUMBNAIL_SIZE / 2]) {
     signal.throwIfAborted();
-    const decoded = await Image.loadAsync(image.url, { maxWidth: size, maxHeight: size });
+    const decoded = await Image.loadAsync(uri, { maxWidth: size, maxHeight: size });
     const cacheKey = `t3-favicon-thumbnail:${size}:${image.url}`;
     try {
       signal.throwIfAborted();
@@ -113,5 +124,8 @@ export const projectFaviconDatabaseCache = createSharedProjectFaviconCache({
     remove: (key, entry) =>
       runDatabase((database) => database.removeCache(entry.environmentId, CACHE_KIND, key)),
   },
-  load: createProjectFaviconImageLoader({ downscale: downscaleProjectFavicon }),
+  load: createProjectFaviconImageLoader({
+    fetch: environmentFetch,
+    downscale: downscaleProjectFavicon,
+  }),
 });

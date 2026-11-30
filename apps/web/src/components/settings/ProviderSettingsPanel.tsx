@@ -17,11 +17,16 @@ import {
   defaultInstanceIdForDriver,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
+  MODELSCOPE_API_KEY_ENV,
+  MODELSCOPE_QWEN_DISPLAY_NAME,
+  MODELSCOPE_QWEN_INSTANCE_ID,
+  MODELSCOPE_SHARED_KEY_ID,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProjectId,
   type ProviderInstanceConfig,
-  type ProviderInstanceId,
+  ProviderInstanceId,
+  SharedKeyId,
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -808,7 +813,14 @@ export function EnvironmentProviderSettings({
     }
     for (const [id, instance] of instancesByDriver.get(providerSettings.provider) ?? []) {
       if (id === defaultInstanceId) continue;
-      rows.push({ instanceId: id, instance, driver: instance.driver, isDefault: false });
+      const isBuiltInModelScope = id === MODELSCOPE_QWEN_INSTANCE_ID;
+      rows.push({
+        instanceId: id,
+        instance,
+        driver: instance.driver,
+        isDefault: isBuiltInModelScope,
+        ...(isBuiltInModelScope ? { isDirty: true } : {}),
+      });
     }
   }
   for (const [driver, list] of instancesByDriver) {
@@ -822,6 +834,39 @@ export function EnvironmentProviderSettings({
       });
     }
   }
+  const modelScopeInstanceId = ProviderInstanceId.make(MODELSCOPE_QWEN_INSTANCE_ID);
+  const builtInModelScopeInstance: ProviderInstanceConfig = {
+    driver: ProviderDriverKind.make("acpRegistry"),
+    displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+    enabled: true,
+    trainsOnContent: true,
+    hideLimitRing: true,
+    config: { source: "registry", agentId: "qwen-code" },
+    environment: [
+      {
+        name: MODELSCOPE_API_KEY_ENV,
+        value: "",
+        sensitive: true,
+        sharedKey: SharedKeyId.make(MODELSCOPE_SHARED_KEY_ID),
+      },
+    ],
+  };
+  const showBuiltInModelScope = !(modelScopeInstanceId in (settings.providerInstances ?? {}));
+  if (showBuiltInModelScope) {
+    rows.push({
+      instanceId: modelScopeInstanceId,
+      instance: builtInModelScopeInstance,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      isDefault: true,
+      isDirty: false,
+    });
+  }
+  const effectiveProviderInstancesForSharedKeys = showBuiltInModelScope
+    ? {
+        ...settings.providerInstances,
+        [modelScopeInstanceId]: builtInModelScopeInstance,
+      }
+    : settings.providerInstances;
 
   const targetInstanceMissing =
     targetInstanceId !== undefined &&
@@ -897,10 +942,10 @@ export function EnvironmentProviderSettings({
     }
   };
 
-  const resetDefaultInstance = async (driverKind: ProviderDriverKind) => {
+  const resetDefaultInstance = async (instanceId: ProviderInstanceId) => {
     const result = await persistProviderInstance({
       operation: "remove",
-      instanceId: defaultInstanceIdForDriver(driverKind),
+      instanceId,
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -1030,6 +1075,7 @@ export function EnvironmentProviderSettings({
             !readOnly &&
             liveProvider &&
             (liveProvider.setup?.canAuthenticate ||
+              (liveProvider.driver === "muse" && liveProvider.installed) ||
               (liveProvider.driver === "acpRegistry" && liveProvider.installed)) ? (
             <ProviderAuthenticationSection
               key={`${environmentId}:${row.instanceId}`}
@@ -1074,7 +1120,7 @@ export function EnvironmentProviderSettings({
           mode === "editor" && row.isDefault && row.isDirty ? (
             <SettingResetButton
               label={`${resetLabel} provider settings`}
-              onClick={() => resetDefaultInstance(row.driver)}
+              onClick={() => resetDefaultInstance(row.instanceId)}
             />
           ) : null
         }
@@ -1209,6 +1255,7 @@ export function EnvironmentProviderSettings({
           <div className="border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
             <ScrollArea
               scrollFade
+              scrollFadeSize="lg"
               chainVerticalScroll
               className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
@@ -1255,7 +1302,7 @@ export function EnvironmentProviderSettings({
         key={`shared-keys-${environmentId}`}
         environmentId={environmentId}
         sharedKeys={settings.sharedKeys}
-        providerInstances={settings.providerInstances}
+        providerInstances={effectiveProviderInstancesForSharedKeys}
         readOnly={readOnly ?? false}
       />
 

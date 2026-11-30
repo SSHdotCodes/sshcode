@@ -114,6 +114,8 @@ export interface PreviewTabState {
   favicon?: DesktopPreviewFavicon;
   /** Set for a tab of the desktop's own server, which drives it over the browser channel. */
   serverTab?: { readonly threadId: string; readonly tabId: string };
+  /** The server is taking a screenshot of this tab; see `DesktopPreviewTabState.capturing`. */
+  capturing?: boolean;
   updatedAt: string;
 }
 
@@ -3443,15 +3445,29 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       { discard: true },
     );
   });
+  const markServerCapture = Effect.fn("PreviewManager.markServerCapture")(function* (capture: {
+    readonly key: { readonly threadId: string; readonly tabId: string };
+    readonly capturing: boolean;
+  }) {
+    const tab = [...(yield* SynchronizedRef.get(tabsRef)).values()].find(
+      (candidate) =>
+        candidate.serverTab?.threadId === capture.key.threadId &&
+        candidate.serverTab.tabId === capture.key.tabId,
+    );
+    if (!tab || (tab.capturing === true) === capture.capturing) return;
+    yield* update(tab.tabId, { capturing: capture.capturing });
+  });
   // Listening starts with the first tab of the desktop's own server.
   let pointersStarted = false;
   const listenForAgentPointers = Effect.suspend(() => {
     if (pointersStarted) return Effect.void;
     pointersStarted = true;
-    return browserHost.pointers.pipe(
-      Stream.runForEach(emitAgentPointer),
-      Effect.forkIn(parentScope),
-      Effect.asVoid,
+    return Effect.all(
+      [
+        browserHost.pointers.pipe(Stream.runForEach(emitAgentPointer), Effect.forkIn(parentScope)),
+        browserHost.captures.pipe(Stream.runForEach(markServerCapture), Effect.forkIn(parentScope)),
+      ],
+      { discard: true },
     );
   });
 

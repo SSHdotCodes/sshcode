@@ -22,6 +22,8 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
     readonly description?: string;
   }>;
   showInteractionModeToggle: boolean;
+  showRuntimeMode?: boolean;
+  hasNonDefaultState?: boolean;
   traitsMenuContent?: ReactNode;
   size?: "sm" | "xs";
   /**
@@ -36,6 +38,7 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
   const composerFloatingLayerProps = useComposerMenuProps();
   const size = props.size ?? "sm";
   const [open, setOpen] = useComposerMenuState(props.hidden);
+  const showRuntimeMode = props.showRuntimeMode ?? true;
 
   return (
     <Menu open={open} onOpenChange={setOpen}>
@@ -45,6 +48,7 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
             size={size}
             className="shrink-0"
             aria-label="More composer controls"
+            data-composer-overflow-non-default={props.hasNonDefaultState ? "true" : undefined}
             data-composer-shortcut={
               props.traitsMenuContent ? "composer.mode composer.effort" : "composer.mode"
             }
@@ -52,12 +56,19 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
         }
       >
         <ComposerControlIcon icon={EllipsisIcon} size={size} />
+        {props.hasNonDefaultState ? (
+          <span
+            aria-hidden="true"
+            data-composer-overflow-dot="true"
+            className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-primary"
+          />
+        ) : null}
       </MenuTrigger>
       <MenuPopup align="start" {...composerFloatingLayerProps}>
         {props.traitsMenuContent ? (
           <>
             {props.traitsMenuContent}
-            <MenuDivider />
+            {props.showInteractionModeToggle || showRuntimeMode ? <MenuDivider /> : null}
           </>
         ) : null}
         {props.showInteractionModeToggle ? (
@@ -73,30 +84,34 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
               <MenuRadioItem value="default">Chat</MenuRadioItem>
               <MenuRadioItem value="plan">Plan</MenuRadioItem>
             </MenuRadioGroup>
-            <MenuDivider />
+            {showRuntimeMode ? <MenuDivider /> : null}
           </>
         ) : null}
-        <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">Access</div>
-        <MenuRadioGroup
-          value={props.runtimeMode}
-          onValueChange={(value) => {
-            if (!value || value === props.runtimeMode) return;
-            props.onRuntimeModeChange(value as RuntimeMode);
-          }}
-        >
-          {props.runtimeModeOptions.map((option) => (
-            <MenuRadioItem key={option.mode} value={option.mode}>
-              <span className="flex flex-col">
-                {option.label}
-                {option.description ? (
-                  <span className="max-w-56 text-pretty text-muted-foreground text-xs">
-                    {option.description}
+        {showRuntimeMode ? (
+          <>
+            <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">Access</div>
+            <MenuRadioGroup
+              value={props.runtimeMode}
+              onValueChange={(value) => {
+                if (!value || value === props.runtimeMode) return;
+                props.onRuntimeModeChange(value as RuntimeMode);
+              }}
+            >
+              {props.runtimeModeOptions.map((option) => (
+                <MenuRadioItem key={option.mode} value={option.mode}>
+                  <span className="flex flex-col">
+                    {option.label}
+                    {option.description ? (
+                      <span className="max-w-56 text-pretty text-muted-foreground text-xs">
+                        {option.description}
+                      </span>
+                    ) : null}
                   </span>
-                ) : null}
-              </span>
-            </MenuRadioItem>
-          ))}
-        </MenuRadioGroup>
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+          </>
+        ) : null}
       </MenuPopup>
     </Menu>
   );

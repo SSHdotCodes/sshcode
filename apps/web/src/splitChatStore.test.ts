@@ -7,6 +7,7 @@ import {
   canShowSplit,
   clampSplitRatio,
   createSplitChatStore,
+  resolveSplitLayout,
   restoreSplitChat,
   splitPaneIndex,
   SPLIT_CHAT_STORAGE_KEY,
@@ -50,6 +51,31 @@ describe("split chat layout", () => {
     expect(canShowSplit(359, 900, "vertical")).toBe(false);
     expect(canShowSplit(800, 485, "vertical")).toBe(false);
     expect(store.getState().split).toEqual(fixture);
+  });
+
+  it("auto-stacks side-by-side when narrow and at least 280px per pane, collapses when shorter, and restores on widen", () => {
+    // Wide enough: stays side-by-side
+    expect(resolveSplitLayout(726, 500, "horizontal")).toEqual({
+      kind: "split",
+      orientation: "horizontal",
+      autoStacked: false,
+    });
+    // Too narrow for side-by-side, tall enough for 280px * 2 + 6px divider = 566px: auto-stacks
+    expect(resolveSplitLayout(640, 566, "horizontal")).toEqual({
+      kind: "split",
+      orientation: "vertical",
+      autoStacked: true,
+    });
+    // Too narrow and too short (< 566px): collapses to single focused pane
+    expect(resolveSplitLayout(640, 565, "horizontal")).toEqual({ kind: "collapsed" });
+    // Too narrow even for one pane (< 360px): collapses
+    expect(resolveSplitLayout(359, 800, "horizontal")).toEqual({ kind: "collapsed" });
+    // Widening back restores horizontal
+    expect(resolveSplitLayout(800, 600, "horizontal")).toEqual({
+      kind: "split",
+      orientation: "horizontal",
+      autoStacked: false,
+    });
   });
 });
 
@@ -119,6 +145,14 @@ describe("split chat state", () => {
       orientation: "vertical",
       ratio: 0.6,
     });
+  });
+
+  it("opens a peer beside the chat that requested it even when the other pane had focus", () => {
+    const { store } = setup();
+    store.getState().openBeside(first, third);
+    expect(store.getState().split?.panes).toEqual([first, third]);
+    store.getState().openBeside(third, first);
+    expect(store.getState().split?.panes).toEqual([first, third]);
   });
 
   it("prunes archived/deleted chats, returns the survivor, and persists the collapse", () => {

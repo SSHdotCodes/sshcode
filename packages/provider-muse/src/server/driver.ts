@@ -2,6 +2,7 @@ import { ProviderDriverKind } from "@t3tools/contracts";
 import { MuseSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Crypto from "effect/Crypto";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -18,7 +19,12 @@ import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeMuseAdapterV2 } from "./adapter.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { checkMuseProviderStatus, makePendingMuseProvider } from "./status.ts";
+import {
+  checkMuseProviderStatus,
+  makePendingMuseProvider,
+  withMuseSignInRequired,
+} from "./status.ts";
+import { makeMuseAuth } from "./auth.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
@@ -51,6 +57,7 @@ const DRIVER_KIND = ProviderDriverKind.make("muse");
 const decodeMuseSettings = Schema.decodeSync(MuseSettings);
 
 export type MuseDriverEnv =
+  | Crypto.Crypto
   | IdAllocator.IdAllocatorV2
   | McpProviderSessions.McpProviderSessions
   | ProviderHost.ProviderHost
@@ -163,13 +170,17 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
                       contents: week.contents,
                     }).pipe(Effect.ignore);
                   }),
-                  Effect.map(({ tier, usageLimits }) => ({
-                    ...current,
-                    auth: tier
-                      ? { ...current.auth, status: "authenticated" as const, label: tier }
-                      : current.auth,
-                    usageLimits,
-                  })),
+                  Effect.map(({ tier, usageLimits, signedOut }) =>
+                    signedOut
+                      ? withMuseSignInRequired(current)
+                      : {
+                          ...current,
+                          auth: tier
+                            ? { ...current.auth, status: "authenticated" as const, label: tier }
+                            : current.auth,
+                          usageLimits,
+                        },
+                  ),
                 )
               : Effect.succeed(current),
           ),
@@ -203,6 +214,28 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
             }),
         ),
       );
+      const home = processEnvironment.HOME || (yield* HostProcess.HomeDirectory);
+      const auth = yield* makeMuseAuth({
+        instanceId,
+        binaryPath: effectiveConfig.binaryPath,
+        environment: processEnvironment,
+        cwd,
+        authPath: path.resolve(
+          cwd,
+          processEnvironment.MUSE_AUTH_PATH ||
+            path.join(
+              processEnvironment.XDG_CONFIG_HOME || path.join(home, ".config"),
+              "muse/auth.json",
+            ),
+        ),
+        checkCanSignIn: snapshot.getSnapshot.pipe(
+          Effect.map(
+            (current) =>
+              current.enabled && current.installed && current.setup?.canAuthenticate === true,
+          ),
+        ),
+        refresh: snapshot.refresh,
+      });
       const modelCatalog = snapshot.getSnapshot.pipe(Effect.map((current) => current.models));
       const orchestrationAdapter = yield* makeMuseAdapterV2({
         instanceId,
@@ -226,6 +259,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
         snapshot,
         orchestrationAdapter,
         textGeneration,
+        auth,
       } satisfies ProviderInstance;
     }),
 };

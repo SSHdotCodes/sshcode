@@ -12,8 +12,8 @@ import { Popover, PopoverPopup, PopoverCreateHandle } from "../ui/popover";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { useChatCanvas } from "./ChatCanvasContext";
+import { useSplitChatPane } from "./SplitChatPaneContext";
 import {
-  THREAD_DETAILS_CARD_GAP,
   resolveThreadDetailsCardDensity,
   resolveThreadDetailsCardLayout,
 } from "./threadDetailsCardLayout";
@@ -37,23 +37,27 @@ export function ThreadDetailsCard({
   children: (density: "full" | "compact" | "essential") => ReactNode;
 }) {
   const canvas = useChatCanvas();
-  const preferredPlacement = canvas
-    ? resolveThreadDetailsCardLayout({
-        container: canvas.container,
-        lane: canvas.lane,
-        frame: null,
-        topInset: canvas.detailsCardTopInset,
-      })
-    : null;
-  const placement = canvas
-    ? resolveThreadDetailsCardLayout({
-        container: canvas.container,
-        lane: canvas.lane,
-        frame: canvas.layout.frame,
-        overlapsDetailsCard: canvas.layout.overlapsDetailsCard,
-        topInset: canvas.detailsCardTopInset,
-      })
-    : null;
+  const splitPane = useSplitChatPane();
+  const forcePopover = splitPane?.splitShown === true;
+  const preferredPlacement =
+    canvas && !forcePopover
+      ? resolveThreadDetailsCardLayout({
+          container: canvas.container,
+          lane: canvas.lane,
+          frame: null,
+          topInset: canvas.detailsCardTopInset,
+        })
+      : null;
+  const placement =
+    canvas && !forcePopover
+      ? resolveThreadDetailsCardLayout({
+          container: canvas.container,
+          lane: canvas.lane,
+          frame: canvas.layout.frame,
+          overlapsDetailsCard: canvas.layout.overlapsDetailsCard,
+          topInset: canvas.detailsCardTopInset,
+        })
+      : null;
   const mode = placement ? "inline" : "popover";
   const topInset = canvas?.detailsCardTopInset ?? 0;
   const inlineOpen = useRightPanelStore((state) =>
@@ -205,8 +209,9 @@ export function ThreadDetailsCard({
         <PopoverPopup
           anchor={anchor}
           align="end"
-          // Lines the card up with the find bar: the panel pads its card by 8px.
-          alignOffset={THREAD_DETAILS_CARD_GAP - 8}
+          // The panel viewport pads its card by 8px; offset by 8px so the card's right edge
+          // aligns flush with the clicked button's right edge.
+          alignOffset={8}
           collisionAvoidance={{ side: "shift", align: "shift", fallbackAxisSide: "none" }}
           side="bottom"
           sideOffset={topInset}

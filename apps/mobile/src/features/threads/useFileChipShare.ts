@@ -46,6 +46,7 @@ export function useFileChipShare(
         await downloadAndShareAttachment({
           url,
           attachment: source,
+          resource: source.resource,
           signal: request.signal,
           sourceIdentifier,
         });

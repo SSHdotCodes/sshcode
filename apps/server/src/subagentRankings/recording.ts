@@ -103,13 +103,14 @@ export function terminalRunRecord(
           ? role
           : undefined;
   const catalogModel = metadata.provider?.models.find((candidate) => candidate.slug === model);
+  const instanceId = task.modelSelection?.instanceId ?? task.providerInstanceId;
   return {
     taskId: task.id,
-    instanceId: task.modelSelection?.instanceId ?? task.providerInstanceId,
+    instanceId,
     model,
     family: modelRankingFamily(
       catalogModel ?? { slug: model },
-      metadata.provider ?? { driver: task.driver },
+      metadata.provider ?? { driver: task.driver, instanceId },
     ),
     kind:
       roleKind ??

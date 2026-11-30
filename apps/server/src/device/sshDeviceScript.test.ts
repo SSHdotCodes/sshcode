@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off - verifies generated remote scripts using real shell and Node processes.
+// @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off globalFetch:off - verifies generated remote scripts using real shell and Node processes.
 import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
@@ -79,7 +79,12 @@ describe("remote helper lifecycle", () => {
           hub,
           `import http from 'node:http'; import fs from 'node:fs';
 if(fs.existsSync('fail-start-once')) {fs.unlinkSync('fail-start-once');process.exit(1);}
-const args=process.argv.slice(2); http.createServer((req,res)=>{res.statusCode=fs.existsSync('unhealthy-'+process.pid)?503:200;res.end('ok');}).listen(Number(args[args.indexOf('--port')+1]),'127.0.0.1');`,
+const args=process.argv.slice(2); const port=Number(args[args.indexOf('--port')+1]);
+const token=args.includes('--require-token')?(await import('node:crypto')).randomBytes(32).toString('base64url'):null;
+http.createServer((req,res)=>{
+  if(req.url!=='/readyz'&&token&&req.headers.authorization!=='Bearer '+token){res.statusCode=401;res.end('unauthorized');return;}
+  res.statusCode=fs.existsSync('unhealthy-'+process.pid)?503:200;res.end('ok');
+}).listen(port,'127.0.0.1',()=>{ if(token) console.log('Device hub: http://localhost:'+port+'/?token='+token); });`,
         );
         await NodeFSP.writeFile(
           agent,
@@ -134,6 +139,34 @@ else { const child=spawn(process.execPath,[path.join(path.dirname(process.argv[1
             invoke("one", "start"),
           ]);
           expect(concurrent.hubPort).toBe(manual.hubPort);
+          // The hub's own token comes back to the server, works, and is kept out of hub.log.
+          expect(manual.hubToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+          expect(concurrent.hubToken).toBe(manual.hubToken);
+          const hubApi = (port: number, token?: string) =>
+            fetch(`http://127.0.0.1:${port}/api/devices`, {
+              headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+            }).then((response) => response.status);
+          expect(await hubApi(manual.hubPort)).toBe(401);
+          expect(await hubApi(manual.hubPort, `${manual.hubToken}x`)).toBe(401);
+          expect(await hubApi(manual.hubPort, manual.hubToken)).toBe(200);
+          const hubLog = await NodeFSP.readFile(NodePath.join(root, "hosts/one/hub.log"), "utf8");
+          expect(hubLog).toContain("/?token=");
+          expect(hubLog).not.toContain(manual.hubToken);
+          const hubFile = NodePath.join(root, "hosts/one/hub.json");
+          expect((await NodeFSP.stat(hubFile)).mode & 0o777).toBe(0o600);
+          // A running hub recorded without a token (started before --require-token) is replaced once.
+          const { token: _token, ...legacyHub } = JSON.parse(
+            await NodeFSP.readFile(hubFile, "utf8"),
+          );
+          await NodeFSP.writeFile(hubFile, JSON.stringify(legacyHub), { mode: 0o600 });
+          const replaced = await invoke("one", "start");
+          expect(replaced.hubPort).not.toBe(manual.hubPort);
+          expect(replaced.hubToken).not.toBe(manual.hubToken);
+          expect(
+            (await NodeFSP.readFile(NodePath.join(home, "stops"), "utf8")).trim().split("\n"),
+          ).toContain(String(legacyHub.pid));
+          expect(await hubApi(replaced.hubPort, replaced.hubToken)).toBe(200);
+          expect((await invoke("one", "start")).hubPort).toBe(replaced.hubPort);
           expect(manual.daemonPort).toBeUndefined();
           await expect(
             NodeFSP.stat(NodePath.join(root, "hosts/one/daemon.json")),
@@ -228,5 +261,77 @@ else { const child=spawn(process.execPath,[path.join(path.dirname(process.argv[1
         }
       });
     }),
+  );
+
+  it.effect(
+    "protects hub.log (0600), tightens existing state dir (0700), and scrubs token on crash",
+    () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        yield* Effect.promise(async () => {
+          const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-remote-perms-"));
+          const bin = NodePath.join(home, "bin");
+          await NodeFSP.mkdir(bin);
+          await NodeFSP.writeFile(NodePath.join(bin, "adb"), "#!/bin/sh\nexit 0\n", {
+            mode: 0o755,
+          });
+          const root = NodePath.join(home, ".t3/device");
+          const hubDir = NodePath.join(root, `tools/expo-device-hub@${DEVICE_HUB_VERSION}`);
+          const hub = NodePath.join(hubDir, "node_modules/expo-device-hub/dist/server/cli.mjs");
+          await NodeFSP.mkdir(NodePath.join(hubDir, "node_modules/expo-device-hub/dist/server"), {
+            recursive: true,
+          });
+          await NodeFSP.writeFile(NodePath.join(hubDir, ".install-complete"), DEVICE_HUB_VERSION);
+          const leakedToken = "A".repeat(43);
+          await NodeFSP.writeFile(
+            hub,
+            `import http from 'node:http'; import fs from 'node:fs';
+const args=process.argv.slice(2); const port=Number(args[args.indexOf('--port')+1]);
+if(fs.existsSync('crash-after-print')) {
+  console.log('Device hub: http://localhost:'+port+'/?token=${leakedToken}');
+  process.exit(1);
+}
+http.createServer((req,res)=>{ res.statusCode=200; res.end('ok'); }).listen(port,'127.0.0.1',()=>{
+  console.log('Device hub: http://localhost:'+port+'/?token=${"B".repeat(43)}');
+});`,
+          );
+          // Simulate an existing host directory created with looser permissions.
+          const stateDir = NodePath.join(root, "hosts/legacy");
+          await NodeFSP.mkdir(stateDir, { recursive: true });
+          await NodeFSP.chmod(stateDir, 0o755);
+          const runMode = async (mode: "start" | "stop") => {
+            const scriptPath = NodePath.join(home, `${mode}.cjs`);
+            await NodeFSP.writeFile(scriptPath, remoteDeviceScript("legacy", mode));
+            return exec(process.execPath, [scriptPath], {
+              env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+            });
+          };
+          try {
+            await runMode("start");
+            const stateDirMode = (await NodeFSP.stat(stateDir)).mode & 0o777;
+            const hubLogMode =
+              (await NodeFSP.stat(NodePath.join(stateDir, "hub.log"))).mode & 0o777;
+            await runMode("stop");
+            await NodeFSP.writeFile(NodePath.join(stateDir, "crash-after-print"), "");
+            await expect(runMode("start")).rejects.toThrow();
+            const logAfterCrash = await NodeFSP.readFile(
+              NodePath.join(stateDir, "hub.log"),
+              "utf8",
+            );
+            expect({
+              stateDirMode,
+              hubLogMode,
+              crashLogContainsToken: logAfterCrash.includes(leakedToken),
+            }).toEqual({
+              stateDirMode: 0o700,
+              hubLogMode: 0o600,
+              crashLogContainsToken: false,
+            });
+          } finally {
+            await runMode("stop").catch(() => {});
+            await NodeFSP.rm(home, { recursive: true, force: true });
+          }
+        });
+      }),
   );
 });

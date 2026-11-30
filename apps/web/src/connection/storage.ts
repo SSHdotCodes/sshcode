@@ -538,13 +538,19 @@ export function lastMessagePreviewFromItems(
     const entry: unknown = items[index];
     const item =
       entry !== null && typeof entry === "object" && "item" in entry
-        ? (entry.item as { readonly type?: unknown; readonly text?: unknown } | null)
+        ? (entry.item as {
+            readonly type?: unknown;
+            readonly text?: unknown;
+            readonly linkedPeer?: { readonly title?: unknown };
+          } | null)
         : null;
     if (item?.type !== "assistant_message" && item?.type !== "user_message") continue;
     if (typeof item.text !== "string" || item.text.trim() === "") continue;
+    const peerTitle = item.type === "user_message" ? item.linkedPeer?.title : undefined;
     return {
       role: item.type === "user_message" ? "user" : "assistant",
       text: item.text.slice(0, PREVIEW_TEXT_LIMIT),
+      ...(typeof peerTitle === "string" ? { linkedPeerTitle: peerTitle } : {}),
     };
   }
   return null;
@@ -567,7 +573,13 @@ function readStoredThreadPreview(
   return preview !== undefined &&
     (preview.role === "user" || preview.role === "assistant") &&
     typeof preview.text === "string"
-    ? Option.some({ role: preview.role, text: preview.text })
+    ? Option.some({
+        role: preview.role,
+        text: preview.text,
+        ...(typeof preview.linkedPeerTitle === "string"
+          ? { linkedPeerTitle: preview.linkedPeerTitle }
+          : {}),
+      })
     : undefined;
 }
 

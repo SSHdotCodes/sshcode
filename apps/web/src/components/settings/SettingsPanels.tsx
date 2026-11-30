@@ -740,6 +740,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks
         ? ["Provider update checks"]
         : []),
+      ...(settings.providerIncidentsEnabled !== DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled
+        ? ["Provider incident checks"]
+        : []),
       ...(settings.continueThreadsAfterServerUpdate !==
       DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate
         ? ["Continue chats after restarts"]
@@ -822,6 +825,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.keepAwakeWhileAgentsWork,
       settings.balanceAccounts,
       settings.enableProviderUpdateChecks,
+      settings.providerIncidentsEnabled,
       settings.continueThreadsAfterServerUpdate,
       settings.sidebarAutoSettleAfterDays,
       settings.sidebarAutoSettleKeepPullRequests,
@@ -952,6 +956,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       keepAwakeWhileAgentsWork: DEFAULT_UNIFIED_SETTINGS.keepAwakeWhileAgentsWork,
       balanceAccounts: DEFAULT_UNIFIED_SETTINGS.balanceAccounts,
       enableProviderUpdateChecks: DEFAULT_UNIFIED_SETTINGS.enableProviderUpdateChecks,
+      providerIncidentsEnabled: DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled,
       continueThreadsAfterServerUpdate: DEFAULT_UNIFIED_SETTINGS.continueThreadsAfterServerUpdate,
       backgroundActivity: DEFAULT_UNIFIED_SETTINGS.backgroundActivity,
       backgroundActivityProfile: DEFAULT_UNIFIED_SETTINGS.backgroundActivityProfile,
@@ -2354,7 +2359,7 @@ function OverviewSettingsRow() {
   return (
     <SettingsRow
       {...searchableSetting("overview")}
-      description="A read-only view in the sidebar that tells you what all your chats are doing. Saved on this device."
+      description="A page in the sidebar that lists what waits on you across all your chats, and answers questions about them. Saved on this device."
       control={
         <Switch
           checked={enabled}
@@ -2726,6 +2731,35 @@ export function GeneralSettingsPanel() {
                 updateSettings({ enableProviderUpdateChecks: Boolean(checked) })
               }
               aria-label="Check provider versions"
+            />
+          }
+        />
+        <SettingsRow
+          serverScoped
+          settingKeys={["providerIncidentsEnabled"]}
+          {...searchableSetting("provider-incident-checks")}
+          description="While a chat is running, check public provider status feeds and mark open incidents. No account or machine details are sent."
+          resetAction={
+            settings.providerIncidentsEnabled !==
+            DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled ? (
+              <SettingResetButton
+                label="provider incident checks"
+                onClick={() =>
+                  updateSettings({
+                    providerIncidentsEnabled: DEFAULT_UNIFIED_SETTINGS.providerIncidentsEnabled,
+                  })
+                }
+              />
+            ) : null
+          }
+          control={
+            <ScopedSwitch
+              settingKeys={["providerIncidentsEnabled"]}
+              checked={settings.providerIncidentsEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ providerIncidentsEnabled: Boolean(checked) })
+              }
+              aria-label="Check provider incident feeds"
             />
           }
         />

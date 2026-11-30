@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient, HttpRouter } from "effect/http";
 
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { countWorkingThreads } from "./WorkingThreads.ts";
 import * as WorkingThreadsHttp from "./WorkingThreadsHttp.ts";
@@ -83,14 +84,20 @@ it.effect("counts chats a restart would cut, not work a restart carries on", () 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const serveActivity = (requireState: "on" | "off" | "locked") =>
+  Layer.build(
+    HttpRouter.serve(WorkingThreadsHttp.layer, { disableListenLog: true }).pipe(
+      Layer.provideMerge(NodeHttpServer.layerTest),
+      Layer.provide(
+        Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed(requireState) }),
+      ),
+    ),
+  );
+
 it.effect("answers only direct local requests", () =>
   Effect.gen(function* () {
     yield* insertRun({ runId: "run:busy", threadId: "thread:a", ordinal: 1, status: "running" });
-    const services = yield* Layer.build(
-      HttpRouter.serve(WorkingThreadsHttp.layer, { disableListenLog: true }).pipe(
-        Layer.provideMerge(NodeHttpServer.layerTest),
-      ),
-    );
+    const services = yield* serveActivity("off");
     const client = Context.get(services, HttpClient.HttpClient);
     const local = yield* client.get("/api/local/activity");
     expect(local.status).toBe(200);
@@ -111,4 +118,21 @@ it.effect("answers only direct local requests", () =>
       expect((yield* client.get("/api/local/activity", { headers: forwarded })).status).toBe(403);
     }
   }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+// Attack (§9.2 row 2, §18 E0b): the relay repoints the tunnel at the main port with
+// `Host: 127.0.0.1` and no forwarding headers, which looks direct-local. Under require the
+// main-listener route answers nothing; owner tools read the count over the control channel.
+it.effect.each(["on", "locked"] as const)(
+  "answers a forged-local request with 404 while require is %s",
+  (requireState) =>
+    Effect.gen(function* () {
+      yield* insertRun({ runId: "run:busy", threadId: "thread:a", ordinal: 1, status: "running" });
+      const client = Context.get(yield* serveActivity(requireState), HttpClient.HttpClient);
+      const response = yield* client.get("/api/local/activity", {
+        headers: { host: "127.0.0.1" },
+      });
+      expect(response.status).toBe(404);
+      expect(yield* response.text).toBe("");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );

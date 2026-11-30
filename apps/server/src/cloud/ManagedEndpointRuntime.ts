@@ -15,8 +15,16 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
+import {
+  buildManagedConnectorCommand,
+  makeManagedConfinementController,
+  type ManagedConfinementOptions,
+  type ManagedTunnelConfinementStatus,
+} from "./tunnelConfinement.ts";
+
+export type ApplyManagedEndpointConfigOptions = ManagedConfinementOptions;
 
 export type CloudManagedEndpointRuntimeStatus =
   | {
@@ -25,7 +33,11 @@ export type CloudManagedEndpointRuntimeStatus =
   | {
       readonly status: "failed";
       readonly providerKind: RelayManagedEndpointRuntimeConfig["providerKind"];
-      readonly failure: "unsupported-platform" | "not-installed" | "spawn-failed";
+      readonly failure:
+        | "unsupported-platform"
+        | "not-installed"
+        | "spawn-failed"
+        | "confinement-failed";
       readonly reason: string;
       readonly tunnelId?: string;
       readonly tunnelName?: string;
@@ -34,6 +46,8 @@ export type CloudManagedEndpointRuntimeStatus =
       readonly status: "running";
       readonly providerKind: "cloudflare_tunnel";
       readonly pid: number;
+      readonly confined?: boolean;
+      readonly confinementFallback?: boolean;
       readonly tunnelId?: string;
       readonly tunnelName?: string;
     }
@@ -47,12 +61,14 @@ export class CloudManagedEndpointRuntime extends Context.Service<
   {
     readonly applyConfig: (
       config: RelayManagedEndpointRuntimeConfig | null,
+      options?: ApplyManagedEndpointConfigOptions,
     ) => Effect.Effect<CloudManagedEndpointRuntimeStatus>;
     readonly recoveryRequests: Stream.Stream<RelayManagedEndpointRuntimeConfig>;
     readonly requestRecovery: (config: RelayManagedEndpointRuntimeConfig) => Effect.Effect<void>;
     /** Emits when the connector registers a tunnel connection, i.e. the relay can reach us again. */
     readonly tunnelConnected: Stream.Stream<void>;
     readonly withLinkStateLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+    readonly confinementStatus: Effect.Effect<ManagedTunnelConfinementStatus | null>;
   }
 >()("t3/cloud/ManagedEndpointRuntime/CloudManagedEndpointRuntime") {}
 
@@ -63,6 +79,10 @@ interface ActiveConnector {
   readonly configKey: string;
   readonly config: RelayManagedEndpointRuntimeConfig;
   readonly startedAtMillis: number;
+  readonly confined: boolean;
+  readonly confinementFallback: boolean;
+  readonly originPort: number | undefined;
+  readonly mustConfine: boolean;
   /** Completes when the connector first registers a tunnel connection. */
   readonly registered: Deferred.Deferred<void>;
   /** Completes with the loopback address of the connector's metrics server. */
@@ -96,6 +116,7 @@ const CONNECTOR_NOT_READY_CHECKS_BEFORE_RESTART = 6;
 const CONNECTOR_NOT_READY_CHECKS_MAX = 60;
 // A relay client on a dead HTTP/2 socket can ignore SIGTERM.
 const RELAY_CLIENT_FORCE_KILL_AFTER = Duration.seconds(5);
+const CONFINEMENT_CONNECT_WINDOW = Duration.seconds(30);
 // The connector binds its metrics server to a random loopback port and logs it.
 const RELAY_CLIENT_METRICS_LINE = /\bStarting metrics server on (127\.0\.0\.1:\d+)\/metrics\b/u;
 // A failed background install of the pinned relay client is retried no sooner
@@ -181,6 +202,7 @@ export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const relayClient = yield* RelayClient.RelayClient;
   const httpClient = HttpClient.withScope(yield* HttpClient.HttpClient);
+  const confinement = yield* makeManagedConfinementController(spawner);
   const activeRef = yield* Ref.make<ActiveConnector | null>(null);
   const desiredConfigRef = yield* Ref.make<RelayManagedEndpointRuntimeConfig | null>(null);
   const recoveryRequests = yield* Queue.sliding<RelayManagedEndpointRuntimeConfig>(1);
@@ -200,6 +222,56 @@ export const make = Effect.gen(function* () {
     const active = yield* Ref.getAndSet(activeRef, null);
     yield* stopConnector(active);
   });
+
+  // Confined connectors fall back to unconfined once if they do not register
+  // within 30s; unconfined fallbacks clear the fallback flag if they also fail
+  // to connect within 30s (network/edge outage, not confinement).
+  const watchConnectorConfinement = (connector: ActiveConnector) =>
+    Effect.gen(function* () {
+      const outcome = yield* Deferred.await(connector.registered).pipe(
+        Effect.as("connected" as const),
+        Effect.timeoutOption(CONFINEMENT_CONNECT_WINDOW),
+      );
+      if (Option.isSome(outcome)) return;
+      if (connector.confinementFallback) {
+        yield* confinement.onFallbackConnectTimeout;
+        return;
+      }
+      yield* Effect.forkIn(
+        reconcileSemaphore
+          .withPermits(1)(
+            Effect.gen(function* () {
+              const active = yield* Ref.get(activeRef);
+              const desiredConfig = yield* Ref.get(desiredConfigRef);
+              const desiredOptions = yield* confinement.resolveOptions();
+              if (
+                active?.child.pid !== connector.child.pid ||
+                !active.confined ||
+                (yield* Deferred.isDone(connector.registered)) ||
+                !desiredConfig ||
+                desiredConfig.providerKind !== "cloudflare_tunnel" ||
+                runtimeConfigKey(desiredConfig) !== connector.configKey ||
+                desiredOptions.mustConfine === true
+              ) {
+                return;
+              }
+              yield* confinement.scheduleFallback(
+                connector.configKey,
+                "Confined tunnel did not connect within 30 seconds; fell back to unconfined.",
+              );
+              yield* Ref.set(activeRef, null);
+              yield* stopConnector(connector);
+              yield* reconcileConfig(desiredConfig);
+            }),
+          )
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Confined relay client fallback failed", { cause }),
+            ),
+          ),
+        runtimeScope,
+      );
+    });
 
   const superviseConnector = (connector: ActiveConnector) =>
     Effect.gen(function* () {
@@ -256,6 +328,10 @@ export const make = Effect.gen(function* () {
             runtimeConfigKey(desiredConfig) !== connector.configKey
           ) {
             return;
+          }
+
+          if (!(yield* Deferred.isDone(connector.registered))) {
+            yield* confinement.onExitedBeforeConnect(connector);
           }
 
           yield* Effect.logWarning("Relay client exited; restarting", {
@@ -531,20 +607,27 @@ export const make = Effect.gen(function* () {
   reconcileConfig = Effect.fn("CloudManagedEndpointRuntime.reconcileConfig")(function* (config) {
     if (!config || config.providerKind !== "cloudflare_tunnel") {
       yield* stopActive;
+      yield* confinement.onDisabled;
       return config
         ? { status: "unsupported", providerKind: config.providerKind }
         : { status: "disabled" };
     }
 
+    const effectiveOptions = yield* confinement.resolveOptions();
     const nextConfigKey = runtimeConfigKey(config);
     const active = yield* Ref.get(activeRef);
-    if (active?.configKey === nextConfigKey) {
+    if (
+      active?.configKey === nextConfigKey &&
+      confinement.canReuseActive(active, effectiveOptions)
+    ) {
       const isRunning = yield* active.child.isRunning.pipe(Effect.orElseSucceed(() => false));
       if (isRunning) {
         return {
           status: "running",
           providerKind: "cloudflare_tunnel",
           pid: Number(active.child.pid),
+          ...(active.confined ? { confined: true } : {}),
+          ...(active.confinementFallback ? { confinementFallback: true } : {}),
           ...(active.config.tunnelId ? { tunnelId: active.config.tunnelId } : {}),
           ...(active.config.tunnelName ? { tunnelName: active.config.tunnelName } : {}),
         } satisfies CloudManagedEndpointRuntimeStatus;
@@ -572,34 +655,35 @@ export const make = Effect.gen(function* () {
       } satisfies CloudManagedEndpointRuntimeStatus;
     }
 
+    const launch = yield* confinement.prepareLaunch({
+      configKey: nextConfigKey,
+      executablePath: executable.executablePath,
+      options: effectiveOptions,
+      ...(config.tunnelId ? { tunnelId: config.tunnelId } : {}),
+      ...(config.tunnelName ? { tunnelName: config.tunnelName } : {}),
+    });
+    if (launch.kind === "refused") {
+      return {
+        status: "failed",
+        providerKind: "cloudflare_tunnel",
+        failure: "confinement-failed",
+        reason: launch.reason,
+        ...(config.tunnelId ? { tunnelId: config.tunnelId } : {}),
+        ...(config.tunnelName ? { tunnelName: config.tunnelName } : {}),
+      } satisfies CloudManagedEndpointRuntimeStatus;
+    }
+
     const connectorScope = yield* Scope.make("sequential");
     const child = yield* spawner
       .spawn(
-        ChildProcess.make(
-          executable.executablePath,
-          [
-            "tunnel",
-            "--no-autoupdate",
-            "--loglevel",
-            "info",
-            "--output",
-            "default",
-            "--metrics",
-            "127.0.0.1:0",
-            "run",
-          ],
-          {
-            detached: false,
-            forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER,
-            env: {
-              ...process.env,
-              TUNNEL_TOKEN: config.connectorToken,
-            },
-            shell: false,
-            stderr: "pipe",
-            stdout: "pipe",
-          },
-        ),
+        buildManagedConnectorCommand({
+          sandboxExecPath: confinement.sandboxExecPath,
+          executablePath: executable.executablePath,
+          connectorToken: config.connectorToken,
+          env: process.env,
+          profile: launch.profile,
+          forceKillAfter: RELAY_CLIENT_FORCE_KILL_AFTER,
+        }),
       )
       .pipe(
         Effect.provideService(Scope.Scope, connectorScope),
@@ -608,6 +692,7 @@ export const make = Effect.gen(function* () {
             pid: Number(child.pid),
             source: executable.source,
             version: executable.version,
+            ...(launch.confined ? { confined: true } : {}),
             tunnelId: config.tunnelId,
             tunnelName: config.tunnelName,
           }),
@@ -632,6 +717,14 @@ export const make = Effect.gen(function* () {
       );
 
     if ("status" in child && child.status === "failed") {
+      if (launch.kind === "confined") {
+        const failure = yield* confinement.onConfinedSpawnFailed({
+          configKey: nextConfigKey,
+          mustConfine: launch.mustConfine,
+        });
+        if (failure.retryUnconfined) return yield* reconcileConfig(config);
+        return { ...child, failure: "confinement-failed", reason: failure.reason };
+      }
       return child;
     }
 
@@ -643,6 +736,10 @@ export const make = Effect.gen(function* () {
         configKey: nextConfigKey,
         config,
         startedAtMillis: yield* Clock.currentTimeMillis,
+        confined: launch.confined,
+        confinementFallback: launch.confinementFallback,
+        originPort: launch.originPort,
+        mustConfine: launch.mustConfine,
         registered: yield* Deferred.make<void>(),
         metricsAddress: yield* Deferred.make<string>(),
       } satisfies ActiveConnector;
@@ -651,10 +748,15 @@ export const make = Effect.gen(function* () {
       yield* Effect.forkIn(superviseConnector(connector), connectorScope);
       yield* Effect.forkIn(watchConnectorRegistration(connector), connectorScope);
       yield* Effect.forkIn(watchConnectorReadiness(connector), connectorScope);
+      if ((launch.confined && !launch.mustConfine) || launch.confinementFallback) {
+        yield* Effect.forkIn(watchConnectorConfinement(connector), connectorScope);
+      }
       return {
         status: "running",
         providerKind: "cloudflare_tunnel",
         pid: Number(child.pid),
+        ...(launch.confined ? { confined: true } : {}),
+        ...(launch.confinementFallback ? { confinementFallback: true } : {}),
         ...(config.tunnelId ? { tunnelId: config.tunnelId } : {}),
         ...(config.tunnelName ? { tunnelName: config.tunnelName } : {}),
       } satisfies CloudManagedEndpointRuntimeStatus;
@@ -671,7 +773,10 @@ export const make = Effect.gen(function* () {
   });
 
   const applyConfig = Effect.fn("CloudManagedEndpointRuntime.applyConfig")(
-    (config: RelayManagedEndpointRuntimeConfig | null) =>
+    (
+      config: RelayManagedEndpointRuntimeConfig | null,
+      options?: ApplyManagedEndpointConfigOptions,
+    ) =>
       reconcileSemaphore.withPermits(1)(
         Effect.gen(function* () {
           // A real config change starts over with a fresh backoff. Recovery
@@ -685,6 +790,7 @@ export const make = Effect.gen(function* () {
           if (!unchanged) {
             yield* Ref.set(restartDelayRef, 0);
           }
+          yield* confinement.updateOptions(config === null, !unchanged, options);
           yield* Ref.set(desiredConfigRef, config);
           return yield* reconcileConfig(config);
         }),
@@ -697,6 +803,7 @@ export const make = Effect.gen(function* () {
     requestRecovery: (config) => Queue.offer(recoveryRequests, config).pipe(Effect.asVoid),
     tunnelConnected: Stream.fromQueue(tunnelConnections),
     withLinkStateLock: linkStateSemaphore.withPermits(1),
+    confinementStatus: confinement.status,
   });
 
   yield* Effect.addFinalizer(() => runtime.applyConfig(null));

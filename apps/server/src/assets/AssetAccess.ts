@@ -58,6 +58,7 @@ import {
   signPayload,
   timingSafeEqualBase64Url,
 } from "../auth/utils.ts";
+import * as E2eRequestSession from "../auth/E2eRequestSession.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   parseAttachmentFileExtension,
@@ -1038,7 +1039,10 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       Math.ceil(expiresAt / HTML_ATTACHMENT_TOKEN_BUCKET_MS) * HTML_ATTACHMENT_TOKEN_BUCKET_MS;
     claims = { ...claims, expiresAt };
   }
-  const encodedPayload = base64UrlEncode(encodeAssetClaims(claims));
+  // Minted inside an end-to-end session: usable only inside one (§8.5).
+  const encodedPayload = base64UrlEncode(
+    E2eRequestSession.flagPayload(encodeAssetClaims(claims), yield* E2eRequestSession.isInside),
+  );
   const token = `${encodedPayload}.${signPayload(encodedPayload, signingSecret)}`;
   return {
     relativeUrl: `${ASSET_ROUTE_PREFIX}/${token}/${encodeURIComponent(fileName)}`,
@@ -1065,6 +1069,12 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   const claims = decodeClaims(encodedPayload);
   if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) return null;
+  if (
+    E2eRequestSession.isFlagged(base64UrlDecodeUtf8(encodedPayload)) &&
+    !(yield* E2eRequestSession.isInside)
+  ) {
+    return null;
+  }
 
   if (claims.kind === "attachment") {
     const config = yield* ServerConfig.ServerConfig;

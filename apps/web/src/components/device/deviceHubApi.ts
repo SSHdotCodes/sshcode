@@ -1,3 +1,4 @@
+import { environmentFetch, isEncryptedEnvironmentUrl } from "../../lib/environmentFetch";
 import { withDeviceHubQuery } from "@t3tools/client-runtime/state/deviceHubAccess";
 import type { DeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
 import type { DevicePlatform } from "@t3tools/contracts";
@@ -53,7 +54,7 @@ const hubUrl = (target: Target, path: string, params?: Record<string, string>) =
 };
 
 const fetchJson = async (target: Target, url: string, signal?: AbortSignal): Promise<unknown> => {
-  const response = await fetch(url, {
+  const response = await environmentFetch(url, {
     cache: "no-store",
     credentials: target.access.credentials ? "include" : "same-origin",
     ...(signal ? { signal } : {}),
@@ -172,6 +173,9 @@ const openEventSource = (
   url: string,
   onMessage: (data: unknown) => void,
 ): (() => void) => {
+  // The encrypted SSE opener requires an E15 channel grant.
+  if (isEncryptedEnvironmentUrl(url)) return () => {};
+  // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Existing plaintext device subscriptions.
   const source = new EventSource(url, { withCredentials: target.access.credentials });
   source.addEventListener("message", (event) => {
     try {

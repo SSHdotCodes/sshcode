@@ -1,7 +1,10 @@
 import { DownloadIcon, ExternalLinkIcon } from "lucide-react";
 
+import { downloadEnvironmentFile } from "~/lib/environmentDownload";
+import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import { resolveExternalWebLinkHost } from "../chat/externalLinkContextMenu";
 import { Button } from "../ui/button";
+import { toastManager } from "../ui/toast";
 import { resolveProtocolRelativeMediaUrl } from "./mediaContent";
 
 /** Navigates directly so the browser handles video playback and downloads, without fetching bytes. */
@@ -16,6 +19,26 @@ export function OpenMediaLink(props: {
   const source = originalUrl ?? props.src;
   if (!source) return null;
   const url = resolveProtocolRelativeMediaUrl(source);
+  if (isEncryptedEnvironmentUrl(url)) {
+    return (
+      <Button
+        size="sm"
+        variant="secondary"
+        className={props.className}
+        onClick={() => {
+          void downloadEnvironmentFile(url, props.fileName || "media").catch((error: unknown) => {
+            toastManager.add({
+              type: "error",
+              title: "Could not download media",
+              description: error instanceof Error ? error.message : undefined,
+            });
+          });
+        }}
+      >
+        <DownloadIcon /> Download media
+      </Button>
+    );
+  }
   let isBlob = false;
   try {
     const protocol = new URL(url).protocol;

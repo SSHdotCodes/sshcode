@@ -75,7 +75,7 @@ function pickExplicitWorkspaceOptions(options: NewThreadWorkspaceOptions | undef
 // The defaults are a live subscription, which never settles, so this takes its
 // first value rather than waiting for the stream to end. A server slow to answer
 // falls back to the other model sources instead of blocking the new chat.
-function readHarnessDefaults(environmentId: ScopedProjectRef["environmentId"]) {
+export function readHarnessDefaults(environmentId: ScopedProjectRef["environmentId"]) {
   const atom = serverEnvironment.harnessDefaultsState({ environmentId, input: {} });
   return Effect.runPromise(
     Effect.scoped(

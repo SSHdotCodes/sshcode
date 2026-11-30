@@ -1,5 +1,12 @@
-import { EnvironmentId } from "@t3tools/contracts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Signs a test-only relay mint request.
+import * as NodeCrypto from "node:crypto";
+
+import { AuthRelayWriteScope, EnvironmentHttpApi, EnvironmentId } from "@t3tools/contracts";
+import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
+import { RELAY_MINT_REQUEST_TYP, signRelayJwt } from "@t3tools/shared/relayJwt";
 import { assert, it } from "@effect/vitest";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -7,9 +14,19 @@ import * as Option from "effect/Option";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { HttpClient, HttpServer, HttpServerRequest } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Etag from "effect/http/Etag";
+import * as HttpPlatform from "effect/http/HttpPlatform";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as AuthHttp from "../auth/http.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ConnectHttp from "./http.ts";
+import * as OwnerSession from "../auth/OwnerSession.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -18,6 +35,8 @@ import * as CliTokenManager from "./CliTokenManager.ts";
 import * as CloudLink from "./CloudLink.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import {
+  CLOUD_LINKED_USER_ID,
+  CLOUD_MINT_PUBLIC_KEY,
   HOLD_WEBHOOKS_WHILE_OFFLINE_SECRET,
   PUBLISH_AGENT_ACTIVITY_SECRET,
   RELAY_ENVIRONMENT_CREDENTIAL_SECRET,
@@ -30,6 +49,9 @@ const encode = (value: string) => new TextEncoder().encode(value);
 const withService = <A, E>(
   options: {
     readonly allowSigning?: boolean;
+    /** End-to-end require state; off unless a test says otherwise. */
+    readonly requireState?: "on" | "off" | "locked";
+    readonly createPairingLink?: EnvironmentAuth.EnvironmentAuth["Service"]["createPairingLink"];
     readonly failHoldWrite?: boolean;
     readonly failActivityWrite?: boolean;
     readonly relayFails?: boolean;
@@ -40,9 +62,19 @@ const withService = <A, E>(
       readonly started: () => void;
       readonly released: Promise<void>;
     };
+    readonly confinementStatus?: {
+      readonly confined: boolean;
+      readonly fallback: boolean;
+      readonly selfTestPassed: boolean | null;
+      readonly selfTestCheckedAt: string | null;
+      readonly reason?: string;
+    } | null;
   },
   body: (input: {
     readonly linkProof: CloudLink.CloudLink["Service"]["linkProof"];
+    readonly service: CloudLink.CloudLink["Service"];
+    readonly mintCredential: CloudLink.CloudLink["Service"]["mintCredential"];
+    readonly linkState: CloudLink.CloudLink["Service"]["linkState"];
     readonly preferences: { readonly update: CloudLink.CloudLink["Service"]["updatePreferences"] };
     readonly stored: Map<string, Uint8Array>;
     readonly relayCalls: Array<boolean>;
@@ -81,7 +113,7 @@ const withService = <A, E>(
                   cause: new Error("busy"),
                 }),
               )
-            : Effect.succeed(Option.fromNullishOr(stored.get(name))),
+            : Effect.sync(() => Option.fromNullishOr(stored.get(name))),
         create: (name, value) =>
           options.allowSigning
             ? Effect.sync(() => void stored.set(name, value))
@@ -109,8 +141,15 @@ const withService = <A, E>(
       }),
       Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ requestCatchUp: () => Effect.void }),
       // Saving preferences touches none of the link's other dependencies.
-      Layer.mock(ManagedEndpointRuntime.CloudManagedEndpointRuntime)({}),
-      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      Layer.mock(ManagedEndpointRuntime.CloudManagedEndpointRuntime)({
+        confinementStatus: Effect.succeed(options.confinementStatus ?? null),
+      }),
+      Layer.mock(E2eDeviceStore.E2eDeviceStore)({
+        requireState: Effect.succeed(options.requireState ?? "off"),
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        ...(options.createPairingLink && { createPairingLink: options.createPairingLink }),
+      }),
       Layer.mock(CliTokenManager.CloudCliTokenManager)({}),
       Layer.mock(HttpServer.HttpServer)({
         address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
@@ -126,6 +165,9 @@ const withService = <A, E>(
       const link = yield* CloudLink.CloudLink;
       return yield* body({
         linkProof: link.linkProof,
+        service: link,
+        mintCredential: link.mintCredential,
+        linkState: link.linkState,
         preferences: { update: link.updatePreferences },
         stored,
         relayCalls,
@@ -135,6 +177,59 @@ const withService = <A, E>(
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   });
+
+it.effect(
+  "keeps a signed relay mint on the cloud subject even for an owner named desktop-bootstrap",
+  () =>
+    withService(
+      {
+        allowSigning: true,
+        createPairingLink: (input) =>
+          Effect.gen(function* () {
+            assert.equal(input?.subject, "cloud-connect");
+            assert.equal(input?.proofKeyThumbprint, "client-key");
+            const now = yield* DateTime.now;
+            return {
+              id: "cloud-pairing-id",
+              credential: "test-pairing-credential",
+              scopes: input?.scopes ?? [],
+              subject: "cloud-connect",
+              createdAt: now,
+              expiresAt: DateTime.add(now, { minutes: 2 }),
+            };
+          }),
+      },
+      ({ stored, mintCredential }) =>
+        Effect.gen(function* () {
+          const keys = NodeCrypto.generateKeyPairSync("ed25519", {
+            publicKeyEncoding: { type: "spki", format: "pem" },
+            privateKeyEncoding: { type: "pkcs8", format: "pem" },
+          });
+          stored.set(CLOUD_LINKED_USER_ID, encode("desktop-bootstrap"));
+          stored.set(CLOUD_MINT_PUBLIC_KEY, encode(keys.publicKey));
+          const issuedAt = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+          const proof = yield* signRelayJwt({
+            privateKey: keys.privateKey,
+            typ: RELAY_MINT_REQUEST_TYP,
+            payload: {
+              iss: "https://relay.test",
+              aud: "t3-env:environment-1",
+              sub: "desktop-bootstrap",
+              jti: "test-mint",
+              iat: issuedAt,
+              exp: issuedAt + 60,
+              environmentId: "environment-1",
+              nonce: "test-nonce",
+              clientProofKeyThumbprint: "client-key",
+              cnf: { jkt: "client-key" },
+              scope: ["environment:connect"],
+            },
+          });
+          const response = yield* mintCredential({ proof });
+          assert.isString(response.proof);
+        }),
+    ),
+);
 
 const proofRequest = {
   challenge: "test-challenge",
@@ -153,21 +248,70 @@ function mockLocalHostRequest(address: string, extraHeaders: Record<string, stri
     }),
   ).modify({ remoteAddress: Option.some(address) });
 }
+const asOwner = OwnerSession.withAuthenticatedSession({ desktopBootstrap: true }, "plaintext");
+// Attack (§9.2 row 4, §18 E0b): the relay repoints the tunnel at the main port with
+// `Host: localhost` and no forwarding headers, so the request looks direct-local, and presents a
+// relay:write session it holds. Under require, signing needs the owner's own session.
 it.effect.each([
-  ["forwarded loopback", mockLocalHostRequest("127.0.0.1", { forwarded: "for=192.0.2.1" })],
-  ["remote peer with a localhost Host header", mockLocalHostRequest("192.0.2.1")],
-] as const)("rejects a %s link-proof request before signing", ([, request]) =>
-  withService({}, ({ linkProof }) =>
+  ["on", "forged direct loopback", mockLocalHostRequest("127.0.0.1")],
+  ["on", "forged direct IPv6 loopback", mockLocalHostRequest("::1")],
+  ["locked", "forged direct loopback", mockLocalHostRequest("127.0.0.1")],
+] as const)(
+  "with require %s refuses a %s link-proof request without OwnerSession",
+  ([requireState, , request]) =>
+    withService({ requireState }, ({ linkProof }) =>
+      Effect.gen(function* () {
+        const error = yield* linkProof(proofRequest, request).pipe(Effect.flip);
+        assert.equal(error._tag, "CloudLinkOwnerRequiredError");
+        // Ruling 4: say what is missing; never claim the request was not local.
+        assert.equal(
+          error.message,
+          "Cloud linking needs the SSHCode desktop app or the `t3 connect` command on that computer.",
+        );
+      }),
+    ),
+);
+// Ruling 4: with require off, E0b does not change who can link (headless Tower, old callers).
+it.effect("with require off signs a direct loopback request without OwnerSession, as before", () =>
+  withService({ allowSigning: true }, ({ linkProof }) =>
     Effect.gen(function* () {
-      const error = yield* linkProof(proofRequest, request).pipe(Effect.flip);
-      assert.equal(error._tag, "CloudLinkOriginInvalidError");
+      assert.isString(yield* linkProof(proofRequest, mockLocalHostRequest("127.0.0.1")));
     }),
   ),
 );
-it.effect("signs a proof for a direct loopback request", () =>
-  withService({ allowSigning: true }, ({ linkProof }) =>
+it.effect.each([
+  ["forwarded loopback", mockLocalHostRequest("127.0.0.1", { forwarded: "for=192.0.2.1" })],
+  ["remote peer with a localhost Host header", mockLocalHostRequest("192.0.2.1")],
+] as const)(
+  "with require off still rejects a %s link-proof request before signing",
+  ([, request]) =>
+    withService({}, ({ linkProof }) =>
+      Effect.gen(function* () {
+        const error = yield* linkProof(proofRequest, request).pipe(Effect.flip);
+        assert.equal(error._tag, "CloudLinkOriginInvalidError");
+      }),
+    ),
+);
+it.effect(
+  "rejects an E2E or channel context under require even when it came from the desktop",
+  () =>
+    withService({ requireState: "on" }, ({ linkProof }) =>
+      Effect.gen(function* () {
+        for (const transport of ["e2e", "channel"] as const) {
+          const error = yield* linkProof(proofRequest, mockLocalHostRequest("::1")).pipe(
+            OwnerSession.withAuthenticatedSession({ desktopBootstrap: true }, transport),
+            asOwner,
+            Effect.flip,
+          );
+          assert.equal(error._tag, "CloudLinkOwnerRequiredError");
+        }
+      }),
+    ),
+);
+it.effect("signs a proof for the owner's desktop session, from any address, under require", () =>
+  withService({ allowSigning: true, requireState: "on" }, ({ linkProof }) =>
     Effect.gen(function* () {
-      const proof = yield* linkProof(proofRequest, mockLocalHostRequest("::1"));
+      const proof = yield* linkProof(proofRequest, mockLocalHostRequest("192.0.2.1")).pipe(asOwner);
       assert.isString(proof);
     }),
   ),
@@ -327,3 +471,111 @@ it.effect("an update the client walks away from still finishes", () => {
     }),
   );
 });
+
+it.effect("exposes managedTunnelConfinement in linkState when present and omits it when null", () =>
+  Effect.gen(function* () {
+    const withoutConfinement = yield* withService({}, ({ linkState }) => linkState());
+    assert.equal("managedTunnelConfinement" in withoutConfinement, false);
+
+    const sample = {
+      confined: true,
+      fallback: false,
+      selfTestPassed: true,
+      selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+    };
+    const withConfinement = yield* withService({ confinementStatus: sample }, ({ linkState }) =>
+      linkState(),
+    );
+    assert.deepEqual(withConfinement.managedTunnelConfinement, sample);
+  }),
+);
+
+class ConnectTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.connect) {}
+
+const layerLinkProofAuth = EnvironmentAuth.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ServerEnvironment.layerIdentity),
+  Layer.provide(
+    Layer.effect(
+      ServerConfig.ServerConfig,
+      Effect.map(ServerConfig.ServerConfig, (config) => ({
+        ...config,
+        desktopBootstrapToken: "desktop-bootstrap-token",
+        desktopBootstrapSecret: "desktop-secret",
+      })),
+    ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-link-proof-http-" }))),
+  ),
+  Layer.provide(NodeServices.layer),
+);
+
+/**
+ * `POST /api/connect/link-proof` through the real token check: the session middleware and
+ * EnvironmentAuth on an in-memory database, in front of `link`.
+ */
+const linkProofOverHttp = (link: CloudLink.CloudLink["Service"]) =>
+  Effect.gen(function* () {
+    const authContext = yield* Layer.build(layerLinkProofAuth);
+    const layerRoutes = HttpApiBuilder.layer(ConnectTestApi).pipe(
+      Layer.provide(ConnectHttp.layer),
+      Layer.provide(Layer.succeed(CloudLink.CloudLink, link)),
+      Layer.provide(AuthHttp.layerAuthenticatedAuth),
+      Layer.provide(Layer.succeedContext(authContext)),
+      Layer.provideMerge(
+        HttpPlatform.layer.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(Etag.layerWeak),
+        ),
+      ),
+    );
+    const { handler, dispose } = HttpRouter.toWebHandler(layerRoutes, { disableLogger: true });
+    yield* Effect.addFinalizer(() => Effect.promise(() => dispose()));
+    const send = (host: string, token: string) =>
+      Effect.promise(async () => {
+        const response = await handler(
+          new Request(`http://${host}/api/connect/link-proof`, {
+            method: "POST",
+            headers: {
+              host,
+              "content-type": "application/json",
+              authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(proofRequest),
+          }),
+        );
+        return { status: response.status, body: (await response.json()) as unknown };
+      });
+    return { send, auth: Context.get(authContext, EnvironmentAuth.EnvironmentAuth) };
+  });
+
+// Attack (§9.2 row 4, §18 E0b) end to end: under require, the relay repoints at the main port
+// with `Host: 127.0.0.1`, no forwarding headers, and a relay:write bearer it holds. The real
+// token check admits the bearer; the proof is refused with the owner message. The desktop
+// app's own exchanged bearer signs.
+// Live clock: the web handler runs on its own runtime, so issued sessions must carry real times.
+it.live(
+  "link-proof over HTTP: refuses a relay:write bearer under require, signs the desktop's",
+  () =>
+    withService({ allowSigning: true, requireState: "on" }, ({ service }) =>
+      Effect.gen(function* () {
+        const { send, auth } = yield* linkProofOverHttp(service);
+        const relay = yield* auth.issueSession({ scopes: [AuthRelayWriteScope] });
+        const refused = yield* send("127.0.0.1:3773", relay.token);
+        assert.equal(refused.status, 403, JSON.stringify(refused.body));
+        assert.deepEqual(refused.body, {
+          _tag: "EnvironmentHttpForbiddenError",
+          message:
+            "Cloud linking needs the SSHCode desktop app or the `t3 connect` command on that computer.",
+        });
+
+        const now = yield* DateTime.now;
+        const desktop = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          currentDesktopBootstrapToken("desktop-secret", now.epochMilliseconds),
+          undefined,
+          { deviceType: "desktop", os: "macOS", browser: "SSHCode", ipAddress: "127.0.0.1" },
+        );
+        const signed = yield* send("localhost:3773", desktop.access_token);
+        assert.equal(signed.status, 200);
+      }).pipe(Effect.scoped),
+    ),
+);

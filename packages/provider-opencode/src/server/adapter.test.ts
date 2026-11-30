@@ -182,7 +182,11 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
   suffix: string,
   nativeSessionId: string,
   client: object,
-  instructions?: { readonly hasT3Mcp: boolean; readonly isSubagent: boolean },
+  instructions?: {
+    readonly hasT3Mcp: boolean;
+    readonly isSubagent: boolean;
+    readonly interactionMode?: "plan";
+  },
 ) {
   const instanceId = ProviderInstanceId.make(`opencode-${suffix}`);
   const threadId = ThreadId.make(`thread-opencode-${suffix}`);
@@ -191,7 +195,11 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     model: "anthropic/claude-sonnet",
     options: [],
   };
-  const policy = runtimePolicy("full-access", { cwd: "/workspace" });
+  const policy = runtimePolicy("full-access", {
+    cwd: "/workspace",
+    ...(instructions?.interactionMode ? { interactionMode: instructions.interactionMode } : {}),
+  });
+  const sdkClientPasswords: Array<string | undefined> = [];
   if (instructions?.hasT3Mcp) {
     yield* (yield* McpProviderSessions.McpProviderSessions).set({
       environmentId: EnvironmentId.make("opencode-instructions"),
@@ -213,9 +221,13 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
         Effect.succeed({
           url: "http://test.invalid",
           external: !instructions?.hasT3Mcp,
+          ...(instructions?.hasT3Mcp ? { serverPassword: "spawned-password" } : {}),
           exitCode: null,
         }),
-      createOpenCodeSdkClient: () => client,
+      createOpenCodeSdkClient: (input: { readonly serverPassword?: string }) => {
+        sdkClientPasswords.push(input.serverPassword);
+        return client;
+      },
     } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"]),
     Effect.provideService(ProviderHost.ProviderHost, {
       paths: { cwd: "/workspace" },
@@ -246,7 +258,7 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
         providerInstanceId: modelSelection.instanceId,
         modelSelection,
         runtimeMode: "full-access",
-        interactionMode: "default",
+        interactionMode: policy.interactionMode,
         branch: null,
         worktreePath: null,
         activeProviderThreadId: providerThread.id,
@@ -291,6 +303,7 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     providerThread,
     runId: RunId.make(`run-opencode-${suffix}`),
     runtime,
+    sdkClientPasswords,
     startTurn,
     threadId,
   };
@@ -329,6 +342,27 @@ describe("OpenCodeAdapterV2", () => {
         Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
         Effect.scoped,
       ),
+  );
+
+  it.effect("talks to a server T3 started with that server's password", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeOpenCodeRuntimeHarness(
+        "spawned-password",
+        "root",
+        {
+          event: { subscribe: async () => ({ stream: { async *[Symbol.asyncIterator]() {} } }) },
+          session: {
+            create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+          },
+          mcp: { add: async () => ({ data: true }) },
+        },
+        { hasT3Mcp: true, isSubagent: false },
+      );
+      assert.deepEqual(harness.sdkClientPasswords, ["spawned-password"]);
+    }).pipe(
+      Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
+      Effect.scoped,
+    ),
   );
 
   it.effect("classifies an OpenCode API error from its nested response body", () =>
@@ -3431,4 +3465,71 @@ it.effect.each([false, true])(
       Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)),
       Effect.scoped,
     ),
+);
+
+it.effect("OpenCode v1 steerTurn preserves system prompt and plan agent", () =>
+  Effect.gen(function* () {
+    const nativeSessionId = "native-opencode-steer-system";
+    const nativeEvents = asyncEventStream();
+    const prompts: Array<{ readonly system?: string; readonly agent?: string }> = [];
+    const client = {
+      event: {
+        subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+          options.signal?.addEventListener("abort", () => nativeEvents.close(), { once: true });
+          return { stream: nativeEvents.stream };
+        },
+      },
+      session: {
+        create: async () => ({
+          data: { id: nativeSessionId, time: { created: 1, updated: 1 } },
+        }),
+        get: async () => ({
+          data: { id: nativeSessionId, time: { created: 1, updated: 1 } },
+        }),
+        promptAsync: async (input: { readonly system?: string; readonly agent?: string }) => {
+          prompts.push({
+            ...(input.system === undefined ? {} : { system: input.system }),
+            ...(input.agent === undefined ? {} : { agent: input.agent }),
+          });
+          return { data: true };
+        },
+        status: async () => ({ data: { [nativeSessionId]: { type: "busy" as const } } }),
+        messages: async () => ({ data: [] }),
+        children: async () => ({ data: [] }),
+        abort: async () => ({ data: true }),
+      },
+      mcp: { add: async () => ({ data: true }) },
+    };
+    const harness = yield* makeOpenCodeRuntimeHarness("steer-system", nativeSessionId, client, {
+      hasT3Mcp: true,
+      isSubagent: false,
+      interactionMode: "plan",
+    });
+    yield* harness.startTurn();
+    const running = yield* harness.awaitTurn("running");
+    assert.include(prompts[0]?.system ?? "", "SSHCode orchestration");
+    assert.strictEqual(prompts[0]?.agent, "plan");
+
+    yield* harness.runtime.steerTurn({
+      threadId: harness.threadId,
+      runId: harness.runId,
+      providerThread: harness.providerThread,
+      providerTurnId: running.id,
+      message: {
+        messageId: MessageId.make("message-opencode-steer-system"),
+        text: "Adjust the plan",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+      },
+    });
+    assert.lengthOf(prompts, 2);
+    assert.include(
+      prompts[1]?.system ?? "",
+      "SSHCode orchestration",
+      "OpenCode v1 steerTurn must include the system prompt on session.promptAsync",
+    );
+    assert.strictEqual(prompts[1]?.system, prompts[0]?.system);
+    assert.strictEqual(prompts[1]?.agent, "plan");
+  }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer)), Effect.scoped),
 );

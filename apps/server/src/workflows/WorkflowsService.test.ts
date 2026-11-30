@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   EventId,
   NodeId,
@@ -320,7 +321,14 @@ describe("WorkflowsService", () => {
     "starts dedicated leads and existing-chat leads, snapshots the graph and injects only the lead's compact plan",
     () =>
       Effect.gen(function* () {
-        const h = harness(),
+        const h = harness(
+            [],
+            Stream.never,
+            ServerSettings.layerTest({
+              workflowsBeta: true,
+              defaultRuntimeMode: "approval-required",
+            }),
+          ),
           service = yield* h.open,
           workflow = workflowFixture();
         yield* service.mutate({ type: "save", workflow });
@@ -353,6 +361,9 @@ describe("WorkflowsService", () => {
         });
         expect(h.launches.map((l) => l.creationSource)).toEqual(["workflows"]);
         expect(h.launches[0]!.modelSelection).toEqual(selection);
+        expect(h.launches[0]!.runtimeMode).toBe(
+          DEFAULT_RUNTIME_MODE === "full-access" ? "full-access" : "approval-required",
+        );
         expect(h.dispatched[0]).toMatchObject({
           type: "message.dispatch",
           threadId: chat,

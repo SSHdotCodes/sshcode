@@ -1,0 +1,53 @@
+{
+  "page": {
+    "updated_at": "2026-11-30T03:40:20.546Z"
+  },
+  "components": [
+    {
+      "name": "IDE",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: CLI",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: iOS",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: cursor.com",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: Cloud Agents",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: Automations",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: Review Agents",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Build and Cursor: Dashboard",
+      "status": "operational"
+    },
+    {
+      "name": "Grok Bot",
+      "status": "operational"
+    },
+    {
+      "name": "Origin",
+      "status": "operational"
+    },
+    {
+      "name": "Third-party Model Providers",
+      "status": "operational"
+    }
+  ],
+  "incidents": [],
+  "scheduled_maintenances": []
+}

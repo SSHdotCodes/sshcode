@@ -102,31 +102,29 @@ export function normalizeProviderAccentColor(value: string | undefined): string 
   return /^#[0-9a-fA-F]{6}$/u.test(trimmed) ? trimmed : undefined;
 }
 
+interface ProviderBadgeEntry {
+  readonly instanceId?: string | undefined;
+  readonly driverKind: ProviderDriverKind;
+  readonly displayName?: string | undefined;
+  readonly continuationGroupKey?: string | undefined;
+  readonly accentColor?: string | undefined;
+  readonly acpRegistryAgentId?: string | undefined;
+  readonly acpRegistryIconUrl?: string | undefined;
+  readonly enabled?: boolean | undefined;
+  readonly installed?: boolean | undefined;
+}
+
 /**
  * Whether an instance's icon carries the account badge: accent color set, or
  * an extra instance sharing a provider so the brand glyph alone is ambiguous.
  * The default instance (the user's own login) keeps the plain glyph; only the
  * extra ones carry a badge, unless they continue the own account's chats or draw their own icon.
  * ACP agents have distinct glyphs even though they share the registry driver.
- * Shared by the composer trigger, the picker rail, and sidebar/thread rows.
  */
 export function shouldShowInstanceBadge(
-  entry: {
-    readonly instanceId?: string | undefined;
-    readonly driverKind: ProviderDriverKind;
-    readonly continuationGroupKey?: string | undefined;
-    readonly accentColor?: string | undefined;
-    readonly acpRegistryAgentId?: string | undefined;
-    readonly acpRegistryIconUrl?: string | undefined;
-  },
-  entries: Iterable<{
-    readonly instanceId?: string | undefined;
-    readonly driverKind: ProviderDriverKind;
-    readonly continuationGroupKey?: string | undefined;
-    readonly acpRegistryAgentId?: string | undefined;
-    readonly enabled?: boolean | undefined;
-    readonly installed?: boolean | undefined;
-  }>,
+  entry: ProviderBadgeEntry,
+  entries: Iterable<ProviderBadgeEntry>,
+  primaryEntries?: ReadonlyArray<ProviderBadgeEntry>,
 ): boolean {
   if (entry.accentColor) return true;
   if (entry.instanceId === defaultInstanceIdForDriver(entry.driverKind)) return false;
@@ -137,12 +135,8 @@ export function shouldShowInstanceBadge(
   // A non-ACP instance with its own icon (Qwen on Claude Code) already reads apart.
   if (entry.driverKind !== "acpRegistry" && entry.acpRegistryIconUrl) return false;
   let sharedProviderCount = 0;
-  let ownInstance:
-    | {
-        readonly instanceId?: string | undefined;
-        readonly continuationGroupKey?: string | undefined;
-      }
-    | undefined;
+  let ownInstance: ProviderBadgeEntry | undefined;
+  let hasSameDisplayName = false;
   let hasDefaultInstance = false;
   for (const candidate of entries) {
     if (candidate.driverKind !== entry.driverKind) continue;
@@ -168,6 +162,8 @@ export function shouldShowInstanceBadge(
       continue;
     }
     sharedProviderCount++;
+    hasSameDisplayName ||=
+      candidate.instanceId !== entry.instanceId && candidate.displayName === entry.displayName;
   }
   if (
     entry.continuationGroupKey !== undefined &&
@@ -180,5 +176,32 @@ export function shouldShowInstanceBadge(
     entry.instanceId === ownInstance?.instanceId
   )
     return false;
-  return sharedProviderCount > 1;
+  if (sharedProviderCount <= 1) return false;
+  if (
+    primaryEntries &&
+    !hasSameDisplayName &&
+    entry.instanceId &&
+    entry.displayName &&
+    ownInstance?.instanceId &&
+    ownInstance.displayName
+  ) {
+    // A secondary computer can use different Claude homes for the same accounts.
+    // Match stable IDs and labels for display while preserving its own routing keys.
+    const primaryMatch = (candidate: ProviderBadgeEntry) =>
+      primaryEntries.find(
+        (primary) =>
+          primary.driverKind === candidate.driverKind &&
+          primary.instanceId === candidate.instanceId &&
+          primary.displayName === candidate.displayName,
+      );
+    const primaryAccount = primaryMatch(entry);
+    if (
+      primaryAccount?.continuationGroupKey !== undefined &&
+      !primaryAccount.accentColor &&
+      primaryAccount.continuationGroupKey === primaryMatch(ownInstance)?.continuationGroupKey
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

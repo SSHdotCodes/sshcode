@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import type { AccountMoveRequest } from "./EffectOutbox.ts";
 import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
 
@@ -290,12 +291,12 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       chainLength += 1;
       run = previous;
     }
-    if (chainLength >= MAX_CONTINUATION_CHAIN) {
+    const limitReached = chainLength >= MAX_CONTINUATION_CHAIN;
+    if (limitReached) {
       yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
         threadId: input.threadId,
         sourceRunId: input.sourceRunId,
       });
-      return;
     }
     const sourceRecords = yield* threads.getThreadRecords(
       input.threadId,
@@ -323,6 +324,17 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       isNativeMaintenanceCommand(sourceMessage)
     )
       return;
+    // Overview lists it until the person continues, opens or archives the chat.
+    if (limitReached) {
+      const tracker = yield* NeedsYouTracker;
+      tracker.recordStoppedRun({
+        threadId: input.threadId,
+        runId: source.id,
+        reason: "limit",
+        at: yield* DateTime.now,
+      });
+      return;
+    }
     const startsOver = restartStartsOver(
       source,
       projection.runs,

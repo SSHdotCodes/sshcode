@@ -7,6 +7,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 
@@ -49,6 +50,13 @@ import {
   fetchRecentRemoteEnvironmentDescriptor,
   RecentEnvironmentDescriptors,
 } from "../environment/descriptor.ts";
+import {
+  E2eClient,
+  e2ePreparedConnection,
+  e2eRoute,
+  type RelayAddressLookup,
+} from "../e2e/client.ts";
+import { RelayEnvironmentDiscovery } from "../relay/discovery.ts";
 
 export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
@@ -271,11 +279,32 @@ export const make = Effect.gen(function* () {
   const ssh = yield* makeSshBroker();
   const httpClient = yield* HttpClient.HttpClient;
   const recentDescriptors = yield* Effect.serviceOption(RecentEnvironmentDescriptors);
+  const e2e = yield* Effect.serviceOption(E2eClient);
+  // A pinned T3 Connect route takes its address from the list discovery already fetched.
+  const discovery = yield* Effect.serviceOption(RelayEnvironmentDiscovery);
+  const relayAddress: RelayAddressLookup | undefined = Option.isNone(discovery)
+    ? undefined
+    : (environmentId) =>
+        SubscriptionRef.get(discovery.value.state).pipe(
+          Effect.map((state) => {
+            const listed = state.environments.get(environmentId)?.environment;
+            return listed?.environmentId === environmentId
+              ? listed.endpoint.httpBaseUrl
+              : undefined;
+          }),
+        );
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
     entry: ConnectionCatalogEntry,
   ) {
     const target: ConnectionTarget = entry.target;
+    if ((yield* e2eRoute(e2e, entry, relayAddress)).kind === "encrypted") {
+      // The updater for outdated hosts speaks plaintext; a pinned environment never gets it.
+      return yield* new ConnectionBlockedError({
+        reason: "unsupported",
+        detail: `${target.label} uses end-to-end encryption; update it on the Mac.`,
+      });
+    }
     yield* Effect.annotateCurrentSpan({
       "connection.environment.id": target.environmentId,
       "connection.target.kind": target._tag,
@@ -312,6 +341,18 @@ export const make = Effect.gen(function* () {
   const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
     entry: ConnectionCatalogEntry,
   ) {
+    const route = yield* e2eRoute(e2e, entry, relayAddress);
+    if (route.kind === "encrypted" && Option.isSome(e2e)) {
+      // Nothing goes to the address but the encrypted socket: no descriptor, no credential (§13.1).
+      if (!e2e.value.sessions.connecting(entry.target.environmentId)) {
+        // Labels are lowercased ids (as on the server); a second id with the same one is refused.
+        return yield* new ConnectionBlockedError({
+          reason: "configuration",
+          detail: `${entry.target.label} has the same encrypted address as another Mac on this device.`,
+        });
+      }
+      return e2ePreparedConnection(entry, route.address);
+    }
     const { prepared, descriptor } = yield* authorize(entry);
     const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
     if (compatibilityError !== null) {

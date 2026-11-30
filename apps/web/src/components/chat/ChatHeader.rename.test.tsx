@@ -30,6 +30,7 @@ vi.mock("../../state/entities", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/entities")>()),
   useThreadShell: () => null,
 }));
+vi.mock("../../hooks/useOpenChatBeside", () => ({ useOpenChatBeside: () => async () => {} }));
 vi.mock("../../hooks/useTheme", () => ({ useUiMode: () => ["default"] }));
 vi.mock("../../hooks/useLocalStorage", () => ({ useLocalStorage: () => [true, () => {}] }));
 vi.mock("../../hooks/useMediaQuery", () => ({ useMediaQuery: () => false }));

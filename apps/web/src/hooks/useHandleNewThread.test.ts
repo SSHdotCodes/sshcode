@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import type { RuntimeMode } from "@t3tools/contracts";
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type RuntimeMode,
+} from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import { AsyncResult } from "effect/reactivity";
 
 const testState = vi.hoisted(() => {
   let completeProjectFileRead: (value: null) => void = () => undefined;
@@ -40,6 +49,8 @@ const testState = vi.hoisted(() => {
   return {
     completeProjectFileRead: (value: null) => completeProjectFileRead(value),
     draftStore,
+    pickRuntimeMode: vi.fn(),
+    updateSettings: vi.fn(),
     get projectFileRead() {
       return projectFileRead;
     },
@@ -102,10 +113,6 @@ vi.mock("@t3tools/client-runtime/environment", () => ({
   scopeThreadRef: (environmentId: string, threadId: string) => ({ environmentId, threadId }),
 }));
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({ executeAtomQuery: vi.fn() }));
-vi.mock("@t3tools/contracts", () => ({
-  DEFAULT_RUNTIME_MODE: "default",
-  DEFAULT_SERVER_SETTINGS: {},
-}));
 vi.mock("@t3tools/shared/projectSettings", () => ({
   // No provider catalog here, so the saved default passes through unchanged.
   resolveNewChatModelSelection: (input: { fallbackSelection: unknown }) =>
@@ -193,7 +200,15 @@ vi.mock("../state/entities", () => {
 vi.mock("../state/server", () => ({
   environmentServerConfigsAtom: {},
   primaryServerSettingsAtom: "primary-settings",
-  serverEnvironment: {},
+  serverEnvironment: { updateSettings: testState.updateSettings },
+}));
+vi.mock("../state/session", () => ({ readEnvironmentScope: () => true }));
+vi.mock("../state/threads", () => ({
+  threadEnvironment: { setRuntimeMode: testState.pickRuntimeMode },
+}));
+vi.mock("../state/use-atom-command", () => ({ useAtomCommand: (command: unknown) => command }));
+vi.mock("../state/use-orchestration-command", () => ({
+  useOrchestrationCommand: (command: unknown) => command,
 }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
 vi.mock("../threadRoutes", () => ({ resolveThreadRouteTarget: () => null }));
@@ -204,6 +219,78 @@ vi.mock("../uiStateStore", () => ({
 vi.mock("./useSettings", () => ({ useClientSettings: () => ({}) }));
 
 import { useNewThreadHandler } from "./useHandleNewThread";
+import { usePickChatRuntimeMode } from "./usePickChatRuntimeMode";
+
+it.skipIf(DEFAULT_RUNTIME_MODE === "full-access")(
+  "starts Mac chats with the build default, then the last mode chosen in a chat",
+  async () => {
+    const projectRef = {
+      environmentId: EnvironmentId.make("environment-ssh"),
+      projectId: ProjectId.make("project-remote"),
+    };
+    let saved = DEFAULT_SERVER_SETTINGS;
+    testState.pickRuntimeMode.mockResolvedValue(AsyncResult.success(undefined));
+    testState.updateSettings.mockImplementation(async ({ input }) => {
+      saved = applyServerSettingsPatch(saved, input.patch);
+      return AsyncResult.success(saved);
+    });
+    const openChat = async (mode: RuntimeMode) => {
+      testState.reset(null);
+      testState.targetSettings.defaultRuntimeMode = saved.defaultRuntimeMode;
+      const pendingOpen = useNewThreadHandler()(projectRef);
+      testState.completeProjectFileRead(null);
+      const opened = await pendingOpen;
+      expect(testState.draftStore.setLogicalProjectDraftThreadId).toHaveBeenCalledWith(
+        "remote-project",
+        projectRef,
+        opened!.draftId,
+        expect.objectContaining({ runtimeMode: mode }),
+      );
+    };
+    await openChat(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode);
+    const pickMode = usePickChatRuntimeMode();
+    const threadId = ThreadId.make("thread");
+    await pickMode({ ...projectRef, threadId, mode: "full-access" });
+    await openChat("full-access");
+    await pickMode({ ...projectRef, threadId, mode: "auto" });
+    await openChat("auto");
+  },
+);
+
+it.skipIf(DEFAULT_RUNTIME_MODE !== "full-access")(
+  "keeps Mac permission picks local to the chat on the Full access build",
+  async () => {
+    const projectRef = {
+      environmentId: EnvironmentId.make("environment-ssh"),
+      projectId: ProjectId.make("project-remote"),
+    };
+    const original = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultRuntimeMode: "approval-required",
+      projectSettingsOverrides: {
+        [projectRef.projectId]: { defaultRuntimeMode: "auto-accept-edits" },
+      },
+    });
+    let saved = original;
+    testState.pickRuntimeMode.mockClear().mockResolvedValue(AsyncResult.success(undefined));
+    testState.updateSettings.mockReset().mockImplementation(async ({ input }) => {
+      saved = applyServerSettingsPatch(saved, input.patch);
+      return AsyncResult.success(saved);
+    });
+    const pickMode = usePickChatRuntimeMode();
+    const threadId = ThreadId.make("thread");
+    for (const mode of ["approval-required", "auto-accept-edits", "auto", "full-access"] as const) {
+      await pickMode({ ...projectRef, threadId, mode });
+      expect(testState.pickRuntimeMode).toHaveBeenLastCalledWith({
+        environmentId: projectRef.environmentId,
+        input: { threadId, runtimeMode: mode },
+      });
+      await pickMode({ ...projectRef, threadId: null, mode });
+      expect(saved.defaultRuntimeMode).toBe(original.defaultRuntimeMode);
+      expect(saved.projectSettingsOverrides).toEqual(original.projectSettingsOverrides);
+    }
+    expect(testState.updateSettings).not.toHaveBeenCalled();
+  },
+);
 
 describe.each([
   ["new", null],

@@ -180,6 +180,12 @@ const BotInfoSheet = deferredScreen(
     (require("./features/bots/BotInfoSheet") as typeof import("./features/bots/BotInfoSheet"))
       .BotInfoSheet,
 );
+const LinkChatSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/LinkChatSheet") as typeof import("./features/threads/LinkChatSheet")
+    ).LinkChatSheet,
+);
 const BotSendSheet = deferredScreen(
   () =>
     (require("./features/bots/BotSendSheet") as typeof import("./features/bots/BotSendSheet"))
@@ -870,6 +876,7 @@ const WORKSPACE_OVERLAY_ROUTES = new Set([
   "BotEditor",
   "BotInfo",
   "BotSend",
+  "LinkChat",
   "ThreadReviewComment",
   "ThreadDevicePreview",
   "ThreadBrowserPreview",
@@ -1248,6 +1255,15 @@ const RootStackConfig = createWorkspaceStackNavigator({
         ...FORM_SHEET_PRESENTATION_OPTIONS,
         headerShown: false,
         sheetAllowedDetents: [0.5],
+        sheetGrabberVisible: true,
+      },
+    }),
+    LinkChat: createNativeStackScreen({
+      screen: LinkChatSheet,
+      options: {
+        ...FORM_SHEET_PRESENTATION_OPTIONS,
+        headerShown: false,
+        sheetAllowedDetents: [0.6, 0.92],
         sheetGrabberVisible: true,
       },
     }),

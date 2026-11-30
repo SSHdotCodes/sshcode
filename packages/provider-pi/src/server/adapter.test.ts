@@ -42,6 +42,10 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
+import {
+  registerBotInstructions,
+  registerBotThreadCheck,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -5035,6 +5039,60 @@ describe("PiAdapterV2", () => {
       yield* fake.takeRequest("get_state");
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("Pi includes bot instructions for a bot home chat", () =>
+    Effect.gen(function* () {
+      const botThreadId = ThreadId.make("thread:bot:pi-audit");
+      const botBlock = "## Bot identity\nYou are Pip, a helpful bot.";
+      registerBotThreadCheck((id) => id === botThreadId);
+      registerBotInstructions((id) => (id === botThreadId ? botBlock : null));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          registerBotThreadCheck(() => false);
+          registerBotInstructions(() => null);
+        }),
+      );
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test-env"),
+        threadId: botThreadId,
+        providerSessionId: "pi-bot-mcp",
+        providerInstanceId: PI_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43210/mcp",
+        authorizationHeader: "Bearer pi-bot-token",
+        browserToolsAvailable: true,
+      });
+      const fake = yield* makeFakePi;
+      yield* openRuntime(fake, "default", botThreadId);
+      const instructions = fake.lastSpawn().env?.T3_PI_INSTRUCTIONS ?? "";
+      assert.include(
+        instructions,
+        botBlock,
+        "Pi must include botInstructionsFor(threadId) for a bot home chat instead of passing withBot=false and dropping it",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("Pi includes runtime_info instructions", () =>
+    Effect.gen(function* () {
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test-env"),
+        threadId: THREAD_ID,
+        providerSessionId: "pi-runtime-info-mcp",
+        providerInstanceId: PI_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43210/mcp",
+        authorizationHeader: "Bearer pi-runtime-info-token",
+        browserToolsAvailable: true,
+      });
+      const fake = yield* makeFakePi;
+      yield* openRuntime(fake, "default", THREAD_ID);
+      const instructions = fake.lastSpawn().env?.T3_PI_INSTRUCTIONS ?? "";
+      assert.include(
+        instructions,
+        "<runtime_info>",
+        "Pi must deliver buildRuntimeInstructions (<runtime_info>) like other harnesses",
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

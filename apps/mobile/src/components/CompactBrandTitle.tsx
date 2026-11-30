@@ -6,6 +6,8 @@ import { AppText as Text } from "./AppText";
 import { IPAD_HOME_TITLE_OFFSET } from "../lib/layoutMetrics";
 import { useAndroidControlSizing } from "./useAndroidControlSizing";
 
+const HEADER_MAX_FONT_SCALE = 1.4;
+
 /**
  * Horizontal correction applied to content rendered in the brand title slot,
  * shared with the connection-status swap so both align identically.
@@ -38,6 +40,8 @@ export function CompactBrandTitle(
     >
       <Text
         allowFontScaling={props.allowFontScaling}
+        maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
+        numberOfLines={1}
         className="font-t3-semibold text-foreground"
         style={{ fontSize: 21 * scale, letterSpacing: -0.5 * scale }}
       >

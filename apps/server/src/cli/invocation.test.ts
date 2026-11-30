@@ -4,9 +4,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
+  installScriptCliLauncher,
   resolveCliCommand,
+  resolveHostCliCommand,
   resolveRootCliCommand,
   resolveServerInstallation,
 } from "./invocation.ts";
@@ -19,6 +23,47 @@ it.effect("never names a package runner or the npm package", () =>
     );
   }),
 );
+
+it.layer(NodeServices.layer)("script CLI launcher", (it) => {
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "runs the server's entry with its home and forwards agent arguments verbatim",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const home = path.join(yield* fs.makeTempDirectoryScoped(), "server 'home");
+        yield* fs.makeDirectory(home);
+        const entry = path.join(home, "bin.mjs");
+        yield* fs.writeFileString(
+          entry,
+          "console.log(JSON.stringify([process.env.T3CODE_HOME, ...process.argv.slice(2)]))",
+        );
+        const env: NodeJS.ProcessEnv = { PATH: "" };
+        const stateDir = path.join(home, "userdata");
+        yield* installScriptCliLauncher({ baseDir: home, stateDir }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Arguments, ["node", entry]),
+          Effect.provideService(HostProcess.IsExecutable, false),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+        const launcher = path.join(stateDir, "bin", "t3");
+        expect(env.T3CODE_CLI_PATH).toBe(launcher);
+        for (const args of [
+          ["heavy", "--", "a b"],
+          ["secret", "run", "--", "x'$y"],
+        ]) {
+          const output = yield* spawner.string(ChildProcess.make(launcher, args, { env }));
+          expect(JSON.parse(output)).toEqual([home, ...args]);
+        }
+        expect(
+          yield* resolveHostCliCommand("secret run", true).pipe(
+            Effect.provideService(HostProcess.Environment, env),
+          ),
+        ).toEqual({ command: `'${launcher.replaceAll("'", `'"'"'`)}' secret run`, launcher: true });
+      }),
+  );
+});
 
 it.layer(NodeServices.layer)("root CLI commands", (it) => {
   /** `sudo sshcode browser setup` as this process would render it, with `sshcode` on PATH or not. */

@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as DebugLog from "./DebugLog.ts";
+import { registerRoute } from "../http/routeRegistry.ts";
 
 const headers = {
   "access-control-allow-origin": "*",
@@ -11,7 +12,8 @@ const headers = {
   "cache-control": "no-store",
 };
 
-export const layer = HttpRouter.add(
+export const layer = registerRoute(
+  "debugLog",
   "*",
   `${DebugLog.ROUTE_PREFIX}/*`,
   Effect.gen(function* () {

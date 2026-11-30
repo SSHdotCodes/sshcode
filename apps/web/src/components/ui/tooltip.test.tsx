@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  dismissActiveTooltip,
   Tooltip,
   TooltipPopup,
   TooltipProvider,
@@ -405,5 +406,186 @@ describe("Tooltip lazy mounting", () => {
     expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
       "Focus help",
     );
+  });
+
+  it("closes an open tooltip and cancels pending hover when its trigger unmounts", async () => {
+    function Harness({ showTrigger }: { readonly showTrigger: boolean }) {
+      return (
+        <Tooltip>
+          {showTrigger ? (
+            <TooltipTrigger delay={100} data-testid="trigger">
+              Action
+            </TooltipTrigger>
+          ) : null}
+          <TooltipPopup>Trigger tip</TooltipPopup>
+        </Tooltip>
+      );
+    }
+
+    await act(async () => {
+      root.render(<Harness showTrigger />);
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="trigger"]')!;
+
+    // Open tooltip, then unmount only the trigger while Tooltip stays mounted.
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(110);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
+      "Trigger tip",
+    );
+
+    await act(async () => {
+      root.render(<Harness showTrigger={false} />);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+
+    // Remount, start a delayed hover, then unmount trigger before the delay elapses.
+    await act(async () => {
+      root.render(<Harness showTrigger />);
+    });
+    const remounted = container.querySelector<HTMLButtonElement>('[data-testid="trigger"]')!;
+    await act(async () => {
+      remounted.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      remounted.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    await act(async () => {
+      root.render(<Harness showTrigger={false} />);
+      await vi.advanceTimersByTimeAsync(120);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+  });
+
+  it("never leaves two tooltips open at once across separate providers or ungrouped tooltips", async () => {
+    await act(async () => {
+      root.render(
+        <>
+          <Tooltip>
+            <TooltipTrigger delay={0} data-testid="first">
+              First
+            </TooltipTrigger>
+            <TooltipPopup>First tip</TooltipPopup>
+          </Tooltip>
+          <TooltipProvider delay={0}>
+            <Tooltip>
+              <TooltipTrigger delay={0} data-testid="second">
+                Second
+              </TooltipTrigger>
+              <TooltipPopup>Second tip</TooltipPopup>
+            </Tooltip>
+          </TooltipProvider>
+        </>,
+      );
+    });
+    const first = container.querySelector<HTMLButtonElement>('[data-testid="first"]')!;
+    const second = container.querySelector<HTMLButtonElement>('[data-testid="second"]')!;
+    const openPopups = () =>
+      [...document.querySelectorAll('[data-slot="tooltip-popup"][data-open]')].map(
+        (element) => element.textContent,
+      );
+
+    await act(async () => {
+      first.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      first.dispatchEvent(new MouseEvent("mouseenter"));
+    });
+    expect(openPopups()).toEqual(["First tip"]);
+
+    // Hover the second tooltip without sending mouseleave on the first.
+    await act(async () => {
+      second.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      second.dispatchEvent(new MouseEvent("mouseenter"));
+    });
+    expect(openPopups()).toEqual(["Second tip"]);
+  });
+
+  it("opens on focus-visible when a focusable button sits inside a wrapper trigger", async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip>
+          <TooltipTrigger render={<span className="inline-flex" />}>
+            <button type="button" data-testid="wrapped-send">
+              Send
+            </button>
+          </TooltipTrigger>
+          <TooltipPopup>Submit message</TooltipPopup>
+        </Tooltip>,
+      );
+    });
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="wrapped-send"]')!;
+    const matches = Element.prototype.matches;
+    const spy = vi.spyOn(Element.prototype, "matches").mockImplementation(function (
+      this: Element,
+      selector: string,
+    ) {
+      return selector === ":focus-visible" ? this === button : matches.call(this, selector);
+    });
+    try {
+      await act(async () => {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab" }));
+        button.focus();
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
+      "Submit message",
+    );
+  });
+
+  it("dismisses open and pending tooltips on route change and Escape", async () => {
+    await act(async () => {
+      root.render(
+        <Tooltip>
+          <TooltipTrigger delay={150} data-testid="trigger">
+            Nav item
+          </TooltipTrigger>
+          <TooltipPopup>Nav tip</TooltipPopup>
+        </Tooltip>,
+      );
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="trigger"]')!;
+
+    // Pending hover cancelled by Escape.
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(50);
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+
+    // Open tooltip dismissed by route navigation callback.
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(160);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
+      "Nav tip",
+    );
+
+    await act(async () => {
+      dismissActiveTooltip();
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+
+    // Open tooltip also dismissed by popstate.
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent("mouseenter"));
+      await vi.advanceTimersByTimeAsync(160);
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"][data-open]')?.textContent).toBe(
+      "Nav tip",
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
   });
 });

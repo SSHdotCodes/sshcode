@@ -5,7 +5,6 @@ import type { MenuAction } from "@react-native-menu/menu";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   PROVIDER_DISPLAY_NAMES,
-  resolveProjectProviderInstanceEnabled,
   type ModelCapabilities,
   type ModelSelection,
   type ProjectId,
@@ -19,6 +18,15 @@ import {
   getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
 import { resolveProviderOptionDescriptors } from "./providerOptions";
+import {
+  findCatalogModel,
+  isProviderEnabledForProject,
+} from "@t3tools/client-runtime/new-chat-model";
+
+export {
+  matchNewTaskModelOnComputer,
+  resolveProvidersEnabledForProject,
+} from "@t3tools/client-runtime/new-chat-model";
 
 export type ModelOption = {
   readonly key: string;
@@ -65,48 +73,6 @@ export function providerDisplayLabel(provider: {
 }): string {
   if (provider.displayName) return provider.displayName;
   return PROVIDER_DISPLAY_NAMES[provider.driver as ProviderDriverKind] ?? provider.instanceId;
-}
-
-function findCatalogModel(provider: T3ServerConfig["providers"][number] | undefined, slug: string) {
-  return provider?.models.find(
-    (candidate) => candidate.slug === slug || candidate.aliases?.includes(slug),
-  );
-}
-
-/**
- * `provider.enabled` reflects the machine plus any project's keep-alive
- * override, so it alone can't tell this project apart from one that merely
- * shares the instance. Settings carry the real per-project view the server
- * itself enforces, so a project with no override of its own must resolve
- * from there, not from a snapshot another project may be keeping alive.
- */
-function isProviderEnabledForProject(
-  config: Pick<T3ServerConfig, "settings"> | null | undefined,
-  provider:
-    | { readonly instanceId: ModelSelection["instanceId"]; readonly enabled: boolean }
-    | undefined,
-  projectId: ProjectId | null,
-): boolean {
-  if (!provider) {
-    return false;
-  }
-  return config?.settings
-    ? resolveProjectProviderInstanceEnabled(config.settings, projectId, provider.instanceId)
-    : provider.enabled;
-}
-
-/** Resolve each provider's effective `enabled` flag for `projectId`, matching server enforcement. */
-export function resolveProvidersEnabledForProject(
-  config: Pick<T3ServerConfig, "providers" | "settings"> | null | undefined,
-  projectId: ProjectId | null,
-): ReadonlyArray<T3ServerConfig["providers"][number]> {
-  if (!config) {
-    return [];
-  }
-  return config.providers.map((provider) => ({
-    ...provider,
-    enabled: isProviderEnabledForProject(config, provider, projectId),
-  }));
 }
 
 /**

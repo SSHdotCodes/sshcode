@@ -1,3 +1,7 @@
+import {
+  deniesLinkedThreadMutation,
+  ThreadLinkMutationDenied,
+} from "../orchestration-v2/ThreadLinks.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import {
   CommandId,
@@ -51,6 +55,7 @@ export interface ProjectDeleteInput {
   readonly commandId: CommandId;
   readonly projectId: ProjectId;
   readonly force?: boolean;
+  readonly mcpCallerThreadId?: ThreadId;
 }
 
 export class ProjectNotFoundError extends Schema.TaggedError<ProjectNotFoundError>()(
@@ -439,6 +444,7 @@ export const make = Effect.gen(function* () {
       commandType: command.type,
       threadId,
       acceptedAt: now,
+      ...(input.mcpCallerThreadId === undefined ? {} : { linkActor: input.mcpCallerThreadId }),
       events: plan.events,
       effects: plan.effects,
     });
@@ -476,6 +482,16 @@ export const make = Effect.gen(function* () {
     if (projectThreads.length > 0 && input.force !== true) {
       return yield* new ProjectNotEmptyError({ projectId });
     }
+    const actor = input.mcpCallerThreadId;
+    if (
+      actor !== undefined &&
+      projectThreads.some((thread) => deniesLinkedThreadMutation(thread, actor, "thread.delete"))
+    )
+      return yield* new ProjectOperationError({
+        operation: "delete-thread",
+        projectId,
+        cause: new ThreadLinkMutationDenied({}),
+      });
     // Delete children durably before the project so a failed cascade can be retried.
     yield* Effect.forEach(
       projectThreads,

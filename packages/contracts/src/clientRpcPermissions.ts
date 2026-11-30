@@ -40,6 +40,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.subagentRankingsToggleThumb]: AuthOrchestrationOperateScope,
   [WS_METHODS.teamBoardSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.teamBoardPost]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLinksCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.sharedSkillsCommand]: AuthSettingsWriteScope,
   [WS_METHODS.workflowsMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.workflowsCompile]: AuthOrchestrationOperateScope,

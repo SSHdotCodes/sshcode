@@ -3,7 +3,14 @@ import {
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import type { LocalThreadMessage } from "../lib/threadActivity";
-import { DEFAULT_PROVIDER_INTERACTION_MODE, DEFAULT_RUNTIME_MODE } from "@t3tools/contracts";
+import {
+  DEFAULT_PROVIDER_INTERACTION_MODE,
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_SERVER_SETTINGS,
+  REMEMBER_CHAT_RUNTIME_MODE,
+  type ServerSettings,
+} from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { Atom } from "effect/reactivity";
 import * as DateTime from "effect/DateTime";
 
@@ -164,6 +171,7 @@ export function pendingThreadCreationMessage(message: QueuedThreadMessage): Loca
  */
 export function pendingThreadCreationShell(
   message: QueuedThreadMessage,
+  settings: ServerSettings = DEFAULT_SERVER_SETTINGS,
 ): EnvironmentThreadShell | null {
   const creation = message.creation;
   if (!creation || !message.modelSelection) {
@@ -176,7 +184,11 @@ export function pendingThreadCreationShell(
     title: derivePendingTaskTitle(message),
     providerInstanceId: message.modelSelection.instanceId,
     modelSelection: message.modelSelection,
-    runtimeMode: message.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+    runtimeMode:
+      message.runtimeMode ??
+      (REMEMBER_CHAT_RUNTIME_MODE
+        ? resolveProjectSettings(settings, creation.projectId).settings.defaultRuntimeMode
+        : DEFAULT_RUNTIME_MODE),
     interactionMode: message.interactionMode ?? DEFAULT_PROVIDER_INTERACTION_MODE,
     branch: creation.branch,
     pullRequests: [],

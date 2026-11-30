@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ClaudeSettings,
   CodexSettings,
+  EnvironmentId,
   ProviderInstanceId,
   ProviderThreadId,
   ThreadId,
@@ -463,6 +464,234 @@ describe("native side chat mechanisms", () => {
         Layer.merge(
           testLayer,
           ServerConfig.layerTest(process.cwd(), { prefix: "side-codex-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  it.effect.each([
+    { isSubagent: true, parentHasContext: false },
+    { isSubagent: false, parentHasContext: true },
+  ])(
+    "Codex side chat sends its thread's instructions on the first ask only (subagent: $isSubagent, thread delivered: $parentHasContext)",
+    ({ isSubagent, parentHasContext }) =>
+      Effect.gen(function* () {
+        const turnStarts: Array<{
+          readonly additionalContext?: Record<string, { readonly value: string }>;
+        }> = [];
+        const handlers = new Map<
+          string,
+          (payload: never) => Effect.Effect<void, CodexError.CodexAppServerError>
+        >();
+        const client = yield* CodexClient.CodexAppServerClient.pipe(
+          Effect.provide(
+            Layer.mock(CodexClient.CodexAppServerClient)({
+              raw: {} as never,
+              request: (method, params) =>
+                Effect.gen(function* () {
+                  if (method === "thread/fork")
+                    return { thread: { id: "ephemeral-fork" } } as never;
+                  if (method === "config/read")
+                    return { config: { model_reasoning_effort: "high" } } as never;
+                  if (method === "turn/start") {
+                    turnStarts.push(params as never);
+                    yield* handlers.get("turn/completed")!({
+                      threadId: "ephemeral-fork",
+                      turn: { status: "completed" },
+                    } as never).pipe(Effect.orDie);
+                  }
+                  return {} as never;
+                }),
+              notify: () => Effect.void,
+              handleServerRequest: () => Effect.void,
+              handleServerNotification: (method, handler) =>
+                Effect.sync(() => {
+                  handlers.set(method, handler);
+                }),
+            }),
+          ),
+        );
+        const crypto = yield* Crypto.Crypto;
+        const adapter = yield* CodexAdapter.makeCodexAdapterV2({
+          instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+          settings: yield* decodeCodexSettings({}),
+          environment: {},
+          clientFactory: { open: () => Effect.succeed(client) },
+          crypto,
+          fileSystem: yield* FileSystem.FileSystem,
+          idAllocator: yield* IdAllocator.IdAllocatorV2,
+          serverConfig: yield* ServerConfig.ServerConfig,
+        });
+        const input = yield* inputFor("codex");
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("test"),
+          threadId: input.threadId,
+          providerSessionId: "side-context-session",
+          providerInstanceId: input.providerThread.providerInstanceId,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer test",
+          browserToolsAvailable: true,
+        });
+        // What the thread itself delivered, with the same settings.
+        const threadContext = (yield* CodexAdapter.buildCodexTurnStartParams({
+          isSubagent,
+          nativeThreadId: "native-parent",
+          codexInput: [{ type: "text", text: "work" }],
+          runtimePolicy,
+          modelSelection: input.modelSelection,
+          hasT3Mcp: true,
+          browserToolsAvailable: true,
+          deviceToolsAvailable: false,
+          threadId: input.threadId,
+        })).additionalContext;
+        if (threadContext === undefined) return yield* Effect.die("Missing thread context");
+        const chat = yield* adapter.openSideChat!({
+          ...input,
+          isSubagent,
+          providerThread: parentHasContext
+            ? {
+                ...input.providerThread,
+                nativeMetadata: {
+                  codexAdditionalContextDigest: yield* CodexAdapter.digestCodexAdditionalContext(
+                    crypto,
+                    threadContext,
+                  ),
+                },
+              }
+            : input.providerThread,
+        });
+        for (const prompt of ["first", "second"])
+          yield* chat.ask({ prompt, onUpdate: () => Effect.void });
+        assert.lengthOf(turnStarts, 2);
+        assert.isUndefined(turnStarts[1]?.additionalContext, "the second question resends nothing");
+        // Sent even when the thread delivered the same text: this app-server
+        // never did, so Codex would not restore the forked copy after compaction.
+        const rules = turnStarts[0]?.additionalContext?.t3_code_orchestration?.value ?? "";
+        if (isSubagent) {
+          assert.include(rules, "You are a subagent");
+          assert.notInclude(rules, "you lead");
+        } else assert.include(rules, "you lead");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.merge(
+            testLayer,
+            ServerConfig.layerTest(process.cwd(), { prefix: "side-codex-context-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        ),
+      ),
+  );
+
+  it.effect("Codex side chat resends its instructions after its thread compacts", () =>
+    Effect.gen(function* () {
+      const turnStarts: Array<{
+        readonly additionalContext?: Record<string, { readonly value: string }>;
+      }> = [];
+      const handlers = new Map<
+        string,
+        (payload: never) => Effect.Effect<void, CodexError.CodexAppServerError>
+      >();
+      let turnIndex = 0;
+      const client = yield* CodexClient.CodexAppServerClient.pipe(
+        Effect.provide(
+          Layer.mock(CodexClient.CodexAppServerClient)({
+            raw: {} as never,
+            request: (method, params) =>
+              Effect.gen(function* () {
+                if (method === "thread/fork") return { thread: { id: "ephemeral-fork" } } as never;
+                if (method === "config/read")
+                  return { config: { model_reasoning_effort: "high" } } as never;
+                if (method === "turn/start") {
+                  turnIndex += 1;
+                  turnStarts.push(params as never);
+                  if (turnIndex === 1) {
+                    yield* handlers.get("item/completed")!({
+                      threadId: "ephemeral-fork",
+                      turnId: "side-turn-1",
+                      item: { type: "contextCompaction", id: "side-compact-1" },
+                    } as never).pipe(Effect.orDie);
+                  }
+                  yield* handlers.get("turn/completed")!({
+                    threadId: "ephemeral-fork",
+                    turn: { status: "completed" },
+                  } as never).pipe(Effect.orDie);
+                }
+                return {} as never;
+              }),
+            notify: () => Effect.void,
+            handleServerRequest: () => Effect.void,
+            handleServerNotification: (method, handler) =>
+              Effect.sync(() => {
+                handlers.set(method, handler);
+              }),
+          }),
+        ),
+      );
+      const crypto = yield* Crypto.Crypto;
+      const adapter = yield* CodexAdapter.makeCodexAdapterV2({
+        instanceId: CodexAdapter.CODEX_DEFAULT_INSTANCE_ID,
+        settings: yield* decodeCodexSettings({}),
+        environment: {},
+        clientFactory: { open: () => Effect.succeed(client) },
+        crypto,
+        fileSystem: yield* FileSystem.FileSystem,
+        idAllocator: yield* IdAllocator.IdAllocatorV2,
+        serverConfig: yield* ServerConfig.ServerConfig,
+      });
+      const input = yield* inputFor("codex");
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: input.threadId,
+        providerSessionId: "side-compact-session",
+        providerInstanceId: input.providerThread.providerInstanceId,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+      });
+      const threadContext = (yield* CodexAdapter.buildCodexTurnStartParams({
+        isSubagent: false,
+        nativeThreadId: "native-parent",
+        codexInput: [{ type: "text", text: "work" }],
+        runtimePolicy,
+        modelSelection: input.modelSelection,
+        hasT3Mcp: true,
+        browserToolsAvailable: true,
+        deviceToolsAvailable: false,
+        threadId: input.threadId,
+      })).additionalContext;
+      if (threadContext === undefined) return yield* Effect.die("Missing thread context");
+      const chat = yield* adapter.openSideChat!({
+        ...input,
+        isSubagent: false,
+        providerThread: {
+          ...input.providerThread,
+          nativeMetadata: {
+            codexAdditionalContextDigest: yield* CodexAdapter.digestCodexAdditionalContext(
+              crypto,
+              threadContext,
+            ),
+          },
+        },
+      });
+      for (const prompt of ["first", "second"])
+        yield* chat.ask({ prompt, onUpdate: () => Effect.void });
+      assert.lengthOf(turnStarts, 2);
+      assert.isDefined(turnStarts[0]?.additionalContext, "the first ask always sends");
+      // Ask 1 compacted the side thread, which may have dropped what it carried.
+      assert.isDefined(
+        turnStarts[1]?.additionalContext?.t3_code_orchestration,
+        "ask 2 must resend standing instructions after contextCompaction in the side chat",
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(
+          testLayer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "side-codex-compact-" }).pipe(
             Layer.provide(NodeServices.layer),
           ),
         ),

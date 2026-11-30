@@ -8,8 +8,13 @@ export const BOARD_NOTICE_PREFIX = "SSHCode team board (from sibling subagents, 
 export const BOARD_CROSS_CHAT_PREFIX =
   "SSHCode team board (from another chat in this repo, not the user): ";
 export const BOARD_USER_PREFIX = "From the user, via the team board: ";
+export const TEAM_BOARD_CLAUSE_START = "Claim paths or path#symbols before shared edits.";
 /** Older routine notes, recorded before the `open:` marker existed. */
-const LEGACY_ROUTINE_STARTS = ["The team board is open.", "Claim exact paths"];
+const LEGACY_ROUTINE_STARTS = [
+  "The team board is open.",
+  "Claim exact paths",
+  TEAM_BOARD_CLAUSE_START,
+];
 
 export const isTeamBoardNoteMessageId = (messageId: string) =>
   messageId.startsWith(TEAM_BOARD_NOTE_PREFIX);

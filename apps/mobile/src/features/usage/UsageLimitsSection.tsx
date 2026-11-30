@@ -15,6 +15,7 @@ import {
   elapsedShare,
   formatDuration,
   formatResetsIn,
+  formatUsageBalance,
   isUsageWindowLimited,
   limitsNotice,
   paceOf,
@@ -184,6 +185,16 @@ export function AccountLimits(props: {
           {displayProviderUsageWindows(props.driver, limits.windows).map((window) => (
             <WindowRow key={window.id} window={window} color={color} now={now} />
           ))}
+          {limits.balance !== undefined ? (
+            <View className="flex-row items-baseline justify-between gap-3">
+              <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
+                {limits.balance.label ?? "Balance"}
+              </Text>
+              <Text className="text-sm font-t3-medium tabular-nums text-foreground">
+                {formatUsageBalance(limits.balance)}
+              </Text>
+            </View>
+          ) : null}
         </View>
       )}
       {externalUsage ? (

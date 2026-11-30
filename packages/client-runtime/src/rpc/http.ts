@@ -13,6 +13,7 @@ import * as Data from "effect/Data";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
@@ -23,6 +24,7 @@ import {
   makeNetworkTiming,
   withReceiveIdleTimeout,
 } from "../connection/networkTiming.ts";
+import { E2eClient } from "../e2e/client.ts";
 
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 
@@ -162,7 +164,18 @@ export const layerRemoteHttpClient = (
       }),
     ).pipe(
       Layer.provide(
-        FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetchFn))),
+        FetchHttpClient.layer.pipe(
+          Layer.provide(
+            // With the E2E client, pseudo-origin URLs go through their encrypted session and
+            // every other URL to `fetchFn` unchanged; without it, `fetchFn` alone (§8.6).
+            Layer.effect(
+              FetchHttpClient.Fetch,
+              Effect.map(Effect.serviceOption(E2eClient), (e2e) =>
+                Option.isSome(e2e) ? e2e.value.fetch : fetchFn,
+              ),
+            ),
+          ),
+        ),
       ),
     ),
     HttpObservability.layer,

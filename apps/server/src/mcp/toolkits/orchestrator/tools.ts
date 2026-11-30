@@ -34,6 +34,8 @@ import {
   OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
   OrchestratorMcpTaskCancelResult,
+  OrchestratorMcpMergeTaskInput,
+  OrchestratorMcpMergeTaskResult,
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
@@ -56,6 +58,7 @@ import * as Schema from "effect/Schema";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+import * as MergeTaskMcpService from "../../MergeTaskMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 import { TeamBoardToolInput } from "../../../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_DESCRIPTION, TEAM_BOARD_TOOL } from "../../../teamBoard/model.ts";
@@ -139,6 +142,17 @@ const TaskCancelTool = Tool.make("task_cancel", {
   dependencies,
 })
   .annotate(Tool.Title, "Cancel delegated task")
+  .annotate(Tool.Destructive, true);
+
+const MergeTaskTool = Tool.make("merge_task", {
+  description: "Validate finished subagent merge; return the exact apply command. Lead only.",
+  parameters: OrchestratorMcpMergeTaskInput,
+  success: OrchestratorMcpMergeTaskResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [...dependencies, MergeTaskMcpService.MergeTaskMcpService],
+})
+  .annotate(Tool.Title, "Merge delegated task")
   .annotate(Tool.Destructive, true);
 
 const WorkflowStopTool = Tool.make("t3_workflow_stop", {
@@ -340,7 +354,7 @@ const ThreadListTool = Tool.make("t3_thread_list", {
 
 const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
-    "Read thread state and latest items. Max ~30k chars; fromEnd=false starts at 0. messages includes plans; activity includes tools. Page via afterPosition=nextPosition or beforePosition=prevPosition. query does case-insensitive all-words match newest first with snippets (scans at most 1000 items; keep query/view across empty pages; search.hasMoreMatches is true/false or null unknown past search.scanLimitReached). Full text: itemId, then textOffset=nextTextOffset (UTF-16; excludes query/backward paging). Full child read acks delivery. Omitted sourceThreadId means this thread.",
+    "Read thread state and latest items. Max ~30k chars; fromEnd=false starts at 0. messages includes plans; activity includes tools. Page via afterPosition=nextPosition or beforePosition=prevPosition. query does case-insensitive all-words match over the whole thread newest first with snippets (keep query/view and page while search.hasMoreMatches is not false). Full text: itemId, then textOffset=nextTextOffset (UTF-16; excludes query/backward paging). Full child read acks delivery. Omitted sourceThreadId means this thread.",
   parameters: OrchestratorMcpThreadReadInput,
   success: OrchestratorMcpThreadReadResult,
   failure: OrchestratorMcpFailure,
@@ -369,7 +383,7 @@ export const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a T3 thread within your permission modes. Peer runs wake you on completion. Independent review rounds use delegate_task with full brief and new key. Child follow-ups use taskId; a completed task gets a new short taskId and wakes its parent (if workspace was removed, delegate again). Answer pending questions with t3_pending_request_respond, never a message. mode: auto starts idle or steers/queues busy (child-to-parent auto holds text-only progress up to 2m, queue wakes now); queue/steer/restart choose explicitly. Reuse clientRequestId only for retries.",
+    "Message a T3 thread within your permission modes. Peer runs wake you on completion. Independent review rounds use delegate_task with full brief and new key. Child follow-ups use taskId; a completed task gets a new short taskId and wakes its parent (if workspace was removed, delegate again). Answer pending questions with t3_pending_request_respond, never a message. mode: leave auto (starts idle, steers busy; child-to-parent auto holds text-only progress up to 2m, queue wakes now). queue only when asked to wait for the turn to end; steer/restart force. Reuse clientRequestId only for retries.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -526,3 +540,6 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadInterruptTool,
   TeamBoardTool,
 );
+
+/** Deferred-only: visible only through the deferred tool catalog. */
+export const MergeTaskToolkit = Toolkit.make(MergeTaskTool);

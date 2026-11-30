@@ -79,7 +79,10 @@ const make = Effect.gen(function* () {
         const candidate = currentModelRankingCandidate(entry, catalog)!;
         const note = entry.note?.replace(/\s+/g, " ").trim();
         return {
-          ...("family" in entry ? { family: entry.family } : {}),
+          family:
+            "family" in entry && entry.family !== candidate.previousFamily
+              ? entry.family
+              : candidate.family,
           providerInstanceId: candidate.selection.instanceId,
           model: candidate.selection.model,
           ...(entry.tier ? { tier: entry.tier } : {}),

@@ -38,6 +38,7 @@ import {
   RecentEnvironmentDescriptors,
 } from "../environment/descriptor.ts";
 import { NetworkTiming, RequestProgress, withReceiveIdleTimeout } from "./networkTiming.ts";
+import { E2eClient, e2eRoute } from "../e2e/client.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -334,6 +335,7 @@ export const make = Effect.gen(function* () {
   const recentDescriptors = yield* Effect.serviceOption(RecentEnvironmentDescriptors);
   const networkTiming = yield* Effect.serviceOption(NetworkTiming);
   const cache = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
+  const e2e = yield* Effect.serviceOption(E2eClient);
   // Last working route id per environment (null when checked and empty/cleared).
   const lastGoodRoutes = new Map<string, string | null>();
   // Route authorizations started ahead of a likely reconnect, scoped to their environment.
@@ -414,6 +416,13 @@ export const make = Effect.gen(function* () {
     if (httpBaseUrl === null) return Effect.succeed<RouteCheck>("unchecked");
     const routeId = prepareAheadKey(entry, route);
     return Effect.gen(function* () {
+      // A pinned environment's address gets only the encrypted socket, not even the public
+      // descriptor (§13.1). Connecting reports any store failure.
+      const encrypted = yield* e2eRoute(e2e, routeEntry(entry, route)).pipe(
+        Effect.map((decision) => decision.kind === "encrypted"),
+        Effect.orElseSucceed(() => true),
+      );
+      if (encrypted) return "unchecked" as RouteCheck;
       // A fresh, already-succeeded prepareAhead already verified this route's
       // descriptor and minted its ticket, so skip a duplicate descriptor RTT.
       const ahead = preparedAhead.get(routeId);

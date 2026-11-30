@@ -62,6 +62,7 @@ export type PullRequestListPreferences = typeof PullRequestListPreferences.Type;
 
 const isThreadListFilters = Schema.is(ThreadListFilters);
 const isPullRequestListPreferences = Schema.is(PullRequestListPreferences);
+const isEnvironmentId = Schema.is(EnvironmentId);
 
 export interface Preferences {
   readonly pullRequestHideTestFiles?: boolean;
@@ -123,6 +124,8 @@ export interface Preferences {
   readonly bedsideScreenEnabled?: boolean;
   /** Suggests a model for a new chat's first message; unset means on. */
   readonly autoModelEnabled?: boolean;
+  /** Computer explicitly picked for a new chat on this phone. */
+  readonly newChatEnvironmentId?: EnvironmentId;
   /** @deprecated Retained to migrate favorites to the connected environment. */
   readonly modelFavorites?: ReadonlyArray<{
     readonly provider: ProviderInstanceId;
@@ -222,6 +225,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     websiteIconsEnabled?: boolean;
     bedsideScreenEnabled?: boolean;
     autoModelEnabled?: boolean;
+    newChatEnvironmentId?: EnvironmentId;
     modelFavorites?: Preferences["modelFavorites"];
     threadListSettledShelfExpanded?: boolean;
     threadListSnoozedShelfExpanded?: boolean;
@@ -375,6 +379,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.autoModelEnabled === "boolean") {
     preferences.autoModelEnabled = parsed.autoModelEnabled;
+  }
+  if (isEnvironmentId(parsed.newChatEnvironmentId)) {
+    preferences.newChatEnvironmentId = parsed.newChatEnvironmentId;
   }
   if (Array.isArray(parsed.modelFavorites)) {
     preferences.modelFavorites = parsed.modelFavorites.filter(

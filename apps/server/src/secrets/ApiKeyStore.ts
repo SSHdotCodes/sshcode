@@ -228,7 +228,7 @@ const make = Effect.gen(function* () {
       }).pipe(lock.withPermits(1)),
     remove: (id) => removeUnlocked(id).pipe(lock.withPermits(1)),
     sweep,
-    secretRunCommand: resolveHostCliCommand("secret run").pipe(
+    secretRunCommand: resolveHostCliCommand("secret run", true).pipe(
       Effect.map(({ command }) => command),
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),

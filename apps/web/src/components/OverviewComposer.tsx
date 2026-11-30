@@ -233,7 +233,7 @@ export function OverviewComposer(props: {
           type="submit"
           size="icon-sm"
           // Same resting look as the chat composer's send button: grey until there's a question.
-          className="rounded-full disabled:border-transparent disabled:bg-foreground/12 disabled:text-muted-foreground disabled:opacity-100"
+          variant="composer-send"
           disabled={draft.text.trim().length === 0 || draft.text.length > 4_000}
           aria-label="Send"
         >

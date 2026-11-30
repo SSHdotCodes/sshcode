@@ -2992,6 +2992,52 @@ describe("PreviewManager", () => {
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
+  effectIt.effect("marks a server tab capturing while the server's screenshot is in flight", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+      const lines = yield* Queue.unbounded<string>();
+      yield* host.events.pipe(
+        Stream.runForEach((line) => Queue.offer(lines, new TextDecoder().decode(line))),
+        Effect.forkScoped,
+      );
+      const screenshot = Promise.withResolvers<{ data: string }>();
+      const guest = Object.assign(
+        makeTestPreviewWebContents(async () => {
+          throw new Error("unused");
+        }, 42),
+        { isDevToolsOpened: () => false, getUserAgent: () => "Electron" },
+      );
+      guest.debugger.sendCommand = vi.fn((method: string) =>
+        method === "Page.captureScreenshot" ? screenshot.promise : Promise.resolve(undefined),
+      ) as unknown as Electron.Debugger["sendCommand"];
+      fromId.mockReturnValue(guest);
+      const manager = yield* PreviewManager.PreviewManager;
+      const capturing = yield* Queue.unbounded<boolean>();
+      yield* manager.subscribeStateChanges((_tabId, state) =>
+        state.capturing === undefined ? Effect.void : Queue.offer(capturing, state.capturing),
+      );
+      yield* manager.createTab("tab_1", { serverTab });
+      yield* manager.registerWebview("tab_1", 42);
+      yield* Queue.take(lines); // attached
+      yield* host.handleCommandLine(
+        JSON.stringify({
+          type: "cdp",
+          ...serverTab,
+          message: JSON.stringify({
+            id: 1,
+            method: "Page.captureScreenshot",
+            params: {},
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      expect(yield* Queue.take(capturing)).toBe(true);
+      screenshot.resolve({ data: "png" });
+      expect(yield* Queue.take(capturing)).toBe(false);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   effectIt.effect("stops capture retries when the tab swaps during the retry delay", () =>
     withManager((manager) =>
       Effect.gen(function* () {

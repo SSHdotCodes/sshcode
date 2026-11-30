@@ -553,6 +553,7 @@ const make = Effect.gen(function* () {
       openSideChat: adapter.openSideChat,
       input: {
         threadId: input.threadId,
+        isSubagent: thread.lineage.relationshipToParent === "subagent",
         providerThread,
         modelSelection: thread.modelSelection,
         runtimePolicy,

@@ -1,4 +1,5 @@
 import {
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   DEFAULT_MODEL,
   CommandId,
   NativeSessionError,
@@ -7,6 +8,7 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  DEFAULT_SERVER_SETTINGS,
   AgentSessionImportProjectChangedError,
   AgentSessionImportProjectNotFoundError,
   AgentSessionImportSource,
@@ -16,6 +18,7 @@ import {
   MessageId,
   ProjectId,
   ProviderDriverKind,
+  REMEMBER_CHAT_RUNTIME_MODE,
   ThreadId,
   TurnItemId,
   type AgentSessionImportInput,
@@ -27,6 +30,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -43,6 +47,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 import * as ProjectService from "./ProjectService.ts";
 
@@ -113,14 +118,16 @@ function dateTime(value: string): DateTime.Utc {
 
 type HistoryMessage = Omit<AgentSessionScanner.AgentSessionThreadMessage, "role"> & {
   readonly role: AgentSessionScanner.AgentSessionThreadMessage["role"] | "reasoning";
+  readonly framingCut?: { readonly cutText: string; readonly notice: string };
 };
 
 function messageEvents(input: {
   readonly threadId: ThreadId;
   readonly index: number;
+  readonly ordinal?: number;
   readonly message: HistoryMessage;
 }): ReadonlyArray<OrchestrationV2DomainEvent> {
-  const ordinal = input.index + 1;
+  const ordinal = input.ordinal ?? input.index + 1;
   const suffix = String(input.index).padStart(6, "0");
   const messageId = MessageId.make(`${input.threadId}:${suffix}`);
   const turnItemId = TurnItemId.make(
@@ -144,7 +151,7 @@ function messageEvents(input: {
     updatedAt: at,
   };
   const turnItemEvent = (payload: OrchestrationV2TurnItem): OrchestrationV2DomainEvent => ({
-    id: EventId.make(turnItemId),
+    id: EventId.make(payload.id),
     type: "turn-item.updated",
     threadId: input.threadId,
     occurredAt: at,
@@ -187,6 +194,9 @@ function messageEvents(input: {
           messageId,
           text: input.message.text,
           streaming: false,
+          ...(input.message.framingCut === undefined
+            ? {}
+            : { cutText: input.message.framingCut.cutText }),
         };
   return [
     {
@@ -197,6 +207,17 @@ function messageEvents(input: {
       payload: message,
     },
     turnItemEvent(turnItem),
+    ...(input.message.framingCut === undefined
+      ? []
+      : [
+          turnItemEvent({
+            ...common,
+            id: TurnItemId.make(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX + turnItemId),
+            ordinal: ordinal + 1,
+            type: "system_notice",
+            message: input.message.framingCut.notice,
+          }),
+        ]),
   ];
 }
 
@@ -210,6 +231,7 @@ const make = Effect.gen(function* () {
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
   const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+  const serverSettings = yield* Effect.serviceOption(ServerSettingsService);
   const nativeOpenLock = yield* Semaphore.make(1);
   const findImported = Effect.fn("AgentSessionImporter.findImported")(function* (
     providerInstanceId: string,
@@ -306,6 +328,15 @@ const make = Effect.gen(function* () {
     });
     const createdAt = dateTime(thread.createdAt);
     const updatedAt = dateTime(thread.updatedAt);
+    const runtimeMode =
+      REMEMBER_CHAT_RUNTIME_MODE && Option.isSome(serverSettings)
+        ? resolveProjectSettings(
+            yield* serverSettings.value.getSettings.pipe(
+              Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
+            ),
+            projectId,
+          ).settings.defaultRuntimeMode
+        : DEFAULT_RUNTIME_MODE;
     const appThread: OrchestrationV2AppThread = {
       createdBy: "system",
       creationSource: "server",
@@ -314,7 +345,7 @@ const make = Effect.gen(function* () {
       title: thread.title.trim() === "" ? "Untitled thread" : thread.title,
       providerInstanceId: thread.providerInstanceId,
       modelSelection: { instanceId: thread.providerInstanceId, model },
-      runtimeMode: DEFAULT_RUNTIME_MODE,
+      runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       branch: null,
       worktreePath: null,
@@ -371,7 +402,7 @@ const make = Effect.gen(function* () {
         providerName: driver,
         providerInstanceId: thread.providerInstanceId,
         adapterKey: driver,
-        runtimeMode: DEFAULT_RUNTIME_MODE,
+        runtimeMode,
         status: "stopped",
         lastSeenAt: thread.updatedAt,
         resumeCursor:
@@ -564,11 +595,14 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const current = yield* pendingThread;
           if (current === null) return 0;
+          let ordinal = 1;
           yield* eventSink.write({
             events: [
-              ...messages.flatMap((message, index) =>
-                messageEvents({ threadId: input.threadId, index, message }),
-              ),
+              ...messages.flatMap((message, index) => {
+                const events = messageEvents({ threadId: input.threadId, index, ordinal, message });
+                ordinal += message.framingCut === undefined ? 1 : 2;
+                return events;
+              }),
               {
                 id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${input.threadId}:native-history`),
                 type: "thread.metadata-updated",
@@ -619,21 +653,23 @@ const make = Effect.gen(function* () {
         Effect.scoped,
       );
     const reasoningIds = new Set(snapshot.reasoningMessageIds);
-    const messages = snapshot.messages.flatMap((message) =>
-      (message.role === "user" || message.role === "assistant") && message.text.trim() !== ""
+    const messages = snapshot.messages.flatMap((message) => {
+      const framingCut = snapshot.assistantFramingCuts?.get(message.id);
+      return (message.role === "user" || message.role === "assistant") &&
+        (message.text.trim() !== "" || framingCut !== undefined)
         ? [
             {
               role: reasoningIds.has(message.id) ? ("reasoning" as const) : message.role,
               text: message.text,
               createdAt: DateTime.formatIso(message.createdAt),
+              ...(framingCut === undefined ? {} : { framingCut }),
             },
           ]
-        : [],
-    );
+        : [];
+    });
     // Loading the session can take a while, and the thread is usable meanwhile.
     return yield* commit(messages);
   });
-
 
   return {
     importNativeHistory,

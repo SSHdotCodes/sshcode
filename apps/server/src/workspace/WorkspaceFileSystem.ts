@@ -278,11 +278,14 @@ export const make = Effect.gen(function* () {
     return yield* Effect.acquireUseRelease(
       Effect.tryPromise({
         // Non-blocking so a FIFO cannot hang the open; the stat below rejects
-        // it. Regular files ignore the flag. Windows lacks it.
+        // it. O_NOFOLLOW ensures a symlink swapped in after realpath is not
+        // followed. Regular files ignore O_NONBLOCK; Windows lacks both.
         try: () =>
           NodeFSP.open(
             realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
+            NodeFS.constants.O_RDONLY |
+              (NodeFS.constants.O_NONBLOCK ?? 0) |
+              (NodeFS.constants.O_NOFOLLOW ?? 0),
           ),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({

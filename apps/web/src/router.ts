@@ -1,9 +1,10 @@
 import { createRouter, RouterHistory } from "@tanstack/react-router";
 
+import { dismissActiveTooltip } from "./components/ui/tooltip";
 import { routeTree } from "./routeTree.gen";
 
 export function getRouter(history: RouterHistory) {
-  return createRouter({
+  const router = createRouter({
     routeTree,
     history,
     context: {},
@@ -12,6 +13,9 @@ export function getRouter(history: RouterHistory) {
     // settings or pull-request navigation.
     defaultPreload: "intent",
   });
+  router.subscribe("onBeforeNavigate", dismissActiveTooltip);
+  router.subscribe("onResolved", dismissActiveTooltip);
+  return router;
 }
 
 export type AppRouter = ReturnType<typeof getRouter>;

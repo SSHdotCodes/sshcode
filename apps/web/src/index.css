@@ -195,6 +195,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
      by the composer, its context strip and attached banners. */
   --shadow-composer: 0 1px 2px rgb(0 0 0 / 5%);
   --shadow-composer-dark: 0 14px 32px -18px rgb(0 0 0 / 75%);
+  --shadow-composer-focus: 0 0 0 3px color-mix(in srgb, var(--foreground) 5%, transparent);
+  --shadow-composer-focus-dark: 0 0 0 3px rgb(255 255 255 / 4%);
+  --shadow-sidebar-peek: 0 0 0 1px rgb(0 0 0 / 5%), 16px 0 40px -20px rgb(0 0 0 / 50%);
   /* Dark-mode shade where an attached surface meets the composer: 10px of
      shadow fading away from the seam. Inline, so the offsets resolve on the
      element. below: the context strip under the composer (1rem seam, faint
@@ -2250,9 +2253,11 @@ code {
     > span[aria-hidden="true"]:last-child {
     transform-origin: 0% 50%;
   }
+}
 
-  /* The offer to continue on another model eases in under the failed run. */
-  .continue-on-model {
+/* The offer to continue on another model eases in under the failed run. */
+@utility continue-on-model {
+  @media (prefers-reduced-motion: no-preference) {
     transition:
       opacity 160ms var(--ease-motion),
       transform 160ms var(--ease-motion);

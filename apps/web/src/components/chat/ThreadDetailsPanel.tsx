@@ -7,6 +7,7 @@ import type {
 } from "@t3tools/contracts";
 
 import type { DraftId } from "../../composerDraftStore";
+import { usePrivacyLabel } from "../../hooks/usePrivacyMode";
 import { useT3ProjectFileScripts } from "../../hooks/useT3ProjectFileScripts";
 import { type EnvMode, type EnvironmentOption } from "../BranchToolbar.logic";
 import { BranchToolbar } from "../BranchToolbar";
@@ -34,6 +35,8 @@ export interface ThreadDetailsPanelProps extends Pick<
   ComponentProps<typeof ThreadDetailsCard>,
   "anchor" | "handle" | "onPresentationChange" | "defaultInlineOpen"
 > {
+  /** Shown as the card's first line when two chats are open so the user knows which chat it describes. */
+  chatTitle?: string | undefined;
   forceNewWorktree?: boolean;
   environmentId: EnvironmentId;
   threadId: ThreadId;
@@ -73,6 +76,10 @@ export interface ThreadDetailsPanelProps extends Pick<
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+  const privateLabel = usePrivacyLabel();
+  const displayChatTitle = props.chatTitle
+    ? privateLabel("Chat", props.threadId, props.chatTitle)
+    : undefined;
   const fileScripts = useT3ProjectFileScripts(
     props.environmentId,
     props.activeProjectScripts ? props.gitCwd : null,
@@ -111,6 +118,14 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     >
       {(density) => (
         <>
+          {displayChatTitle ? (
+            <div
+              data-thread-details-chat-title
+              className="truncate border-b border-border/65 px-4.5 py-2.5 font-medium text-foreground text-xs"
+            >
+              {displayChatTitle}
+            </div>
+          ) : null}
           <ThreadDetailsSection
             headingId="thread-details-workspace-heading"
             title="Workspace"

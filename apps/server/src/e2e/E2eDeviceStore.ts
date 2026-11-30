@@ -1,0 +1,574 @@
+import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
+import { NoiseIdentity } from "@t3tools/shared/e2e/noise";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+
+const STATIC = "e2e-static-x25519";
+const CURRENT = "e2e-devices";
+const PREVIOUS = "e2e-devices-prev";
+const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
+const primitives = nodeNoisePrimitives;
+
+export const deviceIdPattern = /^[A-Za-z0-9_-]{21}[AQgw]$/;
+const publicKeyPattern = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
+const IsoTimestamp = Schema.String.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+  Schema.makeFilter((value) => Option.isSome(DateTime.make(value))),
+);
+export const DeviceKind = Schema.Literals(["ios", "android", "desktop", "web", "server"]);
+export const DeviceLabel = Schema.String.check(
+  Schema.isBetweenLength(1, 160),
+  // Labels appear in terminals and streamed control messages.
+  Schema.isPattern(/^(?!\s*$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u),
+);
+const Device = Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(deviceIdPattern)),
+  publicKey: Schema.String.check(Schema.isPattern(publicKeyPattern)),
+  label: DeviceLabel,
+  kind: DeviceKind,
+  codeOrigin: Schema.optional(Schema.String),
+  enrolledAt: IsoTimestamp,
+  enrolledVia: Schema.Literals(["qr", "typed", "key"]),
+});
+export type Device = typeof Device.Type;
+type DeviceInput = Pick<Device, "label" | "kind" | "codeOrigin" | "enrolledVia">;
+
+export const PlainSession = Schema.Struct({
+  id: Schema.String,
+  kind: Schema.String,
+  label: Schema.String,
+  issuedAt: IsoTimestamp,
+  expiresAt: Schema.NullOr(IsoTimestamp),
+});
+export const PlainLink = Schema.Struct({
+  id: Schema.String,
+  subject: Schema.String,
+  issuedAt: IsoTimestamp,
+  expiresAt: IsoTimestamp,
+});
+type PlainSession = typeof PlainSession.Type;
+type PlainLink = typeof PlainLink.Type;
+const Policy = Schema.Struct({
+  require: Schema.Boolean,
+  requireOnAt: Schema.NullOr(IsoTimestamp),
+  revokedAt: Schema.NullOr(IsoTimestamp),
+  notValidBefore: Schema.NullOr(IsoTimestamp),
+  plainSessions: Schema.Array(PlainSession),
+  plainLinks: Schema.Array(PlainLink),
+  allowedWebOrigins: Schema.Array(Schema.String),
+  outboundPlaintextAllowed: Schema.Array(Schema.String),
+  guestsAllowed: Schema.Boolean,
+});
+type Policy = typeof Policy.Type;
+const Document = Schema.Struct({
+  ...Policy.fields,
+  v: Schema.Literal(2),
+  generation: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  recoveryVersion: Schema.optional(Schema.Literal(1)),
+  staticKeyId: Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/)),
+  devices: Schema.Array(Device),
+});
+type Document = typeof Document.Type;
+
+export type DeviceChange = {
+  readonly t: "devices-changed";
+  readonly change:
+    | "added"
+    | "removed"
+    | "require-on"
+    | "require-off"
+    | "reset"
+    | "web-origin-added"
+    | "web-origin-removed"
+    | "guests-on"
+    | "outside-agents-on"
+    | "plaintext-allowed";
+  readonly label: string;
+  readonly at: string;
+  readonly deviceId?: string;
+};
+
+const LOCKED_NOTICE =
+  "End-to-end keys can't be read. Remote access is off until you reset end-to-end identity.";
+const DEGRADED_NOTICE =
+  "End-to-end settings were restored from a backup copy. Unencrypted logins on this Mac were signed out.";
+
+export type StoreState = State;
+type State =
+  | { readonly status: "locked"; readonly require: true; readonly notice: string }
+  | {
+      readonly status: "normal" | "degraded";
+      readonly require: boolean;
+      readonly notice?: string;
+      readonly document: Document;
+    };
+
+export class DeviceStoreError extends Schema.TaggedError<DeviceStoreError>()("DeviceStoreError", {
+  reason: Schema.Literals(["locked", "persist", "key-conflict", "invalid-device"]),
+}) {
+  override get message(): string {
+    switch (this.reason) {
+      case "locked":
+        return LOCKED_NOTICE;
+      case "persist":
+        return "End-to-end settings could not be saved.";
+      case "key-conflict":
+        return "This device key is unavailable.";
+      case "invalid-device":
+        return "Invalid device.";
+    }
+  }
+}
+
+export class E2eDeviceStore extends Context.Service<
+  E2eDeviceStore,
+  {
+    readonly state: Effect.Effect<State>;
+    readonly requireState: Effect.Effect<"on" | "off" | "locked">;
+    readonly changes: Stream.Stream<DeviceChange>;
+    readonly awaitInvalidation: (
+      deviceId: string,
+    ) => Effect.Effect<"device-removed" | "server-error">;
+    readonly withIdentity: <A>(
+      use: (identity: NoiseIdentity) => A,
+    ) => Effect.Effect<A, DeviceStoreError>;
+    readonly findDevice: (key: Uint8Array) => Effect.Effect<Device | undefined, DeviceStoreError>;
+    readonly addDevice: (
+      key: Uint8Array,
+      input: DeviceInput,
+      checks: {
+        readonly hasLiveGrant: (key: Uint8Array) => boolean;
+        readonly identity?: NoiseIdentity;
+        readonly allow?: (policy: Policy) => boolean;
+      },
+    ) => Effect.Effect<Device, DeviceStoreError>;
+    readonly removeDevice: (id: string) => Effect.Effect<boolean, DeviceStoreError>;
+    readonly reset: Effect.Effect<void, DeviceStoreError>;
+    readonly updatePolicy: (
+      update: (current: Policy) => Partial<Policy>,
+    ) => Effect.Effect<void, DeviceStoreError>;
+    readonly setPlainSession: (
+      id: string,
+      session: PlainSession | null,
+    ) => Effect.Effect<void, DeviceStoreError>;
+    readonly setPlainLink: (
+      id: string,
+      link: PlainLink | null,
+    ) => Effect.Effect<void, DeviceStoreError>;
+    readonly prunePlaintext: Effect.Effect<void, DeviceStoreError>;
+    readonly outsideAgentsEnabled: Effect.Effect<void>;
+  }
+>()("t3/e2e/E2eDeviceStore") {}
+
+const decodeDocument = Schema.decodeUnknownOption(Document, { onExcessProperty: "error" });
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const encodeDocument = Schema.encodeOption(Schema.fromJsonString(Document));
+const isDevice = Schema.is(Device);
+const isPolicy = Schema.is(Policy);
+
+function readDocument(raw: Uint8Array | undefined) {
+  if (raw === undefined) return undefined;
+  try {
+    const value = Option.getOrUndefined(
+      decodeJson(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
+    );
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      "v" in value &&
+      typeof value.v === "number" &&
+      value.v > 2
+    )
+      return "newer" as const;
+    const doc = Option.getOrNull(decodeDocument(value));
+    if (!doc) return null;
+    const ids = new Set<string>();
+    const keys = new Set<string>();
+    for (const device of doc.devices) {
+      if (
+        ids.has(device.id) ||
+        keys.has(device.publicKey) ||
+        !isCanonicalPublicKey(Buffer.from(device.publicKey, "base64url")) ||
+        (device.kind === "web") !== (device.codeOrigin !== undefined)
+      )
+        return null;
+      ids.add(device.id);
+      keys.add(device.publicKey);
+    }
+    return doc;
+  } catch {
+    return null;
+  } finally {
+    raw.fill(0);
+  }
+}
+
+// X25519 implementations can accept aliases of a public key. Store one canonical encoding.
+function isCanonicalPublicKey(key: Uint8Array): boolean {
+  if (key.length !== 32 || key[31]! > 0x7f) return false;
+  return key[31] !== 0x7f || key[0]! < 0xed || !key.subarray(1, 31).every((byte) => byte === 0xff);
+}
+
+function keyId(identity: NoiseIdentity) {
+  return Buffer.from(primitives.hash(identity.publicKey()).subarray(0, 8)).toString("hex");
+}
+
+function emptyDocument(staticKeyId: string, at: string | null): Document {
+  return {
+    v: 2,
+    generation: 1,
+    staticKeyId,
+    require: at !== null,
+    requireOnAt: at,
+    revokedAt: null,
+    notValidBefore: at,
+    plainSessions: [],
+    plainLinks: [],
+    allowedWebOrigins: [],
+    outboundPlaintextAllowed: [],
+    guestsAllowed: false,
+    devices: [],
+  };
+}
+
+function policyNotices(before: Policy, after: Policy) {
+  const notices: Array<Pick<DeviceChange, "change" | "label">> = [];
+  if (before.require !== after.require) {
+    notices.push({ change: after.require ? "require-on" : "require-off", label: "" });
+  }
+  for (const label of after.allowedWebOrigins) {
+    if (!before.allowedWebOrigins.includes(label))
+      notices.push({ change: "web-origin-added", label });
+  }
+  for (const label of before.allowedWebOrigins) {
+    if (!after.allowedWebOrigins.includes(label))
+      notices.push({ change: "web-origin-removed", label });
+  }
+  if (after.guestsAllowed && !before.guestsAllowed)
+    notices.push({ change: "guests-on", label: "" });
+  for (const label of after.outboundPlaintextAllowed) {
+    if (!before.outboundPlaintextAllowed.includes(label))
+      notices.push({ change: "plaintext-allowed", label });
+  }
+  return notices;
+}
+
+const make = Effect.gen(function* () {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const mutex = yield* Semaphore.make(1);
+  const changes = yield* PubSub.sliding<DeviceChange>(128);
+  const stateChanges = yield* PubSub.sliding<void>(1);
+  let identity: NoiseIdentity | undefined;
+  let state: State = { status: "locked", require: true, notice: LOCKED_NOTICE };
+  const setState = (next: State) => {
+    state = next;
+    PubSub.publishUnsafe(stateChanges, undefined);
+  };
+  const lock = () => {
+    const wasUnlocked = state.status !== "locked";
+    identity?.close();
+    identity = undefined;
+    setState({ status: "locked", require: true, notice: LOCKED_NOTICE });
+    // Locked keys mean require is on: listeners (remote links) act at once, not on their next pass.
+    if (wasUnlocked)
+      PubSub.publishUnsafe(changes, {
+        t: "devices-changed",
+        change: "require-on",
+        label: "",
+        at: DateTime.formatIso(DateTime.nowUnsafe()),
+      });
+  };
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(lock).pipe(
+      Effect.andThen(PubSub.shutdown(changes)),
+      Effect.andThen(PubSub.shutdown(stateChanges)),
+    ),
+  );
+
+  const read = (name: string, privateMaxBytes: number) =>
+    secrets.get(name, { privateMaxBytes }).pipe(Effect.map(Option.getOrUndefined));
+  const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+  const persist = Effect.fnUntraced(function* (doc: Document) {
+    const persistError = new DeviceStoreError({ reason: "persist" });
+    const document = { ...doc, recoveryVersion: 1 as const };
+    const encoded = encodeDocument(document);
+    if (Option.isNone(encoded)) return yield* persistError;
+    const bytes = new TextEncoder().encode(encoded.value);
+    yield* (
+      bytes.length > MAX_DOCUMENT_BYTES
+        ? Effect.fail(persistError)
+        : secrets.set(CURRENT, bytes, { durable: true }).pipe(
+            // Keep the prior committed backup until its replacement can be installed atomically.
+            Effect.andThen(secrets.set(PREVIOUS, bytes, { durable: true })),
+            Effect.mapError(() => persistError),
+          )
+    ).pipe(Effect.ensuring(Effect.sync(() => bytes.fill(0))));
+    return document;
+  });
+
+  const writeNewIdentity = Effect.fnUntraced(function* (reset: boolean) {
+    const raw = primitives.randomBytes(32);
+    const generated = yield* Effect.try({
+      try: () => new NoiseIdentity(primitives, raw),
+      catch: () => {
+        raw.fill(0);
+        return new DeviceStoreError({ reason: "persist" });
+      },
+    });
+    return yield* Effect.gen(function* () {
+      const at = reset ? yield* nowIso : null;
+      const staticKeyId = keyId(generated);
+      const replacement =
+        state.status === "locked"
+          ? emptyDocument(staticKeyId, at)
+          : {
+              ...state.document,
+              generation: state.document.generation + 1,
+              staticKeyId,
+              devices: [],
+            };
+      yield* (
+        reset ? secrets.set(STATIC, raw, { durable: true }) : secrets.create(STATIC, raw)
+      ).pipe(Effect.mapError(() => new DeviceStoreError({ reason: "persist" })));
+      const document = yield* persist(replacement);
+      identity?.close();
+      identity = generated;
+      setState({ status: "normal", require: document.require, document });
+    }).pipe(
+      Effect.onError(() =>
+        Effect.sync(() => {
+          generated.close();
+          lock();
+        }),
+      ),
+      Effect.ensuring(Effect.sync(() => raw.fill(0))),
+    );
+  });
+
+  yield* Effect.gen(function* () {
+    const raw = yield* read(STATIC, 32);
+    if (raw) {
+      try {
+        identity = new NoiseIdentity(primitives, raw);
+      } catch {
+        lock();
+      } finally {
+        raw.fill(0);
+      }
+    }
+    const main = readDocument(yield* read(CURRENT, MAX_DOCUMENT_BYTES));
+    if (identity && main && main !== "newer" && main.staticKeyId === keyId(identity)) {
+      setState({ status: "normal", require: main.require, document: main });
+      return;
+    }
+    const previous = readDocument(yield* read(PREVIOUS, MAX_DOCUMENT_BYTES));
+    if (raw === undefined && main === undefined && previous === undefined) {
+      yield* writeNewIdentity(false);
+    } else if (
+      identity &&
+      main == null &&
+      previous &&
+      previous !== "newer" &&
+      // An unmarked v2 backup can contain a device removed by the old rotating writer.
+      previous.recoveryVersion === 1 &&
+      previous.staticKeyId === keyId(identity)
+    ) {
+      const at = yield* nowIso;
+      const recovered: Document = {
+        ...previous,
+        generation: previous.generation + 1,
+        require: true,
+        requireOnAt: previous.requireOnAt ?? at,
+        notValidBefore: at,
+        plainSessions: [],
+        plainLinks: [],
+      };
+      const document = yield* persist(recovered);
+      setState({ status: "degraded", require: true, notice: DEGRADED_NOTICE, document });
+    } else {
+      lock();
+    }
+  }).pipe(
+    Effect.catch(() => Effect.sync(lock)),
+    Effect.uninterruptible,
+  );
+
+  const unlocked = Effect.sync(() => state).pipe(
+    Effect.filterOrFail(
+      (current) => current.status !== "locked",
+      () => new DeviceStoreError({ reason: "locked" }),
+    ),
+  );
+  const changed = (notice: Omit<DeviceChange, "t" | "at">, at: string) =>
+    PubSub.publish<DeviceChange>(changes, { t: "devices-changed", ...notice, at });
+
+  const prune = (doc: Document, now: number) => {
+    const valid = (entry: PlainSession | PlainLink) =>
+      entry.expiresAt === null ||
+      DateTime.toEpochMillis(DateTime.makeUnsafe(entry.expiresAt)) > now;
+    const plainSessions = doc.plainSessions.filter(valid);
+    const plainLinks = doc.plainLinks.filter(valid);
+    return plainSessions.length === doc.plainSessions.length &&
+      plainLinks.length === doc.plainLinks.length
+      ? doc
+      : { ...doc, plainSessions, plainLinks };
+  };
+  const commit = Effect.fnUntraced(function* (next: Document) {
+    const current = yield* unlocked;
+    const now = yield* DateTime.now;
+    const pruned = prune(
+      { ...next, generation: current.document.generation + 1 },
+      DateTime.toEpochMillis(now),
+    );
+    const document = yield* persist(pruned).pipe(Effect.onError(() => Effect.sync(lock)));
+    setState({ ...current, require: document.require, document });
+    return DateTime.formatIso(now);
+  });
+
+  const find = (doc: Document, key: Uint8Array) =>
+    doc.devices.find((device) => primitives.equal(Buffer.from(device.publicKey, "base64url"), key));
+
+  const updatePolicy: E2eDeviceStore["Service"]["updatePolicy"] = (update) =>
+    mutex.withPermits(1)(
+      Effect.gen(function* () {
+        const { document } = yield* unlocked;
+        const next = {
+          ...document,
+          ...update(document),
+          v: 2 as const,
+          staticKeyId: document.staticKeyId,
+          devices: document.devices,
+        };
+        if (!isPolicy(next)) return yield* new DeviceStoreError({ reason: "persist" });
+        const at = yield* commit(next);
+        yield* Effect.forEach(policyNotices(document, next), (notice) => changed(notice, at), {
+          discard: true,
+        });
+      }).pipe(Effect.uninterruptible),
+    );
+
+  return E2eDeviceStore.of({
+    state: Effect.sync(() => state),
+    requireState: Effect.sync(() =>
+      state.status === "locked" ? "locked" : state.require ? "on" : "off",
+    ),
+    changes: Stream.fromPubSub(changes),
+    awaitInvalidation: (id) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const subscription = yield* PubSub.subscribe(stateChanges);
+          while (
+            state.status !== "locked" &&
+            state.document.devices.some((device) => device.id === id)
+          ) {
+            yield* PubSub.take(subscription);
+          }
+          return state.status === "locked" ? "server-error" : "device-removed";
+        }),
+      ),
+    withIdentity: (use) =>
+      Effect.suspend(() =>
+        identity === undefined
+          ? Effect.fail(new DeviceStoreError({ reason: "locked" }))
+          : Effect.sync(() => use(identity!)),
+      ),
+    findDevice: (key) => Effect.map(unlocked, ({ document }) => find(document, key)),
+    addDevice: (key, input, checks) =>
+      mutex.withPermits(1)(
+        Effect.gen(function* () {
+          const { document } = yield* unlocked;
+          const local = identity!;
+          if (
+            (checks.identity && checks.identity !== local) ||
+            checks.allow?.(document) === false
+          ) {
+            return yield* new DeviceStoreError({ reason: "invalid-device" });
+          }
+          if (!isCanonicalPublicKey(key))
+            return yield* new DeviceStoreError({ reason: "invalid-device" });
+          if (
+            primitives.equal(local.publicKey(), key) ||
+            find(document, key) ||
+            checks.hasLiveGrant(key)
+          ) {
+            return yield* new DeviceStoreError({ reason: "key-conflict" });
+          }
+          // Out-of-band key enrollment has no Noise DH to reject low-order points.
+          try {
+            local.dh(key).fill(0);
+          } catch {
+            return yield* new DeviceStoreError({ reason: "invalid-device" });
+          }
+          const at = yield* nowIso;
+          const device = {
+            ...input,
+            id: Buffer.from(primitives.randomBytes(16)).toString("base64url"),
+            publicKey: Buffer.from(key).toString("base64url"),
+            enrolledAt: at,
+          };
+          if (!isDevice(device) || (device.kind === "web") !== (device.codeOrigin !== undefined)) {
+            return yield* new DeviceStoreError({ reason: "invalid-device" });
+          }
+          yield* commit({ ...document, devices: [...document.devices, device] });
+          yield* changed({ change: "added", label: device.label, deviceId: device.id }, at);
+          return device;
+        }).pipe(Effect.uninterruptible),
+      ),
+    removeDevice: (id) =>
+      mutex.withPermits(1)(
+        Effect.gen(function* () {
+          const { document } = yield* unlocked;
+          const device = document.devices.find((entry) => entry.id === id);
+          if (!device) return false;
+          const at = yield* commit({
+            ...document,
+            devices: document.devices.filter((entry) => entry.id !== id),
+          });
+          yield* changed({ change: "removed", label: device.label, deviceId: id }, at);
+          return true;
+        }).pipe(Effect.uninterruptible),
+      ),
+    reset: mutex.withPermits(1)(
+      Effect.gen(function* () {
+        yield* writeNewIdentity(true);
+        yield* changed({ change: "reset", label: "" }, yield* nowIso);
+      }).pipe(Effect.uninterruptible),
+    ),
+    updatePolicy,
+    setPlainSession: (id, entry) =>
+      updatePolicy(({ plainSessions }) => ({
+        plainSessions: [
+          ...plainSessions.filter((session) => session.id !== id),
+          ...(entry ? [{ ...entry, id }] : []),
+        ],
+      })),
+    setPlainLink: (id, entry) =>
+      updatePolicy(({ plainLinks }) => ({
+        plainLinks: [
+          ...plainLinks.filter((link) => link.id !== id),
+          ...(entry ? [{ ...entry, id }] : []),
+        ],
+      })),
+    prunePlaintext: mutex.withPermits(1)(
+      Effect.gen(function* () {
+        const { document } = yield* unlocked;
+        const next = prune(document, DateTime.toEpochMillis(yield* DateTime.now));
+        if (next !== document) yield* commit(next);
+      }).pipe(Effect.uninterruptible),
+    ),
+    outsideAgentsEnabled: Effect.gen(function* () {
+      yield* changed({ change: "outside-agents-on", label: "" }, yield* nowIso);
+    }),
+  });
+});
+
+export const layer = Layer.effect(E2eDeviceStore, make);

@@ -60,6 +60,8 @@ const conflict = (error: { readonly message: string }) =>
 const connectErrorCases = {
   CloudLinkRelayConfigInvalidError: badRequest,
   CloudLinkOriginInvalidError: badRequest,
+  CloudLinkOwnerRequiredError: (error: { readonly message: string }) =>
+    Effect.fail(new EnvironmentHttpForbiddenError({ message: error.message })),
   CloudLinkNotLinkedError: badRequest,
   CloudLinkAccountMismatchError: conflict,
   CloudLinkAuthorizationMissingError: unauthorized,

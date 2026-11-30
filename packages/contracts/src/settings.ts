@@ -79,6 +79,14 @@ export const SidebarProjectGroupingMode = Schema.Literals([
 ]);
 export type SidebarProjectGroupingMode = typeof SidebarProjectGroupingMode.Type;
 const DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE: SidebarProjectGroupingMode = "repository";
+export const MIN_HEAVY_SLOTS = 1;
+export const MAX_HEAVY_SLOTS = 8;
+export const HeavySlots = Schema.Int.check(
+  Schema.isBetween({ minimum: MIN_HEAVY_SLOTS, maximum: MAX_HEAVY_SLOTS }),
+);
+export type HeavySlots = typeof HeavySlots.Type;
+const DEFAULT_HEAVY_SLOTS: HeavySlots = 2;
+
 export const MIN_SIDEBAR_THREAD_PREVIEW_COUNT = 1;
 export const MAX_SIDEBAR_THREAD_PREVIEW_COUNT = 15;
 export const SidebarThreadPreviewCount = Schema.Int.check(
@@ -1357,12 +1365,18 @@ export const ServerSettings = Schema.Struct({
   // provider has the most to spare. Off keeps the account last used or asked for. Chats that
   // already run are never moved either way.
   balanceAccounts: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Machine-wide typecheck/test slots shared by every agent. */
+  heavySlots: HeavySlots.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_HEAVY_SLOTS))),
+  /** Optional runner command template for `t3 heavy --remote`; empty uses local slots. */
+  heavyRemote: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   // Chats whose "use your other account" tip the user closed. Kept here, not on a device, so
   // a tip closed on the phone stays closed on the Mac for the lifetime of that chat.
   accountTipDismissedThreads: Schema.Array(Schema.String).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  // Public provider incident feeds are read only while a chat runs. Off shows no incident marks.
+  providerIncidentsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   // Retain the update-era key. On by default so restarts resume the work they
   // interrupted; recovery stops after three automatic continuations in a row.
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
@@ -1399,6 +1413,12 @@ export const ServerSettings = Schema.Struct({
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
   ),
+  /**
+   * Mounts the end-to-end encrypted socket `GET /api/e2e/ws`. Read once at
+   * server start; absent means off. Written only by editing settings.json
+   * (not in `ServerSettingsPatch`) until the end-to-end switch ships.
+   */
+  e2eSocket: Schema.optionalKey(Schema.Boolean),
   /**
    * Per-project overrides of the keys in `PROJECT_SCOPED_SERVER_SETTING_KEYS`,
    * plus `providerInstances`. The source of truth for project
@@ -1449,6 +1469,7 @@ export const ServerSettings = Schema.Struct({
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Leads rate checked subagent results (`grades` on subagent tools) to feed model rankings. */
   subagentGrading: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  teamBoardHandOffs: Schema.optionalKey(Schema.Boolean),
   /** Settings > Agents levels; read through `agentBehaviorLevels`. */
   agentBehavior: AgentBehaviorSettings,
   // Server-stamped on every agentBehavior write, so a phone that sees several servers shows the latest.
@@ -1628,6 +1649,13 @@ export const ServerSettings = Schema.Struct({
   usageModelAliases: Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  /**
+   * Confines T3 Connect's managed `cloudflared` process on macOS so it can
+   * open origin connections only to this server's local port. Off by default;
+   * changes take effect at the next connector start and never restart a
+   * connected tunnel.
+   */
+  confineManagedTunnel: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1835,10 +1863,13 @@ export const ServerSettingsPatch = Schema.Struct({
   keepIdleClaudeChatsWarm: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
   balanceAccounts: Schema.optionalKey(Schema.Boolean),
+  heavySlots: Schema.optionalKey(HeavySlots),
+  heavyRemote: Schema.optionalKey(TrimmedString),
   accountTipDismissedThreads: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Append against the latest server list; avoids replacing another device's dismissal. */
   dismissAccountTipForThread: Schema.optionalKey(TrimmedNonEmptyString),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
+  providerIncidentsEnabled: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   outsideAgents: Schema.optionalKey(Schema.Boolean),
   enableAgentBrowserAccess: Schema.optionalKey(Schema.Boolean),
@@ -1855,6 +1886,9 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
+  rememberChatRuntimeMode: Schema.optionalKey(
+    Schema.Struct({ mode: RuntimeMode, projectId: Schema.optionalKey(ProjectId) }),
+  ),
   /**
    * Per-project entry replacement: each entry replaces that project's whole
    * override set and `null` removes it. Clearing one override means resending

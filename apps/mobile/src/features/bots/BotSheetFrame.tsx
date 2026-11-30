@@ -6,6 +6,7 @@ import { Screen, ScreenStack, ScreenStackHeaderConfig } from "react-native-scree
 import { withUniwind } from "uniwind";
 
 import { AndroidSheetHeader } from "../../components/AndroidScreenHeader";
+import { androidSheetActions } from "./sheetActions";
 import { nativeHeaderScrollEdgeEffects } from "../../native/StackHeader";
 
 const HEADER_SCROLL_EDGE_EFFECTS = nativeHeaderScrollEdgeEffects(Platform.OS, Platform.Version);
@@ -35,7 +36,13 @@ export function BotSheetFrame(props: {
   if (Platform.OS !== "ios") {
     return (
       <View collapsable={false} className="flex-1 bg-sheet">
-        <AndroidSheetHeader title={props.title} onBack={() => navigation.goBack()} />
+        <AndroidSheetHeader
+          title={props.title}
+          onBack={() => navigation.goBack()}
+          // Back already closes; a sheet's own action (Link, Save, Send) is a checkmark, as on
+          // other Android forms.
+          actions={androidSheetActions(props.action)}
+        />
         <KeyboardAvoidingView automaticOffset behavior="padding" className="flex-1">
           {props.children}
         </KeyboardAvoidingView>

@@ -503,6 +503,16 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                     />
                     <View className="border-t border-border-subtle">
                       <SettingsSwitchRow
+                        icon="exclamationmark.triangle"
+                        label="Check provider incidents"
+                        subtitle="While a chat runs, check public provider status pages and mark open incidents. No account or machine details are sent."
+                        value={uniform("providerIncidentsEnabled")}
+                        disabled={disabledFor("providerIncidentsEnabled")}
+                        onValueChange={(value) => write({ providerIncidentsEnabled: value })}
+                      />
+                    </View>
+                    <View className="border-t border-border-subtle">
+                      <SettingsSwitchRow
                         icon="arrow.uturn.forward"
                         label="Continue after restart"
                         subtitle={

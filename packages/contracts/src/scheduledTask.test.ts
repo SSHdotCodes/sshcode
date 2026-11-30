@@ -108,3 +108,28 @@ it.each([undefined, false, true])(
     expect(decodeList({ tasks: [task] }).tasks[0]?.accountPinned).toBe(accountPinned);
   },
 );
+
+describe("webhook schedules", () => {
+  it.each([undefined, false, true])(
+    "round trips optional showUnsignedRequestParts=%s on reads and writes",
+    (showUnsignedRequestParts) => {
+      const readSchedule = {
+        type: "webhook",
+        signature: null,
+        ...(showUnsignedRequestParts === undefined ? {} : { showUnsignedRequestParts }),
+      };
+      const writeSchedule = {
+        type: "webhook",
+        ...(showUnsignedRequestParts === undefined ? {} : { showUnsignedRequestParts }),
+      };
+      const decodedRead = decodeSchedule(readSchedule);
+      const decodedWrite = decodeUpsertSchedule(writeSchedule);
+      expect(decodedRead.type === "webhook" ? decodedRead.showUnsignedRequestParts : null).toBe(
+        showUnsignedRequestParts,
+      );
+      expect(decodedWrite.type === "webhook" ? decodedWrite.showUnsignedRequestParts : null).toBe(
+        showUnsignedRequestParts,
+      );
+    },
+  );
+});

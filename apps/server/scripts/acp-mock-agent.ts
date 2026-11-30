@@ -133,6 +133,13 @@ const newSessionErrorData =
         process.env.T3_ACP_NEW_SESSION_ERROR_DATA,
       );
 const failPromptOrdinal = Number(process.env.T3_ACP_FAIL_PROMPT_ORDINAL);
+// Context sizes reported by prompt n (1-based) as a usage_update; empty entries send none.
+const usageUsedTokensByPrompt = (process.env.T3_ACP_USAGE_USED_TOKENS ?? "").split(",");
+// Prompts (1-based) answered with stopReason "refusal" or "cancelled".
+const promptOrdinals = (name: string) =>
+  new Set((process.env[name] ?? "").split(",").filter(Boolean).map(Number));
+const refusePromptOrdinals = promptOrdinals("T3_ACP_REFUSE_PROMPT_ORDINALS");
+const cancelPromptOrdinals = promptOrdinals("T3_ACP_CANCEL_PROMPT_ORDINALS");
 const compactionPromptOrdinals = new Set(
   (process.env.T3_ACP_COMPACTION_PROMPT_ORDINALS ?? "").split(",").map(Number),
 );
@@ -142,6 +149,9 @@ const exitOnSetConfigOption = process.env.T3_ACP_EXIT_ON_SET_CONFIG_OPTION === "
 const omitModelConfigOption = process.env.T3_ACP_OMIT_MODEL_CONFIG_OPTION === "1";
 const emitEmptyDefaultAgentOption = process.env.T3_ACP_EMIT_EMPTY_DEFAULT_AGENT_OPTION === "1";
 const promptResponseText = process.env.T3_ACP_PROMPT_RESPONSE_TEXT;
+const decodeResponseChunks = Schema.decodeSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const responseChunks = process.env.T3_ACP_PROMPT_RESPONSE_CHUNKS;
+const replayChunks = process.env.T3_ACP_REPLAY_RESPONSE_CHUNKS;
 const initialGrokReasoningEffort =
   process.env.T3_ACP_INITIAL_GROK_REASONING_EFFORT?.trim() || undefined;
 const promptDelayMs = Number(process.env.T3_ACP_PROMPT_DELAY_MS ?? "0");
@@ -768,6 +778,7 @@ const program = Effect.gen(function* () {
   yield* agent.handleResumeSession((request) =>
     Effect.gen(function* () {
       yield* requireAuthentication();
+      if (replayChunks !== undefined) emitLoadReplayNotifications(request.sessionId);
       yield* agent.client.sessionUpdate({
         sessionId: request.sessionId,
         update: {
@@ -793,7 +804,7 @@ const program = Effect.gen(function* () {
     }),
   );
 
-  const emitLoadReplayNotifications = (requestedSessionId: string) => {
+  function emitLoadReplayNotifications(requestedSessionId: string) {
     writeJsonRpcNotification("session/update", {
       _meta: { isReplay: true },
       sessionId: requestedSessionId,
@@ -805,16 +816,20 @@ const program = Effect.gen(function* () {
         status: "completed",
       },
     });
-    writeJsonRpcNotification("session/update", {
-      _meta: { isReplay: true },
-      sessionId: requestedSessionId,
-      update: {
-        sessionUpdate: "agent_message_chunk",
-        messageId: "mock-agent-message",
-        content: { type: "text", text: "replayed assistant text" },
-      },
-    });
-  };
+    for (const text of replayChunks === undefined
+      ? ["replayed assistant text"]
+      : decodeResponseChunks(replayChunks)) {
+      writeJsonRpcNotification("session/update", {
+        _meta: { isReplay: true },
+        sessionId: requestedSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "mock-agent-message",
+          content: { type: "text", text },
+        },
+      });
+    }
+  }
 
   yield* agent.handleLoadSession((request) =>
     Effect.gen(function* () {
@@ -1218,7 +1233,10 @@ const program = Effect.gen(function* () {
       }
       if (
         process.env.T3_ACP_CRASH_PROMPT === "1" &&
-        request.prompt.some((part) => part.type === "text" && part.text === "crash now")
+        // Also when the request carries instruction blocks before it.
+        request.prompt.some(
+          (part) => part.type === "text" && String(part.text).includes("crash now"),
+        )
       ) {
         return yield* Effect.sync(() => process.exit(23));
       }
@@ -1778,6 +1796,23 @@ const program = Effect.gen(function* () {
 
       if (Number.isFinite(promptDelayMs) && promptDelayMs > 0) {
         yield* Effect.sleep(`${promptDelayMs} millis`);
+      }
+
+      // "a|b" reports a, then b, in the same prompt (a drop within one step).
+      for (const usedTokens of (usageUsedTokensByPrompt[promptCount - 1] ?? "").split("|")) {
+        if (usedTokens.trim() === "") continue;
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: { sessionUpdate: "usage_update", used: Number(usedTokens), size: 1_048_576 },
+        });
+      }
+
+      if (refusePromptOrdinals.has(promptCount)) {
+        return yield* finishPrompt(requestedSessionId, "refusal");
+      }
+      if (cancelPromptOrdinals.has(promptCount)) {
+        yield* sayAntigravity(requestedSessionId, "Stopping here.");
+        return yield* finishPrompt(requestedSessionId, "cancelled");
       }
 
       if (compactionPromptOrdinals.has(promptCount)) {
@@ -3921,21 +3956,52 @@ const program = Effect.gen(function* () {
         },
       });
 
-      yield* agent.client.sessionUpdate({
-        sessionId: requestedSessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          messageId: "mock-agent-message",
-          content: {
-            type: "text",
-            text:
-              promptResponseText ??
-              (qaFixture
-                ? "QA sandbox ready. This is a canned reply from the local fixture."
-                : "hello from mock"),
+      const reply =
+        promptResponseText ??
+        (qaFixture
+          ? "QA sandbox ready. This is a canned reply from the local fixture."
+          : "hello from mock");
+      if (process.env.T3_ACP_RECITE_INSTRUCTIONS === "1") {
+        const firstBlock = request.prompt.find((block) => block.type === "text");
+        const sentInstructions =
+          firstBlock?.type === "text" && typeof firstBlock.text === "string"
+            ? /^<t3_code_instructions>\n([\s\S]*?)\n<\/t3_code_instructions>\n/.exec(
+                firstBlock.text,
+              )?.[1]
+            : undefined;
+        if (sentInstructions === undefined || sentInstructions.length < 420) {
+          throw new Error("The recitation fixture requires a full ACP instruction block.");
+        }
+        const echo = sentInstructions.slice(71, 510);
+        for (const [messageId, text] of [
+          ["reply", reply],
+          ["recitation", echo.slice(0, 180)],
+          ["recitation", echo.slice(180)],
+          ["another-item", "<SYSTEM_MESSAGE>\nInvented result."],
+        ] as const) {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId,
+              content: { type: "text", text },
+            },
+          });
+        }
+        return yield* finishPrompt(requestedSessionId, "end_turn");
+      }
+      for (const text of responseChunks === undefined
+        ? [reply]
+        : decodeResponseChunks(responseChunks)) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            messageId: "mock-agent-message",
+            content: { type: "text", text },
           },
-        },
-      });
+        });
+      }
 
       return yield* finishPrompt(requestedSessionId, "end_turn");
     }),

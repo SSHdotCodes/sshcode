@@ -14,27 +14,42 @@ import { Inflate, DecodeUTF8 } from "fflate";
 
 import { loadMarksEnabled, markLoad } from "../loadMarks.ts";
 
-/** Feed bounded input pieces so a single inflate allocation cannot expand the entire message. */
-function inflateMessage(data: Uint8Array): string {
-  if (data.byteLength > WS_MESSAGE_MAX_COMPRESSED_BYTES) {
-    throw new Error("Compressed WebSocket message exceeds size limit");
-  }
+/**
+ * Inflate raw DEFLATE, feeding bounded input pieces so a single inflate allocation cannot
+ * expand the entire message. Throws once the output passes `maxOutputBytes`, on invalid
+ * DEFLATE, and on a stream cut short.
+ */
+export function inflateRawBounded(
+  data: Uint8Array,
+  maxOutputBytes: number,
+  onPart: (part: Uint8Array, final: boolean) => void,
+  what = "WebSocket message",
+): void {
   let size = 0;
-  const text: string[] = [];
-  const decoder = new DecodeUTF8((part) => {
-    text.push(part);
-  });
   const inflater = new Inflate((part, final) => {
     size += part.byteLength;
-    if (size > WS_MESSAGE_MAX_DECOMPRESSED_BYTES) {
-      throw new Error("Decompressed WebSocket message exceeds size limit");
+    if (size > maxOutputBytes) {
+      throw new Error(`Decompressed ${what} exceeds size limit`);
     }
-    decoder.push(part, final);
+    onPart(part, final);
   });
   // Raw DEFLATE expands at most about 1032x, bounding each output to roughly 1 MiB.
   for (let offset = 0; offset < data.byteLength; offset += 1024) {
     inflater.push(data.subarray(offset, offset + 1024), offset + 1024 >= data.byteLength);
   }
+}
+
+function inflateMessage(data: Uint8Array): string {
+  if (data.byteLength > WS_MESSAGE_MAX_COMPRESSED_BYTES) {
+    throw new Error("Compressed WebSocket message exceeds size limit");
+  }
+  const text: string[] = [];
+  const decoder = new DecodeUTF8((part) => {
+    text.push(part);
+  });
+  inflateRawBounded(data, WS_MESSAGE_MAX_DECOMPRESSED_BYTES, (part, final) =>
+    decoder.push(part, final),
+  );
   return text.join("");
 }
 

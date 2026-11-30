@@ -70,7 +70,7 @@ describe("subagentSeen", () => {
     expect(check("pnpm exec tsc-rs --noEmit > log 2>&1; echo $?", 0)?.passed).toBeUndefined();
     expect(check("pnpm exec tsc-rs --noEmit || true", 0)?.passed).toBeUndefined();
     // A project's own test script counts as a check too.
-    expect(check("zsh scripts/sshcode-release/selftest.sh", 0)?.passed).toBe(true);
+    expect(check("zsh scripts/checks/selftest.sh", 0)?.passed).toBe(true);
     expect(check("npm test", 1)?.passed).toBe(false);
     expect(check("npm test & echo done", 0)?.passed).toBeUndefined();
     expect(check("/bin/zsh -lc 'cd /repo && pnpm exec tsc-rs --noEmit 2>&1'", 0)?.passed).toBe(

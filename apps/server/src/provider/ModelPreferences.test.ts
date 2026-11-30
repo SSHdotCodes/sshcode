@@ -105,6 +105,33 @@ it.effect("new releases inherit the family preference and never return a superse
   }).pipe(Effect.provide(dependencies())),
 );
 
+it.effect("keeps a saved Claude-route preference and reports the model's actual family", () =>
+  Effect.gen(function* () {
+    const service = yield* ModelPreferences.ModelPreferences;
+    const result = yield* service.lookup({ task: "review" });
+    expect(result.recommendations).toEqual([
+      { family: "hy", providerInstanceId: instanceId, model: "hy4-flash-dev", tier: "A" },
+    ]);
+    const settings = yield* ServerSettings.ServerSettingsService;
+    expect((yield* settings.getSettings).modelRankings[0]?.entries).toEqual([
+      { id: "claude", family: "claude", label: "Claude", tier: "A" },
+    ]);
+  }).pipe(
+    Effect.provide(
+      dependencies(
+        [
+          {
+            ...category,
+            entries: [{ id: "claude", family: "claude", label: "Claude", tier: "A" }],
+            order: ["claude"],
+          },
+        ],
+        [{ ...provider(["hy4-flash-dev"]), driver: ProviderDriverKind.make("claudeAgent") }],
+      ),
+    ),
+  ),
+);
+
 it.effect("prefers a current provider default within a family without pinning its version", () =>
   Effect.gen(function* () {
     const result = yield* (yield* ModelPreferences.ModelPreferences).lookup({ task: "review" });

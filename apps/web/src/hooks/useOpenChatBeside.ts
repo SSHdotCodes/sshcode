@@ -14,9 +14,9 @@ export function useOpenChatBeside() {
   const active = useParams({ strict: false, select: resolveThreadRouteRef });
   const navigate = useNavigate();
   return useCallback(
-    async (beside: ScopedThreadRef) => {
-      if (!active || !isSplittableChat(active) || !isSplittableChat(beside)) return;
-      useSplitChatStore.getState().openBeside(active, beside);
+    async (beside: ScopedThreadRef, from = active) => {
+      if (!from || !isSplittableChat(from) || !isSplittableChat(beside)) return;
+      useSplitChatStore.getState().openBeside(from, beside);
       await navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(beside) });
     },
     [active, navigate],

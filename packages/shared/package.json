@@ -7,10 +7,6 @@
       "types": "./src/acpComposer.ts",
       "import": "./src/acpComposer.ts"
     },
-    "./guestPrompt": {
-      "types": "./src/guestPrompt.ts",
-      "import": "./src/guestPrompt.ts"
-    },
     "./messagePreview": {
       "types": "./src/messagePreview.ts",
       "import": "./src/messagePreview.ts"
@@ -94,6 +90,62 @@
     "./advertisedEndpoint": {
       "types": "./src/advertisedEndpoint.ts",
       "import": "./src/advertisedEndpoint.ts"
+    },
+    "./e2e/controlClient": {
+      "types": "./src/e2e/controlClient.ts",
+      "import": "./src/e2e/controlClient.ts"
+    },
+    "./e2e/noise": {
+      "types": "./src/e2e/noise.ts",
+      "import": "./src/e2e/noise.ts"
+    },
+    "./e2e/primitives": {
+      "types": "./src/e2e/primitives.ts",
+      "import": "./src/e2e/primitives.ts"
+    },
+    "./e2e/node": {
+      "types": "./src/e2e/node.ts",
+      "import": "./src/e2e/node.ts"
+    },
+    "./e2e/webCrypto": {
+      "types": "./src/e2e/webCrypto.ts",
+      "import": "./src/e2e/webCrypto.ts"
+    },
+    "./e2e/records": {
+      "types": "./src/e2e/records.ts",
+      "import": "./src/e2e/records.ts"
+    },
+    "./e2e/streams": {
+      "types": "./src/e2e/streams.ts",
+      "import": "./src/e2e/streams.ts"
+    },
+    "./e2e/enrollment": {
+      "types": "./src/e2e/enrollment.ts",
+      "import": "./src/e2e/enrollment.ts"
+    },
+    "./e2e/keyStores": {
+      "types": "./src/e2e/keyStores.ts",
+      "import": "./src/e2e/keyStores.ts"
+    },
+    "./e2e/client/socket": {
+      "types": "./src/e2e/client/socket.ts",
+      "import": "./src/e2e/client/socket.ts"
+    },
+    "./e2e/client/pseudoOrigin": {
+      "types": "./src/e2e/client/pseudoOrigin.ts",
+      "import": "./src/e2e/client/pseudoOrigin.ts"
+    },
+    "./e2e/client/rpcSocket": {
+      "types": "./src/e2e/client/rpcSocket.ts",
+      "import": "./src/e2e/client/rpcSocket.ts"
+    },
+    "./e2e/client/trustStore": {
+      "types": "./src/e2e/client/trustStore.ts",
+      "import": "./src/e2e/client/trustStore.ts"
+    },
+    "./e2e/client/publicPolicy": {
+      "types": "./src/e2e/client/publicPolicy.ts",
+      "import": "./src/e2e/client/publicPolicy.ts"
     },
     "./agentAwareness": {
       "types": "./src/agentAwareness.ts",

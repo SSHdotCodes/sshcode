@@ -1,17 +1,28 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ProviderInstanceId, type ProviderOptionSelection } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ModelFavorite as ModelFavoriteSchema,
+  type ProviderOptionSelection,
+} from "@t3tools/contracts";
 
 import type { ModelOption } from "../../lib/modelOptions";
 import {
   canCommitPendingModel,
+  favoriteModelOptions,
   favoritesFirst,
   modelMatchesCatalogQuery,
   orderFavoriteRows,
   pendingModelAfterPress,
+  planModelFavoriteToggle,
   providerSectionIsCollapsed,
   threadSettingsListItems,
 } from "./thread-settings-sheet-state";
+
+type ModelFavorite = typeof ModelFavoriteSchema.Type;
 
 function modelOption(
   model: string,
@@ -34,6 +45,98 @@ function modelOption(
     },
   };
 }
+
+describe("model favorites across computers", () => {
+  const mac = EnvironmentId.make("mac");
+  const tower = EnvironmentId.make("tower");
+  const offline = EnvironmentId.make("offline");
+  const macAccount = ProviderInstanceId.make("codex_personal");
+  const towerAccount = ProviderInstanceId.make("codex_work");
+  const otherDriver = ProviderDriverKind.make("acp");
+  const macFavorite = { provider: macAccount, model: "shared-model" };
+  const towerFavorite = { provider: towerAccount, model: "shared-model" };
+  const option = {
+    ...modelOption("shared-model"),
+    key: "codex_work:shared-model",
+    selection: { instanceId: towerAccount, model: "shared-model" },
+  };
+
+  function config(favorites: ReadonlyArray<ModelFavorite>) {
+    return {
+      providers: [],
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        favorites,
+        providerInstances: {
+          [macAccount]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+          [towerAccount]: { driver: ProviderDriverKind.make("codex"), enabled: true, config: {} },
+        },
+      },
+    };
+  }
+
+  it("puts a Mac star first on Tower across instance IDs without matching another driver", () => {
+    const sameIdOtherDriver = { ...option, key: "acp:shared-model", providerDriver: otherDriver };
+    const options = [sameIdOtherDriver, option];
+    const starred = favoriteModelOptions(
+      options,
+      new Map([
+        [mac, config([macFavorite])],
+        [tower, config([])],
+      ]),
+      tower,
+      [],
+    );
+
+    expect(starred).toEqual([option]);
+    expect(favoritesFirst(options, new Set(starred.map((model) => model.key)))).toEqual([
+      option,
+      sameIdOtherDriver,
+    ]);
+  });
+
+  it("writes a new star only to the computer whose picker is open", () => {
+    expect([
+      ...planModelFavoriteToggle({
+        option,
+        configs: new Map([
+          [mac, config([])],
+          [tower, config([])],
+        ]),
+        pickerEnvironmentId: tower,
+        connectedEnvironmentIds: new Set([mac, tower]),
+        legacyFavorites: [],
+      }),
+    ]).toEqual([[tower, { setModelFavorites: [{ ...towerFavorite, favorite: true }] }]]);
+  });
+
+  it("removes every matching connected star and leaves offline stars alone", () => {
+    expect([
+      ...planModelFavoriteToggle({
+        option,
+        configs: new Map([
+          [mac, config([macFavorite, towerFavorite])],
+          [tower, config([towerFavorite])],
+          [offline, config([macFavorite])],
+        ]),
+        pickerEnvironmentId: tower,
+        connectedEnvironmentIds: new Set([mac, tower]),
+        legacyFavorites: [],
+      }),
+    ]).toEqual([
+      [
+        mac,
+        {
+          setModelFavorites: [macFavorite, towerFavorite].map((favorite) => ({
+            ...favorite,
+            favorite: false,
+          })),
+        },
+      ],
+      [tower, { setModelFavorites: [{ ...towerFavorite, favorite: false }] }],
+    ]);
+  });
+});
 
 describe("thread settings sheet state", () => {
   const catalogItems = [

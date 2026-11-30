@@ -188,6 +188,11 @@ running is left alone.
 For Antigravity's Google callback on a remote host, see
 [remote sign-in](./providers-antigravity.md#sign-in-from-a-remote-device).
 
+To sign in to Muse on a remote computer, select that computer in **Settings →
+Providers** on desktop or **Settings → Provider accounts** on your phone. Choose
+**Sign in** on the Muse card, then open the link and enter the code shown. Keep
+the provider settings open until sign-in finishes.
+
 ## Browser on a remote environment
 
 Browser tabs belong to the environment, so you and your agents see the same
@@ -196,10 +201,9 @@ directly. Every other device, and the desktop app for other environments,
 streams them from the host. Agents keep using them while no device is
 connected, and `localhost` addresses reach servers on the host.
 
-The first tab downloads a headless Chrome, about 120 MB, into the SSHCode home. It
-is the same browser [HTML renders](html-renders.md) use, so a host downloads it
-only once. Some Linux hosts need [setup](#browser-host-setup) before it can
-start.
+On Linux, install Google Chrome at `/usr/bin/google-chrome` to use browser tabs
+and [HTML renders](html-renders.md). On other supported hosts, the first tab
+downloads the shared headless Chrome into the SSHCode data folder.
 
 Agent tabs have separate storage and share a Chromium process. Take control before
 typing into an agent's tab, then release control when you want the agent to
@@ -217,8 +221,7 @@ apps.
 
 ### Browser host setup
 
-macOS, Windows, and Linux desktops run the browser as is. Some Linux hosts need
-one-time setup: Ubuntu 23.10 and later block the sandbox the browser runs in,
+Some Linux hosts need one-time setup after installing Chrome: Ubuntu 23.10 and later block the sandbox the browser runs in,
 and minimal images and containers lack libraries it loads. When that happens,
 the server says so at startup, and browser tabs and HTML previews show the
 command to run on the host:

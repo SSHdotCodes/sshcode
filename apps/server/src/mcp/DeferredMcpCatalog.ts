@@ -4,42 +4,22 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+// oxlint-disable-next-line t3code/no-raw-mcp-registration -- The dispatcher only re-enters visible tools; their own McpToolAccess checks still run.
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import {
-  agentToolListVisible,
+  agentToolListForScope,
+  unsupportedHostToolMessage,
   type ToolsCatalogTransform,
   withoutGrades,
+  withTeamBoardHandOffs,
 } from "./AgentToolCatalog.ts";
 import { currentAgentToolPolicyState } from "./AgentToolPolicy.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { withCompactAgentCatalog } from "./EagerAgentToolCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-
-export function deferredMcpHarness(
-  instances: Readonly<
-    Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
-  >,
-  id: string | undefined,
-): "devin" | "muse" | undefined {
-  if (id === undefined) return undefined;
-  const instance = instances[id];
-  const driver = instance?.driver ?? id;
-  if (driver === "muse") return "muse";
-  if (driver !== "acpRegistry") return undefined;
-  const config = instance?.config;
-  if (typeof config !== "object" || config === null) return undefined;
-  return ("agentId" in config &&
-    typeof config.agentId === "string" &&
-    config.agentId.trim() === "devin") ||
-    ("commandPath" in config &&
-      typeof config.commandPath === "string" &&
-      /(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu.test(config.commandPath.trim()))
-    ? "devin"
-    : undefined;
-}
 
 // Includes every identifiable Muse call in the sample and 57% of the broader
 // T3 calls. The small search and preview schemas keep the full fixture below 10 KB.
@@ -77,6 +57,7 @@ const purposes: Readonly<Record<string, string>> = {
   device_screenshot: "Capture device image",
   list_api_keys: "List saved key names",
   list_scheduled_tasks: "List project schedules",
+  merge_task: "Validate subagent merge; return apply command.",
   message_bot: "Tell the user's bot",
   model_preferences: "Read user model rankings",
   monitor_list: "List monitors and logs",
@@ -219,6 +200,7 @@ const errorResult = (text: string) =>
 export const layerDeferredMcpDispatcher = Layer.effectDiscard(
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    // oxlint-disable-next-line t3code/no-raw-mcp-registration -- This meta-tool performs no action itself; dispatch reaches only visible tools through their checked handlers.
     yield* server.addTool({
       tool: dispatcher,
       annotations: Context.empty(),
@@ -234,30 +216,21 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
               McpInvocationContext.McpInvocationContext,
             );
             const settings = yield* currentAgentToolPolicyState;
-            if (
-              !settings.available ||
-              (settings.agentBehavior.tokens !== "low" &&
-                !deferredMcpHarness(settings.providerInstances, scope?.thread?.providerInstanceId))
-            )
-              return errorResult("Deferred tools are unavailable for this chat.");
+            const unsupported = unsupportedHostToolMessage(name, settings.hostPlatform);
+            if (unsupported) return errorResult(unsupported);
             const chatControls = Context.getOrUndefined(
               fiber.context,
               ChatControls.ChatControls,
             ) ?? { subagentsEnabled: () => true };
             const entry = server.tools.find(({ tool }) => tool.name === name);
             const board = Context.getOrUndefined(fiber.context, TeamBoard.TeamBoard);
+            const catalog = agentToolListForScope(settings, scope, chatControls, board?.toolListed);
             if (
-              name === T3_MCP_DISPATCH_TOOL ||
-              !entry ||
-              !agentToolListVisible(
-                settings.policy,
-                name,
-                scope,
-                chatControls,
-                settings.agentBehavior,
-                board?.toolListed,
-              )
+              !settings.available ||
+              (settings.agentBehavior.tokens !== "low" && !catalog.deferred)
             )
+              return errorResult("Deferred tools are unavailable for this chat.");
+            if (!entry || !catalog.visible(name))
               return errorResult("Tool is unavailable. Use a name from the catalog.");
             const client = Context.getOrUndefined(fiber.context, McpSchema.McpServerClient);
             const enabledWhen = Context.getOrUndefined(entry.annotations, McpSchema.EnabledWhen);
@@ -268,7 +241,9 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
                 .callTool({ name, arguments: input })
                 .pipe(Effect.provideService(McpSchema.McpServerClient, client));
             const compact = withCompactAgentCatalog({ ...entry.tool });
-            const tool = settings.grading ? compact : withoutGrades(compact);
+            const tool = withTeamBoardHandOffs(settings.teamBoardHandOffs)(
+              settings.grading ? compact : withoutGrades(compact),
+            );
             return new McpSchema.CallToolResult({
               content: [
                 {

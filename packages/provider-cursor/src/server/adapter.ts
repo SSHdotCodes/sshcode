@@ -2167,18 +2167,25 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 .map((skill) => skill.name),
             );
           }
+          const prompt = providerMessageTextWithAttachmentPaths({
+            text:
+              cursorSkillNames === undefined
+                ? rawText
+                : rewriteCursorSkillMentions(rawText, cursorSkillNames),
+            attachments: turnInput.message.attachments,
+            resolveAttachmentPath: host.resolveAttachmentPath,
+          });
+          // Cursor has no developer prompt field. Bootstrap the rules and runtime line once
+          // per opened agent and again after /compress: a handoff, restart or compaction
+          // leaves no copy we can trust. Native slash commands (a rewritten skill mention
+          // too) stay unadorned and do not acknowledge delivery.
+          const bootstrap = includeRuntimeInstructions && !prompt.trimStart().startsWith("/");
           const userText = t3OrchestrationPromptForFirstRun({
             isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
             subagentsEnabled: yield* SubagentsEnabled,
-            prompt: providerMessageTextWithAttachmentPaths({
-              text:
-                cursorSkillNames === undefined
-                  ? rawText
-                  : rewriteCursorSkillMentions(rawText, cursorSkillNames),
-              attachments: turnInput.message.attachments,
-              resolveAttachmentPath: host.resolveAttachmentPath,
-            }),
-            runOrdinal: turnInput.runOrdinal,
+            prompt,
+            // The helper wraps only run 1; here the opened agent decides.
+            runOrdinal: bootstrap ? 1 : 0,
             hasT3Mcp: mcpServers !== undefined,
             threadId: turnInput.threadId,
           });
@@ -2216,14 +2223,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               detail: "Cursor turn requires non-empty text or attachments.",
             });
           }
-          // Cursor has no developer prompt field. Bootstrap once per opened context;
-          // native slash commands must stay unadorned and do not acknowledge delivery.
-          // Check the text Cursor receives: a rewritten skill mention is a slash
-          // command too, and trailing context would become its arguments.
-          const text =
-            includeRuntimeInstructions && !userText.trimStart().startsWith("/")
-              ? `${userText}\n\n${buildRuntimeInstructions({ harness: "Cursor" })}`
-              : userText;
+          const text = bootstrap
+            ? `${userText}\n\n${buildRuntimeInstructions({ harness: "Cursor" })}`
+            : userText;
           return images.length === 0
             ? text
             : ({

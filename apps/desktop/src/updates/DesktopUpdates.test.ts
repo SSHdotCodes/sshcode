@@ -1146,20 +1146,58 @@ describe("install when idle", () => {
     return { harness, settle, run };
   };
 
-  it.effect("installs at once when no chat is working or no backend can say", () =>
-    Effect.forEach([Option.some(0), Option.none<number>()], (working) => {
-      const { harness, run } = downloaded(() => working);
-      return run((updates) =>
-        Effect.gen(function* () {
-          const result = yield* updates.installWhenIdle;
-          assert.isTrue(result.accepted);
-          assert.equal(harness.quitAndInstalls(), 1);
-          assert.equal(harness.activityQueries(), 1);
-          assert.isUndefined(result.state.installWhenIdle);
-        }),
-      );
-    }),
-  );
+  it.effect("installs at once when no chat is working", () => {
+    const { harness, run } = downloaded(() => Option.some(0));
+    return run((updates) =>
+      Effect.gen(function* () {
+        const result = yield* updates.installWhenIdle;
+        assert.isTrue(result.accepted);
+        assert.equal(harness.quitAndInstalls(), 1);
+        assert.equal(harness.activityQueries(), 1);
+        assert.isUndefined(result.state.installWhenIdle);
+      }),
+    );
+  });
+
+  // Ruling 2: unknown is not idle. With no count ever seen, three silent polls install.
+  it.effect("installs after three unanswered polls when no backend ever said", () => {
+    const { harness, settle, run } = downloaded(() => Option.none());
+    return run((updates) =>
+      Effect.gen(function* () {
+        const result = yield* updates.installWhenIdle;
+        assert.isTrue(result.accepted);
+        assert.isFalse(result.completed);
+        assert.equal(harness.quitAndInstalls(), 0);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 0);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 1);
+        assert.equal(harness.activityQueries(), 3);
+      }),
+    );
+  });
+
+  it.effect("keeps waiting when a count arrives after an unanswered first poll", () => {
+    let working: Option.Option<number> = Option.none();
+    const { harness, settle, run } = downloaded(() => working);
+    return run((updates) =>
+      Effect.gen(function* () {
+        yield* updates.installWhenIdle;
+        working = Option.some(1);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.deepEqual((yield* updates.getState).installWhenIdle, { working: 1 });
+        working = Option.none();
+        for (let poll = 0; poll < 4; poll++) {
+          yield* TestClock.adjust(Duration.seconds(5));
+          yield* settle;
+        }
+        assert.equal(harness.quitAndInstalls(), 0);
+      }),
+    );
+  });
 
   it.effect("waits for working chats, confirms a zero, then installs", () => {
     let working = Option.some(2);
@@ -1237,6 +1275,40 @@ describe("install when idle", () => {
         assert.isTrue(now.accepted);
         assert.equal(harness.quitAndInstalls(), 1);
         assert.isUndefined(now.state.installWhenIdle);
+      }),
+    );
+  });
+
+  // Review: under require, a single transient control error (401 challenge eviction/expiry or
+  // 500 DB lock) falls back to a 404 main route and returns Option.none(). Once chats are
+  // already known to be working, one failed poll must not break out and quit-and-install.
+  it.effect("does not cut working chats when a single poll fails after chats were working", () => {
+    let working: Option.Option<number> = Option.some(2);
+    const { harness, settle, run } = downloaded(() => working);
+    return run((updates) =>
+      Effect.gen(function* () {
+        const result = yield* updates.installWhenIdle;
+        assert.isTrue(result.accepted);
+        assert.deepEqual(result.state.installWhenIdle, { working: 2 });
+        assert.equal(harness.quitAndInstalls(), 0);
+
+        working = Option.none();
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 0);
+
+        working = Option.some(1);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 0);
+        assert.deepEqual((yield* updates.getState).installWhenIdle, { working: 1 });
+
+        working = Option.some(0);
+        yield* TestClock.adjust(Duration.seconds(5));
+        yield* settle;
+        yield* TestClock.adjust(Duration.seconds(2));
+        yield* settle;
+        assert.equal(harness.quitAndInstalls(), 1);
       }),
     );
   });

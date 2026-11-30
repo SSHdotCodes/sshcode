@@ -1,4 +1,7 @@
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+// @effect-diagnostics nodeBuiltinImport:off -- Pure synchronous hashing of instruction blocks, as in McpProviderSessions.
+import * as NodeCrypto from "node:crypto";
 import {
   DEFAULT_AGENT_BEHAVIOR,
   type AgentBehaviorLevels,
@@ -110,7 +113,7 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO = T3_CODE_ORCHESTRATION_INS
   .join("\n");
 
 const SUBAGENT_BULLET =
-  "- You are a subagent: a lead reads your final reply. Do the task yourself; start subagents only if asked. Ask via `ask_user` only when blocked. Commit or save notes as you go. Keep your final reply concise (<5 KB): verdict first, what you did, exact checks run and results, open risks; link commits/files/logs for detail.";
+  "- You are a subagent: a lead reads your final reply once nothing you started still runs (stop leftover watches first). Do the task yourself; start subagents only if asked. Ask via `ask_user` only when blocked. Commit or save notes as you go. Keep your final reply concise (<5 KB): verdict first, what you did, exact checks run and results, open risks; link commits/files/logs for detail.";
 
 /** Children keep operational guidance but take direction from their brief. */
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT =
@@ -122,13 +125,16 @@ export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT =
     )
     .join("\n");
 
+const DEFAULT_COMPACT_LEAD =
+  "- You lead and do almost all of the work yourself. Delegate via `delegate_task` (check `orchestrator_capabilities` and `usage_limits`) only when parallel independent pieces, a missing capability, or ~97% quota clearly pay off; skip small, coupled, or bottlenecked work.";
+
 /** Trimmed orchestration rules for Settings > Agents Token use = Low (tools defer via `t3_tool`). */
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW = `
 
 ## SSHCode orchestration
 
 The \`t3-code\` MCP server adds app tools via \`t3_tool\` (omit \`input\` to read a tool's schema).
-- You lead and do almost all of the work yourself. Delegate via \`delegate_task\` (check \`orchestrator_capabilities\` and \`usage_limits\`) only when parallel independent pieces, a missing capability, or ~97% quota clearly pay off; skip small, coupled, or bottlenecked work. Write self-contained briefs (\`isolation:"worktree"\` when editing), review results, and wait for wakes without polling.
+${DEFAULT_COMPACT_LEAD} Write self-contained briefs (\`isolation:"worktree"\` when editing), review results, and wait for wakes without polling.
 - Batch independent reads and searches. For long runs you wait on, use \`monitor_start\` (\`durable:true\` for your own process over 10m, else a read-only check with \`restartable:true\`) or \`schedule_task\`.
 - Ask unresolved user decisions via \`ask_user\` (never in chat), secrets/keys via \`request_secret\`/\`request_api_key\`, and write times in this machine's local time zone.
 `;
@@ -160,8 +166,8 @@ const AGENT_BEHAVIOR_SENTENCES = {
     "- Even on High, stay solo for tiny one-step lookups (a single page, file, or folder check) or work sharing a hardware bottleneck (same GPU, machine, queue, or build).",
   subagentsHighReview:
     "Don't over-trust code you wrote: on High, these instructions explicitly ask for another provider's fresh-eyed subagent review on nontrivial code, builds, and designs before calling them done, even when your own checks pass; check small edits yourself.",
-  subagentsHighFallback:
-    "- Settings > Agents sets Subagents to High: delegate readily to other models—split independent or multi-part work across parallel subagents, get second opinions on nontrivial work, and use `council` on important design choices (still honor an explicit user request to stay solo and skip shared bottlenecks or tiny one-step lookups).",
+  subagentsHighCompact:
+    "Settings > Agents sets Subagents to High: lead and integrate, delegate readily across parallel subagents, seek second opinions on nontrivial work, and use `council` for important design choices. Honor requests to stay solo and skip tiny lookups and shared bottlenecks.",
   questionsFewerLead:
     "- Settings > Agents sets Questions to Fewer: decide on your own and ask via `ask_user` only before spending money, irreversible actions, or changing direction.",
   questionsFewerSubagent:
@@ -188,24 +194,26 @@ function withSubagentLevel(
 ): string {
   // Subagents = None turns subagents off through the chat-switch path (solo instructions + tools hidden).
   if (behavior.subagents === "none" || isSubagent || !subagentsAllowed) return instructions;
+  if (behavior.subagents === "default") return instructions;
+  if (behavior.tokens === "low") {
+    const rule =
+      behavior.subagents === "low"
+        ? AGENT_BEHAVIOR_SENTENCES.subagentsLow
+        : AGENT_BEHAVIOR_SENTENCES.subagentsHighCompact;
+    return instructions.replace(
+      DEFAULT_COMPACT_LEAD,
+      rule + " Use `delegate_task` (check `orchestrator_capabilities` and `usage_limits`).",
+    );
+  }
   if (behavior.subagents === "low") {
-    if (instructions.includes(DEFAULT_PROACTIVE_DELEGATION_CLAUSE)) {
-      return instructions
-        .replace(DEFAULT_PROACTIVE_DELEGATION_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsLow)
-        .replace(DEFAULT_PROACTIVE_REVIEW_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsLowReview);
-    }
-    return `${instructions.trimEnd()}\n- ${AGENT_BEHAVIOR_SENTENCES.subagentsLow}\n`;
+    return instructions
+      .replace(DEFAULT_PROACTIVE_DELEGATION_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsLow)
+      .replace(DEFAULT_PROACTIVE_REVIEW_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsLowReview);
   }
-  if (behavior.subagents === "high") {
-    if (instructions.includes(DEFAULT_LEAD_BULLET)) {
-      return instructions
-        .replace(DEFAULT_LEAD_BULLET, AGENT_BEHAVIOR_SENTENCES.subagentsHighLead)
-        .replace(DEFAULT_HIGH_SKIP_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsHighSkip)
-        .replace(DEFAULT_PROACTIVE_REVIEW_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsHighReview);
-    }
-    return `${instructions.trimEnd()}\n${AGENT_BEHAVIOR_SENTENCES.subagentsHighFallback}\n`;
-  }
-  return instructions;
+  return instructions
+    .replace(DEFAULT_LEAD_BULLET, AGENT_BEHAVIOR_SENTENCES.subagentsHighLead)
+    .replace(DEFAULT_HIGH_SKIP_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsHighSkip)
+    .replace(DEFAULT_PROACTIVE_REVIEW_CLAUSE, AGENT_BEHAVIOR_SENTENCES.subagentsHighReview);
 }
 
 function agentBehaviorBullets(
@@ -230,7 +238,7 @@ function agentBehaviorBullets(
     bullets.push(AGENT_BEHAVIOR_SENTENCES.verificationLight);
   } else if (behavior.verification === "thorough") {
     bullets.push(
-      !isSubagent && subagentsAllowed
+      !isSubagent && subagentsAllowed && behavior.subagents !== "low"
         ? AGENT_BEHAVIOR_SENTENCES.verificationThoroughLead
         : AGENT_BEHAVIOR_SENTENCES.verificationThoroughSolo,
     );
@@ -284,6 +292,19 @@ export function registerRankedTaskKinds(lookup: () => readonly string[] | null):
   rankedTaskKindsLookup = lookup;
 }
 
+let heavyOptInLookup: (threadId: string | undefined) => boolean = () => false;
+
+/** The server registers projects whose t3.json opts in; until then no chat gets the clause. */
+export function registerHeavyOptIn(lookup: (threadId: string | undefined) => boolean): void {
+  heavyOptInLookup = lookup;
+}
+
+const HEAVY_CLAUSE = 'Run typechecks and test suites as `"$T3CODE_CLI_PATH" heavy -- <command>`.';
+
+function withHeavy(instructions: string, threadId: string | undefined): string {
+  return heavyOptInLookup(threadId) ? `${instructions.trimEnd()}\n\n${HEAVY_CLAUSE}` : instructions;
+}
+
 /** False once the user is known to have ranked nothing: the tool and its rule are left out. */
 export function modelPreferencesInUse(): boolean {
   const kinds = rankedTaskKindsLookup();
@@ -321,6 +342,20 @@ export function currentAgentBehavior(): AgentBehaviorLevels {
   return agentBehaviorLookup();
 }
 
+/**
+ * Builds text as it would read at other levels, for Settings' cost line. `run` must be
+ * synchronous: the override is undone before any other code can read the levels.
+ */
+export function withAgentBehaviorLevels<A>(levels: AgentBehaviorLevels, run: () => A): A {
+  const previous = agentBehaviorLookup;
+  agentBehaviorLookup = () => levels;
+  try {
+    return run();
+  } finally {
+    agentBehaviorLookup = previous;
+  }
+}
+
 let botThreadLookup: (threadId: string) => boolean = () => false;
 let knownBotThreadLookup: (threadId: string) => boolean = () => false;
 
@@ -350,16 +385,29 @@ export function isKnownBotThread(threadId: string | undefined): boolean {
   return threadId !== undefined && (knownBotThreadLookup(threadId) || botThreadLookup(threadId));
 }
 
-let botInstructionsLookup: (threadId: string) => string | null = () => null;
+let botInstructionsLookup: (
+  threadId: string,
+  options?: { readonly memory: boolean },
+) => string | null = () => null;
 
-/** The server registers the bot block (who the bot is, how it talks, its memory) per bot chat. */
-export function registerBotInstructions(lookup: (threadId: string) => string | null): void {
+/**
+ * The server registers the bot block (who the bot is, how it talks, its memory) per bot chat.
+ * `memory: false` asks for the block without the saved notes.
+ */
+export function registerBotInstructions(
+  lookup: (threadId: string, options?: { readonly memory: boolean }) => string | null,
+): void {
   botInstructionsLookup = lookup;
 }
 
 /** The bot block for a bot home chat; null for every other chat. */
-export function botInstructionsFor(threadId: string | undefined): string | null {
-  return threadId !== undefined && isBotThread(threadId) ? botInstructionsLookup(threadId) : null;
+export function botInstructionsFor(
+  threadId: string | undefined,
+  options?: { readonly memory: boolean },
+): string | null {
+  return threadId !== undefined && isBotThread(threadId)
+    ? botInstructionsLookup(threadId, options)
+    : null;
 }
 
 /** The rules as sent: without the grading clause when Settings turns grading off. */
@@ -378,6 +426,32 @@ export function orchestrationInstructionsFor(
   isSubagent = false,
   withBot = true,
 ): string {
+  const rules = orchestrationRules(threadId, enabled, isSubagent);
+  const bot = withBot && !isSubagent ? botInstructionsFor(threadId) : null;
+  return bot === null ? rules : `${rules.trimEnd()}\n\n${bot}\n`;
+}
+
+/**
+ * The part of `orchestrationInstructionsFor` that only the user's settings change: Settings >
+ * Agents, the chat's Subagents switch, grading, rankings and the bot's name, personality and
+ * permissions. It leaves out what changes on its own (bot memory), so a harness
+ * that restarts its process when this changes never restarts because a bot saved a note.
+ */
+export function orchestrationSettingsInstructionsFor(
+  threadId: string | undefined,
+  enabled: (threadId: string | undefined) => boolean = () => true,
+  isSubagent = false,
+): string {
+  const rules = orchestrationRules(threadId, enabled, isSubagent);
+  const bot = isSubagent ? null : botInstructionsFor(threadId, { memory: false });
+  return bot === null ? rules : `${rules.trimEnd()}\n\n${bot}\n`;
+}
+
+function orchestrationRules(
+  threadId: string | undefined,
+  enabled: (threadId: string | undefined) => boolean,
+  isSubagent: boolean,
+): string {
   const behavior = currentAgentBehavior();
   const subagentsAllowed = behavior.subagents !== "none" && enabled(threadId);
   const low = behavior.tokens === "low";
@@ -392,14 +466,15 @@ export function orchestrationInstructionsFor(
       : low
         ? T3_CODE_ORCHESTRATION_INSTRUCTIONS_LOW_SOLO
         : T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO;
-  const rules = withAgentBehavior(
-    low ? base : withModelPreferences(withGrading(base)),
-    behavior,
-    subagentsAllowed,
-    isSubagent,
+  return withHeavy(
+    withAgentBehavior(
+      low ? base : withModelPreferences(withGrading(base)),
+      behavior,
+      subagentsAllowed,
+      isSubagent,
+    ),
+    threadId,
   );
-  const bot = withBot && !isSubagent ? botInstructionsFor(threadId) : null;
-  return bot === null ? rules : `${rules.trimEnd()}\n\n${bot}\n`;
 }
 
 function subagentsOn(state: T3AcpInstructionState): boolean {
@@ -508,4 +583,99 @@ export function t3OrchestrationSystemPrompt(
   isSubagent?: boolean,
 ): string | undefined {
   return hasT3Mcp ? orchestrationInstructionsFor(threadId, enabled, isSubagent) : undefined;
+}
+
+type T3AcpInstructionBlocks = NonNullable<T3AcpInstructionState["blocks"]>;
+const ACP_INSTRUCTION_BLOCK_KEYS: ReadonlyArray<keyof T3AcpInstructionBlocks> = [
+  "mode",
+  "policy",
+  "transport",
+  "runtime",
+  "tools",
+  "bot",
+];
+/** Conversations older than the build that started recording deliveries. */
+export const T3_ACP_INSTRUCTION_RECORDS_SINCE = DateTime.makeUnsafe("2026-11-29T08:00:00Z");
+const ACP_BLOCK_DIGEST = /^(?:[0-9a-f]{32})?$/;
+
+/** A block's persisted fingerprint; an empty block stays "" so revocation stays visible. */
+const acpBlockDigest = (text: string) =>
+  text.length === 0 ? "" : NodeCrypto.createHash("sha256").update(text).digest("hex").slice(0, 32);
+
+/** A persisted fingerprint of instruction text a harness received ("" for no text). */
+export const t3InstructionTextDigest = acpBlockDigest;
+
+/** Fingerprints of the delivered blocks, small enough to persist on the provider thread. */
+export function t3AcpInstructionDigests(state: T3AcpInstructionState): Record<string, string> {
+  const blocks = state.blocks ?? t3AcpInstructionState(state).blocks!;
+  return Object.fromEntries(
+    Object.entries(blocks).map(([key, value]) => [key, acpBlockDigest(value)]),
+  );
+}
+
+/** What a native session holds per the provider thread, read after the runtime lost its memory. */
+export interface T3AcpPersistedInstructions {
+  readonly sessionId: string;
+  readonly blocks?: Readonly<Record<string, string>> | undefined;
+  readonly compacted?: true | undefined;
+}
+
+/**
+ * Baseline for a session with no in-memory delivery state (a fresh runtime
+ * re-attached to it). `diff` sends only blocks changed since `previousDigests`;
+ * `adopt` sends nothing and records the current blocks as delivered; `full`
+ * sends every block.
+ */
+export function t3AcpPersistedInstructionBaseline(input: {
+  readonly persisted: T3AcpPersistedInstructions | undefined;
+  readonly sessionId: string;
+  /** The provider thread already ran turns of ours. */
+  readonly hasEarlierTurns: boolean;
+  /** When the provider thread was created; only older ones can predate the record. */
+  readonly createdAt: DateTime.Utc;
+}):
+  | { readonly kind: "full" | "adopt" }
+  | { readonly kind: "diff"; readonly previousDigests: Readonly<Record<string, string>> } {
+  const { persisted } = input;
+  // No record at all: a conversation from a build before this state existed.
+  // Its history already holds the blocks, so adopt them instead of adding a copy.
+  // A newer one only lost its marker, so it gets the full block.
+  if (persisted === undefined) {
+    const predatesRecords = DateTime.isLessThan(input.createdAt, T3_ACP_INSTRUCTION_RECORDS_SINCE);
+    return { kind: input.hasEarlierTurns && predatesRecords ? "adopt" : "full" };
+  }
+  if (persisted.sessionId !== input.sessionId || persisted.compacted === true) {
+    return { kind: "full" };
+  }
+  const blocks = persisted.blocks;
+  const valid =
+    blocks !== undefined &&
+    Object.keys(blocks).length === ACP_INSTRUCTION_BLOCK_KEYS.length &&
+    ACP_INSTRUCTION_BLOCK_KEYS.every(
+      (key) => typeof blocks[key] === "string" && ACP_BLOCK_DIGEST.test(blocks[key]),
+    );
+  return valid ? { kind: "diff", previousDigests: blocks } : { kind: "full" };
+}
+
+/**
+ * A stand-in for the delivered state, rebuilt from persisted fingerprints so
+ * `t3AcpPromptWithInstructions` diffs exactly as if the runtime remembered it:
+ * an unchanged block reuses its current text, a changed one gets a distinct
+ * placeholder, an empty one stays empty.
+ */
+export function t3AcpPreviousStateFromDigests(
+  state: T3AcpInstructionState,
+  previousDigests: Readonly<Record<string, string>>,
+): T3AcpInstructionState {
+  const blocks = state.blocks ?? t3AcpInstructionState(state).blocks!;
+  const previous = Object.fromEntries(
+    Object.entries(blocks).map(([key, value]) => {
+      const digest = previousDigests[key];
+      return [
+        key,
+        digest === acpBlockDigest(value) ? value : digest === "" ? "" : `\u0000changed:${digest}`,
+      ];
+    }),
+  ) as T3AcpInstructionBlocks;
+  return { ...state, blocks: previous };
 }

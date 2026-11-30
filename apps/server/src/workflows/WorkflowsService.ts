@@ -1,8 +1,10 @@
 import {
   CommandId,
   ComposerContextId,
+  DEFAULT_RUNTIME_MODE,
   MessageId,
   ProjectId,
+  REMEMBER_CHAT_RUNTIME_MODE,
   ThreadId,
   WorkflowRunId,
   WorkflowsError,
@@ -483,6 +485,7 @@ const make = Effect.gen(function* () {
         reason: "start",
         message: "Workflows are off on this server.",
       });
+    return settings;
   });
   const update = (f: (s: WorkflowsState) => WorkflowsState) =>
     lock.withPermits(1)(
@@ -797,7 +800,7 @@ const make = Effect.gen(function* () {
           runtimeMode:
             input.runtimeMode && input.runtimeMode !== "inherit"
               ? input.runtimeMode
-              : "full-access",
+              : DEFAULT_RUNTIME_MODE,
           interactionMode:
             input.interactionMode && input.interactionMode !== "inherit"
               ? input.interactionMode
@@ -1033,7 +1036,7 @@ const make = Effect.gen(function* () {
 
   const start = Effect.fn("WorkflowsService.start")(function* (input: WorkflowStartRequest) {
     yield* ensureStorage;
-    yield* requireEnabled;
+    const settings = yield* requireEnabled;
     const current = yield* SubscriptionRef.get(state);
     const workflow = current.workflows.find((w) => w.id === input.workflowId);
     if (!workflow)
@@ -1136,9 +1139,11 @@ const make = Effect.gen(function* () {
               model: modelSelection.model,
               ...(modelSelection.options ? { options: modelSelection.options } : {}),
             },
+            runtimeMode:
+              existing?.thread.runtimeMode ??
+              (REMEMBER_CHAT_RUNTIME_MODE ? settings.defaultRuntimeMode : DEFAULT_RUNTIME_MODE),
             ...(existing
               ? {
-                  runtimeMode: existing.thread.runtimeMode,
                   interactionMode: existing.thread.interactionMode,
                 }
               : {}),

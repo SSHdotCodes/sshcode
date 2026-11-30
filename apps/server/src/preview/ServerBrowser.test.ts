@@ -411,6 +411,65 @@ it.live.each([
   ).pipe(Effect.provide(layer)),
 );
 
+it.live("a screenshot the page never sends fails and leaves the tab usable", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      // A guest that is not being painted never answers a screenshot.
+      const cdp = contexts[0]!.sessions[0]!;
+      const send = cdp.send.getMockImplementation()!;
+      cdp.send.mockImplementation((method, input) =>
+        method === "Page.captureScreenshot" ? new Promise<never>(() => {}) : send(method, input),
+      );
+      const failed = yield* broker
+        .invoke<void>({
+          scope,
+          tabId,
+          operation: "snapshot",
+          input: { captureScreenshot: true },
+          timeoutMs: 200,
+        })
+        .pipe(Effect.flip);
+      expect(failed._tag).toBe("PreviewAutomationExecutionError");
+      expect(failed.message).toContain("no frame");
+      // The same tab still answers, image-free snapshots included.
+      expect(
+        yield* broker.invoke({ scope, tabId, operation: "evaluate", input: { expression: "1" } }),
+      ).toBe("evaluated");
+      expect(
+        yield* broker.invoke({
+          scope,
+          tabId,
+          operation: "snapshot",
+          input: { captureScreenshot: false, mode: "compact" },
+        }),
+      ).toMatchObject({ title: expect.any(String) });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.live("an agent action that never settles frees the tab at its timeout", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId } = yield* ready;
+      contexts[0]!.page.goto.mockImplementationOnce(() => new Promise<never>(() => {}));
+      const stuck = yield* broker
+        .invoke<void>({
+          scope,
+          tabId,
+          operation: "navigate",
+          input: { url: "https://example.com/stuck" },
+          timeoutMs: 200,
+        })
+        .pipe(Effect.flip);
+      expect(stuck._tag).toBe("PreviewAutomationTimeoutError");
+      expect(
+        yield* broker.invoke({ scope, tabId, operation: "evaluate", input: { expression: "1" } }),
+      ).toBe("evaluated");
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.live("enforces provider ownership and explicit targets when a session has multiple tabs", () =>
   Effect.scoped(
     Effect.gen(function* () {

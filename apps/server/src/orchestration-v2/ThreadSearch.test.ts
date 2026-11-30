@@ -1001,3 +1001,25 @@ it.effect(
       assert.equal(afterUnsettle.matches[0]?.activityAt, DateTime.formatIso(at(30)));
     }).pipe(Effect.provide(repairLayer)),
 );
+
+it.effect("keeps a persisted board note out of search results and activity", () =>
+  Effect.gen(function* () {
+    const search = yield* ThreadSearch.ThreadSearch;
+    const project = ProjectId.make("board-search");
+    const id = ThreadId.make("board-search-thread");
+    yield* createProject(project);
+    yield* commitSearchEvent(thread(id, project));
+    const person = message(id, "person", "user", "Search fixture text", { minute: 1 });
+    const note = message(id, "team-board:old-note", "user", "boardnotetoken", { minute: 2 });
+    yield* commitSearchEvent(person);
+    yield* commitSearchEvent(note);
+    while (yield* search.backfillBatch) {}
+    const kept = yield* search.search({ query: "Search fixture text", mode: "keyword" });
+    assert.equal(kept.matches[0]?.activityAt, DateTime.formatIso(at(1)));
+    assert.lengthOf(
+      (yield* search.search({ query: "boardnotetoken", mode: "keyword" })).matches,
+      0,
+    );
+    assert.equal((yield* search.status).totalMessages, 1);
+  }).pipe(Effect.provide(repairLayer)),
+);

@@ -177,6 +177,7 @@ import {
   SubagentsEnabled,
   currentAgentBehavior,
   orchestrationInstructionsFor,
+  orchestrationSettingsInstructionsFor,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 import {
@@ -1613,11 +1614,7 @@ export function makeClaudeQueryOptions(input: {
           ...(typeof querySettings === "object" && querySettings !== null ? querySettings : {}),
           autoCompactWindow: Number(input.settings.autoCompactWindow),
         } as ClaudeSdkSettings);
-  // Settings > Agents Subagents = None turns off Claude Code's native Agent tool too.
-  const disallowedTools =
-    currentAgentBehavior().subagents === "none"
-      ? [...new Set([...(input.disallowedTools ?? []), "Agent"])]
-      : input.disallowedTools;
+  const disallowedTools = claudeDisallowedTools(input.disallowedTools);
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // T3 names threads; a supplied title skips Claude's redundant naming request.
@@ -1680,6 +1677,40 @@ export function makeClaudeQueryOptions(input: {
   const withDirectories =
     additionalDirectories.length === 0 ? options : { ...options, additionalDirectories };
   return input.cwd === null ? withDirectories : { ...withDirectories, cwd: input.cwd };
+}
+
+// Settings > Agents Subagents = None turns off Claude Code's native Agent tool too.
+function claudeDisallowedTools(
+  disallowedTools: ReadonlyArray<string> | undefined,
+): ReadonlyArray<string> | undefined {
+  return currentAgentBehavior().subagents === "none"
+    ? [...new Set([...(disallowedTools ?? []), "Agent"])]
+    : disallowedTools;
+}
+
+/**
+ * What a live process fixed at launch that the user's settings change: the disallowed tools and
+ * the settings-derived part of `systemPrompt.append`. A process whose key differs is replaced,
+ * which re-reads the whole prompt cache, so the key leaves out text that changes on its own
+ * (bot memory, the drive line). Overview chats send their own fixed prompt and no tools.
+ */
+export function claudeInstructionSettingsKey(input: {
+  readonly threadId: string;
+  readonly subagentsEnabled: (threadId: string | undefined) => boolean;
+  readonly isSubagent: boolean;
+  readonly hasT3Mcp: boolean;
+}): string {
+  if (isOverviewThreadId(input.threadId)) return "";
+  return JSON.stringify({
+    disallowedTools: claudeDisallowedTools(undefined),
+    append: input.hasT3Mcp
+      ? orchestrationSettingsInstructionsFor(
+          input.threadId,
+          input.subagentsEnabled,
+          input.isSubagent,
+        )
+      : "",
+  });
 }
 
 export const CLAUDE_T3_MCP_TOOL_WILDCARD = "mcp__t3-code__*";
@@ -3910,6 +3941,8 @@ interface ClaudeLiveQueryContext {
   readonly nativeThreadId: string;
   readonly query: ClaudeAgentSdkQuerySession;
   readonly queryPolicyKey: string;
+  // claudeInstructionSettingsKey at launch.
+  readonly instructionsKey: string;
   // The selection this process runs now. Live changes update it.
   selection: CompiledClaudeModelSelection;
   // The program file and model this process started with. An update installs
@@ -4389,6 +4422,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           Effect.orElseSucceed(() => undefined),
         );
         const options = makeClaudeQueryOptions({
+          isSubagent: sideInput.isSubagent === true,
           subagentsEnabled: yield* SubagentsEnabled,
           modelSelection: modelSelection,
           nativeThreadId,
@@ -10019,6 +10053,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               : { allowedTools: queryPolicy.allowedTools }),
           });
           const queryPolicyKey = claudeEffectiveQueryPolicyKey(queryPolicy, mcpOverrides);
+          const isSubagent = turnInput.appThread.lineage.relationshipToParent === "subagent";
+          const subagentsEnabled = yield* SubagentsEnabled;
+          // The options below name the session's thread; the key must too.
+          const instructionsKeyNow = () =>
+            claudeInstructionSettingsKey({
+              threadId: input.threadId,
+              subagentsEnabled,
+              isSubagent,
+              hasT3Mcp: mcpOverrides.mcpServers !== undefined,
+            });
+          const instructionsKey = instructionsKeyNow();
           const compiledSelection = compileClaudeModelSelection(turnInput.modelSelection);
           const resumeSessionAt = yield* getNativeConversationHeadId(turnInput.providerThread);
           const existing = yield* Ref.get(queryContext);
@@ -10044,13 +10089,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, readProgram()) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          // New instructions need a new process, which re-reads the whole
+          // prompt cache. A process running background work keeps its old
+          // instructions; the first turn after that work ends replaces it.
+          const keepsPolicy =
+            existing !== null &&
+            existing.nativeThreadId === nativeThreadId &&
+            existing.queryPolicyKey === queryPolicyKey &&
+            (existing.instructionsKey === instructionsKey ||
+              (!existing.stopping && (yield* liveProcessRunsBackgroundWork(existing))));
           // Model, effort, ultracode and fast mode change on the live process.
           // A restart would kill its background agents and shells.
           if (
             !startsUpdatedProgram &&
             existing !== null &&
-            existing.nativeThreadId === nativeThreadId &&
-            existing.queryPolicyKey === queryPolicyKey &&
+            keepsPolicy &&
             !existing.stopping &&
             existing.selection.queryIdentity !== compiledSelection.queryIdentity &&
             canApplyClaudeSelectionLive(existing.selection, compiledSelection)
@@ -10080,8 +10133,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (
             !startsUpdatedProgram &&
             existing !== null &&
-            existing.nativeThreadId === nativeThreadId &&
-            existing.queryPolicyKey === queryPolicyKey &&
+            keepsPolicy &&
             existing.selection.queryIdentity === compiledSelection.queryIdentity
           ) {
             // Claude can switch its own mode mid-session (EnterPlanMode), and
@@ -10154,9 +10206,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             Effect.provideService(Path.Path, path),
             Effect.orElseSucceed(() => undefined),
           );
+          // Read with the options, no yield between: the stored key describes
+          // the text this process really got, even if settings changed while
+          // the launch was being prepared.
+          const launchedInstructionsKey = instructionsKeyNow();
           const threadQueryOptions = makeClaudeQueryOptions({
-            isSubagent: turnInput.appThread.lineage.relationshipToParent === "subagent",
-            subagentsEnabled: yield* SubagentsEnabled,
+            isSubagent,
+            subagentsEnabled,
             modelSelection: turnInput.modelSelection,
             nativeThreadId,
             threadId: input.threadId,
@@ -10180,7 +10236,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             onUserDialog,
             supportedDialogKinds: ["resume_return"],
           });
-          const queryOptions = isOverviewThreadId(turnInput.threadId)
+          const queryOptions = isOverviewThreadId(input.threadId)
             ? overviewClaudeQueryOptions(threadQueryOptions)
             : threadQueryOptions;
           // Read before the CLI starts, so an update during startup counts too.
@@ -10234,6 +10290,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             nativeThreadId,
             query: querySession,
             queryPolicyKey,
+            instructionsKey: launchedInstructionsKey,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,

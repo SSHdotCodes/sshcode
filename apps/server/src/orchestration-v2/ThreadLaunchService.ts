@@ -66,6 +66,7 @@ import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { rememberHeavyThreadCwd } from "../heavy/heavyInstructions.ts";
 
 export type ThreadLaunchWorkspaceStrategy =
   | { readonly type: "root"; readonly branch?: string | undefined }
@@ -796,6 +797,7 @@ const make = Effect.gen(function* () {
       }
 
       const cwd = worktreePath ?? project.workspaceRoot;
+      rememberHeavyThreadCwd(threadId, cwd);
       if (runId !== null) {
         yield* threads
           .dispatch({

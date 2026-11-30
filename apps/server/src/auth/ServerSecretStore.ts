@@ -151,8 +151,15 @@ export class ServerSecretStore extends Context.Service<
   {
     /** File-backed stores expose their directory for cross-process credential leases. */
     readonly directory?: string;
-    readonly get: (name: string) => Effect.Effect<Option.Option<Uint8Array>, SecretStoreError>;
-    readonly set: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
+    readonly get: (
+      name: string,
+      options?: { readonly privateMaxBytes: number },
+    ) => Effect.Effect<Option.Option<Uint8Array>, SecretStoreError>;
+    readonly set: (
+      name: string,
+      value: Uint8Array,
+      options?: { readonly durable: true },
+    ) => Effect.Effect<void, SecretStoreError>;
     readonly create: (name: string, value: Uint8Array) => Effect.Effect<void, SecretStoreError>;
     readonly getOrCreateRandom: (
       name: string,
@@ -188,11 +195,69 @@ export const make = Effect.gen(function* () {
   const isMissingOrNonEmpty = (secret: Option.Option<Uint8Array>) =>
     Option.isNone(secret) || secret.value.byteLength > 0;
 
-  const get: ServerSecretStore["Service"]["get"] = (name) =>
+  const readPrivate = (secretPath: string, maxBytes: number) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const denied = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "read",
+          pathOrDescriptor: secretPath,
+        });
+        // A FIFO must never reach open(), and an existing broken symlink isn't a missing secret.
+        const entry = yield* fileSystem.stat(secretPath).pipe(
+          Effect.catchIf(
+            (cause) => cause.reason._tag === "NotFound",
+            (cause) =>
+              fileSystem
+                .readDirectory(serverConfig.secretsDir)
+                .pipe(
+                  Effect.flatMap((names) =>
+                    Effect.fail(names.includes(path.basename(secretPath)) ? denied : cause),
+                  ),
+                ),
+          ),
+        );
+        if (entry.type !== "File") return yield* denied;
+        const file = yield* fileSystem.open(secretPath, { flag: "r", noFollow: true });
+        const info = yield* file.stat;
+        const uid = process.getuid?.();
+        if (
+          info.type !== "File" ||
+          (info.mode & 0o7777) !== 0o600 ||
+          (uid !== undefined && Option.getOrUndefined(info.uid) !== uid) ||
+          info.size > BigInt(maxBytes)
+        ) {
+          return yield* denied;
+        }
+        const bytes = new Uint8Array(Number(info.size));
+        return yield* Effect.gen(function* () {
+          let offset = 0;
+          while (offset < bytes.length) {
+            const read = yield* file.read(bytes.subarray(offset));
+            if (read === 0) {
+              return yield* PlatformError.systemError({
+                _tag: "Unknown",
+                module: "FileSystem",
+                method: "read",
+                pathOrDescriptor: secretPath,
+              });
+            }
+            offset += read;
+          }
+          return bytes;
+        }).pipe(Effect.onError(() => Effect.sync(() => bytes.fill(0))));
+      }),
+    );
+
+  const get: ServerSecretStore["Service"]["get"] = (name, options) =>
     Effect.gen(function* () {
       const secretPath = yield* resolveSecretPath(name);
-      return yield* fileSystem.readFile(secretPath).pipe(
-        Effect.map((bytes) => Option.some(Uint8Array.from(bytes))),
+      const read = options
+        ? readPrivate(secretPath, options.privateMaxBytes)
+        : fileSystem.readFile(secretPath).pipe(Effect.map((bytes) => Uint8Array.from(bytes)));
+      return yield* read.pipe(
+        Effect.asSome,
         Effect.catch((cause) =>
           cause.reason._tag === "NotFound"
             ? Effect.succeedNone
@@ -206,7 +271,7 @@ export const make = Effect.gen(function* () {
       );
     }).pipe(Effect.withSpan("ServerSecretStore.get"));
 
-  const set: ServerSecretStore["Service"]["set"] = (name, value) =>
+  const set: ServerSecretStore["Service"]["set"] = (name, value, options) =>
     Effect.gen(function* () {
       const secretPath = yield* resolveSecretPath(name);
       return yield* crypto.randomUUIDv4().pipe(
@@ -218,8 +283,26 @@ export const make = Effect.gen(function* () {
             }),
         ),
         Effect.flatMap((uuid) => {
-          const tempPath = `${secretPath}.${uuid}.tmp`;
+          const tempPath = `${options?.durable ? secretPath.slice(0, -4) : secretPath}.${uuid}.tmp`;
           return Effect.gen(function* () {
+            if (options?.durable) {
+              yield* Effect.scoped(
+                Effect.gen(function* () {
+                  const file = yield* fileSystem.open(tempPath, { flag: "wx", mode: 0o600 });
+                  yield* fileSystem.chmod(tempPath, 0o600);
+                  yield* file.writeAll(value);
+                  yield* file.sync;
+                }),
+              );
+              yield* fileSystem.rename(tempPath, secretPath);
+              yield* Effect.scoped(
+                Effect.flatMap(
+                  fileSystem.open(serverConfig.secretsDir, { flag: "r" }),
+                  (dir) => dir.sync,
+                ),
+              );
+              return;
+            }
             yield* fileSystem.writeFile(tempPath, value);
             yield* fileSystem.chmod(tempPath, 0o600);
             yield* fileSystem.rename(tempPath, secretPath);

@@ -1,12 +1,26 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  newTaskModelFallbackNote,
   canChooseNewTaskWorkspace,
   filterNewTaskBranches,
   resolveNewTaskBranchWorktreePath,
   resolveNewTaskBranchLabel,
   resolveNewTaskLocalWorkspaceSelection,
 } from "./new-task-context-presentation";
+
+describe("new chat model switch note", () => {
+  it("names the unavailable model, destination computer, and actual fallback", () => {
+    expect(newTaskModelFallbackNote("Muse", "Tower", "Claude Opus 5.5")).toBe(
+      "Muse isn't set up on Tower. Using Claude Opus 5.5.",
+    );
+  });
+
+  it("stays hidden when the model carries over or there is no fallback to name", () => {
+    expect(newTaskModelFallbackNote(null, "Tower", "Muse")).toBeNull();
+    expect(newTaskModelFallbackNote("Muse", "Tower", null)).toBeNull();
+  });
+});
 
 describe("canChooseNewTaskWorkspace", () => {
   it("offers the checkout and branch only for a project folder that is a Git repository", () => {

@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DeviceHost from "./DeviceHost.ts";
@@ -14,7 +15,7 @@ it.effect("keeps hosts independent when serials collide and another host fails",
     const host = (id: string, failed = false): DeviceHost.DeviceHost["Service"] => {
       const ready = {
         nodePath: process.execPath,
-        hub: { origin: `http://${id}` },
+        hub: { origin: `http://${id}`, token: Redacted.make("hub-token") },
         agentDevice: { baseUrl: `http://${id}`, token: "test", entryPath: "/agent-device" },
         run: () => Effect.succeed({ stdout: "", stderr: "", code: 0 }),
         helpers: { serveSimAxSettings: null, serveSimCli: null },

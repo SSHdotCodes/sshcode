@@ -56,6 +56,8 @@ export interface ScreenHeaderSearch {
 
 export interface ScreenHeaderProps {
   readonly title: string;
+  /** Android draws this in place of the title text; iOS sets `headerTitle` in `options`. */
+  readonly titleContent?: ReactNode;
   readonly subtitle?: string;
   readonly actions?: ReadonlyArray<ScreenHeaderAction>;
   readonly menus?: ReadonlyArray<ScreenHeaderMenu>;

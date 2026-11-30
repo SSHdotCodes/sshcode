@@ -3,7 +3,7 @@ import { acpWorkModeDescriptor, findAcpApprovalModes } from "@t3tools/shared/acp
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 import { useThreadSettingsDraft } from "./use-thread-settings-draft";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
-import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import {
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
@@ -12,6 +12,7 @@ import type {
   EnvironmentId,
   ModelSelection,
   ProjectId,
+  ProviderInstanceId,
   ProviderOptionDescriptor,
   ProviderOptionSelection,
   RuntimeMode,
@@ -113,7 +114,7 @@ import {
   makerUsesOf,
   type ModelRouteMemory,
 } from "@t3tools/client-runtime/model-makers";
-import { resolveModelPickerFavorites } from "@t3tools/client-runtime/model-picker-catalog";
+import { workspaceConnections } from "../../state/workspace";
 import {
   accountPinAfterPick,
   rankAccountRoutes,
@@ -138,7 +139,8 @@ import {
 } from "./thread-settings-options";
 import {
   canCommitPendingModel,
-  modelFavoriteKey,
+  favoriteModelOptions,
+  planModelFavoriteToggle,
   pendingModelAfterPress,
   threadSettingsListItems,
 } from "./thread-settings-sheet-state";
@@ -383,7 +385,10 @@ type ThreadSettingsSessionProps = {
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
   readonly onUpdateInteractionMode?: (mode: ProviderInteractionMode) => void;
-  readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly onUpdateRuntimeMode: (
+    mode: RuntimeMode,
+    options?: { readonly remember?: boolean },
+  ) => void;
   /** A subagent works with its lead chat's access: the picker offers no runtime of its own. */
   readonly runtimeHidden?: boolean | undefined;
   readonly prompt?: string | undefined;
@@ -509,9 +514,7 @@ function ThreadSettingsSessionProvider(
     save: saveDraft,
   } = draft;
   const pendingHidden = useRef(new Set<string>());
-  const pendingFavorites = useRef(
-    new Map<string, { favorite: boolean; settings: ServerSettings; pending: boolean }>(),
-  );
+  const pendingFavorites = useRef(new Set<string>());
   const [pendingHiddenKeys, setPendingHiddenKeys] = useState<ReadonlySet<string>>(() => new Set());
   const modelListSelection = useModelListSelection(props.selectedModel);
   const allProviderGroups = useMemo(
@@ -557,33 +560,36 @@ function ThreadSettingsSessionProvider(
     : EMPTY_MODEL_FAVORITES;
   const favoritesLoaded =
     settings !== undefined && (settings.favorites !== null || AsyncResult.isSuccess(preferences));
-  const modelFavorites = useMemo(
-    () =>
-      resolveModelPreferences(settings ?? DEFAULT_SERVER_SETTINGS, { favorites: legacyFavorites })
-        .favorites,
-    [legacyFavorites, settings],
+  const modelOptions = useMemo(
+    () => allProviderGroups.flatMap((group) => group.models),
+    [allProviderGroups],
+  );
+  const starredOptions = useMemo(
+    () => favoriteModelOptions(modelOptions, configs, props.environmentId, legacyFavorites),
+    [modelOptions, configs, props.environmentId, legacyFavorites],
+  );
+  const favoriteKeys = useMemo(
+    () => new Set(starredOptions.map((option) => option.key)),
+    [starredOptions],
   );
   const catalog = useMemo(
     () =>
-      buildModelOptionMakerCatalog(
-        allProviderGroups.flatMap((group) => group.models),
-        {
-          providers: config?.providers ?? [],
-          providerInstances: settings?.providerInstances,
-          selected: [modelListSelection, pendingListSelection].flatMap((selection) =>
-            selection ? [{ instanceId: selection.instanceId, slug: selection.model }] : [],
-          ),
-          favorites: modelFavorites.map((favorite) => ({
-            instanceId: favorite.provider,
-            slug: favorite.model,
-          })),
-          search: searchQuery,
-        },
-      ),
+      buildModelOptionMakerCatalog(modelOptions, {
+        providers,
+        providerInstances: settings?.providerInstances,
+        selected: [modelListSelection, pendingListSelection].flatMap((selection) =>
+          selection ? [{ instanceId: selection.instanceId, slug: selection.model }] : [],
+        ),
+        favorites: starredOptions.map(({ selection }) => ({
+          instanceId: selection.instanceId,
+          slug: selection.model,
+        })),
+        search: searchQuery,
+      }),
     [
-      allProviderGroups,
-      config?.providers,
-      modelFavorites,
+      modelOptions,
+      providers,
+      starredOptions,
       pendingListSelection,
       modelListSelection,
       searchQuery,
@@ -628,98 +634,39 @@ function ThreadSettingsSessionProvider(
     const patch = modelPreferencesMigrationPatch(settings, { favorites: legacyFavorites });
     if (patch) void saveSettings({ environmentId: props.environmentId, input: { patch } });
   }, [legacyFavorites, preferences, props.environmentId, saveSettings, settings]);
-  const favoriteKeys = useMemo(
-    () =>
-      new Set(
-        resolveModelPickerFavorites(
-          modelFavorites.map((favorite) => ({
-            instanceId: favorite.provider,
-            slug: favorite.model,
-          })),
-          catalog.resolveFavorite,
-        ).map(({ target }) =>
-          modelFavoriteKey(ProviderInstanceId.make(target.instanceId), target.slug),
-        ),
-      ),
-    [catalog, modelFavorites],
-  );
   const toggleFavorite = useCallback(
     async (option: ModelOption) => {
       if (!favoritesLoaded || !props.environmentId) return;
-      const currentSettings = registry
-        .get(environmentServerConfigsAtom)
-        .get(props.environmentId)?.settings;
-      if (!currentSettings) return;
-      const favorites = resolveModelPreferences(currentSettings, {
-        favorites: legacyFavorites,
-      }).favorites;
-      const key = JSON.stringify([
-        props.environmentId,
-        option.selection.instanceId,
-        option.selection.model,
-      ]);
-      const previous = pendingFavorites.current.get(key);
-      const matchingFavorites = favorites.filter((favorite) => {
-        const target = catalog.resolveFavorite({
-          instanceId: favorite.provider,
-          slug: favorite.model,
-        });
-        return (
-          target?.instanceId === option.selection.instanceId &&
-          target.slug === option.selection.model
-        );
+      const key = JSON.stringify([option.providerDriver, option.selection.model]);
+      if (pendingFavorites.current.has(key)) return;
+      const patches = planModelFavoriteToggle({
+        option,
+        configs: registry.get(environmentServerConfigsAtom),
+        pickerEnvironmentId: props.environmentId,
+        connectedEnvironmentIds: new Set(
+          registry
+            .get(workspaceConnections.environmentsAtom)
+            .filter(
+              (environment) => environment.isEnabled && environment.connectionState === "connected",
+            )
+            .map((environment) => environment.environmentId),
+        ),
+        legacyFavorites,
       });
-      const previousFavorite =
-        previous && (previous.pending || previous.settings.favorites === currentSettings.favorites)
-          ? previous.favorite
-          : matchingFavorites.length > 0;
-      const pending = { favorite: !previousFavorite, settings: currentSettings, pending: true };
-      pendingFavorites.current.set(key, pending);
+      if (patches.size === 0) return;
+      pendingFavorites.current.add(key);
       void Haptics.selectionAsync();
       try {
-        const result = await saveSettings({
-          environmentId: props.environmentId,
-          input: {
-            patch: {
-              setModelFavorites:
-                !pending.favorite && matchingFavorites.length > 0
-                  ? matchingFavorites.map((favorite) => ({ ...favorite, favorite: false }))
-                  : [
-                      {
-                        provider: option.selection.instanceId,
-                        model: option.selection.model,
-                        favorite: pending.favorite,
-                      },
-                    ],
-              ...(currentSettings.favorites === null
-                ? { migrateModelPreferences: { favorites } }
-                : {}),
-            },
-          },
-        });
-        if (
-          AsyncResult.isSuccess(result) &&
-          registry.get(environmentServerConfigsAtom).get(props.environmentId)?.settings
-            .favorites === currentSettings.favorites
-        ) {
-          pending.pending = false;
-        }
+        await Promise.all(
+          [...patches].map(([environmentId, patch]) =>
+            saveSettings({ environmentId, input: { patch } }),
+          ),
+        );
       } finally {
-        if (pending.pending && pendingFavorites.current.get(key) === pending) {
-          if (
-            previous &&
-            !previous.pending &&
-            registry.get(environmentServerConfigsAtom).get(props.environmentId)?.settings
-              .favorites === previous.settings.favorites
-          ) {
-            pendingFavorites.current.set(key, previous);
-          } else {
-            pendingFavorites.current.delete(key);
-          }
-        }
+        pendingFavorites.current.delete(key);
       }
     },
-    [catalog, favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
+    [favoritesLoaded, legacyFavorites, props.environmentId, registry, saveSettings],
   );
   const toggleHidden = useCallback(
     (option: ModelOption) => {

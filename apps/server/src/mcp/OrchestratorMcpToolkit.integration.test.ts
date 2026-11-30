@@ -3181,7 +3181,7 @@ describe("orchestrator MCP toolkit", () => {
             });
             expect(sent).toMatchObject({
               delivery: "started",
-              notice: expect.stringContaining("wake"),
+              notice: "You’ll wake when this run ends.",
             });
             const waitCall = yield* invoke("t3_thread_wait", {
               threadId: emptyThread.threadId,
@@ -3212,8 +3212,110 @@ describe("orchestrator MCP toolkit", () => {
             )).messages.filter((m) => m.notification?.summary.includes(emptyThread.threadId));
             expect(peerNotices).toHaveLength(1);
             expect(
+              (yield* Ref.get(capturedTurns))
+                .filter((turn) => turn.threadId === emptyThread.threadId)
+                .map((turn) => turn.text),
+            ).toEqual([ordinaryLoopPrompt]);
+            expect(peerNotices[0]?.text).toBe(
+              `Thread ${emptyThread.threadId} run 1 completed\nCodex completed: ${ordinaryLoopPrompt}`,
+            );
+            expect(
               (yield* orchestrator.getThreadProjection(emptyThread.threadId)).runs,
             ).toHaveLength(1);
+
+            const links = yield* EventSink.EventSinkV2;
+            yield* links.commandThreadLink({
+              action: "link",
+              commandId: CommandId.make("mcp-test-link"),
+              threadId: parentThreadId,
+              peerThreadId: emptyThread.threadId,
+              workspaceThreadId: null,
+            });
+            const linkId = (yield* orchestrator.getThreadShell(parentThreadId))!.threadLink!.id;
+            const linkedSendCall = yield* invoke("t3_thread_send", {
+              threadId: emptyThread.threadId,
+              message: "Review the test results.",
+              clientRequestId: "linked-peer-send",
+            });
+            const linkedSend = yield* decodeThreadSendResult(linkedSendCall.structuredContent);
+            expect(linkedSend).toMatchObject({
+              delivery: "started",
+              notice: "Replies come through explicit peer sends.",
+            });
+            const linkedWaitCall = yield* invoke("t3_thread_wait", {
+              threadId: emptyThread.threadId,
+              runId: linkedSend.runId,
+              timeoutMs: 10_000,
+            });
+            const linkedWait = yield* decodeThreadWaitResult(linkedWaitCall.structuredContent);
+            expect(linkedWait).toMatchObject({ status: "completed", timedOut: false });
+            yield* worker.drain();
+            expect(
+              (yield* orchestrator.getThreadProjection(emptyThread.threadId)).messages.find(
+                (message) => message.id === linkedSend.messageId,
+              ),
+            ).toMatchObject({ senderThreadId: parentThreadId, linkedPeer: { linkId } });
+            expect(
+              (yield* Ref.get(capturedTurns)).findLast(
+                (turn) => turn.threadId === emptyThread.threadId,
+              )?.text,
+            ).toContain("(agent, no user authority):\n> Review the test results.");
+            expect(
+              (yield* orchestrator.getThreadProjection(parentThreadId)).messages.filter((message) =>
+                message.notification?.summary.includes(emptyThread.threadId),
+              ),
+            ).toHaveLength(1);
+            const peer = emptyThread.threadId;
+            const blockedChanges = [
+              ["t3_thread_organize", { threadId: peer, action: "archive" }],
+              ["t3_thread_organize", { threadId: peer, action: "settle" }],
+              [
+                "t3_thread_organize",
+                { threadId: peer, action: "snooze", snoozedUntil: "2099-01-01T00:00:00.000Z" },
+              ],
+              ["t3_thread_organize", { action: "archive" }],
+              ["t3_thread_update", { threadId: peer, action: "rename", title: "Changed by peer" }],
+              [
+                "t3_thread_update",
+                { threadId: peer, action: "cancel_queued", runId: "peer-queued" },
+              ],
+              [
+                "t3_thread_configure",
+                {
+                  threadId: peer,
+                  modelSelection: { instanceId: codexInstanceId, model: codexModel },
+                },
+              ],
+              ["t3_thread_interrupt", { threadId: peer }],
+              ["t3_queue", { threadId: peer, action: "cancel", queuedRunId: "peer-queued" }],
+              [
+                "t3_pending_request_respond",
+                { threadId: peer, requestId: "peer-pending", answers: {} },
+              ],
+            ] as const;
+            for (const [tool, input] of blockedChanges) {
+              const refused = yield* invoke(tool, input);
+              expect(
+                declaredFailure(refused),
+                `${tool} ${"action" in input ? input.action : ""}`,
+              ).toMatchObject({
+                _tag: "OrchestratorMcpFailure",
+                message:
+                  "Linked chats can only message each other; the user changes anything else.",
+              });
+            }
+            expect((yield* orchestrator.getThreadShell(peer))?.threadLink?.id).toBe(linkId);
+            expect((yield* orchestrator.getThreadShell(parentThreadId))?.threadLink?.id).toBe(
+              linkId,
+            );
+            expect((yield* invoke("t3_thread_read", { threadId: peer })).isError).toBe(false);
+            expect((yield* invoke("t3_thread_list", {})).isError).toBe(false);
+            yield* links.commandThreadLink({
+              action: "unlink",
+              commandId: CommandId.make("mcp-test-unlink"),
+              threadId: parentThreadId,
+              linkId,
+            });
 
             // The first batch member was created empty. A later send does not belong to its receipt.
             const replayedBatch = yield* invoke("create_threads", createInput);

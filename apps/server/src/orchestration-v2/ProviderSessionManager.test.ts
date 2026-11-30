@@ -2,6 +2,7 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   EnvironmentId,
   type ModelSelection,
@@ -713,6 +714,7 @@ function runBrowserAccessScenario(input: {
   readonly enableDeviceSupport?: boolean;
   readonly createThread?: boolean;
   readonly projectExists?: boolean;
+  readonly hostPlatform?: NodeJS.Platform;
 }) {
   return Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -776,7 +778,7 @@ function runBrowserAccessScenario(input: {
     );
 
     return (yield* Ref.get(mcpConfigs))[0];
-  });
+  }).pipe(Effect.provideService(HostProcess.Platform, input.hostPlatform ?? "darwin"));
 }
 
 function makePendingRuntimeRequestEvents(input: {
@@ -5697,6 +5699,15 @@ it.effect(
         projectExists: false,
       });
       assert.isFalse(denied?.capabilities?.has("device"));
+      const linux = yield* runBrowserAccessScenario({
+        enableAgentBrowserAccess: true,
+        projectOverride: true,
+        deviceOverride: true,
+        enableDeviceSupport: true,
+        hostPlatform: "linux",
+      });
+      assert.isFalse(linux?.capabilities?.has("device"));
+      assert.isTrue(linux?.browserToolsAvailable);
     }),
 );
 

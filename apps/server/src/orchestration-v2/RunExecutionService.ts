@@ -796,11 +796,12 @@ export const layer: Layer.Layer<
           completedAt: input.terminal.status === "completed" ? null : completedAt,
           checkpointScopeId: input.checkpointScope.id,
         };
-        const finalizedProviderThread: OrchestrationV2ProviderThread = {
+        // The run's copy can be older than what the adapter's session stored since.
+        const finalizedProviderThread = EventSink.providerThreadStatusWrite({
           ...input.providerThread,
           status: finalProviderThreadStatus(input.terminal.threadDisposition),
           updatedAt: completedAt,
-        };
+        });
         const runEventId = yield* allocateEventId();
         const nodeEventId = yield* allocateEventId();
         const providerThreadEventId = yield* allocateEventId();

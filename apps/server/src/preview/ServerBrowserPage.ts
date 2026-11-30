@@ -210,6 +210,28 @@ const SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
+/**
+ * A screenshot waits for the page's next frame, and a page that is not being
+ * painted never sends one. Past this the snapshot fails, so the tab's capture
+ * lock and control queue free for the next request; the desktop app answers
+ * sooner with the reason when it can tell.
+ */
+export const SNAPSHOT_SCREENSHOT_TIMEOUT_MS = 12_000;
+
+/** Settles with `work`, or rejects with `onTimeout()` after `timeoutMs`. `work` keeps running. */
+export const withDeadline = <A>(
+  work: Promise<A>,
+  timeoutMs: number,
+  onTimeout: () => Error,
+): Promise<A> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(onTimeout()), timeoutMs);
+  });
+  void work.catch(constVoid);
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+};
+
 // Scaled captures repaint live screencasts, so callers pause them. Clips use document offsets.
 export const captureViewport = async (
   page: Page,
@@ -240,6 +262,7 @@ const captureSnapshot = async (input: {
   readonly cdp: CDPSession;
   readonly renderScale: number;
   readonly captureScreenshot?: boolean;
+  readonly screenshotTimeoutMs?: number;
   readonly compact?: boolean;
   readonly consoleEntries: ReadonlyArray<PreviewAutomationConsoleEntry>;
   readonly networkEntries: ReadonlyArray<PreviewAutomationNetworkEntry>;
@@ -264,7 +287,15 @@ const captureSnapshot = async (input: {
     }),
     input.captureScreenshot === false
       ? Promise.resolve("")
-      : captureViewport(input.page, input.cdp, { format: "png", scale }),
+      : withDeadline(
+          captureViewport(input.page, input.cdp, { format: "png", scale }),
+          input.screenshotTimeoutMs ?? SNAPSHOT_SCREENSHOT_TIMEOUT_MS,
+          () =>
+            new ServerBrowserOperationError(
+              "PreviewAutomationExecutionError",
+              `The page sent no frame for a screenshot within ${input.screenshotTimeoutMs ?? SNAPSHOT_SCREENSHOT_TIMEOUT_MS}ms. A snapshot without save or includeImage still works.`,
+            ),
+        ),
   ] as const;
   const [page, tree, data] = await Promise.all(captures).catch(async (cause: unknown) => {
     // A destroyed context can reject before the navigation finishes. Drain the

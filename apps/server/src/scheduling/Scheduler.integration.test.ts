@@ -25,6 +25,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as UsageLimitRecoveryWorker from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Scheduler from "./Scheduler.ts";
@@ -115,6 +116,7 @@ it.effect.each(["on time", "after restart"])(
           getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
         }),
         Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       );
       const layerWorkers = Layer.mergeAll(
         ScheduledTasks.layer.pipe(Layer.provide(ScheduledTaskStateTest.layer)),

@@ -1,0 +1,254 @@
+import * as ByteSize from "effect/ByteSize";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlError from "effect/sql/SqlError";
+import * as Stream from "effect/Stream";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
+
+import * as OwnerSession from "../auth/OwnerSession.ts";
+import * as Devices from "../e2e/E2eDeviceStore.ts";
+import * as Enrollment from "../e2e/E2eEnrollment.ts";
+import type * as RequireSwitch from "../e2e/E2eRequireSwitch.ts";
+import type { makeChallenges } from "./ControlChallenges.ts";
+
+// Local listener hardening (H0) shipped in 3471845deb and is active by default.
+const LOCAL_LISTENER_HARDENING = true as boolean;
+
+const preflight = () =>
+  // E0d adds the tunnel blocker. E7a adds switch consequences and session labels.
+  HttpServerResponse.jsonUnsafe({
+    blockers: LOCAL_LISTENER_HARDENING ? [] : ["listener-hardening-missing"],
+  });
+
+const notAvailable = () =>
+  HttpServerResponse.jsonUnsafe({ message: "Not available in this build." }, { status: 501 });
+
+const notFound = () => HttpServerResponse.empty({ status: 404 });
+
+const invalid = () =>
+  HttpServerResponse.jsonUnsafe({ message: "Invalid control request." }, { status: 400 });
+const unavailable = () =>
+  HttpServerResponse.jsonUnsafe(
+    { message: "End-to-end settings are unavailable." },
+    { status: 503 },
+  );
+const decodeStart = Schema.decodeUnknownOption(Enrollment.StartInput, {
+  onExcessProperty: "error",
+});
+const decodeKey = Schema.decodeUnknownOption(Enrollment.KeyInput, { onExcessProperty: "error" });
+const decodeOutboundPlaintext = Schema.decodeUnknownOption(
+  Schema.Struct({
+    target: Schema.String.check(
+      Schema.isBetweenLength(1, 255),
+      Schema.isPattern(/^(?!\s*$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+$/u),
+    ),
+    allow: Schema.Boolean,
+  }),
+  { onExcessProperty: "error" },
+);
+const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+const readBody = (request: HttpServerRequest.HttpServerRequest) =>
+  request.json.pipe(
+    Effect.provideService(HttpServerRequest.MaxBodySize, ByteSize.kibibytes(4)),
+    Effect.orElseSucceed(() => undefined),
+  );
+
+type DeviceManagement = {
+  readonly store: Devices.E2eDeviceStore["Service"];
+  readonly enrollment: Enrollment.E2eEnrollment["Service"];
+  /** Owner `require on|off` and `reset` (A-E7a). Absent: those routes stay 501. */
+  readonly requireSwitch?: RequireSwitch.E2eRequireSwitch["Service"];
+};
+const decodeRequire = Schema.decodeUnknownOption(Schema.Struct({ require: Schema.Boolean }), {
+  onExcessProperty: "error",
+});
+
+const deviceRoute = Effect.fnUntraced(
+  function* (
+    request: HttpServerRequest.HttpServerRequest,
+    desktop: boolean,
+    { store, enrollment, requireSwitch }: DeviceManagement,
+  ) {
+    const { url, method } = request;
+    if (requireSwitch && method === "POST" && url === "/e2e/require") {
+      const input = decodeRequire(yield* readBody(request));
+      if (Option.isNone(input)) return invalid();
+      yield* requireSwitch.setRequire(input.value.require);
+      return HttpServerResponse.empty({ status: 204 });
+    }
+    if (requireSwitch && method === "POST" && url === "/e2e/reset") {
+      yield* requireSwitch.reset;
+      return HttpServerResponse.empty({ status: 204 });
+    }
+    if (method === "GET" && (url === "/e2e/status" || url === "/e2e/devices")) {
+      const state = yield* store.state;
+      const summary = {
+        requireState: state.status === "locked" ? "locked" : state.require ? "on" : "off",
+        status: state.status,
+        ...(state.notice ? { notice: state.notice } : {}),
+      };
+      return HttpServerResponse.jsonUnsafe(
+        url === "/e2e/status"
+          ? { controlChannel: true, e2eAvailable: false, ...summary }
+          : {
+              ...summary,
+              ...(state.status === "locked" ? {} : { devices: state.document.devices }),
+            },
+      );
+    }
+    if (method === "POST" && url === "/e2e/enroll") {
+      const contentLength = request.headers["content-length"];
+      const body =
+        (contentLength === undefined || contentLength === "0") &&
+        request.headers["transfer-encoding"] === undefined
+          ? {}
+          : yield* readBody(request);
+      const input = decodeStart(body);
+      if (Option.isNone(input)) return invalid();
+      return yield* enrollment
+        .start(input.value)
+        .pipe(Effect.map((reply) => HttpServerResponse.jsonUnsafe(reply)));
+    }
+    if (method === "POST" && url === "/e2e/enroll-key") {
+      if (desktop) return notFound();
+      const input = decodeKey(yield* readBody(request));
+      if (Option.isNone(input)) return invalid();
+      return yield* enrollment
+        .enrollKey(input.value)
+        .pipe(Effect.map((reply) => HttpServerResponse.jsonUnsafe(reply)));
+    }
+    if (method === "POST" && url === "/e2e/outbound-plaintext") {
+      const input = decodeOutboundPlaintext(yield* readBody(request));
+      if (Option.isNone(input)) return invalid();
+      const { target, allow } = input.value;
+      yield* store.updatePolicy(({ outboundPlaintextAllowed }) => ({
+        outboundPlaintextAllowed: allow
+          ? outboundPlaintextAllowed.includes(target)
+            ? outboundPlaintextAllowed
+            : [...outboundPlaintextAllowed, target]
+          : outboundPlaintextAllowed.filter((entry) => entry !== target),
+      }));
+      const next = yield* store.state;
+      return HttpServerResponse.jsonUnsafe({
+        outboundPlaintextAllowed:
+          next.status === "locked" ? [] : next.document.outboundPlaintextAllowed,
+      });
+    }
+    const match = /^\/e2e\/(enroll|devices)\/([^/?]+)(\/events)?$/.exec(url);
+    if (!match) return undefined;
+    const [, resource, id, events] = match;
+    if (id === undefined || !Devices.deviceIdPattern.test(id)) return notFound();
+    if (method === "DELETE" && !events) {
+      const removed = yield* resource === "enroll" ? enrollment.cancel(id) : store.removeDevice(id);
+      return removed ? HttpServerResponse.empty({ status: 204 }) : notFound();
+    }
+    if (method === "GET" && resource === "enroll" && events) {
+      const stream = yield* enrollment.events(id);
+      const json = request.headers.accept === "application/x-ndjson";
+      const encoder = new TextEncoder();
+      return HttpServerResponse.stream(
+        stream.pipe(
+          Stream.map((event) => {
+            if (json) return encoder.encode(encodeJson(event) + "\n");
+            const line =
+              event.type === "added"
+                ? `added ${event.device.label}`
+                : event.type === "attempt-failed"
+                  ? `attempt-failed ${event.count}`
+                  : event.type;
+            return encoder.encode(line + "\n");
+          }),
+        ),
+        { contentType: json ? "application/x-ndjson" : "text/plain; charset=utf-8" },
+      );
+    }
+    return notFound();
+  },
+  Effect.catchTags({
+    EnrollmentError: ({ reason }) =>
+      Effect.succeed(
+        reason === "not-found" ? notFound() : reason === "invalid" ? invalid() : unavailable(),
+      ),
+    DeviceStoreError: ({ reason }) =>
+      Effect.succeed(
+        reason === "invalid-device"
+          ? invalid()
+          : reason === "key-conflict"
+            ? HttpServerResponse.empty({ status: 409 })
+            : unavailable(),
+      ),
+  }),
+);
+
+// This registry belongs to the Unix listener. The main and inner HTTP routers do not mount it.
+const deferredRoutes = [
+  ["POST", /^\/e2e\/enroll$/],
+  ["GET", /^\/e2e\/enroll\/[^/]+\/events$/],
+  ["DELETE", /^\/e2e\/enroll\/[^/]+$/],
+  ["GET", /^\/e2e\/devices$/],
+  ["DELETE", /^\/e2e\/devices\/[^/]+$/],
+  ["POST", /^\/e2e\/require$/],
+  ["POST", /^\/e2e\/reset$/],
+  ["POST", /^\/e2e\/web-origins$/],
+  ["POST", /^\/e2e\/outbound-plaintext$/],
+  ["POST", /^\/local\/pair$/],
+  ["POST", /^\/local\/connect-session$/],
+] as const;
+
+export const makeHandler = (
+  challenges: Effect.Success<ReturnType<typeof makeChallenges>>,
+  desktop: boolean,
+  management?: DeviceManagement,
+  /** Chats with an agent working (`countWorkingThreads`), for `restart.sh` and the desktop app. */
+  localActivity?: Effect.Effect<number, SqlError.SqlError>,
+) =>
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const { method, url } = request;
+    if (
+      method === "POST" &&
+      url === "/control/challenge" &&
+      request.headers.upgrade === undefined
+    ) {
+      return yield* challenges.issue.pipe(
+        Effect.map((id) => HttpServerResponse.jsonUnsafe({ id })),
+        Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 503 })),
+      );
+    }
+
+    const verified = yield* challenges
+      .consume(request.headers.authorization)
+      .pipe(Effect.orElseSucceed(() => false));
+    if (!verified) {
+      yield* Effect.sleep("1 second");
+      return HttpServerResponse.empty({ status: 401 });
+    }
+    return yield* Effect.gen(function* () {
+      if (request.headers.upgrade !== undefined) return notFound();
+      if (management) {
+        const response = yield* deviceRoute(request, desktop, management);
+        if (response) return response;
+      }
+      if (method === "GET" && url === "/e2e/status") {
+        return HttpServerResponse.jsonUnsafe({ controlChannel: true, e2eAvailable: false });
+      }
+      if (method === "GET" && url === "/e2e/preflight") return preflight();
+      if (method === "GET" && url === "/local/activity") {
+        if (!localActivity) return notAvailable();
+        return yield* localActivity.pipe(
+          Effect.map((working) => HttpServerResponse.jsonUnsafe({ working })),
+          Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 500 })),
+        );
+      }
+      if (method === "POST" && url === "/e2e/enroll-key") {
+        return desktop ? notFound() : notAvailable();
+      }
+      return !url.includes("?") &&
+        deferredRoutes.some(([verb, pattern]) => method === verb && pattern.test(url))
+        ? notAvailable()
+        : notFound();
+    }).pipe(Effect.provideService(OwnerSession.OwnerSession, { source: "control" }));
+  }).pipe(
+    Effect.map((response) => HttpServerResponse.setHeader(response, "cache-control", "no-store")),
+  );

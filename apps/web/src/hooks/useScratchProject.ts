@@ -7,7 +7,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -17,6 +17,10 @@ import { readProjects } from "~/state/entities";
 import { projectEnvironment } from "~/state/projects";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useNewThreadHandler } from "./useHandleNewThread";
+import {
+  resolveRememberedNewChatComputer,
+  useNewChatComputerPreference,
+} from "./useNewChatComputer";
 
 function reportScratchFailure(title: string, error: unknown) {
   toastManager.add(
@@ -109,6 +113,15 @@ export function resolveScratchEnvironment(
   return candidates.length === 1 && offers(candidates[0]!) ? candidates[0]!.environmentId : null;
 }
 
+export function resolveNewChatScratchEnvironment(
+  entries: Parameters<typeof resolveScratchEnvironment>[0],
+  current: EnvironmentId | null,
+  primaryPending: boolean,
+  preferred: EnvironmentId | null,
+): EnvironmentId | null {
+  return resolveScratchEnvironment(entries, preferred ?? current, primaryPending);
+}
+
 /**
  * Whether the first screen may open its new chat. A chat without a project
  * starts on one machine, so that machine's chat list is all it needs: another
@@ -153,18 +166,36 @@ export function useScratchProject() {
     [environments],
   );
 
+  const connectionEntries = useMemo(
+    () =>
+      environments.map((entry) => ({
+        environmentId: entry.environmentId,
+        phase: entry.connection.phase,
+        serverConfig: entry.serverConfig,
+      })),
+    [environments],
+  );
   const scratchEnvironmentId = useCallback(
     (current: EnvironmentId | null): EnvironmentId | null =>
-      resolveScratchEnvironment(
-        environments.map((entry) => ({
-          environmentId: entry.environmentId,
-          phase: entry.connection.phase,
-          serverConfig: entry.serverConfig,
-        })),
+      resolveScratchEnvironment(connectionEntries, current, primaryPending),
+    [connectionEntries, primaryPending],
+  );
+
+  const [rememberedNewChatEnvironmentId, rememberNewChatEnvironment] =
+    useNewChatComputerPreference();
+  const preferredNewChatEnvironmentId = resolveRememberedNewChatComputer(
+    rememberedNewChatEnvironmentId,
+    environments,
+  );
+  const newChatScratchEnvironmentId = useCallback(
+    (current: EnvironmentId | null) =>
+      resolveNewChatScratchEnvironment(
+        connectionEntries,
         current,
         primaryPending,
+        preferredNewChatEnvironmentId,
       ),
-    [environments, primaryPending],
+    [connectionEntries, primaryPending, preferredNewChatEnvironmentId],
   );
 
   /** Resolves to the scratch project once it is in this client's store. */
@@ -212,11 +243,16 @@ export function useScratchProject() {
   );
 
   const startScratchThread = useCallback(
-    async (environmentId: EnvironmentId) => {
-      const open = (project: EnvironmentProject) =>
-        handleNewThread(scopeProjectRef(project.environmentId, project.id)).catch(
-          (error: unknown) => reportScratchFailure("Could not start without a project", error),
-        );
+    async (environmentId: EnvironmentId, options?: { rememberComputer: boolean }) => {
+      const open = async (project: EnvironmentProject) => {
+        try {
+          const draftId = await handleNewThread(scopeProjectRef(project.environmentId, project.id));
+          if (draftId !== null && options?.rememberComputer)
+            rememberNewChatEnvironment(environmentId);
+        } catch (error) {
+          reportScratchFailure("Could not start without a project", error);
+        }
+      };
       if (knownScratchProject(environmentId) !== undefined) {
         const project = await openScratchProject(environmentId);
         if (project) await open(project);
@@ -246,8 +282,16 @@ export function useScratchProject() {
         }),
       );
     },
-    [handleNewThread, openScratchProject],
+    [handleNewThread, openScratchProject, rememberNewChatEnvironment],
   );
 
-  return { scratchWorkspaceRootFor, scratchEnvironmentId, openScratchProject, startScratchThread };
+  return {
+    scratchWorkspaceRootFor,
+    scratchEnvironmentId,
+    newChatScratchEnvironmentId,
+    preferredNewChatEnvironmentId,
+    rememberNewChatEnvironment,
+    openScratchProject,
+    startScratchThread,
+  };
 }

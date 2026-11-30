@@ -318,6 +318,7 @@ function Sidebar({
         <div
           className={cn(
             "fixed inset-y-0 z-10 hidden h-svh w-(--sidebar-width) md:flex",
+            "data-[peek=true]:z-40 data-[peek=true]:translate-x-0! data-[peek=true]:shadow-sidebar-peek",
             // Slides with `translate`, which the compositor animates without laying out.
             "[[data-panel-animations=true]_&]:motion-safe:transition-[translate,width,box-shadow] [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-motion",
             side === "left"
@@ -623,9 +624,13 @@ function SidebarFooter({ className, ...props }: React.ComponentProps<"div">) {
 function SidebarContent({
   className,
   fixedHeader,
+  scrollCue = false,
   ...props
 }: React.ComponentProps<"div"> & {
   fixedHeader?: React.ReactNode;
+  /** For a fixed list that can run past the fold (Settings): a deeper fade
+   * and a scrollbar on hover, so a row cut at the edge reads as "more below". */
+  scrollCue?: boolean;
 }) {
   return (
     <>
@@ -633,14 +638,19 @@ function SidebarContent({
       {/* Rows take focus on click. Scroll padding would make the browser nudge
           the list whenever a focused row sits under the fade. */}
       <ScrollArea
-        hideScrollbars
+        hideScrollbars={!scrollCue}
         scrollFade
         scrollFadePadding={false}
         // Thread rows provide keyboard access to this scroll region. Keeping
         // Base UI's viewport out of the tab order lets its presentational role
         // flatten in WebKit instead of becoming a VoiceOver interaction group.
         viewportTabIndex={-1}
-        className="h-auto min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]"
+        className={cn(
+          "h-auto min-h-0 flex-1",
+          scrollCue
+            ? "[&>[data-slot=scroll-area-viewport]]:[--fade-size:2.75rem]"
+            : "[&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]",
+        )}
       >
         <div
           // Reordered rows must not pull the viewport to their new position.

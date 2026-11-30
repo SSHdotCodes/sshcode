@@ -1,4 +1,5 @@
 import {
+  CommandId,
   MessageId,
   RuntimeRequestId,
   CheckpointId,
@@ -707,7 +708,28 @@ describe("V2 session presentation", () => {
       expect(promotedEntries[0].message.inputIntent).toBe("turn_start");
       expect(promotedEntries[0].message.scheduledTaskId).toBe("task-queued");
       expect(promotedEntries[0].message.senderThreadId).toBe("thread-agent-sender");
+      expect(promotedEntries[0].message).not.toHaveProperty("linkedPeer");
     }
+
+    const linkedPeer = {
+      title: "Review",
+      linkId: CommandId.make("link-review"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+    };
+    const { scheduledTaskId: _scheduledTaskId, ...peerItem } = dispatchedItem;
+    const linkedEntries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: projection.thread.id,
+          sourceItemId: dispatchedItem.id,
+          item: { ...peerItem, linkedPeer },
+        },
+      ],
+      optimisticMessages: [optimisticMessage],
+    });
+    expect(linkedEntries).toMatchObject([{ kind: "message", message: { linkedPeer } }]);
   });
 
   it("anchors feedback before later committed turns without reordering canonical history", () => {

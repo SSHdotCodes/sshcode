@@ -2,6 +2,8 @@ import type { ProviderDriverKind, ServerProviderUsageLimits } from "@t3tools/con
 
 // Two default health checks leave room for an in-flight probe.
 export const USAGE_LIMIT_STALE_AFTER_MS = 10 * 60_000;
+// Short-term unit balances (such as daily magicubes) expire after one day.
+export const USAGE_BALANCE_MAX_AGE_MS = 24 * 60 * 60_000;
 
 export function isUsageLimitReadingStale(
   driver: ProviderDriverKind,
@@ -27,6 +29,12 @@ function usableWindows(limits: ServerProviderUsageLimits, readAt: number, now: n
   });
 }
 
+function usableBalance(limits: ServerProviderUsageLimits, readAt: number, now: number) {
+  return limits.balance !== undefined && now - readAt < USAGE_BALANCE_MAX_AGE_MS
+    ? limits.balance
+    : undefined;
+}
+
 /** A saved reading can paint the rings during startup, using its original timestamps. */
 export function usageReadingWhileRefreshing(
   last: ServerProviderUsageLimits | undefined,
@@ -38,9 +46,20 @@ export function usageReadingWhileRefreshing(
   const windows = usableWindows(last, readAt, now).map(
     ({ recentPercentPerHour: _pace, ...window }) => window,
   );
-  if (windows.length === 0) return undefined;
-  const { unavailable: _unavailable, resetCredits: _resetCredits, ...reading } = last;
-  return { ...reading, windows, refreshing: true };
+  const balance = usableBalance(last, readAt, now);
+  if (windows.length === 0 && balance === undefined) return undefined;
+  const {
+    unavailable: _unavailable,
+    resetCredits: _resetCredits,
+    balance: _balance,
+    ...reading
+  } = last;
+  return {
+    ...reading,
+    windows,
+    ...(balance === undefined ? {} : { balance }),
+    refreshing: true,
+  };
 }
 
 /**
@@ -49,9 +68,9 @@ export function usageReadingWhileRefreshing(
  * this older reading from a live one by `unavailable.reason === "probeFailed"` with windows.
  *
  * A window whose reset has passed no longer means anything and is dropped, as is an undated one
- * a whole window length older than now. With nothing left, the failure is published as it is.
- * Live readings and `unsupported` never come through here, and `last` may itself be such an
- * older reading, which then only loses windows.
+ * a whole window length older than now. Unit balances expire after one day. With nothing left,
+ * the failure is published as it is. Live readings and `unsupported` never come through here,
+ * and `last` may itself be such an older reading, which then only loses windows.
  *
  * A live reading younger than the stale limit still stands as it was: the probe runs every few
  * minutes, and one slow answer is no reason to grey out numbers read moments ago.
@@ -61,7 +80,12 @@ export function withLastUsageReading(
   last: ServerProviderUsageLimits | undefined,
   now: number,
 ): ServerProviderUsageLimits {
-  if (failed.unavailable?.reason !== "probeFailed" || failed.windows.length > 0) return failed;
+  if (
+    failed.unavailable?.reason !== "probeFailed" ||
+    failed.windows.length > 0 ||
+    failed.balance !== undefined
+  )
+    return failed;
   if (last === undefined || last.unavailable?.reason === "unsupported") return failed;
   const readAt = Date.parse(last.checkedAt);
   if (!Number.isFinite(readAt) || readAt > now) return failed;
@@ -69,18 +93,20 @@ export function withLastUsageReading(
     const current = last.windows.filter(
       (window) => window.resetsAt === undefined || Date.parse(window.resetsAt) > now,
     );
-    if (current.length > 0)
+    if (current.length > 0 || last.balance !== undefined)
       return current.length === last.windows.length ? last : { ...last, windows: current };
   }
   // The measured pace belonged to that moment; pace warnings must not fire from it.
   const windows = usableWindows(last, readAt, now).map(
     ({ recentPercentPerHour: _pace, ...window }) => window,
   );
-  if (windows.length === 0) return failed;
+  const balance = usableBalance(last, readAt, now);
+  if (windows.length === 0 && balance === undefined) return failed;
   return {
     ...failed,
     checkedAt: last.checkedAt,
     windows,
+    ...(balance === undefined ? {} : { balance }),
     ...(last.credentialFingerprint ? { credentialFingerprint: last.credentialFingerprint } : {}),
   };
 }

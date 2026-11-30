@@ -23,7 +23,15 @@ import {
   orderMakersByUse,
   OTHER_MAKER_ID,
 } from "@t3tools/client-runtime/model-makers";
-import { readThreadShells } from "../../state/entities";
+import { readThreadShells, useServerConfigs } from "../../state/entities";
+import {
+  favoriteIdentity,
+  favoritesByIdentity,
+  planModelFavoriteToggle,
+} from "@t3tools/client-runtime/model-favorites";
+import { environmentPresentations } from "../../state/presentation";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { pickerFavoriteRefs } from "./modelPickerFavorites";
 import {
   createModelPickerCatalog,
   resolveModelPickerFavorites,
@@ -101,7 +109,11 @@ import {
 } from "../ui/combobox";
 import { ModelEsque } from "./providerIconUtils";
 import { isCommandPaletteOpen } from "../../commandPaletteBus";
-import { primaryServerKeybindingsAtom, serverEnvironment } from "../../state/server";
+import {
+  environmentServerConfigsAtom,
+  primaryServerKeybindingsAtom,
+  serverEnvironment,
+} from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   modelPickerJumpCommandForIndex,
@@ -110,15 +122,18 @@ import {
   shortcutLabelForCommand,
 } from "../../keybindings";
 import {
+  ensureClientSettingsHydrated,
+  getClientSettings,
+  prepareModelPreferencesPatch,
   useEnvironmentModelPreferences,
   useEnvironmentServerSettings,
-  useToggleEnvironmentModelFavorite,
   useUpdateEnvironmentModelPreferences,
 } from "~/hooks/useSettings";
 import { modelRankingTierLookup } from "@t3tools/shared/modelRankings";
 import { cn } from "~/lib/utils";
 import { getVirtualizedScrollFadeClassName } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
+import { toastManager } from "../ui/toast";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { InlineButton } from "../ui/button";
 import { ListState } from "../ui/list-state";
@@ -347,6 +362,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
   const serverSettings = useEnvironmentServerSettings(props.environmentId);
+  const serverConfigs = useServerConfigs();
   const saveModelPreferences = useUpdateEnvironmentModelPreferences(props.environmentId);
   // A dragged favorite keeps its new place until the saved order arrives.
   const [pendingFavoriteOrder, setPendingFavoriteOrder] = useState<{
@@ -466,6 +482,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     () => ({ instanceId: props.activeInstanceId, slug: activeModelSlug }),
     [activeModelSlug, props.activeInstanceId],
   );
+  const favoriteRefs = useMemo(
+    () =>
+      pickerFavoriteRefs(
+        allRouteSources,
+        favoritesByIdentity(serverConfigs, props.environmentId, favorites),
+        orderedFavorites,
+        props.environmentId,
+      ),
+    [allRouteSources, favorites, orderedFavorites, props.environmentId, serverConfigs],
+  );
   const catalog = useMemo(
     () =>
       createModelPickerCatalog(allRouteSources, {
@@ -478,16 +504,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             slug: selection.model,
           })),
         ],
-        favorites: favorites.map((favorite) => ({
-          instanceId: favorite.provider,
-          slug: favorite.model,
-        })),
+        favorites: favoriteRefs.allRefs,
         search: searchQuery,
       }),
     [
       activeRef,
       allRouteSources,
-      favorites,
+      favoriteRefs,
       instanceEntries,
       props.selectedModels,
       searchQuery,
@@ -618,7 +641,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const activeMakerRail = activeMakerModel ? makerRailSelection(activeMakerModel.makerId) : null;
   const [requestedRail, setRequestedRail] = useState<ModelPickerRailSelection>(() => {
     if (
-      favorites.length > 0 &&
+      favoriteRefs.ordered.length > 0 &&
       !isLocked &&
       !activeInstanceHasSelectableUnavailableModel &&
       !activeInstanceNeedsSetup
@@ -640,7 +663,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const serverKeybindings = useAtomValue(primaryServerKeybindingsAtom);
   const keybindings = providedKeybindings ?? serverKeybindings;
   const navigate = useNavigate();
-  const toggleFavorite = useToggleEnvironmentModelFavorite(props.environmentId);
+  const saveFavorites = useAtomCommand(serverEnvironment.updateSettings, "model favorites update");
+  const pendingFavorites = useRef(new Set<string>());
 
   const focusSearchInput = useCallback(() => {
     searchInputRef.current?.focus({ preventScroll: true });
@@ -670,31 +694,41 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     };
   }, [focusSearchInput]);
 
-  // Favorites are keyed by `${instanceId}:${slug}`; pre-migration ones keyed by driver
-  // slugs still resolve, since the default instance id equals the driver slug.
-  const favoritesSet = useMemo(() => {
-    return new Set(favorites.map((fav) => providerModelKey(fav.provider, fav.model)));
-  }, [favorites]);
+  const favoritesSet = useMemo(
+    () => new Set(favoriteRefs.allRefs.map(routeRefKey)),
+    [favoriteRefs],
+  );
+  const resolveFavorite = useCallback(
+    (ref: ModelRouteRef) => {
+      const target = catalog.resolveFavorite(ref);
+      return target ? accountRef(target) : null;
+    },
+    [accountRef, catalog],
+  );
   const favoriteRoutes = useMemo(
+    () => resolveModelPickerFavorites(favoriteRefs.ordered, resolveFavorite),
+    [favoriteRefs, resolveFavorite],
+  );
+  const localFavoriteByTarget = useMemo(
     () =>
-      resolveModelPickerFavorites(
-        orderedFavorites.map((favorite) => ({
-          instanceId: favorite.provider,
-          slug: favorite.model,
-        })),
-        // A model starred on one account is the model on the user's accounts.
-        (ref) => {
-          const target = catalog.resolveFavorite(ref);
-          return target ? accountRef(target) : null;
-        },
+      new Map(
+        resolveModelPickerFavorites(
+          orderedFavorites.map(({ provider, model }) => ({ instanceId: provider, slug: model })),
+          resolveFavorite,
+        )
+          .toReversed()
+          .map(({ original, target }) => [routeRefKey(target), original]),
       ),
-    [accountRef, catalog, orderedFavorites],
+    [orderedFavorites, resolveFavorite],
   );
   const favoriteOrder = useMemo(
-    () =>
-      favoriteRoutes.map(({ target }) =>
-        providerModelKey(target.instanceId as ProviderInstanceId, target.slug),
+    () => [
+      ...new Set(
+        favoriteRoutes.map(({ target }) =>
+          providerModelKey(target.instanceId as ProviderInstanceId, target.slug),
+        ),
       ),
+    ],
     [favoriteRoutes],
   );
   const resolvedFavoritesSet = useMemo(() => new Set(favoriteOrder), [favoriteOrder]);
@@ -836,9 +870,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     });
     // Starred models lead their maker's list; the rest keep their order by use.
     const starred = (item: ModelPickerItem) =>
-      item.favoriteRefs.some((ref) =>
-        favoritesSet.has(providerModelKey(ref.instanceId as ProviderInstanceId, ref.slug)),
-      );
+      item.favoriteRefs.some((ref) => favoritesSet.has(routeRefKey(ref)));
     return [...rows.filter(starred), ...rows.filter((item) => !starred(item))];
   }, [
     favoritesSet,
@@ -872,10 +904,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     [instanceEntries],
   );
   const isFavoriteItem = useCallback(
-    (item: ModelPickerItem) =>
-      item.favoriteRefs.some((ref) =>
-        favoritesSet.has(providerModelKey(ref.instanceId as ProviderInstanceId, ref.slug)),
-      ),
+    (item: ModelPickerItem) => item.favoriteRefs.some((ref) => favoritesSet.has(routeRefKey(ref))),
     [favoritesSet],
   );
 
@@ -1175,26 +1204,28 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const reorderableModelKeys = useMemo(
     () =>
       canReorderFavorites
-        ? visibleModels.map((model) => modelPickerModelKey(model.instanceId, model.slug))
+        ? visibleModels
+            .filter((model) => localFavoriteByTarget.has(routeRefKey(model)))
+            .map((model) => modelPickerModelKey(model.instanceId, model.slug))
         : [],
-    [canReorderFavorites, visibleModels],
+    [canReorderFavorites, localFavoriteByTarget, visibleModels],
+  );
+  const reorderableModelKeySet = useMemo(
+    () => new Set(reorderableModelKeys.length > 1 ? reorderableModelKeys : []),
+    [reorderableModelKeys],
   );
   const moveFavorite = useCallback(
     (fromModelKey: string, toModelKey: string) => {
       const from = parseModelPickerModelKey(fromModelKey);
       const to = parseModelPickerModelKey(toModelKey);
       if (!from || !to) return;
-      const storedRef = (ref: ModelRouteRef) =>
-        favoriteRoutes.find(({ target }) => routeRefKey(target) === routeRefKey(ref))?.original ??
-        ref;
-      const storedFrom = storedRef(from);
-      const storedTo = storedRef(to);
-      const shown = visibleModels
-        .flatMap((model) => model.favoriteRefs)
-        .filter((ref) =>
-          favoritesSet.has(providerModelKey(ref.instanceId as ProviderInstanceId, ref.slug)),
-        )
-        .map((ref) => ({ provider: ref.instanceId as ProviderInstanceId, model: ref.slug }));
+      const storedFrom = localFavoriteByTarget.get(routeRefKey(from));
+      const storedTo = localFavoriteByTarget.get(routeRefKey(to));
+      if (!storedFrom || !storedTo) return;
+      const shown = visibleModels.flatMap((model) => {
+        const ref = localFavoriteByTarget.get(routeRefKey(model));
+        return ref ? [{ provider: ref.instanceId as ProviderInstanceId, model: ref.slug }] : [];
+      });
       const order = moveFavoriteModel(
         orderedFavorites,
         new Set(shown.map((ref) => providerModelKey(ref.provider, ref.model))),
@@ -1213,14 +1244,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         if (!result || !AsyncResult.isSuccess(result)) setPendingFavoriteOrder(null);
       });
     },
-    [
-      favoriteRoutes,
-      favorites,
-      favoritesSet,
-      orderedFavorites,
-      saveModelPreferences,
-      visibleModels,
-    ],
+    [favorites, localFavoriteByTarget, orderedFavorites, saveModelPreferences, visibleModels],
   );
   const favoriteDragSensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
@@ -1232,20 +1256,62 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     },
     [moveFavorite],
   );
-  /** A model row stars its picked route; unstarring clears every route it starred. */
-  const toggleItemFavorite = useCallback(
-    (item: ModelPickerItem) => {
-      const starred = item.favoriteRefs.filter((ref) =>
-        favoritesSet.has(providerModelKey(ref.instanceId as ProviderInstanceId, ref.slug)),
-      );
-      if (starred.length === 0) {
-        toggleFavorite(item.instanceId, item.slug);
+  /** A model row stars its picked route; unstarring clears the identities shown by the row. */
+  const toggleItemFavorite = async (item: ModelPickerItem) => {
+    const environmentId = props.environmentId;
+    if (environmentId === null || !serverSettings) return;
+    if (serverSettings.favorites === null || serverSettings.providerModelPreferences === null) {
+      try {
+        await ensureClientSettingsHydrated();
+      } catch {
+        toastManager.add({ type: "error", title: "Could not load saved model preferences" });
         return;
       }
-      for (const ref of starred) toggleFavorite(ref.instanceId as ProviderInstanceId, ref.slug);
-    },
-    [favoritesSet, toggleFavorite],
-  );
+    }
+    const configs = appAtomRegistry.get(environmentServerConfigsAtom);
+    const connectedEnvironmentIds = new Set(
+      [...appAtomRegistry.get(environmentPresentations.presentationsAtom)]
+        .filter(([, environment]) => environment.connection.phase === "connected")
+        .map(([id]) => id),
+    );
+    const starred = item.favoriteRefs.filter((ref) => favoritesSet.has(routeRefKey(ref)));
+    const refs = starred.length > 0 ? starred : [item];
+    const legacyFavorites = getClientSettings().favorites;
+    await Promise.all(
+      refs.map(async (ref) => {
+        const instanceId = ref.instanceId as ProviderInstanceId;
+        const providerDriver =
+          entryByInstanceId.get(instanceId)?.driverKind ??
+          serverSettings.providerInstances[instanceId]?.driver ??
+          instanceId;
+        const key = favoriteIdentity(providerDriver, ref.slug);
+        if (pendingFavorites.current.has(key)) return;
+        const patches = planModelFavoriteToggle({
+          option: { providerDriver, selection: { instanceId, model: ref.slug } },
+          configs,
+          pickerEnvironmentId: environmentId,
+          connectedEnvironmentIds,
+          legacyFavorites,
+          favorite: starred.length === 0,
+        });
+        pendingFavorites.current.add(key);
+        await Promise.all(
+          [...patches].map(async ([id, patch]) => {
+            const prepared =
+              id === environmentId
+                ? await prepareModelPreferencesPatch(
+                    configs.get(id)?.settings ?? serverSettings,
+                    patch.setModelFavorites ? { setModelFavorites: patch.setModelFavorites } : {},
+                  )
+                : patch;
+            await saveFavorites({ environmentId: id, input: { patch: prepared } });
+          }),
+        ).finally(() => {
+          pendingFavorites.current.delete(key);
+        });
+      }),
+    );
+  };
   const filteredModelByKey = useMemo(
     (): ReadonlyMap<string, ModelPickerItem> =>
       new Map(
@@ -1774,13 +1840,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                                 rankingTier={rankingTierOf(model.instanceId, model.slug)}
                                 unavailable={model.isUnavailable === true}
                                 creditWarning={health?.outOfCredit ? health.message : undefined}
+                                incident={
+                                  entryByInstanceId.get(model.instanceId)?.snapshot.incident
+                                }
                                 jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                                 disabledReason={disabledReason}
                                 reorderHandle={reorderHandle}
                                 onToggleFavorite={() => toggleItemFavorite(model)}
                               />
                             );
-                            return canReorderFavorites ? (
+                            return reorderableModelKeySet.has(modelKey) ? (
                               <SortableModelRow key={modelKey} id={modelKey}>
                                 {row}
                               </SortableModelRow>

@@ -7,26 +7,27 @@ import {
   agentBehaviorPatch,
   agentBehaviorSliderState,
   agentTokenCostLine,
-  agentTokenHarness,
-  weeklyChatsByHarness,
   type AgentBehaviorSlider,
 } from "@t3tools/client-runtime/state/agent-behavior";
 import {
   agentBehaviorLevels,
+  AuthDiagnosticsReadScope,
   DEFAULT_AGENT_BEHAVIOR,
+  MAX_HEAVY_SLOTS,
+  MIN_HEAVY_SLOTS,
   type AgentBehaviorLevels,
-  type ProviderInstanceId,
   type UnifiedSettings,
 } from "@t3tools/contracts";
 import type { AgentTokenLevel } from "@t3tools/shared/agentTokenEstimates";
-import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
 import { LockIcon, LockOpenIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
-import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
-import { useThreadShells } from "../../state/entities";
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
+import { useEnvironmentScope } from "../../state/session";
 import { Button } from "../ui/button";
+import { Input } from "../ui/input";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { AgentLevelSlider } from "./AgentLevelSlider";
 import { SettingsGroup } from "./SettingsGroup";
@@ -39,6 +40,7 @@ import {
 } from "./useScopedSettings";
 
 const selectAgentBehavior = (settings: UnifiedSettings) => settings.agentBehavior;
+const selectHeavySlots = (settings: UnifiedSettings) => settings.heavySlots;
 
 /**
  * Settings > Agents: five stepped sliders for how agents work in every chat on this server.
@@ -47,6 +49,7 @@ const selectAgentBehavior = (settings: UnifiedSettings) => settings.agentBehavio
 export function AgentsSettings() {
   const { environment } = useSettingsScope();
   const levels = agentBehaviorLevels(useScopedSettings(selectAgentBehavior));
+  const heavySlots = useScopedSettings(selectHeavySlots);
   const updateSettings = useUpdateScopedSettings();
   const canWrite = useScopedSettingsWriteAllowed();
   const [unlocked, setUnlocked] = useState(false);
@@ -105,11 +108,9 @@ export function AgentsSettings() {
                 variant="outline"
                 size="xs"
                 aria-label={locked ? "Unlock agent settings" : "Lock agent settings"}
-                className={cn(
-                  // Same width locked and unlocked, so it doesn't shift when toggled.
-                  "min-w-[4.75rem] shrink-0 transition-shadow duration-150",
-                  nudged && "ring-2 ring-primary/60 ring-offset-1 ring-offset-background",
-                )}
+                attention={nudged}
+                // Same width locked and unlocked, so it doesn't shift when toggled.
+                className="min-w-[4.75rem] shrink-0"
                 onClick={() => {
                   endNudge();
                   setUnlocked(locked);
@@ -133,6 +134,23 @@ export function AgentsSettings() {
               />
             </SettingsGroup>
           ))}
+          <SettingsGroup>
+            <SettingsRow
+              id="agents-heavy-slots"
+              serverScoped
+              compactControl
+              title="Heavy commands at once"
+              description="Typechecks and test suites from all agents share these slots."
+              control={
+                <HeavySlotsInput
+                  key={heavySlots}
+                  value={heavySlots}
+                  disabled={locked}
+                  onCommit={(value) => updateSettings({ heavySlots: value })}
+                />
+              }
+            />
+          </SettingsGroup>
           <div className="flex justify-end px-1">
             <Button
               variant="link"
@@ -146,6 +164,38 @@ export function AgentsSettings() {
         </div>
       </SettingsSection>
     </SettingsPageContainer>
+  );
+}
+
+function HeavySlotsInput({
+  value,
+  disabled,
+  onCommit,
+}: {
+  value: number;
+  disabled: boolean;
+  onCommit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  return (
+    <Input
+      size="sm"
+      type="number"
+      min={MIN_HEAVY_SLOTS}
+      max={MAX_HEAVY_SLOTS}
+      disabled={disabled}
+      className="w-full sm:w-20"
+      value={draft}
+      onChange={(event) => {
+        setDraft(event.target.value);
+        const parsed = Number(event.target.value);
+        if (Number.isInteger(parsed) && parsed >= MIN_HEAVY_SLOTS && parsed <= MAX_HEAVY_SLOTS) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => setDraft(String(value))}
+      aria-label="Heavy commands at once"
+    />
   );
 }
 
@@ -187,70 +237,45 @@ function AgentLevelRow(props: {
   );
 }
 
-/** Only measured levels have a line; without numbers there is no line and no placeholder. */
+/**
+ * What this level adds to each request, from the server's measured text and your last 7 days.
+ * Hover shows one row per harness you used; nothing shows until the server answers.
+ */
 function TokenCostLine({ level }: { readonly level: AgentTokenLevel }) {
-  if (agentTokenCostLine(level, {}) === null) return null;
-  return <MeasuredTokenCostLine level={level} />;
-}
-
-function MeasuredTokenCostLine({ level }: { readonly level: AgentTokenLevel }) {
   const { environment } = useSettingsScope();
-  const shells = useThreadShells();
-  const nowMs = useNowMinuteMs();
-  const chats = useMemo(() => {
-    if (!environment?.serverConfig) return {};
-    const config = environment.serverConfig;
-    const harnessOf = (instanceId: ProviderInstanceId) => {
-      const driver = config.providers.find(
-        (provider) => provider.instanceId === instanceId,
-      )?.driver;
-      return agentTokenHarness(
-        driver,
-        harnessMascotAgentId(driver, config.settings.providerInstances[instanceId]?.config),
-      );
-    };
-    return weeklyChatsByHarness(
-      shells
-        .filter((shell) => shell.environmentId === environment.environmentId)
-        .map((shell) => ({
-          harness: harnessOf(shell.providerInstanceId),
-          activeAt: shell.activityLastAt ?? shell.latestUserMessageAt,
-        })),
-      nowMs,
-    );
-  }, [environment, nowMs, shells]);
-  const line = agentTokenCostLine(level, chats);
-  if (line === null) return null;
+  const environmentId = environment?.environmentId ?? null;
+  const canRead = useEnvironmentScope(environmentId, AuthDiagnosticsReadScope);
+  const result = useEnvironmentQuery(
+    canRead && environmentId !== null
+      ? serverEnvironment.agentTokenCost({ environmentId, input: {} })
+      : null,
+  );
+  const view = agentTokenCostLine(level, result.data);
+  if (view === null) return null;
+  if (view.rows.length === 0)
+    return <p className="text-xs text-muted-foreground tabular-nums">{view.line}</p>;
   return (
-    <p className="text-xs text-muted-foreground tabular-nums">
-      {line.shown.lineBeforeHarness}
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <span
-              tabIndex={0}
-              className="cursor-help underline decoration-dotted underline-offset-2 outline-none focus-visible:text-foreground"
-            />
-          }
-        >
-          {line.shown.label}
-        </TooltipTrigger>
-        <TooltipPopup side="top">
-          <table className="tabular-nums">
-            <tbody>
-              {line.rows.map((row) => (
-                <tr key={row.harness}>
-                  <td className="pe-3">{row.label}</td>
-                  <td className="pe-3 text-end">{row.tokens} tokens</td>
-                  <td className="pe-3 text-end">{row.usage} usage</td>
-                  <td className="text-end text-muted-foreground">{row.measuredLabel}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </TooltipPopup>
-      </Tooltip>
-      {line.shown.lineAfterHarness}
-    </p>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <p
+            tabIndex={0}
+            className="w-fit cursor-help text-xs text-muted-foreground tabular-nums underline decoration-dotted underline-offset-2 outline-none focus-visible:text-foreground"
+          />
+        }
+      >
+        {view.line}
+      </TooltipTrigger>
+      <TooltipPopup side="top">
+        <div className="space-y-0.5 tabular-nums">
+          {view.rows.map((row) => (
+            <p key={row.harness}>{row.text}</p>
+          ))}
+          {view.footer === null ? null : (
+            <p className="pt-1 text-muted-foreground">{view.footer}</p>
+          )}
+        </div>
+      </TooltipPopup>
+    </Tooltip>
   );
 }

@@ -360,13 +360,17 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
       Effect.orElseSucceed(() => null),
     );
 
+  const hubRequest = (ready: DeviceReadiness, request: HttpClientRequest.HttpClientRequest) =>
+    HttpClientRequest.setHeaders(request, DeviceHost.hubAuthorization(ready.hub));
+
   const hubJson = <A, I>(
+    ready: DeviceReadiness,
     request: HttpClientRequest.HttpClientRequest,
     schema: Schema.Codec<A, I>,
     operation: string,
     timeout: Duration.Input = Duration.seconds(15),
   ) =>
-    httpClient.execute(request).pipe(
+    httpClient.execute(hubRequest(ready, request)).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
       Effect.scoped,
@@ -383,6 +387,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
 
   const fetchDevices = Effect.fn("DeviceService.fetchDevices")(function* (ready: DeviceReadiness) {
     const list = yield* hubJson(
+      ready,
       HttpClientRequest.get(`${ready.hub.origin}/api/devices`),
       HubDeviceList,
       "list",
@@ -614,7 +619,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         (cause) =>
           new DeviceOperationError({ operation: "boot", reason: "invalid_payload", cause }),
       ),
-      Effect.flatMap((request) => hubJson(request, HubActionResult, "boot", BOOT_TIMEOUT)),
+      Effect.flatMap((request) => hubJson(ready, request, HubActionResult, "boot", BOOT_TIMEOUT)),
     );
     if (!result.ok) {
       return yield* new DeviceBootError({
@@ -642,7 +647,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             new DeviceOperationError({ operation: "boot", reason: "invalid_payload", cause }),
         ),
         Effect.flatMap((request) =>
-          hubJson(request, HubActionResult, "attach stream", BOOT_TIMEOUT),
+          hubJson(ready, request, HubActionResult, "attach stream", BOOT_TIMEOUT),
         ),
       );
     }
@@ -695,7 +700,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             new DeviceOperationError({ operation: "open", reason: "invalid_payload", cause }),
         ),
         Effect.flatMap((request) =>
-          hubJson(request, HubActionResult, "attach stream", BOOT_TIMEOUT),
+          hubJson(ready, request, HubActionResult, "attach stream", BOOT_TIMEOUT),
         ),
       );
     }
@@ -751,7 +756,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           (cause) =>
             new DeviceOperationError({ operation: "shutdown", reason: "invalid_payload", cause }),
         ),
-        Effect.flatMap((request) => hubJson(request, HubActionResult, "shutdown")),
+        Effect.flatMap((request) => hubJson(ready, request, HubActionResult, "shutdown")),
         Effect.flatMap((result) =>
           result.ok
             ? Effect.void
@@ -844,7 +849,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
     function* (input) {
       const { ready, device } = yield* resolveDevice(input.hostId, input.deviceId);
       const url = `${ready.hub.origin}${vendorPrefix(device.platform)}/api/screenshot?device=${encodeURIComponent(device.id)}`;
-      const png = yield* httpClient.execute(HttpClientRequest.post(url)).pipe(
+      const png = yield* httpClient.execute(hubRequest(ready, HttpClientRequest.post(url))).pipe(
         Effect.flatMap(HttpClientResponse.filterStatusOk),
         Effect.flatMap((response) => response.arrayBuffer),
         Effect.map((buffer) => new Uint8Array(buffer)),

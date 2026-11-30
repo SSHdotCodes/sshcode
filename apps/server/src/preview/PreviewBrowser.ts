@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest.
 import * as EffectNodeStream from "@effect/platform-node/NodeStream";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveCommandPath } from "@t3tools/shared/shell";
 import {
   isManagedToolVersion,
   pruneManagedToolVersions,
@@ -28,7 +29,7 @@ import { openZipArchive } from "../zipArchive.ts";
 
 // The one browser T3 installs on a host. HTML render previews and server
 // browser tabs both run this pinned Chrome for Testing headless shell, so a host
-// downloads it once; neither uses a browser the user installed. To bump the pin, pick a version
+// downloads it once. Linux uses installed Chrome. To bump the pin, pick a version
 // from https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json,
 // download each platform's chrome-headless-shell zip, and replace the version
 // and every byte count and SHA-256 below. The last build is kept for rollback.
@@ -37,6 +38,7 @@ import { openZipArchive } from "../zipArchive.ts";
 // below 156.0.8078.70: earlier builds trust the compromised eMudhra
 // intermediates (crrev.com/c/8627687).
 const VERSION = "158.0.8127.36";
+export const MISSING_SYSTEM_CHROME = "Install Google Chrome on this server to use browser preview.";
 const ARCHIVES = {
   linux64: {
     bytes: 132_087_165,
@@ -183,12 +185,15 @@ export class PreviewBrowser extends Context.Service<
     >;
     /** The installed headless shell, if any. Never starts or waits on an install. */
     readonly installed: Effect.Effect<Option.Option<string>>;
+    /** On hosts provisioned with system Chrome, an empty result means preview cannot open. */
+    readonly systemChrome?: Effect.Effect<Option.Option<string>>;
   }
 >()("t3/preview/PreviewBrowser") {}
 
 export interface PreviewBrowserOptions {
   readonly baseDir: string;
   readonly release?: PreviewBrowserRelease | null;
+  readonly systemChromePath?: string;
   /** How long a caller waits on an install in progress. Provider tool calls time out near 60s. */
   readonly wait?: Duration.Input;
 }
@@ -214,6 +219,27 @@ export const makePreviewBrowser = Effect.fn("PreviewBrowser.make")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  if (options.systemChromePath !== undefined) {
+    const executable = options.systemChromePath;
+    const installed = resolveCommandPath(executable).pipe(
+      Effect.map(Option.fromNullOr),
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+    return PreviewBrowser.of({
+      systemChrome: installed,
+      installed,
+      executable: installed.pipe(
+        Effect.flatMap(
+          Option.match({
+            onSome: Effect.succeed,
+            onNone: () =>
+              Effect.fail(new PreviewBrowserInstallError({ detail: MISSING_SYSTEM_CHROME })),
+          }),
+        ),
+      ),
+    });
+  }
   const http = yield* HttpClient.HttpClient;
   // Installs belong to the service, so they finish even when no caller is still waiting.
   const serviceScope = yield* Effect.scope;
@@ -498,6 +524,10 @@ export const layer = Layer.effect(
   PreviewBrowser,
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    return yield* makePreviewBrowser({ baseDir: config.baseDir });
+    const platform = yield* HostProcess.Platform;
+    return yield* makePreviewBrowser({
+      baseDir: config.baseDir,
+      ...(platform === "linux" ? { systemChromePath: "/usr/bin/google-chrome" } : {}),
+    });
   }),
 );

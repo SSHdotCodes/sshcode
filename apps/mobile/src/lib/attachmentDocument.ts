@@ -1,8 +1,9 @@
+import { useEnvironmentFile } from "./useEnvironmentFile";
 import { filePreviewDelimiter, parseDelimitedPreview } from "@t3tools/shared/delimitedPreview";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { readFilePreviewResponse } from "@t3tools/client-runtime/file-preview";
 import { filePreviewKind, FILE_TEXT_PREVIEW_MAX_BYTES } from "@t3tools/shared/filePreview";
-import { fetch } from "expo/fetch";
+import { environmentFetch } from "./environmentFetch";
 import { File } from "expo-file-system";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert } from "react-native";
@@ -69,6 +70,7 @@ export function useAttachmentDocument(input: {
   const [revision, setRevision] = useState(0);
   const [sharing, setSharing] = useState(false);
   const uri = input.attachment ? localUri : remoteUri;
+  const audio = useEnvironmentFile(kind === "audio" ? uri : null, resource);
   const attachment = input.attachment;
   useEffect(() => {
     if (attachment) return;
@@ -146,7 +148,7 @@ export function useAttachmentDocument(input: {
               textReadUrl.current = { uri: refreshed, authorizedAt: Date.now() };
             }
           }
-          return fetch(target, {
+          return environmentFetch(target, {
             signal: controller.signal,
             headers: {
               ...(sizeBytes > 0 ? { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } : {}),
@@ -172,6 +174,7 @@ export function useAttachmentDocument(input: {
     shareController.current = controller;
     const request = {
       attachment: { name: input.name, mimeType: input.mimeType },
+      resource,
       signal: controller.signal,
     };
     try {
@@ -191,12 +194,15 @@ export function useAttachmentDocument(input: {
   return {
     kind,
     ...presentation,
-    uri,
+    uri: kind === "audio" ? audio.uri : uri,
     /** Native viewers resolve their own fresh URL from this instead of reusing `uri`. */
     resource,
     content,
     table,
-    error: error ?? (needsText ? contentError : null),
+    error:
+      error ??
+      (needsText ? contentError : null) ??
+      (audio.error ? "Could not download audio." : null),
     needsText,
     rendered,
     setRendered,

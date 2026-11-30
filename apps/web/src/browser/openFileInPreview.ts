@@ -16,6 +16,8 @@ import * as Data from "effect/Data";
 import { AsyncResult } from "effect/reactivity";
 
 import { resolveAssetUrl } from "~/assets/assetUrls";
+import { downloadEnvironmentFile } from "~/lib/environmentDownload";
+import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import { readWorkspaceHtmlScripts } from "~/components/files/WorkspaceHtmlScripts";
 import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
 import {
@@ -35,6 +37,8 @@ import {
 
 export const isBrowserPreviewFile = (path: string): boolean =>
   /\.(?:html?|pdf)$/i.test(path.split(/[?#]/, 1)[0] ?? "");
+
+export const opensAsEncryptedDownload = (path: string): boolean => /\.(?:html?|svg)$/i.test(path);
 
 export class BrowserPreviewUnavailableError extends Data.TaggedError(
   "BrowserPreviewUnavailableError",
@@ -131,7 +135,18 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
     AssetError | PreviewError | BrowserPreviewUnavailableError | BrowserSettingsReadError
   >
 > {
-  if (!isPreviewAvailableFor(input.threadRef.environmentId)) {
+  const encrypted = isEncryptedEnvironmentUrl(input.httpBaseUrl);
+  const download = encrypted && opensAsEncryptedDownload(input.filePath);
+  if (encrypted && !download) {
+    return AsyncResult.failure(
+      Cause.fail(
+        new BrowserPreviewUnavailableError({
+          message: "The integrated browser cannot open this file over an encrypted connection.",
+        }),
+      ),
+    );
+  }
+  if (!download && !isPreviewAvailableFor(input.threadRef.environmentId)) {
     return AsyncResult.failure(
       Cause.fail(
         new BrowserPreviewUnavailableError({
@@ -166,6 +181,26 @@ export async function openFileInPreview<AssetError, PreviewError>(input: {
     return AsyncResult.failure(
       Cause.die(new Error("The environment returned an invalid asset URL.")),
     );
+  }
+  if (download) {
+    if (new URL(assetUrl).origin !== new URL(input.httpBaseUrl).origin) {
+      return AsyncResult.failure(
+        Cause.die(new Error("The environment returned an invalid asset URL.")),
+      );
+    }
+    const name = input.filePath.split(/[\\/]/).at(-1) || "file";
+    try {
+      await downloadEnvironmentFile(assetUrl, name);
+      return AsyncResult.success(undefined);
+    } catch (cause) {
+      return AsyncResult.failure(
+        Cause.fail(
+          new BrowserPreviewUnavailableError({
+            message: cause instanceof Error ? cause.message : "The file could not be downloaded.",
+          }),
+        ),
+      );
+    }
   }
   return openUrlInPreview({
     threadRef: input.threadRef,

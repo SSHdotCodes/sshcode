@@ -526,3 +526,60 @@ export function injectHtmlRenderBootstrap(html: string): string {
   }
   return `<!doctype html><head>${markup}</head>${html}`;
 }
+
+/** Source ranges include the quotes, so a local preview can replace just the attribute value. */
+export interface HtmlFileReference {
+  readonly value: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Use the HTML parser for element identity, entity decoding, comments and raw-text elements. */
+export async function directHtmlFileReferences(html: string): Promise<HtmlFileReference[]> {
+  const [{ unified }, { default: remarkRehype }, { default: rehypeRaw }] = await Promise.all([
+    import("unified"),
+    import("remark-rehype"),
+    import("rehype-raw"),
+  ]);
+  const tree = unified()
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use(rehypeRaw)
+    .runSync({ type: "root", children: [{ type: "html", value: html }] });
+  const references: HtmlFileReference[] = [];
+  // The parser locates the element. Walk just its start tag to keep the rest of the source byte-for-byte.
+  const tag = /<[a-z][^\t\n\f\r />]*/iy;
+  const attribute =
+    /[\t\n\f\r ]+([^\t\n\f\r />=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]+))?/gy;
+  const visit = (node: typeof tree | (typeof tree.children)[number]) => {
+    if (
+      node.type === "element" &&
+      node.tagName !== "base" &&
+      (node.properties.src || node.properties.href) &&
+      node.position?.start.offset !== undefined
+    ) {
+      tag.lastIndex = node.position.start.offset;
+      if (tag.test(html)) {
+        attribute.lastIndex = tag.lastIndex;
+        const seen = new Set<string>();
+        let match: RegExpExecArray | null;
+        while ((match = attribute.exec(html)) !== null) {
+          const name = match[1]!.toLowerCase();
+          if ((name !== "src" && name !== "href") || seen.has(name)) continue;
+          seen.add(name);
+          const value = node.properties[name];
+          if (typeof value === "string" && match[2]) {
+            references.push({
+              value,
+              start: attribute.lastIndex - match[2].length,
+              end: attribute.lastIndex,
+            });
+          }
+        }
+      }
+    }
+    if ("children" in node) node.children.forEach(visit);
+  };
+  visit(tree);
+  // The HTML parser can move nodes (for example, out of a table).
+  return references.sort((a, b) => a.start - b.start);
+}

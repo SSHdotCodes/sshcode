@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { useUpdateClientSettings } from "../../hooks/useSettings";
 import {
   composerModelName,
@@ -25,7 +26,13 @@ import {
   getTriggerDisplayModelLabel,
   getTriggerDisplayModelName,
 } from "./providerIconUtils";
-import { shouldShowInstanceBadge, type ProviderInstanceEntry } from "../../providerInstances";
+import {
+  deriveProviderInstanceEntries,
+  shouldShowInstanceBadge,
+  type ProviderInstanceEntry,
+} from "../../providerInstances";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { serverEnvironment } from "../../state/server";
 import {
   ComposerControl,
   ComposerControlChevron,
@@ -140,8 +147,22 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const triggerLabel = selectedModel
     ? `${props.isComposerOwned ? selectedModel.name : getTriggerDisplayModelLabel(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
     : triggerTitle;
+  const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const primaryProviders = useAtomValue(
+    serverEnvironment.configValueAtom(
+      activeEntry?.driverKind === "claudeAgent" && primaryEnvironmentId !== props.environmentId
+        ? primaryEnvironmentId
+        : null,
+    ),
+    (config) => config?.providers,
+  );
+  const primaryEntries = useMemo(
+    () => primaryProviders && deriveProviderInstanceEntries(primaryProviders),
+    [primaryProviders],
+  );
   const showInstanceBadge =
-    activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
+    activeEntry !== null &&
+    shouldShowInstanceBadge(activeEntry, props.instanceEntries, primaryEntries);
 
   // Comparing models picks several at once, each at its own effort; the column is for one.
   const showReasoningColumn =

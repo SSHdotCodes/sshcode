@@ -81,10 +81,10 @@ function PopoverPopup({
         className={cn(
           "h-(--positioner-height) max-h-(--available-height) w-(--positioner-width) max-w-(--available-width) transition-transform motion-reduce:transition-none data-instant:transition-none",
           variant === "panel"
-            ? // The card inside is the panel width, or the anchor less 12px per side; the viewport
+            ? // The card inside is the panel width (capped to the viewport); the viewport
               // pads it by --spacing(2) per side. Panels slide when their offset changes, e.g. to make
               // room for a bar below the header, even when opened from the keyboard (data-instant).
-              "z-(--z-sheet) w-[min(calc(var(--thread-details-panel-width)+--spacing(4)),calc(var(--anchor-width)---spacing(2)))] transition-[top] duration-150 ease-out data-instant:transition-[top] motion-reduce:transition-none motion-reduce:data-instant:transition-none"
+              "z-(--z-sheet) w-[min(calc(var(--thread-details-panel-width)+--spacing(4)),calc(100vw---spacing(4)))] transition-[top] duration-150 ease-out data-instant:transition-[top] motion-reduce:transition-none motion-reduce:data-instant:transition-none"
             : "z-[130]",
         )}
         data-slot="popover-positioner"

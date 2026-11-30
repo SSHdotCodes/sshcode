@@ -198,7 +198,7 @@ function EnvironmentHarnessDefaults({
                           return next;
                         })
                       }
-                      className="flex min-w-0 items-center justify-end gap-1.5 rounded-sm text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-w-0 items-center justify-end gap-1.5 rounded-sm text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       <span className={cn("truncate", controls.override && "text-foreground")}>
                         {harnessDefaultsSummary(controls)}

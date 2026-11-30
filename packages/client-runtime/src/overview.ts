@@ -1,8 +1,7 @@
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
-import { readyProviderModelSelection } from "@t3tools/shared/serverSettings";
 import {
-  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  isProviderAvailable,
   isOverviewThreadId,
   OVERVIEW_THREAD_ID_PREFIX,
   ProviderInstanceId,
@@ -16,7 +15,10 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-/** Overview has no model picker: it runs on this fast, low-usage model when Claude has it. */
+import { failureWords } from "./needsYou.ts";
+import { formatProviderResetTime, providerHealthNotice } from "./providerHealth.ts";
+
+/** Overview has no model picker: it always runs on this fast, low-usage model. */
 export const OVERVIEW_MODEL_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
   model: "claude-haiku-5-5",
@@ -24,23 +26,69 @@ export const OVERVIEW_MODEL_SELECTION: ModelSelection = {
 };
 
 /**
- * The model a new Overview conversation starts on: Claude Haiku on a ready Claude, else a
- * ready provider's cheap default, else Haiku (the send then explains what is missing).
+ * The model the ask box runs on. Overview's read-only tools and prompt exist
+ * only in the Claude adapter, so it falls back to another signed-in Claude
+ * account, never to another provider that could change things. `null` while
+ * the machine's providers are unknown.
  */
-export function overviewModelSelection(
-  providers: ReadonlyArray<ServerProvider> | null | undefined,
-): ModelSelection {
-  const ready = readyProviderModelSelection(providers ?? [], {
-    preferred: (model) => model.slug === OVERVIEW_MODEL_SELECTION.model,
-    byDriver: DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
-  });
-  if (ready === null) return OVERVIEW_MODEL_SELECTION;
-  return ready.model === OVERVIEW_MODEL_SELECTION.model
-    ? { ...OVERVIEW_MODEL_SELECTION, instanceId: ready.instanceId }
-    : ready;
+export function overviewAskModel(
+  providers: ReadonlyArray<ServerProvider> | null,
+  now: number,
+): { readonly selection: ModelSelection } | { readonly unavailable: string } | null {
+  if (providers === null) return null;
+  const signedIn = providers.filter(
+    (provider) =>
+      provider.driver === "claudeAgent" &&
+      provider.enabled &&
+      provider.installed &&
+      isProviderAvailable(provider) &&
+      provider.status !== "error" &&
+      provider.status !== "disabled" &&
+      provider.auth.status !== "unauthenticated",
+  );
+  const quota = (provider: ServerProvider) => {
+    const notice = providerHealthNotice(provider, now, OVERVIEW_MODEL_SELECTION.model);
+    return notice?.outOfCredit || notice?.kind === "usage_limit" ? notice : null;
+  };
+  const usable = signedIn.filter((provider) => quota(provider) === null);
+  const chosen =
+    usable.find((provider) => provider.instanceId === OVERVIEW_MODEL_SELECTION.instanceId) ??
+    usable[0];
+  if (chosen) return { selection: { ...OVERVIEW_MODEL_SELECTION, instanceId: chosen.instanceId } };
+  const limitedProvider = signedIn.find((provider) => quota(provider) !== null);
+  const limited = limitedProvider ? quota(limitedProvider) : null;
+  if (limited?.outOfCredit) return { unavailable: "Asking is paused: Claude is out of credit." };
+  if (limited) {
+    const resetAt = limitedProvider?.recentFailure?.resetAt;
+    return {
+      unavailable: resetAt
+        ? `Asking is paused until ${formatProviderResetTime(resetAt, now)}: Claude is at its usage limit.`
+        : "Asking is paused: Claude is at its usage limit.",
+    };
+  }
+  return { unavailable: "Asking needs Claude signed in on this machine." };
 }
 
-/** Each device keeps its own on/off switch for the prototype; it starts on. */
+/**
+ * Why the last question got no answer, in one plain line; null while the
+ * conversation works or once its latest run answered.
+ */
+export function overviewFailure(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "status" | "lastError" | "lastErrorClass" | "usageLimitResetAt"
+  > | null,
+  now: number,
+): string | null {
+  if (thread?.status !== "failed") return null;
+  const reset =
+    thread.lastErrorClass === "usage_limit" && thread.usageLimitResetAt
+      ? ` Try again after ${formatProviderResetTime(thread.usageLimitResetAt, now)}.`
+      : "";
+  return `Couldn't answer. ${failureWords(thread.lastErrorClass, thread.lastError).replace(/\.$/u, "")}.${reset}`;
+}
+
+/** Each device keeps its own on/off switch for Overview; it starts on. */
 export const OVERVIEW_ENABLED_STORAGE_KEY = "t3code:overview-enabled";
 
 /** Questions to start from when the conversation is empty. */
@@ -54,12 +102,18 @@ export function makeOverviewThreadId(uuid: string): ThreadId {
   return ThreadId.make(`${OVERVIEW_THREAD_ID_PREFIX}${uuid}`);
 }
 
-/** The conversation Overview continues: the newest one still around. */
+/**
+ * The conversation Overview continues: the newest one still around. Pass the
+ * instance the ask box runs on to skip one started on another account, so a
+ * fallback starts its own conversation instead of switching providers mid-thread.
+ */
 export function currentOverviewThread(
   threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+  instanceId?: ProviderInstanceId,
 ): OrchestrationV2ThreadShell | null {
   let current: OrchestrationV2ThreadShell | null = null;
   for (const thread of threads) {
+    if (instanceId !== undefined && thread.modelSelection.instanceId !== instanceId) continue;
     if (!isOverviewThreadId(thread.id) || thread.deletedAt !== null || thread.archivedAt !== null) {
       continue;
     }

@@ -11,6 +11,7 @@ import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -30,6 +31,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { publishAppMonitors } from "./appMonitorCounts.ts";
 import * as DurableJobProcess from "./DurableJobProcess.ts";
 import * as ErrorLoop from "./ErrorLoop.ts";
@@ -201,6 +203,16 @@ const make = Effect.gen(function* () {
   const settled = yield* Queue.unbounded<ThreadId>();
   const eventKey = (event: Pick<MonitorEvent, "monitorId" | "sequence">) =>
     `${event.monitorId}:${event.sequence}`;
+  /** Overview lists a monitor that died until the person opens or archives its chat. */
+  const recordDied = (saved: Pick<MonitorJournalEntry, "monitorId" | "threadId" | "description">) =>
+    Effect.gen(function* () {
+      (yield* NeedsYouTracker).recordDiedMonitor({
+        threadId: saved.threadId,
+        monitorId: saved.monitorId,
+        description: saved.description,
+        at: yield* DateTime.now,
+      });
+    });
   const publishWatcherEvent = (
     entry: Pick<
       MonitorJournalEntry,
@@ -633,6 +645,7 @@ const make = Effect.gen(function* () {
           .pipe(
             Effect.orElseSucceed(() => "Output unavailable; read the log after storage recovers."),
           );
+        if (!("reason" in result) && result.exitCode === undefined) yield* recordDied(saved);
         yield* emit(
           "reason" in result
             ? result.reason === "stopped"
@@ -1503,6 +1516,7 @@ const make = Effect.gen(function* () {
           recoverable.delete(saved.monitorId);
           yield* publishRoster();
           yield* journalRemove(saved.monitorId);
+          yield* recordDied(saved);
           yield* reportLost(
             saved,
             expired

@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
-import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
+import { useMediaAssetUrlState, useRefreshMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import {
   mediaVideoPreviewUri,
   mediaVideoThumbnailKey,
@@ -17,11 +17,11 @@ export function ThreadMarkdownVideo(props: {
   const feedVisible = useContext(ThreadMediaVisibleContext);
   const visible = props.thumbnailVisible ?? feedVisible;
   const thumbnailKey = mediaVideoThumbnailKey(source);
-  const asset = useAssetUrlState(
+  const asset = useMediaAssetUrlState(
     "environmentId" in source ? source.environmentId : null,
     "resource" in source ? source.resource : null,
   );
-  const refreshAssetUrl = useRefreshAssetUrl(
+  const refreshAssetUrl = useRefreshMediaAssetUrl(
     "environmentId" in source ? source.environmentId : null,
     "resource" in source ? source.resource : null,
   );

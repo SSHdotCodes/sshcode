@@ -13,12 +13,17 @@ import { replaceComposerContextReferences } from "@t3tools/shared/composerContex
 export function resolveAgentMessagePresentation(props: {
   readonly text: string;
   readonly senderTitle?: string | null;
+  /** A linked chat's agent sent it: its title as of the send, as the Mac labels it. */
+  readonly linkedPeerTitle?: string | null;
   readonly inputIntent?: OrchestrationV2UserMessageInputIntent;
   readonly status?: OrchestrationV2TurnItemStatus;
 }) {
   const sender = props.senderTitle?.trim() || "another agent";
   const steer = props.inputIntent === "steer" || props.inputIntent === "promoted_queued_to_steer";
-  const label = `${steer ? "Steer" : "Message"} from ${sender}`;
+  const label =
+    props.linkedPeerTitle === undefined || props.linkedPeerTitle === null
+      ? `${steer ? "Steer" : "Message"} from ${sender}`
+      : `From “${props.linkedPeerTitle}”`;
   const preview = agentMessagePreview(
     replaceComposerContextReferences(props.text, (reference) => reference.label),
   );

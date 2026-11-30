@@ -121,8 +121,16 @@ function NewTaskHeader(props: { readonly title: string; readonly subtitle: strin
 export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRouteParams | undefined>) {
   const privateLabel = usePrivacyLabel();
   const projects = useProjects();
-  const { selectedEnvironmentId, usualEnvironmentId, setProject, openDraftOnProject } =
-    useNewTaskFlow();
+  const {
+    selectedEnvironmentId,
+    usualEnvironmentId,
+    preferredEnvironmentId,
+    newChatPreferenceLoaded,
+    rememberNewChatEnvironment,
+    setProject,
+    switchDraftProject,
+    openDraftOnProject,
+  } = useNewTaskFlow();
   const { state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
   const isFocused = useIsFocused();
@@ -166,14 +174,13 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       }),
     [connectedEnvironments, selectedEnvironmentId],
   );
-  // A chat without a project starts on the usual machine, even while it
-  // reconnects, when this device knows its project there; the draft page's
-  // machine picker moves it from there.
+  // A connected machine explicitly picked on this phone takes precedence for new chats.
   const scratchStart = useMemo(
     () =>
       resolveScratchStart({
         environments: machineEnvironments,
         usualEnvironmentId,
+        preferredEnvironmentId,
         selectedEnvironmentId,
         offersScratch: (environmentId) => {
           const environment = machineEnvironments.find(
@@ -191,7 +198,14 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         isScratchProject: (project) =>
           isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
       }),
-    [machineEnvironments, projects, selectedEnvironmentId, serverConfigs, usualEnvironmentId],
+    [
+      machineEnvironments,
+      preferredEnvironmentId,
+      projects,
+      selectedEnvironmentId,
+      serverConfigs,
+      usualEnvironmentId,
+    ],
   );
   const scratchStartInFlightRef = useRef(false);
   const [openingEnvironmentId, setOpeningEnvironmentId] = useState<EnvironmentId | null>(null);
@@ -220,7 +234,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
       const state = navigation.getState();
       const previousRoute = state?.routes[state.index - 1];
       if (previousRoute?.name === "NewTaskDraft") {
-        setProject(project);
+        switchDraftProject(project);
         navigation.goBack();
         return;
       }
@@ -251,7 +265,15 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         }),
       );
     },
-    [incomingShare, navigation, openDraftOnProject, routeDraftId, routeShareId, setProject],
+    [
+      incomingShare,
+      navigation,
+      openDraftOnProject,
+      routeDraftId,
+      routeShareId,
+      setProject,
+      switchDraftProject,
+    ],
   );
 
   async function selectScratchProject(project: EnvironmentProject): Promise<void> {
@@ -272,6 +294,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
         return;
       }
     }
+    rememberNewChatEnvironment(project.environmentId);
     bindAndOpenDraft(project);
   }
 
@@ -340,7 +363,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   }
 
   useEffect(() => {
-    if (directScratch !== "pending" || !isFocused) return;
+    if (directScratch !== "pending" || !isFocused || !newChatPreferenceLoaded) return;
     if (shareRouteAction.kind === "resume_reserved" || shareRouteAction.kind === "wait") {
       return;
     }
@@ -403,6 +426,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
     incomingShare,
     isFocused,
     navigation,
+    newChatPreferenceLoaded,
     openScratch,
     releaseShareReservation,
     scratchStart,

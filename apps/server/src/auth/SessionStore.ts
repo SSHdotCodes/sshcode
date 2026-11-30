@@ -27,6 +27,8 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as PairingGrantStore from "./PairingGrantStore.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
 import {
   REUSABLE_DEV_SESSION_EXPIRES_AT,
   REUSABLE_DEV_SESSION_PREFIX,
@@ -376,22 +378,25 @@ export class SessionStore extends Context.Service<
   {
     readonly cookieName: string;
     readonly legacyCookieName: string | undefined;
-    readonly issue: (input?: {
-      readonly ttl?: Duration.Duration;
-      readonly subject?: string;
-      readonly method?: ServerAuthSessionMethod;
-      readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
-      readonly client?: AuthClientMetadata;
-      readonly proofKeyThumbprint?: string;
-      readonly runtimeModeCeiling?: RuntimeMode;
-      /**
-       * Atomically revoke active sessions with the same subject and method
-       * before storing this session.
-       */
-      readonly replaceActiveForSubjectAndMethod?: boolean;
-      /** Replace only this session, of the same method, in the issuance transaction. */
-      readonly replaceSessionId?: AuthSessionId;
-    }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
+    readonly issue: (
+      input?: {
+        readonly ttl?: Duration.Duration;
+        readonly subject?: string;
+        readonly method?: ServerAuthSessionMethod;
+        readonly scopes?: ReadonlyArray<AuthEnvironmentScope>;
+        readonly client?: AuthClientMetadata;
+        readonly proofKeyThumbprint?: string;
+        readonly runtimeModeCeiling?: RuntimeMode;
+        /**
+         * Atomically revoke active sessions with the same subject and method
+         * before storing this session.
+         */
+        readonly replaceActiveForSubjectAndMethod?: boolean;
+        /** Replace only this session, of the same method, in the issuance transaction. */
+        readonly replaceSessionId?: AuthSessionId;
+      },
+      grant?: PairingGrantStore.BootstrapGrant,
+    ) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
     readonly issueWebSocketToken: (
       sessionId: AuthSessionId,
@@ -524,7 +529,13 @@ export const make = Effect.gen(function* () {
   const cookieName = resolveSessionCookieName(cookieInput);
   const legacyCookieName = resolveLegacySessionCookieName(cookieInput);
   const devAuth = resolveReusableDevAuth(serverConfig);
-  if (devAuth) {
+  // Require mode (A-E7a.2, A-E7a.3). Absent (tests, CLI processes): off.
+  const requireService = Option.getOrUndefined(yield* Effect.serviceOption(E2eRequire.E2eRequire));
+  const policy = () => E2eRequire.currentOf(requireService);
+  // Sessions this process issued from the desktop bootstrap secret survive the switch (§17.3).
+  const desktopIssued = new Set<AuthSessionId>();
+  // While require is on the dev session row is never created.
+  if (devAuth && !policy().enforced) {
     yield* authSessions
       .createIfAbsent({
         sessionId: devAuth.sessionId,
@@ -673,7 +684,20 @@ export const make = Effect.gen(function* () {
 
   const encodeClaims = Schema.encodeEffect(Schema.fromJsonString(SessionClaims));
   const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
-    function* (input) {
+    function* (input, grant) {
+      if (
+        input?.subject === PairingGrantStore.DESKTOP_BOOTSTRAP_SUBJECT &&
+        (grant === undefined || !PairingGrantStore.isDesktopBootstrapGrant(grant))
+      ) {
+        return yield* new SessionCredentialIssueError({
+          cause: new PairingGrantStore.ReservedDesktopBootstrapSubjectError({}),
+        });
+      }
+      if (E2eRequire.refusesSubject(policy(), input?.subject ?? "browser")) {
+        return yield* new SessionCredentialIssueError({
+          cause: new Error("Refused while this Mac requires end-to-end encryption."),
+        });
+      }
       const sessionId = AuthSessionId.make(
         yield* crypto
           .randomUUIDv4()
@@ -739,6 +763,25 @@ export const make = Effect.gen(function* () {
             })
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      if (grant !== undefined && PairingGrantStore.isDesktopBootstrapGrant(grant)) {
+        desktopIssued.add(sessionId);
+      } else if (policy().enforced) {
+        // Allow-listed durably before the credential leaves (A-E7a.2).
+        yield* requireService!
+          .recordSession({
+            id: sessionId,
+            kind: claims.method,
+            label: client.label ?? claims.sub,
+            issuedAt: DateTime.formatIso(issuedAt),
+            expiresAt: DateTime.formatIso(expiresAt),
+          })
+          .pipe(
+            Effect.tapError(() =>
+              authSessions.revoke({ sessionId, revokedAt: issuedAt }).pipe(Effect.ignore),
+            ),
+            Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })),
+          );
+      }
       if (claims.method === "dpop-access-token" && claims.jkt) {
         latestSessionByProofKey.set(claims.jkt, sessionId);
       }
@@ -784,6 +827,9 @@ export const make = Effect.gen(function* () {
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
     function* (token) {
       if (devAuth?.matches(token)) {
+        if (policy().enforced) {
+          return yield* new UnknownSessionTokenError({ sessionId: devAuth.sessionId });
+        }
         const row = yield* authSessions
           .getById({ sessionId: devAuth.sessionId })
           .pipe(
@@ -856,6 +902,21 @@ export const make = Effect.gen(function* () {
           sessionId: claims.sid,
           revokedAt: row.value.revokedAt,
         });
+      }
+
+      if (
+        !E2eRequire.allowsSession(
+          policy(),
+          {
+            id: claims.sid,
+            subject: claims.sub,
+            issuedAt: claims.iat,
+            desktopIssued: desktopIssued.has(claims.sid),
+          },
+          observedAt.epochMilliseconds,
+        )
+      ) {
+        return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
 
       // Revocation takes precedence even after a paired session reaches its expiry.
@@ -980,6 +1041,23 @@ export const make = Effect.gen(function* () {
         sessionId: claims.sid,
         revokedAt: row.value.revokedAt,
       });
+    }
+    const current = policy();
+    if (
+      (current.enforced && devAuth !== undefined && claims.sid === devAuth.sessionId) ||
+      !E2eRequire.allowsIssuedAt(current, claims.iat) ||
+      !E2eRequire.allowsSession(
+        current,
+        {
+          id: claims.sid,
+          subject: row.value.subject,
+          issuedAt: row.value.issuedAt.epochMilliseconds,
+          desktopIssued: desktopIssued.has(claims.sid),
+        },
+        observedAt.epochMilliseconds,
+      )
+    ) {
+      return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
 
     return {

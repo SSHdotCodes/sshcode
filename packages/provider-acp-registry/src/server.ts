@@ -15,3 +15,14 @@ export {
 } from "./server/adapter.ts";
 export { acpRegistryManagedBinaryDirectories } from "./server/AcpRegistrySupport.ts";
 export { kimiMcpDiscoveryInstructions } from "./server/kimiMcpDiscovery.ts";
+export {
+  buildModelScopeQwenHomeSettings,
+  discoverModelScopeModels,
+  isCurrentModelScopeQwenChatModel,
+  MODELSCOPE_FIXED_QWEN4_MAX,
+  MODELSCOPE_GENERIC_USER_AGENT,
+  MODELSCOPE_NOT_SET_UP_MESSAGE,
+  ModelScopeEndpoints,
+  readModelScopeUsageLimits,
+  syncModelScopeQwenHomeSettings,
+} from "./server/modelscope.ts";

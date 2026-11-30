@@ -1,0 +1,107 @@
+{
+  "page": {
+    "updated_at": "2026-10-16T20:01:40Z"
+  },
+  "components": [
+    {
+      "name": "Chat Completions",
+      "status": "operational"
+    },
+    {
+      "name": "Responses",
+      "status": "operational"
+    },
+    {
+      "name": "Agents",
+      "status": "operational"
+    },
+    {
+      "name": "Decisions",
+      "status": "operational"
+    },
+    {
+      "name": "Fine-tuning",
+      "status": "operational"
+    },
+    {
+      "name": "Embeddings",
+      "status": "operational"
+    },
+    {
+      "name": "Images",
+      "status": "operational"
+    },
+    {
+      "name": "Batch",
+      "status": "operational"
+    },
+    {
+      "name": "Audio",
+      "status": "operational"
+    },
+    {
+      "name": "Moderations",
+      "status": "operational"
+    },
+    {
+      "name": "Realtime",
+      "status": "operational"
+    },
+    {
+      "name": "Files",
+      "status": "operational"
+    },
+    {
+      "name": "Login",
+      "status": "operational"
+    },
+    {
+      "name": "Live",
+      "status": "operational"
+    },
+    {
+      "name": "Conversations",
+      "status": "operational"
+    },
+    {
+      "name": "Login",
+      "status": "operational"
+    },
+    {
+      "name": "ChatGPT Work",
+      "status": "operational"
+    },
+    {
+      "name": "Codex in ChatGPT Desktop",
+      "status": "operational"
+    },
+    {
+      "name": "Compliance API",
+      "status": "operational"
+    },
+    {
+      "name": "Search",
+      "status": "operational"
+    },
+    {
+      "name": "File uploads",
+      "status": "operational"
+    },
+    {
+      "name": "Voice mode",
+      "status": "operational"
+    },
+    {
+      "name": "GPTs",
+      "status": "operational"
+    },
+    {
+      "name": "Image Generation",
+      "status": "operational"
+    },
+    {
+      "name": "Deep Research",
+      "status": "operational"
+    }
+  ]
+}

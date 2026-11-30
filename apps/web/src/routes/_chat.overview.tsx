@@ -1,17 +1,23 @@
-import { OVERVIEW_SUGGESTIONS, type OverviewEntry } from "@t3tools/client-runtime/overview";
+import {
+  OVERVIEW_SUGGESTIONS,
+  overviewAskModel,
+  type OverviewEntry,
+} from "@t3tools/client-runtime/overview";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { createFileRoute } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 
 import { OverviewComposer } from "../components/OverviewComposer";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { HarnessMascot } from "../components/HarnessMascot";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
-import { Badge } from "../components/ui/badge";
+import { NeedsYouList } from "../components/overview/NeedsYouList";
 import { Button } from "../components/ui/button";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
+import { useNowMinute } from "../hooks/useNowMinute";
 import { useOverview, useOverviewEnabled } from "../hooks/useOverview";
+import { useServerConfigs } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
 
 const OVERVIEW_DRIVER = "claudeAgent";
@@ -70,13 +76,17 @@ function OverviewMessage({
 function OverviewConversation({
   environmentId,
   overview,
+  unavailable,
 }: {
   environmentId: EnvironmentId;
   overview: ReturnType<typeof useOverview>;
+  /** Why the ask box cannot run; the list above still works. */
+  unavailable: string | null;
 }) {
-  const { threadId, entries, working, error, send } = overview;
+  const { threadId, entries, working, error, failure, send } = overview;
   const threadRef = threadId === null ? undefined : { environmentId, threadId };
   const scroller = useRef<HTMLDivElement>(null);
+  const [waitingCount, setWaitingCount] = useState(0);
   const last = entries.at(-1);
   const answering = working && !(last?.role === "assistant" && last.streaming);
 
@@ -90,15 +100,14 @@ function OverviewConversation({
     <>
       <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
         <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-8">
-          {entries.length === 0 ? (
-            <div className="flex flex-col items-center gap-3 pt-16 text-center">
-              <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={72} />
-              <h2 className="text-lg font-medium">What would you like to know?</h2>
+          <NeedsYouList onCountChange={setWaitingCount} />
+          {entries.length === 0 && waitingCount === 0 && unavailable === null ? (
+            <div className="flex flex-col items-center gap-3 pt-8 text-center">
+              <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={56} />
               <p className="max-w-sm text-sm text-muted-foreground">
-                I can see all your chats and tell you what's going on. I only look; I never change
-                anything.
+                Ask what your chats are up to. I only look; I never change anything.
               </p>
-              <div className="mt-2 flex flex-wrap justify-center gap-2">
+              <div className="mt-1 flex flex-wrap justify-center gap-2">
                 {OVERVIEW_SUGGESTIONS.map((suggestion) => (
                   <Button
                     key={suggestion}
@@ -127,15 +136,20 @@ function OverviewConversation({
               {error}
             </p>
           ) : null}
+          {failure && !error ? <p className="text-sm text-muted-foreground">{failure}</p> : null}
         </div>
       </div>
       <div className="mx-auto w-full max-w-2xl px-6 pb-6">
-        <OverviewComposer
-          key={environmentId}
-          environmentId={environmentId}
-          onSend={(text, context) => void send(text, context)}
-          autoFocus={entries.length > 0}
-        />
+        {unavailable === null ? (
+          <OverviewComposer
+            key={environmentId}
+            environmentId={environmentId}
+            onSend={(text, context) => void send(text, context)}
+            autoFocus={entries.length > 0}
+          />
+        ) : (
+          <p className="text-center text-sm text-muted-foreground">{unavailable}</p>
+        )}
       </div>
     </>
   );
@@ -144,15 +158,20 @@ function OverviewConversation({
 function OverviewPage() {
   const environmentId = usePrimaryEnvironmentId();
   const [enabled, setEnabled] = useOverviewEnabled();
-  const overview = useOverview(enabled ? environmentId : null);
+  const configs = useServerConfigs();
+  const providers = environmentId === null ? null : (configs.get(environmentId)?.providers ?? null);
+  const nowMinute = useNowMinute();
+  const askModel = useMemo(
+    () => overviewAskModel(providers, Date.parse(`${nowMinute}:00.000Z`)),
+    [providers, nowMinute],
+  );
+  const selection = askModel !== null && "selection" in askModel ? askModel.selection : null;
+  const overview = useOverview(enabled ? environmentId : null, selection);
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden">
       <WorkspacePageHeader electron={isElectron}>
         <HarnessMascot driver={OVERVIEW_DRIVER} size={18} still />
         <h1 className="text-sm font-medium">Overview</h1>
-        <Badge variant="secondary" size="sm">
-          Prototype
-        </Badge>
       </WorkspacePageHeader>
       {!enabled ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
@@ -168,7 +187,11 @@ function OverviewPage() {
           </p>
         </div>
       ) : (
-        <OverviewConversation environmentId={environmentId} overview={overview} />
+        <OverviewConversation
+          environmentId={environmentId}
+          overview={overview}
+          unavailable={askModel !== null && "unavailable" in askModel ? askModel.unavailable : null}
+        />
       )}
     </SidebarInset>
   );

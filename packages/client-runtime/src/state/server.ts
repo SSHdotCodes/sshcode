@@ -1,4 +1,5 @@
 import {
+  agentBehaviorLevels,
   type EnvironmentId,
   type ServerConfig,
   type ServerConfigStreamEvent,
@@ -56,7 +57,6 @@ import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import {
   applyServerConfigProjection,
-  restoreCachedServerConfig,
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "./serverConfigProjection.ts";
@@ -436,8 +436,10 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
       ),
     );
     const state = yield* SubscriptionRef.make<Option.Option<ServerConfigProjection>>(
+      // Stripped on load as well as on save: a cache written by an earlier
+      // build can still carry published themes.
       Option.map(cachedConfig, (cached) => {
-        const config = restoreCachedServerConfig(cached);
+        const config = withoutEnvironmentThemes(cached);
         return { config, latestEvent: cachedConfigSnapshotEvent(config), source: "cache" as const };
       }),
     );
@@ -1012,6 +1014,43 @@ export function createServerEnvironmentAtoms<R, E>(
       Atom.withLabel(`environment-data:server:providers:${environmentId}`),
     ),
   );
+  const canonicalValue = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonicalValue);
+    if (value !== null && typeof value === "object") {
+      return Object.keys(value)
+        .sort()
+        .map((key) => [key, canonicalValue((value as Record<string, unknown>)[key])]);
+    }
+    return value;
+  };
+  const agentTokenCostSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const settings = get(settingsValueAtom(environmentId));
+      const behavior = agentBehaviorLevels(settings?.agentBehavior);
+      const providers = get(providersValueAtom(environmentId)) ?? [];
+      return JSON.stringify([
+        behavior.subagents,
+        behavior.questions,
+        behavior.verification,
+        behavior.replies,
+        canonicalValue(settings?.agentToolPolicy ?? null),
+        settings?.subagentGrading ?? true,
+        settings?.teamBoardHandOffs === true,
+        settings?.enableAgentBrowserAccess ?? true,
+        Boolean(settings?.enableDeviceSupport && settings?.enableAgentDeviceAccess),
+        settings?.workflowsBeta === true,
+        Boolean(settings?.bots?.enabled && (settings?.bots?.list.length ?? 0) > 0),
+        (settings?.modelRankings ?? [])
+          .filter((category) => category.entries.length > 0)
+          .map((category) => category.id)
+          .sort(),
+        providers
+          .filter((provider) => provider.enabled)
+          .map((provider) => `${provider.driver}:${provider.instanceId}`)
+          .sort(),
+      ]);
+    }).pipe(Atom.withLabel(`environment-data:server:agent-token-cost-settings:${environmentId}`)),
+  );
   const welcomeStateFamily = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom(serverWelcomeStateChanges(environmentId), { initialValue: null })
@@ -1056,6 +1095,10 @@ export function createServerEnvironmentAtoms<R, E>(
     requestModelChange: createEnvironmentRpcCommand(runtime, {
       label: "model-manager:request",
       tag: WS_METHODS.modelManagerRequest,
+    }),
+    threadLinksCommand: createEnvironmentRpcCommand(runtime, {
+      label: "thread-links:command",
+      tag: WS_METHODS.threadLinksCommand,
     }),
     chatTabsCommand: createEnvironmentRpcCommand(runtime, {
       label: "chat-tabs:command",
@@ -1323,6 +1366,21 @@ export function createServerEnvironmentAtoms<R, E>(
       // Matches how long the server keeps one corpus: asking sooner only repeats it.
       refreshIntervalMs: 180_000,
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
+    }),
+    /** Settings > Agents' token cost line; the server caches request sizes for an hour. */
+    agentTokenCost: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:agent-token-cost",
+      tag: WS_METHODS.serverGetAgentTokenCost,
+      staleTimeMs: 10 * 60_000,
+      refreshTrigger: ({ environmentId }) => agentTokenCostSettingsAtom(environmentId),
+    }),
+    /** Overview's "Needs you" list; the view refreshes it when its chats' waiting state changes. */
+    needsYou: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:needs-you",
+      tag: WS_METHODS.overviewNeedsYou,
+      // Board questions and dead monitors change no chat row; look again now and then.
+      refreshIntervalMs: 30_000,
+      idleTtlMs: 0,
     }),
     usageSummary: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:usage-summary",

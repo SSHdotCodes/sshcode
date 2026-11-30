@@ -30,7 +30,7 @@ vi.mock("expo-file-system", () => ({
 import { downscaleProjectFavicon } from "./projectFaviconDatabaseCache";
 
 const png = "iVBORw0KGgoAAAAA";
-const image = { url: "https://remote/icon.png" };
+const image = { url: "https://remote/icon.png", mimeType: "image/png", bytes: new Uint8Array() };
 
 beforeEach(() => {
   vi.clearAllMocks();

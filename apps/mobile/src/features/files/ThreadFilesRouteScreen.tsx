@@ -1,3 +1,6 @@
+import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import { environmentFileIdentity, loadEnvironmentFile } from "../../lib/environmentFileCache";
+import { useEnvironmentFile } from "../../lib/useEnvironmentFile";
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { environmentSession } from "../../state/session";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
@@ -300,7 +303,13 @@ function FileContent(props: {
   }
 
   if (props.activeMode === "preview" && isImageFile) {
-    return <WorkspaceFileWebPreview uri={props.previewUri} scriptsAllowed />;
+    return (
+      <WorkspaceFileWebPreview
+        environmentId={props.environmentId}
+        uri={props.previewUri}
+        scriptsAllowed
+      />
+    );
   }
 
   if (props.activeMode === "preview" && isBrowserFile) {
@@ -323,13 +332,18 @@ function FileContent(props: {
           </Pressable>
         </View>
         <WorkspaceFileWebPreview
+          environmentId={props.environmentId}
           uri={props.previewUri}
           scriptsAllowed={props.scriptsAllowed}
           restrictNavigation
         />
       </View>
     ) : (
-      <WorkspaceFileWebPreview uri={props.previewUri} scriptsAllowed />
+      <WorkspaceFileWebPreview
+        environmentId={props.environmentId}
+        uri={props.previewUri}
+        scriptsAllowed
+      />
     );
   }
 
@@ -686,6 +700,18 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
     scriptsAllowed: workspaceHtml && htmlScripts.allowed,
   });
   const assetPreviewUri = assetPreview._tag === "Success" ? assetPreview.url : null;
+  const signedPreviewUri =
+    assetPreviewUri === null || previewRevision === 0
+      ? assetPreviewUri
+      : `${assetPreviewUri}${assetPreviewUri.includes("?") ? "&" : "?"}revision=${previewRevision}`;
+  const isNativeMedia =
+    isAudioFile ||
+    isVideoFile ||
+    (isImageFile && relativePath !== null && !isSvgImagePreviewFile(relativePath));
+  const mediaPreview = useEnvironmentFile(
+    isNativeMedia ? signedPreviewUri : null,
+    assetPreview.resource,
+  );
   const mediaSource = useMemo<MediaActionsSource | undefined>(
     () =>
       environmentId !== null &&
@@ -725,10 +751,13 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
         : null,
     [assetPreview.resource, environmentId, relativePath, mediaSource],
   );
-  const previewUri =
-    assetPreviewUri === null || previewRevision === 0
-      ? assetPreviewUri
-      : `${assetPreviewUri}${assetPreviewUri.includes("?") ? "&" : "?"}revision=${previewRevision}`;
+  const previewUri = isNativeMedia ? mediaPreview.uri : signedPreviewUri;
+  const resolveMediaUri = async () => {
+    const uri = await assetPreview.refresh();
+    return uri === null
+      ? null
+      : loadEnvironmentFile(uri, environmentFileIdentity(assetPreview.resource));
+  };
   // Remounting the preview after a re-mint is what makes a failed asset URL retryable.
   const handleRetryPreview = () => {
     void assetPreview.refresh().finally(() => setPreviewRevision((current) => current + 1));
@@ -901,7 +930,9 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
               }),
           } as const)
         : null,
-      isBrowserFile && typeof assetPreviewUri === "string"
+      isBrowserFile &&
+      typeof assetPreviewUri === "string" &&
+      pseudoOriginTarget(assetPreviewUri) === null
         ? ({
             id: "open-browser",
             title: Platform.OS === "ios" ? "Open in Safari" : "Open in browser",
@@ -1013,11 +1044,17 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
           workspaceHtml={workspaceHtml}
           scriptsAllowed={htmlScripts.allowed}
           setScriptsAllowed={htmlScripts.setAllowed}
-          previewFailure={assetPreview._tag === "Failure" ? assetPreview.reason : null}
+          previewFailure={
+            assetPreview._tag === "Failure"
+              ? assetPreview.reason
+              : mediaPreview.error !== null
+                ? "failed"
+                : null
+          }
           onRetryPreview={handleRetryPreview}
           videoSource={videoSource}
           mediaSource={mediaSource}
-          resolveVideoUri={assetPreview.refresh}
+          resolveVideoUri={resolveMediaUri}
           fileContents={fileData?.contents ?? null}
           fileError={fileQuery.error}
           initialLine={targetLine}

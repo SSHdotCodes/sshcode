@@ -40,35 +40,11 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { MCP_APP_INLINE_MAX_HEIGHT, mcpAppInlineHeight } from "./mcpAppSizing";
 
-const ROW_BOTTOM_MARGIN = 8;
+import { retainedPreviewUri } from "../files/encryptedWebPreview";
+import { MCP_LOAD_NOTICE, useEncryptedWebPreview } from "../files/useEncryptedWebPreview";
+import { mcpAppWebViewDocument } from "./mcpAppWebViewDocument";
 
-// The WebView loads a tiny outer page that hosts the app in a real
-// opaque-origin iframe, as web does, so the app's `window.parent` and the
-// `event.source` of host replies are a real window, which the MCP Apps SDK
-// requires. The outer page only relays: app → React Native, and host
-// replies (injected as `__t3McpAppReceive(...)`) → app.
-//
-// Android exposes `ReactNativeWebView` to every frame, so a frame nested in
-// the app could post to React Native directly. The outer page therefore wraps
-// what it relays with a secret only it holds, and React Native drops anything
-// else. The bridge belongs to the captured document: once the app frame loads
-// a second time (it navigated itself), the outer page stops relaying and says
-// so, rather than letting a page T3 never served pose as the app. This is not
-// a confidentiality boundary: a frame can always navigate itself, so the app
-// could carry anything it read out in a URL either way.
-function outerDocument(src: string, allow: string, secret: string) {
-  const attribute = (value: string) =>
-    value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-  return `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-<style>html,body{margin:0;height:100%;background:transparent}iframe{border:0;display:block;width:100%;height:100%}</style></head>
-<body><iframe id="app" sandbox="allow-scripts allow-forms" allow="${attribute(allow)}"></iframe>
-<script>(function(){var frame=document.getElementById("app"),secret=${JSON.stringify(secret)},loads=0,live=true;
-var send=function(m){window.ReactNativeWebView.postMessage(JSON.stringify({secret:secret,message:m}));};
-frame.addEventListener("load",function(){loads+=1;if(loads>1&&live){live=false;send({t3:"navigated"});}});
-window.addEventListener("message",function(e){if(live&&e.source===frame.contentWindow)send(e.data);});
-window.__t3McpAppReceive=function(m){live&&frame.contentWindow&&frame.contentWindow.postMessage(m,"*");};
-frame.src=${JSON.stringify(src).replace(/</g, "\\u003c")};})();</script></body></html>`;
-}
+const ROW_BOTTOM_MARGIN = 8;
 
 const commandFailure = (result: {
   readonly cause: Parameters<typeof squashAtomCommandFailure>[0]["cause"];
@@ -170,7 +146,11 @@ export function ThreadMcpApp(props: {
   const asset = useAssetUrlState(props.environmentId, resource);
   // The view keeps its first URL: a re-minted one would reload the app.
   const [uri, setUri] = useState<string | null>(null);
-  if (uri === null && asset._tag === "Success") setUri(asset.url);
+  if (asset._tag === "Success") {
+    const next = retainedPreviewUri(uri, asset.url);
+    if (next !== uri) setUri(next);
+  }
+  const preview = useEncryptedWebPreview(uri, "mcp", props.environmentId);
   const [loaded, setLoaded] = useState(false);
   const [navigatedAway, setNavigatedAway] = useState(false);
   // Bumped when the OS reclaims the web process: a fresh view, document and
@@ -178,7 +158,9 @@ export function ThreadMcpApp(props: {
   // an app that keeps crashing its process is not reloaded forever.
   const [generation, setGeneration] = useState(0);
   const [crashed, setCrashed] = useState(false);
+  const [partialLoad, setPartialLoad] = useState(false);
   const restart = () => {
+    setPartialLoad(false);
     if (generation > 0) {
       setCrashed(true);
       return;
@@ -195,6 +177,7 @@ export function ThreadMcpApp(props: {
   // A new document starts loading, is not yet one that navigated away, and
   // loads the asset query's current URL: the first one's token may be gone.
   const setDocumentKey = (next: (value: number) => number) => {
+    setPartialLoad(false);
     setLoaded(false);
     setHeight(MCP_APP_INLINE_MAX_HEIGHT);
     setNavigatedAway(false);
@@ -505,13 +488,22 @@ export function ThreadMcpApp(props: {
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each new document needs the call.
   }, [toolCall, uri, generation, documentKey]);
 
-  const source = useMemo(
-    () =>
-      uri === null
-        ? null
-        : { html: outerDocument(uri, mcpAppAllowAttribute(app.permissions), secret) },
-    [uri, app.permissions, secret],
-  );
+  const inlineHtml = preview.kind === "mcp" ? preview.html : null;
+  const plainUri = preview.kind === "plain" ? uri : null;
+  const source = useMemo(() => {
+    const document =
+      inlineHtml !== null ? { html: inlineHtml } : plainUri !== null ? { uri: plainUri } : null;
+    return document
+      ? {
+          html: mcpAppWebViewDocument(
+            document,
+            mcpAppAllowAttribute(app.permissions),
+            secret,
+            app.csp?.frameDomains,
+          ),
+        }
+      : null;
+  }, [plainUri, inlineHtml, app.permissions, app.csp?.frameDomains, secret]);
 
   if (presentedFullscreen) {
     return (
@@ -548,19 +540,22 @@ export function ThreadMcpApp(props: {
 
   return (
     <View style={fullscreen ? { flex: 1 } : { height, marginBottom: ROW_BOTTOM_MARGIN }}>
+      {partialLoad && preview.kind === "mcp" && !crashed && !navigatedAway ? (
+        <Text className="px-3 py-1 text-xs text-foreground-muted">{MCP_LOAD_NOTICE}</Text>
+      ) : null}
       {navigatedAway ? (
         <View className="flex-1 items-center justify-center">
           <Text className="text-sm text-foreground-muted">
             The {app.server} app left its page and was stopped
           </Text>
         </View>
-      ) : uri !== null && !crashed ? (
+      ) : source !== null && !crashed ? (
         <WebView<object>
           key={`${documentKey}:${generation}`}
           ref={webView}
           onContentProcessDidTerminate={restart}
           onRenderProcessGone={restart}
-          source={source!}
+          source={source}
           accessibilityLabel={`${app.server} app`}
           style={{ flex: 1, backgroundColor: "transparent" }}
           nestedScrollEnabled
@@ -573,7 +568,8 @@ export function ThreadMcpApp(props: {
           onShouldStartLoadWithRequest={(request) =>
             Platform.OS === "android" ||
             request.isTopFrame === false ||
-            request.url === "about:blank"
+            request.url === "about:blank" ||
+            (inlineHtml !== null && request.url === "about:srcdoc")
           }
           setSupportMultipleWindows={false}
           onLoadEnd={() => setLoaded(true)}
@@ -590,6 +586,14 @@ export function ThreadMcpApp(props: {
             }
             if (!Predicate.isObject(envelope) || envelope.secret !== secret) return;
             const message = envelope.message;
+            if (
+              inlineHtml !== null &&
+              Predicate.isObject(message) &&
+              message.t3 === "load-failed"
+            ) {
+              setPartialLoad(true);
+              return;
+            }
             if (Predicate.isObject(message) && message.t3 === "navigated") {
               hostRef.current?.dispose();
               setNavigatedAway(true);
@@ -598,12 +602,16 @@ export function ThreadMcpApp(props: {
             hostRef.current?.receive(message);
           }}
         />
-      ) : asset._tag === "Failure" || crashed ? (
+      ) : asset._tag === "Failure" || crashed || preview.kind === "error" ? (
         <View className="flex-1 items-center justify-center">
-          <Text className="text-sm text-foreground-muted">Unable to load the {app.server} app</Text>
+          <Text className="text-sm text-foreground-muted">
+            {preview.kind === "error" || (inlineHtml !== null && crashed)
+              ? MCP_LOAD_NOTICE
+              : `Unable to load the ${app.server} app`}
+          </Text>
         </View>
       ) : null}
-      {uri !== null && !loaded && !crashed && !navigatedAway ? (
+      {uri !== null && preview.kind !== "error" && !loaded && !crashed && !navigatedAway ? (
         <View pointerEvents="none" className="absolute inset-0 items-center justify-center">
           <ActivityIndicator />
         </View>

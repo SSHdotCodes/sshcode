@@ -6,7 +6,7 @@ import {
 import { memo, type ReactNode } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { CheckIcon, GripVerticalIcon, StarIcon } from "lucide-react";
+import { CheckIcon, GripVerticalIcon, StarIcon, TriangleAlertIcon } from "lucide-react";
 import {
   getDisplayModelName,
   getProviderRowLabel,
@@ -49,6 +49,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
   rankingTier?: ModelRankingTier | null;
   unavailable?: boolean;
   creditWarning?: string | undefined;
+  incident?: { readonly title: string; readonly url: string } | undefined;
   jumpLabel?: string | null;
   disabledReason?: string | null;
   /** A grip that drags the row to a new place, in lists the user can reorder. */
@@ -115,6 +116,26 @@ export const ModelListRow = memo(function ModelListRow(props: {
             <Badge variant="warning" size="sm">
               Out of credit
             </Badge>
+          ) : null}
+          {props.incident ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <a
+                    href={props.incident.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`Provider incident: ${props.incident.title}`}
+                    className="inline-flex text-warning-foreground"
+                    onClick={(event) => event.stopPropagation()}
+                    onKeyDown={(event) => event.stopPropagation()}
+                  />
+                }
+              >
+                <TriangleAlertIcon className="size-3.5" aria-hidden />
+              </TooltipTrigger>
+              <TooltipPopup side="top">{props.incident.title}</TooltipPopup>
+            </Tooltip>
           ) : null}
           {props.unavailable ? (
             <Badge variant="outline" size="sm">

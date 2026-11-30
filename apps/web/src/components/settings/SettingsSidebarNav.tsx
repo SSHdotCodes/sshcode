@@ -255,7 +255,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   );
   return (
     <>
-      <SidebarContent className="overflow-x-hidden">
+      <SidebarContent scrollCue className="overflow-x-hidden">
         <SidebarGroup>
           <div className="flex flex-col gap-2">
             <div className="flex h-8 items-center gap-2 rounded-md px-2.5 py-1.5 text-sm font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">

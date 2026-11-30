@@ -14,11 +14,15 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   dispatchFailure,
+  linkOwner,
+  peerSideOf,
+  refuseLinkedPeerTask,
   newCommandId,
   readCaller,
   readThread,
   unavailable,
 } from "../../threadAccess.ts";
+import { linksOf } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -120,13 +124,16 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
   ),
   t3_pending_request_respond: writesThread((input) =>
     Effect.gen(function* () {
-      const { threads, projection } = yield* readQuestion(input);
+      const { threads, projection, caller } = yield* readQuestion(input);
+      // A linked chat's subagent answers as that chat for the link's limits.
+      const actor = (yield* linkOwner(threads, caller)) ?? caller;
       const result = yield* threads
         .dispatch({
           type: "runtime-request.respond",
           threadId: projection.thread.id,
           commandId: yield* newCommandId(),
           requestId: input.requestId,
+          ...(actor === undefined ? {} : { mcpCallerThreadId: actor.id }),
           answers: input.answers,
         })
         .pipe(Effect.mapError(dispatchFailure));
@@ -143,15 +150,18 @@ export const layerPendingRequests = McpToolAccess.toLayer(
 
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ...pendingRequestHandlers,
-  run_scheduled_task_now: McpToolAccess.writesEnvironment((input) =>
+  run_scheduled_task_now: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
       const { tasks } = yield* scheduler.list().pipe(Effect.mapError(unavailable));
-      if (!tasks.some((task) => task.id === input.taskId))
+      const existing = tasks.find((task) => task.id === input.taskId);
+      if (existing === undefined)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "The scheduled task was not found.",
         });
+      const { caller, threads } = yield* check;
+      yield* refuseLinkedPeerTask(threads, caller, existing.threadId);
       const { task } = yield* scheduler
         .runNow({ id: input.taskId })
         .pipe(Effect.mapError(unavailable));
@@ -167,7 +177,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_thread_search: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const { caller } = yield* readCaller();
+      const { caller, threads } = yield* readCaller();
       const { projectId: requested, ...query } = input;
       // Like the other project tools, an omitted project means the caller's own; a client
       // outside a thread searches every project.
@@ -176,13 +186,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const { nextCursor: _nextCursor, ...result } = yield* threadSearch
         .search({ ...query, mode: query.mode ?? "hybrid" })
         .pipe(Effect.mapError(unavailable));
-      return {
-        ...result,
-        matches:
-          projectId === undefined
-            ? result.matches
-            : result.matches.filter((match) => match.projectId === projectId),
-      };
+      const inProject =
+        projectId === undefined
+          ? result.matches
+          : result.matches.filter((match) => match.projectId === projectId);
+      // A linked chat's subagents get nothing from the other side of its link.
+      const owner =
+        caller === undefined || linksOf(caller).length > 0
+          ? undefined
+          : yield* linkOwner(threads, caller);
+      if (owner === undefined) return { ...result, matches: inProject };
+      const sides = yield* Effect.forEach(inProject, (match) =>
+        peerSideOf(threads, owner, match.threadId),
+      );
+      return { ...result, matches: inProject.filter((_, index) => sides[index] === undefined) };
     }),
   ),
   t3_thread_transfer: McpToolAccess.either(

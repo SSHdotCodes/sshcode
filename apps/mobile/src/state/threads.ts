@@ -33,7 +33,11 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
   connectionAtomRuntime,
   threadFamilies.snapshotAtom,
 );
-export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
+// Publish bursts of chat updates together (at most 16 ms or 64 events), as the Mac does, so a
+// burst of tool rows costs one render pass instead of one per event.
+export const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime, {
+  eventBatchMs: 16,
+});
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );

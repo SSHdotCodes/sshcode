@@ -1,11 +1,17 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto has no generateKeyPairSync or sign.
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Runs the authenticated RPC handler on a test socket.
+import * as NodeHttp from "node:http";
 
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   authScopeResponse,
   AuthAdministrativeScopes,
   AuthStandardClientScopes,
+  EnvironmentAuthenticatedAuth,
+  type EnvironmentAuthInvalidError,
+  type EnvironmentInternalError,
 } from "@t3tools/contracts";
 import {
   computeDpopAccessTokenHash,
@@ -13,19 +19,34 @@ import {
   type DpopPublicJwk,
 } from "@t3tools/shared/dpop";
 import { expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { currentDesktopBootstrapToken } from "@t3tools/shared/desktopBootstrapToken";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcClient from "effect/rpc/RpcClient";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+import * as RpcSerialization from "effect/rpc/RpcSerialization";
+import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schema from "effect/Schema";
+import * as Socket from "effect/socket/Socket";
 import * as SqlClient from "effect/sql/SqlClient";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PersistenceErrors from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as OwnerSession from "./OwnerSession.ts";
+import * as AuthHttp from "./http.ts";
 
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
@@ -53,9 +74,9 @@ const layerServerConfig = (overrides?: Partial<ServerConfig.ServerConfig["Servic
 const layerEnvironmentAuth = (overrides?: Partial<ServerConfig.ServerConfig["Service"]>) =>
   EnvironmentAuth.layer.pipe(
     Layer.provideMerge(SqlitePersistence.layerMemory),
-    Layer.provide(ServerSecretStore.layer),
+    Layer.provideMerge(ServerSecretStore.layer),
     Layer.provide(ServerEnvironment.layerIdentity),
-    Layer.provide(layerServerConfig(overrides)),
+    Layer.provideMerge(layerServerConfig(overrides)),
   );
 
 const makeCookieRequest = (
@@ -121,6 +142,290 @@ const makeDpopKey = () => {
 };
 
 it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
+  it.effect("provides owner authority to desktop bootstrap over HTTP and the RPC upgrade", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      // Call the middleware directly. Router metadata, route params and search params
+      // are supplied by HttpApi at runtime and this middleware only reads the request.
+      const middleware = Context.get(
+        yield* Layer.build(AuthHttp.layerAuthenticatedAuth),
+        EnvironmentAuthenticatedAuth,
+      ) as unknown as (
+        handler: Effect.Effect<HttpServerResponse.HttpServerResponse>,
+      ) => Effect.Effect<
+        HttpServerResponse.HttpServerResponse,
+        EnvironmentAuthInvalidError | EnvironmentInternalError,
+        HttpServerRequest.HttpServerRequest
+      >;
+      const check = (token: string) => {
+        const headers = { host: "127.0.0.1", authorization: `Bearer ${token}` };
+        const request = HttpServerRequest.fromWeb(new Request("http://127.0.0.1/", { headers }));
+        const upgrade = HttpServerRequest.fromWeb(new Request("http://127.0.0.1/ws", { headers }));
+        return Effect.gen(function* () {
+          const observed =
+            yield* Deferred.make<Option.Option<OwnerSession.OwnerSession["Service"]>>();
+          yield* middleware(
+            OwnerSession.current.pipe(
+              Effect.tap((owner) => Deferred.succeed(observed, owner)),
+              Effect.as(HttpServerResponse.empty()),
+            ),
+          ).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, request));
+          const onHttp = yield* Deferred.await(observed);
+          const session = yield* auth.authenticateWebSocketUpgrade(upgrade, "rpc");
+          const onSocket = yield* OwnerSession.current.pipe(
+            OwnerSession.withAuthenticatedSession(session, "plaintext"),
+          );
+          return { onHttp, onSocket, session };
+        });
+      };
+
+      const desktop = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        "desktop-bootstrap-token",
+        undefined,
+        requestMetadata,
+      );
+      const admin = yield* auth.issueSession({ scopes: AuthAdministrativeScopes });
+      const pair = yield* auth.createPairingLink({
+        subject: "one-time-token",
+        label: "t3 pair",
+        scopes: AuthAdministrativeScopes,
+      });
+      const paired = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        pair.credential,
+        undefined,
+        requestMetadata,
+      );
+
+      const desktopResult = yield* check(desktop.access_token);
+      expect(desktopResult.onHttp).toEqual(Option.some({ source: "desktop-bootstrap" }));
+      expect(desktopResult.onSocket).toEqual(Option.some({ source: "desktop-bootstrap" }));
+      const adminResult = yield* check(admin.token);
+      expect(adminResult.session.scopes).toEqual(AuthAdministrativeScopes);
+      expect(adminResult.onHttp).toEqual(Option.none());
+      expect(adminResult.onSocket).toEqual(Option.none());
+      const pairResult = yield* check(paired.access_token);
+      expect(pairResult.session.subject).toBe("one-time-token");
+      expect(pairResult.onHttp).toEqual(Option.none());
+      expect(pairResult.onSocket).toEqual(Option.none());
+    }).pipe(
+      Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+    ),
+  );
+
+  it.effect("carries desktop owner authority into a WebSocket RPC handler", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const group = RpcGroup.make(Rpc.make("isOwner", { success: Schema.Boolean }));
+      const handlers = group.toLayer({
+        isOwner: () => OwnerSession.current.pipe(Effect.map(Option.isSome)),
+      });
+      const transport = NodeHttp.createServer();
+      const sockets = new Set<{ destroy: () => void }>();
+      transport.on("connection", (socket) => {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+      });
+      const server = yield* NodeHttpServer.make(() => transport, {
+        host: "127.0.0.1",
+        port: 0,
+      });
+      yield* server.serve(
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (!request.url.startsWith("/ws?")) return HttpServerResponse.empty({ status: 404 });
+          const session = yield* auth.authenticateWebSocketUpgrade(request, "rpc");
+          const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+          yield* RpcServer.make(group).pipe(
+            Effect.provide(handlers),
+            OwnerSession.withAuthenticatedSession(session, "plaintext"),
+            Effect.provideService(RpcServer.Protocol, protocol),
+            Effect.forkScoped,
+          );
+          return yield* httpEffect;
+        }).pipe(Effect.provide(RpcSerialization.layerJson)),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          for (const socket of sockets) socket.destroy();
+        }),
+      );
+      if (!("port" in server.address)) return yield* Effect.die("Expected a TCP test address.");
+      const port = server.address.port;
+      const readOwner = (token: string) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* auth.authenticateHttpRequest(makeBearerRequest(token));
+            const { ticket } = yield* auth.issueWebSocketTicket(session, { use: "rpc" });
+            return yield* RpcClient.make(group).pipe(
+              Effect.flatMap((client) => client.isOwner()),
+              Effect.provide(
+                RpcClient.layerProtocolSocket().pipe(
+                  Layer.provide(RpcSerialization.layerJson),
+                  Layer.provide(
+                    Socket.layerWebSocket(`ws://127.0.0.1:${port}/ws?wsTicket=${ticket}`),
+                  ),
+                  Layer.provide(Socket.layerWebSocketConstructorGlobal),
+                ),
+              ),
+              Effect.timeout("3 seconds"),
+            );
+          }),
+        );
+      const desktop = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        "desktop-bootstrap-token",
+        undefined,
+        requestMetadata,
+      );
+      const admin = yield* auth.issueSession({ scopes: AuthAdministrativeScopes });
+      expect(yield* readOwner(desktop.access_token)).toBe(true);
+      expect(yield* readOwner(admin.token)).toBe(false);
+    }).pipe(
+      Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+      TestClock.withLive,
+    ),
+  );
+
+  // The installed desktop app signs in this way: it sends its secret and exchanges
+  // the token that secret derives for the current window.
+  it.effect("signs a desktop in through the rotating token its secret derives", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const now = yield* DateTime.now;
+      const exchanged = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        currentDesktopBootstrapToken("desktop-secret", now.epochMilliseconds),
+        undefined,
+        requestMetadata,
+      );
+      const upgrade = HttpServerRequest.fromWeb(
+        new Request("http://127.0.0.1/ws", {
+          headers: { host: "127.0.0.1", authorization: `Bearer ${exchanged.access_token}` },
+        }),
+      );
+      const session = yield* auth.authenticateWebSocketUpgrade(upgrade, "rpc");
+      expect(session.subject).toBe("desktop-bootstrap");
+      expect(session.scopes).toEqual(AuthAdministrativeScopes);
+      expect(session.desktopBootstrap).toBe(true);
+    }).pipe(
+      Effect.provide(
+        layerEnvironmentAuth({
+          desktopBootstrapToken: "desktop-bootstrap-token",
+          desktopBootstrapSecret: "desktop-secret",
+        }),
+      ),
+    ),
+  );
+
+  it.effect("refuses ordinary bearer or pairing issuance with the reserved desktop subject", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const input = {
+        scopes: AuthAdministrativeScopes,
+        subject: "desktop-bootstrap",
+      };
+      const issue = yield* auth.issueSession(input).pipe(Effect.flip);
+      const pair = yield* auth.createPairingLink(input).pipe(Effect.flip);
+      expect(issue).toMatchObject({
+        cause: { cause: { _tag: "ReservedDesktopBootstrapSubjectError" } },
+      });
+      expect(pair).toMatchObject({ cause: { _tag: "ReservedDesktopBootstrapSubjectError" } });
+      expect(yield* auth.listSessions()).toEqual([]);
+      expect(yield* auth.listPairingLinks()).toEqual([]);
+    }).pipe(Effect.provide(layerEnvironmentAuth())),
+  );
+
+  it.effect("drops owner authority after a restart until a new desktop exchange", () =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const exchange = (auth: EnvironmentAuth.EnvironmentAuth["Service"]) =>
+        auth.exchangeBootstrapCredentialForAccessToken(
+          "desktop-bootstrap-token",
+          undefined,
+          requestMetadata,
+        );
+      const bearer = yield* exchange(auth);
+      const cookie = yield* auth.createBrowserSession("desktop-bootstrap-token", requestMetadata);
+      const cookieRequest = makeCookieRequest(sessions.cookieName, cookie.sessionToken);
+      const before = yield* auth.authenticateHttpRequest(cookieRequest);
+      expect(before.desktopBootstrap).toBe(true);
+      // A new auth instance has an empty process-local allow-list and sees the same
+      // durable session records and signing key.
+      const restarted = yield* EnvironmentAuth.make;
+      const request = makeBearerRequest(bearer.access_token);
+      const legacy = yield* restarted.authenticateHttpRequest(request);
+      expect(legacy.subject).toBe("desktop-bootstrap");
+      expect(
+        yield* OwnerSession.current.pipe(
+          OwnerSession.withAuthenticatedSession(legacy, "plaintext"),
+        ),
+      ).toEqual(Option.none());
+      expect(
+        (yield* restarted.authenticateHttpRequest(cookieRequest)).desktopBootstrap,
+      ).toBeUndefined();
+      const { ticket } = yield* restarted.issueWebSocketTicket(legacy, { use: "rpc" });
+      const socket = yield* restarted.authenticateWebSocketUpgrade(
+        HttpServerRequest.fromWeb(new Request(`http://127.0.0.1/ws?wsTicket=${ticket}`)),
+        "rpc",
+      );
+      expect(socket.desktopBootstrap).toBeUndefined();
+      const fresh = yield* exchange(restarted);
+      expect(
+        (yield* restarted.authenticateHttpRequest(makeBearerRequest(fresh.access_token)))
+          .desktopBootstrap,
+      ).toBe(true);
+    }).pipe(
+      Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
+    ),
+  );
+
+  it.effect.each([
+    ["browser", "one-time-token", "desktop-bootstrap"],
+    ["access-token", "one-time-token", "desktop-bootstrap"],
+    ["browser", "desktop-bootstrap", "legacy-pairing"],
+    ["access-token", "desktop-bootstrap", "legacy-pairing"],
+  ] as const)(
+    "rejects a %s exchange for a persisted %s grant with subject %s",
+    ([exchange, method, subject]) =>
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const links = yield* AuthPairingLinks.AuthPairingLinkRepository;
+        const now = yield* DateTime.now;
+        const credential = "ABCDEFGH";
+        yield* links.create({
+          id: "legacy-pairing-id",
+          credential,
+          method,
+          subject,
+          scopes: AuthAdministrativeScopes,
+          label: null,
+          proofKeyThumbprint: null,
+          createdAt: now,
+          expiresAt: DateTime.add(now, { minutes: 1 }),
+        });
+        const error =
+          exchange === "browser"
+            ? yield* auth.createBrowserSession(credential, requestMetadata).pipe(Effect.flip)
+            : yield* auth
+                .exchangeBootstrapCredentialForAccessToken(credential, undefined, requestMetadata)
+                .pipe(Effect.flip);
+        expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(yield* auth.listSessions()).toEqual([]);
+      }).pipe(Effect.provide(layerEnvironmentAuth())),
+  );
+
+  it.effect.each(["e2e", "channel"] as const)(
+    "strips owner authority in a %s context",
+    (transport) =>
+      Effect.gen(function* () {
+        const desktop = { desktopBootstrap: true } as const;
+        const result = yield* OwnerSession.current.pipe(
+          OwnerSession.withAuthenticatedSession(desktop, transport),
+          OwnerSession.withAuthenticatedSession(desktop, "plaintext"),
+        );
+        expect(result).toEqual(Option.none());
+      }),
+  );
+
   it.effect("uses the reusable dev cookie without overriding a normal scoped cookie", () =>
     Effect.gen(function* () {
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -499,7 +804,14 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
         makeCookieRequest(sessions.cookieName, browser.sessionToken),
       );
       const staleSessions = yield* Effect.forEach([1, 2, 3], () =>
-        sessions.issue({ subject: "desktop-bootstrap", method: "bearer-access-token" }),
+        Effect.gen(function* () {
+          const grants = yield* PairingGrantStore.PairingGrantStore;
+          const grant = yield* grants.consume("desktop-bootstrap-token");
+          return yield* sessions.issue(
+            { subject: grant.subject, method: "bearer-access-token" },
+            grant,
+          );
+        }),
       );
       const pairing = yield* serverAuth.issuePairingCredential();
       const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(

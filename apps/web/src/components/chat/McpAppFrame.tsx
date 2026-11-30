@@ -1,3 +1,6 @@
+import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
+import { documentFrameProps } from "~/components/files/documentFrameProps";
+import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@t3tools/contracts";
 import {
   makeMcpAppHost,
@@ -127,24 +130,26 @@ export function McpAppFrame(props: {
   // cached URL near expiry is minted afresh first, since a frame cannot
   // report a failed load. At most one mint per document, so a skewed clock
   // cannot mint on every update.
-  const [src, setSrc] = useState<string | null>(null);
+  const [signedUrl, setSignedUrl] = useState<string | null>(null);
+  const display = useEnvironmentObjectUrl(signedUrl, "text/html");
+  const src = display.url;
   const [mintFailed, setMintFailed] = useState(false);
   const minting = useRef(false);
   const cachedUrl = asset._tag === "Success" ? asset.url : null;
   const cachedExpiresAt = asset._tag === "Success" ? asset.expiresAt : 0;
   useEffect(() => {
-    if (src !== null || cachedUrl === null || minting.current) return;
+    if (signedUrl !== null || cachedUrl === null || minting.current) return;
     if (cachedExpiresAt - Date.now() > MIN_URL_LIFE_MS) {
       // oxlint-disable-next-line react/set-state-in-effect -- Adopts the cached URL once it is known to last.
-      setSrc(cachedUrl);
+      setSignedUrl(cachedUrl);
       return;
     }
     minting.current = true;
     void refreshAsset().then(
-      (url) => (url === null ? setMintFailed(true) : setSrc(url)),
+      (url) => (url === null ? setMintFailed(true) : setSignedUrl(url)),
       () => setMintFailed(true),
     );
-  }, [src, cachedUrl, cachedExpiresAt, refreshAsset]);
+  }, [signedUrl, cachedUrl, cachedExpiresAt, refreshAsset]);
 
   // The wire timeline omits tool input and output; the app needs both.
   const detail = useTurnItemDetail({
@@ -355,6 +360,9 @@ export function McpAppFrame(props: {
         if (document.activeElement !== frameRef.current || !navigator.userActivation?.isActive) {
           throw new McpAppHostRefusal("Links open only from a click in the app.");
         }
+        if (isEncryptedEnvironmentUrl(url) || url.startsWith("blob:")) {
+          throw new McpAppHostRefusal("This link cannot open in a new browser tab.");
+        }
         window.open(url, "_blank", "noopener,noreferrer");
       },
       sendMessage: async (text) => {
@@ -467,6 +475,7 @@ export function McpAppFrame(props: {
 
   // An app that asked to close keeps the box an inline row had, so the
   // timeline does not jump, and says how to bring it back.
+  const frame = src === null ? null : documentFrameProps(src, "mcp-app");
   if (closed) {
     return (
       <div className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-muted-foreground text-xs">
@@ -478,7 +487,7 @@ export function McpAppFrame(props: {
             // The first URL's token may have expired: the new document
             // takes a fresh one, minted again if it is near expiry.
             minting.current = false;
-            setSrc(null);
+            setSignedUrl(null);
             setDocumentGeneration((value) => value + 1);
             setClosed(false);
           }}
@@ -527,19 +536,19 @@ export function McpAppFrame(props: {
           <p className="flex size-full items-center justify-center text-muted-foreground text-xs">
             The {app.server} app left its page and was stopped
           </p>
-        ) : src !== null ? (
+        ) : frame !== null ? (
           <iframe
             ref={frameRef}
-            src={src}
+            src={frame.src}
             title={`${app.server} app`}
             // Never allow-same-origin: the opaque origin keeps the app out of the session.
-            sandbox="allow-scripts allow-forms"
+            sandbox={frame.sandbox}
             allow={mcpAppAllowAttribute(app.permissions)}
             onLoad={onFrameLoad}
             className={cn("block w-full border-0", fullscreen ? "min-h-0 flex-1" : "h-full")}
             style={{ colorScheme: theme.appearance }}
           />
-        ) : asset._tag === "Failure" || mintFailed ? (
+        ) : asset._tag === "Failure" || mintFailed || display.error ? (
           <p className="flex size-full items-center justify-center text-muted-foreground text-xs">
             Unable to load the {app.server} app
           </p>

@@ -63,6 +63,11 @@
           {
             "include": ["**/*.test.ts", "**/*.test.tsx"],
             "options": { "diagnosticSeverity": { "preferSchemaOverJson": "off" } }
+          },
+          {
+            // Keep the independent fake-socket repair reproduction unchanged.
+            "include": ["**/e2e/client/review1.test.ts"],
+            "options": { "diagnosticSeverity": { "globalTimers": "off" } }
           }
         ]
       }

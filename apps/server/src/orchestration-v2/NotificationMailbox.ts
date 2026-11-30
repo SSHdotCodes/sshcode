@@ -41,11 +41,15 @@ export function resultsForNextTurn(
 
 /** Keep the wake on the message when a queued input or declined steer moves to another run. */
 export function threadSendFields(
-  input: Pick<OrchestrationV2ConversationMessage, "senderThreadId" | "notifySenderOnCompletion">,
+  input: Pick<
+    OrchestrationV2ConversationMessage,
+    "senderThreadId" | "notifySenderOnCompletion" | "linkedPeer"
+  >,
 ) {
   return {
     ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
     ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
+    ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
   };
 }
 

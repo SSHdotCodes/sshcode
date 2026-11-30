@@ -16,6 +16,7 @@ import {
   useFaviconProjectRefForThread,
 } from "~/browserFaviconStore";
 import { useBrowserPointerStore } from "~/browser/browserPointerStore";
+import { acquireBrowserSurfaceActivity } from "~/browser/browserSurfaceStore";
 import { applyPreviewDesktopState, type DesktopPreviewOverlay } from "~/previewStateStore";
 import { previewEnvironment } from "~/state/preview";
 import { usePreparedConnection } from "~/state/session";
@@ -63,9 +64,19 @@ export function usePreviewBridge(input: {
   const lastReportedUrl = useRef<string | null>(null);
   const lastReportedKind = useRef<DesktopPreviewTabState["navStatus"]["kind"] | null>(null);
   const lastDesktopNavStatus = useRef<DesktopPreviewTabState["navStatus"] | null>(null);
+  const releaseCaptureActivity = useRef<(() => void) | null>(null);
   const handleStateChange = useEffectEvent(
     (changedTabId: string, state: DesktopPreviewTabState): void => {
       if (changedTabId !== runtimeTabId) return;
+      // A guest parked outside the window sends no frame while the window is
+      // hidden or covered, so a server screenshot would wait forever. Keep it
+      // composited behind the app, as a recording does, until the capture ends.
+      if (state.capturing === true) {
+        releaseCaptureActivity.current ??= acquireBrowserSurfaceActivity(runtimeTabId);
+      } else {
+        releaseCaptureActivity.current?.();
+        releaseCaptureActivity.current = null;
+      }
       if (shouldClearBrowserPointer(lastDesktopNavStatus.current, state.navStatus)) {
         clearBrowserPointer(runtimeTabId);
       }
@@ -95,7 +106,12 @@ export function usePreviewBridge(input: {
     lastReportedUrl.current = null;
     lastReportedKind.current = null;
     lastDesktopNavStatus.current = null;
-    return bridge.onStateChange(handleStateChange);
+    const unsubscribe = bridge.onStateChange(handleStateChange);
+    return () => {
+      unsubscribe();
+      releaseCaptureActivity.current?.();
+      releaseCaptureActivity.current = null;
+    };
   }, [bridge, runtimeTabId, stableThreadRef, tabId]);
   useEffect(() => {
     if (!projectRef) return;

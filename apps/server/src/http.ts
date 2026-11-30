@@ -32,6 +32,13 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
+import {
+  defineDispatch,
+  registerRoute,
+  ROUTE_ENTRIES,
+  routeMiddleware,
+  type RouteDispatch,
+} from "./http/routeRegistry.ts";
 import { isLoopbackHostname } from "./requestProvenance.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
@@ -262,57 +269,63 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   return yield* HttpServerResponse.file(asset.path, { status, offset, bytesToRead, headers });
 });
 
-export const layerHttpCompression = HttpRouter.middleware(HttpMiddleware.compression(), {
-  global: true,
-});
-
-export const layerBrowserApiCors = Layer.unwrap(
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const devOrigin = config.devUrl?.origin;
-    const appOrigins = appBrowserOrigins(config);
-    // Dev uses credentialed requests from Vite or the Electron custom origin, so both must be
-    // explicit. Packaged desktop omits credentials and uses Effect's default wildcard origin.
-    //
-    // T3CODE_DEV_ALLOWED_ORIGINS covers dev servers reached from a second
-    // origin — a tailnet name, a LAN IP, a phone. Browser dev normally proxies
-    // through Vite and is same-origin (no preflight at all), so this is a
-    // safety net for the desktop renderer and any direct-to-backend caller.
-    const corsOptions = {
-      allowedMethods: browserApiCorsAllowedMethods,
-      allowedHeaders: browserApiCorsAllowedHeaders,
-      maxAge: 600,
-      ...(devOrigin ? { credentials: true } : {}),
-    };
-    const cors = HttpMiddleware.cors({
-      ...corsOptions,
-      ...(devOrigin ? { allowedOrigins: [...appOrigins] } : {}),
-    });
-    // Outside apps call MCP OAuth from their own processes, and the approval page is
-    // the server's own, so no other site may read these answers.
-    const mcpOAuthCors = HttpMiddleware.cors({
-      ...corsOptions,
-      allowedOrigins: (origin) => appOrigins.has(origin),
-    });
-    return HttpRouter.middleware(
-      (app) =>
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          // Token-only capture accepts browser posts without the app's credentials, and MCP
-          // refuses every browser Origin itself.
-          if (
-            request.url.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) ||
-            request.url.split("?", 1)[0] === MCP_HTTP_PATH
-          ) {
-            return yield* app;
-          }
-          return yield* routedPath(request.url).startsWith(MCP_OAUTH_PATH_PREFIX)
-            ? mcpOAuthCors(app)
-            : cors(app);
-        }),
-      { global: true },
-    );
+export const layerHttpCompression = routeMiddleware(
+  "httpCompression",
+  HttpRouter.middleware(HttpMiddleware.compression(), {
+    global: true,
   }),
+);
+
+export const layerBrowserApiCors = routeMiddleware(
+  "browserApiCors",
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const devOrigin = config.devUrl?.origin;
+      const appOrigins = appBrowserOrigins(config);
+      // Dev uses credentialed requests from Vite or the Electron custom origin, so both must be
+      // explicit. Packaged desktop omits credentials and uses Effect's default wildcard origin.
+      //
+      // T3CODE_DEV_ALLOWED_ORIGINS covers dev servers reached from a second
+      // origin — a tailnet name, a LAN IP, a phone. Browser dev normally proxies
+      // through Vite and is same-origin (no preflight at all), so this is a
+      // safety net for the desktop renderer and any direct-to-backend caller.
+      const corsOptions = {
+        allowedMethods: browserApiCorsAllowedMethods,
+        allowedHeaders: browserApiCorsAllowedHeaders,
+        maxAge: 600,
+        ...(devOrigin ? { credentials: true } : {}),
+      };
+      const cors = HttpMiddleware.cors({
+        ...corsOptions,
+        ...(devOrigin ? { allowedOrigins: [...appOrigins] } : {}),
+      });
+      // Outside apps call MCP OAuth from their own processes, and the approval page is
+      // the server's own, so no other site may read these answers.
+      const mcpOAuthCors = HttpMiddleware.cors({
+        ...corsOptions,
+        allowedOrigins: (origin) => appOrigins.has(origin),
+      });
+      return HttpRouter.middleware(
+        (app) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            // Token-only capture accepts browser posts without the app's credentials, and MCP
+            // refuses every browser Origin itself.
+            if (
+              request.url.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) ||
+              request.url.split("?", 1)[0] === MCP_HTTP_PATH
+            ) {
+              return yield* app;
+            }
+            return yield* routedPath(request.url).startsWith(MCP_OAUTH_PATH_PREFIX)
+              ? mcpOAuthCors(app)
+              : cors(app);
+          }),
+        { global: true },
+      );
+    }),
+  ),
 );
 
 export function resolveDevRedirectUrl(devUrl: URL, requestUrl: URL): string {
@@ -368,7 +381,8 @@ class DecodeOtlpTraceRecordsError extends Data.TaggedError("DecodeOtlpTraceRecor
 // tracing this proxy would add more server spans than it forwards.
 // withTracerEnabled(false) drops the handler's spans, including the forward.
 // untracedRequestsLayer drops the HTTP server span.
-export const layerOtlpTracesProxyRoute = HttpRouter.add(
+export const layerOtlpTracesProxyRoute = registerRoute(
+  "otlpTraces",
   "POST",
   OTLP_TRACES_PROXY_PATH,
   Effect.gen(function* () {
@@ -439,20 +453,24 @@ const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((
   return path === OTLP_TRACES_PROXY_PATH || isSignedUrlRequest(path);
 });
 
-export const layerUnloggedSignedRequests = HttpRouter.middleware(
-  (httpEffect) =>
-    Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
-      isSignedUrlRequest(requestPath(request))
-        ? HttpMiddleware.withLoggerDisabled(httpEffect)
-        : httpEffect,
-    ),
-  { global: true },
+export const layerUnloggedSignedRequests = routeMiddleware(
+  "unloggedSignedRequests",
+  HttpRouter.middleware(
+    (httpEffect) =>
+      Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+        isSignedUrlRequest(requestPath(request))
+          ? HttpMiddleware.withLoggerDisabled(httpEffect)
+          : httpEffect,
+      ),
+    { global: true },
+  ),
 );
 
 export const withUntracedRequests = Layer.provide(layerUntracedRequests);
 
 // The asset path contains the signed claims and stays out of request logs.
-export const layerAssetRoute = HttpRouter.add(
+export const layerAssetRoute = registerRoute(
+  "assets",
   "GET",
   `${ASSET_ROUTE_PREFIX}/*`,
   Effect.gen(function* () {
@@ -508,7 +526,8 @@ export const layerAssetRoute = HttpRouter.add(
   }).pipe(HttpMiddleware.withLoggerDisabled),
 );
 
-export const layerAttachmentUploadRoute = HttpRouter.add(
+export const layerAttachmentUploadRoute = registerRoute(
+  "attachmentUpload",
   "POST",
   `${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/*`,
   Effect.gen(function* () {
@@ -605,6 +624,45 @@ const streamStaticFile = (file: FileSystem.File, size: bigint) =>
     }),
   );
 
+const RESERVED_FIRST_SEGMENTS = new Set(
+  ROUTE_ENTRIES.find((entry) => entry.id === "web.static")?.excludeFirstSegments,
+);
+
+/**
+ * The static handler's dispatch, which the handler branches on and the route
+ * guard reads: the dev server's own paths (404), the dev redirect, or a file.
+ */
+export const dispatchStaticAndDev = (url: URL, devUrl: URL | undefined) => {
+  if (devUrl && isDevProxiedPath(url.pathname)) return { branch: "dev-proxied" } as const;
+  if (devUrl && isLoopbackHostname(url.hostname))
+    return { branch: "dev-redirect", devUrl } as const;
+  return { branch: "file" } as const;
+};
+
+/**
+ * The page a static answer belongs to, for the route guard only; it does not
+ * change what is served. It reads the path as the router does (`routedPath`:
+ * decoded, lowercased, slashes collapsed, `;...` dropped). The handler serves
+ * the app shell for `//connect-agent` and `/%63onnect-agent`, and the client
+ * router shows the approval page there, so both are labelled that page;
+ * `//api/x` is a reserved prefix no route served.
+ */
+export const staticEntry = (requestUrl: string) => {
+  const path = routedPath(requestUrl);
+  if (RESERVED_FIRST_SEGMENTS.has(path.split("/", 2)[1] ?? "")) return "web.reservedFallback";
+  return path === "/connect-agent" ? "web.connectAgent" : "web.static";
+};
+
+defineDispatch("staticAndDev", (request) =>
+  Effect.map(Effect.serviceOption(ServerConfig.ServerConfig), (config): RouteDispatch => {
+    const url = HttpServerRequest.toURL(request);
+    const devUrl = Option.isSome(config) ? config.value.devUrl : undefined;
+    return Option.isNone(url) || dispatchStaticAndDev(url.value, devUrl).branch === "dev-proxied"
+      ? { entry: null }
+      : { entry: staticEntry(request.url) };
+  }),
+);
+
 const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
   function* (immutableBuildAssets: ReadonlySet<string>) {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -615,12 +673,13 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     const config = yield* ServerConfig.ServerConfig;
-    if (config.devUrl && isDevProxiedPath(url.value.pathname)) {
+    const dispatch = dispatchStaticAndDev(url.value, config.devUrl);
+    if (dispatch.branch === "dev-proxied") {
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
 
-    if (config.devUrl && isLoopbackHostname(url.value.hostname)) {
-      return HttpServerResponse.redirect(resolveDevRedirectUrl(config.devUrl, url.value), {
+    if (dispatch.branch === "dev-redirect") {
+      return HttpServerResponse.redirect(resolveDevRedirectUrl(dispatch.devUrl, url.value), {
         status: 302,
       });
     }
@@ -743,6 +802,8 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 // Read the installed build's manifest once. Unknown files use revalidation.
 export const layerStaticAndDevRoute = Layer.unwrap(
   loadImmutableBuildAssets.pipe(
-    Effect.map((assets) => HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets))),
+    Effect.map((assets) =>
+      registerRoute("staticAndDev", "GET", "*", handleStaticAndDevRequest(assets)),
+    ),
   ),
 );

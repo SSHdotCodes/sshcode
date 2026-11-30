@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
+import { DEFAULT_RUNTIME_MODE } from "./providerPolicy.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
   ClientSettingsSchema,
@@ -24,6 +25,27 @@ const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+
+describe("heavy command settings", () => {
+  it("defaults to two local slots and no remote runner", () => {
+    expect(decodeServerSettings({}).heavySlots).toBe(2);
+    expect(decodeServerSettings({}).heavyRemote).toBe("");
+  });
+
+  it("accepts slots from one to eight and rejects the rest", () => {
+    for (const heavySlots of [1, 8]) {
+      expect(decodeServerSettings({ heavySlots }).heavySlots).toBe(heavySlots);
+      expect(decodeServerSettingsPatch({ heavySlots })).toEqual({ heavySlots });
+    }
+    for (const heavySlots of [0, 9, 1.5]) {
+      expect(() => decodeServerSettings({ heavySlots })).toThrow();
+      expect(() => decodeServerSettingsPatch({ heavySlots })).toThrow();
+    }
+    expect(decodeServerSettingsPatch({ heavyRemote: " runner {worktree} -- " })).toEqual({
+      heavyRemote: "runner {worktree} --",
+    });
+  });
+});
 
 describe("ServerSettings response streaming", () => {
   it("defaults to paragraph buffering", () => {
@@ -185,9 +207,17 @@ describe("ClientSettings rich text composer", () => {
 });
 
 describe("ServerSettings default permissions", () => {
-  it("keeps full access for settings saved before a default was configured", () => {
-    expect(decodeServerSettings({}).defaultRuntimeMode).toBe("full-access");
-    expect(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode).toBe("full-access");
+  it("uses the build's permission default until a mode is saved", () => {
+    expect(decodeServerSettings({}).defaultRuntimeMode).toBe(DEFAULT_RUNTIME_MODE);
+    expect(DEFAULT_SERVER_SETTINGS.defaultRuntimeMode).toBe(DEFAULT_RUNTIME_MODE);
+    expect(decodeServerSettings({ defaultRuntimeMode: "full-access" }).defaultRuntimeMode).toBe(
+      "full-access",
+    );
+  });
+
+  it("decodes an explicit mode pick as a settings write", () => {
+    const patch = { rememberChatRuntimeMode: { mode: "auto", projectId: "project" } };
+    expect(decodeServerSettingsPatch(patch)).toEqual(patch);
   });
 
   it.each(["approval-required", "auto-accept-edits", "auto", "full-access"])(

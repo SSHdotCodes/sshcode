@@ -147,6 +147,47 @@ it("retains the newest 3000 records regardless of arrival order", () => {
 });
 
 describe("SubagentRankings", () => {
+  it.effect("re-buckets old run families on read without discarding runs or feedback", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const target = yield* filePath;
+      const at = DateTime.toEpochMillis(yield* DateTime.now);
+      const registry = { family: "provider:acpRegistry", finishedAt: at };
+      const hermes = ProviderInstanceId.make("registry-hermes");
+      const historical = [
+        run(0, {
+          ...registry,
+          instanceId: ProviderInstanceId.make("registry-devin"),
+          model: "swe-2-high",
+        }),
+        run(1, { ...registry, instanceId: hermes, model: "custom:tencent:hy4-flash-dev" }),
+        run(2, { ...registry, instanceId: hermes, model: "other-model", grade: { score: 7 } }),
+        run(3, {
+          finishedAt: at,
+          family: "claude",
+          instanceId: ProviderInstanceId.make("compatible"),
+          model: "hy4-flash-dev",
+        }),
+      ];
+      const original = yield* encodeState({ version: 2, runs: historical });
+      yield* fs.writeFileString(target, original);
+      const service = yield* openService;
+      const snapshot = yield* service.getSnapshot();
+      expect(snapshot.models.map(({ family, stats }) => [family, stats?.runs])).toEqual([
+        ["hy", 1],
+        ["swe", 1],
+        ["hy", 1],
+        ["instance:registry-hermes", 1],
+      ]);
+      expect(yield* fs.readFileString(target)).toBe(original);
+      yield* service.toggleThumb(historical[2]!.taskId, "up");
+      const saved = yield* decode(yield* fs.readFileString(target));
+      expect(saved.runs).toEqual(
+        historical.map((item, index) => (index === 2 ? { ...item, thumb: "up" } : item)),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("moves a version-1 file's 1–5 grades onto 1–10 and saves version 2", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -560,6 +601,31 @@ it("counts finished runs nobody flagged after the flag-only switch as fine", () 
   expect(model.yourRuns).toContain("low grades 1/3");
   // Before the switch an ungraded run stays unrated.
   expect(rankingsSnapshot([run(0)], now).models[0]!.yourRuns).toContain("1 run, 0 rated");
+});
+
+it("leaves a run the lead had to step into unrated instead of calling it fine", () => {
+  const at = FLAG_ONLY_GRADING_SINCE + 1000;
+  const later = (n: number, extra: Partial<RunRecord> = {}) =>
+    run(n, { finishedAt: at + n, ...extra });
+  const model = rankingsSnapshot(
+    [later(0), later(1, { fixRounds: 2 }), later(2, { fixRounds: 1, grade: { score: 5 } })],
+    at + 2,
+  ).models[0]!;
+  // One unflagged at 8.5 and the flag at 5; the steered run nobody flagged has no score.
+  expect(model.stats).toMatchObject({ runs: 3, rated: 2, average: 6.75 });
+  expect(model.yourRuns).toContain("3 runs, 2 rated");
+  expect(model.yourRuns).toContain("low grades 1/2");
+  // A later assignment it finished on its own is still scored like any other.
+  const steered = later(3, {
+    fixRounds: 1,
+    followUps: [
+      { taskId: NodeId.make("follow-up-steered"), outcome: "completed", finishedAt: at + 4 },
+    ],
+  });
+  expect(rankingsSnapshot([steered], at + 4).models[0]!.stats).toMatchObject({
+    rated: 1,
+    average: 8.5,
+  });
 });
 
 it("bases few runs on distinct rated runs and counts only parent grades at or below six", () => {

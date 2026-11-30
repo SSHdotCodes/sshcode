@@ -94,6 +94,16 @@ const input = {
   attachment: { name: "report.pdf", mimeType: "application/pdf" },
 };
 
+it("never sends a malformed encrypted download URL to Expo's native HTTP client", async () => {
+  const file = downloadAttachmentForPreview({
+    ...input,
+    url: "http://mac.e2e.invalid/api/assets/signed-token/report.pdf",
+    signal: new AbortController().signal,
+  });
+  await expect(file).rejects.toThrow("Could not download the attachment.");
+  expect(mocks.download).not.toHaveBeenCalled();
+});
+
 beforeEach(() => {
   mocks.open.mockReset();
   mocks.open.mockResolvedValue(undefined);

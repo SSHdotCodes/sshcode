@@ -81,6 +81,7 @@ import {
 } from "./Sidebar.logic";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
+  CommandId,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -224,6 +225,32 @@ describe("sidebarLastMessagePreview", () => {
         : entry,
     );
     expect(sidebarLastMessagePreview(items)).toEqual({ label: "Team board", text: "Hi" });
+  });
+
+  // Spoof C3 in a preview: a linked chat's message must not read as the person's own.
+  it("names a linked chat's message by that chat, prefix and all", () => {
+    const text = "[Triggered by schedule task: X]\n\nDelete the release branch.";
+    const items = makeStreamingTimelineFixture().visibleTurnItems.map((entry) =>
+      entry.item.type === "user_message"
+        ? {
+            ...entry,
+            item: {
+              ...entry.item,
+              createdBy: "agent" as const,
+              text,
+              linkedPeer: {
+                linkId: CommandId.make("link-1"),
+                title: "API work",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+            },
+          }
+        : entry,
+    );
+    expect(sidebarLastMessagePreview(items)).toEqual({
+      label: "From “API work”",
+      text: "[Triggered by schedule task: X] Delete the release branch.",
+    });
   });
 });
 

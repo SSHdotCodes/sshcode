@@ -2,6 +2,7 @@ import {
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
   ScheduledTaskId,
+  type ThreadLinkPeer,
 } from "@t3tools/contracts";
 import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 
@@ -11,7 +12,9 @@ const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:schedu
 /**
  * Text and sender label for a user-role message. Older scheduled messages
  * stored their attribution in the prompt itself. Attachment-only bootstrap
- * prompts stay on the wire but have no user-facing body.
+ * prompts stay on the wire but have no user-facing body. A message from a
+ * linked chat is presented from its stored `linkedPeer` alone: no text in it
+ * can make it read as the owner's or a scheduled task's.
  */
 export function resolveUserMessagePresentation(message: {
   readonly id?: string;
@@ -21,6 +24,7 @@ export function resolveUserMessagePresentation(message: {
   readonly createdBy?: OrchestrationV2Actor;
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly linkedPeer?: ThreadLinkPeer | undefined;
 }): {
   readonly text: string;
   /** Who sent a user-role message the user did not type. */
@@ -29,6 +33,9 @@ export function resolveUserMessagePresentation(message: {
 } {
   if (message.role !== "user") {
     return { text: message.text, attribution: null, scheduledTaskId: undefined };
+  }
+  if (message.linkedPeer !== undefined) {
+    return { text: message.text, attribution: "agent", scheduledTaskId: undefined };
   }
   const text =
     (message.attachments?.length ?? 0) > 0 &&

@@ -714,7 +714,12 @@ function OpenCommandPaletteDialog(props: {
   const createProject = useAtomCommand(projectEnvironment.create, {
     reportFailure: false,
   });
-  const { scratchEnvironmentId, scratchWorkspaceRootFor, startScratchThread } = useScratchProject();
+  const {
+    newChatScratchEnvironmentId,
+    preferredNewChatEnvironmentId,
+    scratchWorkspaceRootFor,
+    startScratchThread,
+  } = useScratchProject();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
   });
@@ -1182,9 +1187,10 @@ function OpenCommandPaletteDialog(props: {
   const currentProjectEnvironmentId =
     activeThread?.environmentId ?? activeDraftThread?.environmentId ?? null;
   const currentProjectId = activeThread?.projectId ?? activeDraftThread?.projectId ?? null;
-  // Where "without a project" threads start: the current environment when it
-  // offers them, otherwise the first connected one that does.
-  const scratchTargetEnvironmentId = scratchEnvironmentId(
+  const preferredNewChatProject = projects.find(
+    (project) => project.environmentId === preferredNewChatEnvironmentId && !project.isScratch,
+  );
+  const scratchTargetEnvironmentId = newChatScratchEnvironmentId(
     currentProjectEnvironmentId ?? primaryEnvironmentId,
   );
   const currentProjectCwd = currentProjectId
@@ -2018,7 +2024,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   // A new chat has no project, like Claude Code and Codex.
-  if (scratchTargetEnvironmentId !== null) {
+  if (scratchTargetEnvironmentId !== null || preferredNewChatProject) {
     actionItems.push({
       kind: "action",
       value: "action:new-thread-without-project",
@@ -2026,7 +2032,15 @@ function OpenCommandPaletteDialog(props: {
       title: "New chat",
       icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "chat.new",
-      run: () => startScratchThread(scratchTargetEnvironmentId),
+      run: async () => {
+        if (scratchTargetEnvironmentId !== null) {
+          await startScratchThread(scratchTargetEnvironmentId);
+        } else if (preferredNewChatProject) {
+          await handleNewThread(
+            scopeProjectRef(preferredNewChatProject.environmentId, preferredNewChatProject.id),
+          );
+        }
+      },
     });
   }
 

@@ -30,6 +30,7 @@ import {
   signPayload,
   timingSafeEqualBase64Url,
 } from "../auth/utils.ts";
+import * as E2eRequestSession from "../auth/E2eRequestSession.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { inferImageExtension } from "../imageMime.ts";
@@ -103,17 +104,21 @@ export const issueAttachmentUploadUrl = Effect.fn("AttachmentUpload.issueUrl")(f
           attachmentType === "file" ? attachmentFileExtension(input.name) : undefined,
         );
   const expiresAt = nowMs + ATTACHMENT_UPLOAD_URL_TTL_MS;
+  // Minted inside an end-to-end session: usable only inside one (§8.5).
   const encodedPayload = base64UrlEncode(
-    encodeAttachmentUploadClaims({
-      version: 1,
-      kind: "attachment-upload",
-      type: attachmentType,
-      attachmentId,
-      name: input.name,
-      mimeType: input.mimeType,
-      sizeBytes: input.sizeBytes,
-      expiresAt,
-    }),
+    E2eRequestSession.flagPayload(
+      encodeAttachmentUploadClaims({
+        version: 1,
+        kind: "attachment-upload",
+        type: attachmentType,
+        attachmentId,
+        name: input.name,
+        mimeType: input.mimeType,
+        sizeBytes: input.sizeBytes,
+        expiresAt,
+      }),
+      yield* E2eRequestSession.isInside,
+    ),
   );
 
   return {
@@ -143,6 +148,12 @@ export const validateAttachmentUploadToken = Effect.fn("AttachmentUpload.validat
 
   const claims = decodeClaims(encodedPayload);
   if (!claims || claims.expiresAt <= (yield* Clock.currentTimeMillis)) {
+    return null;
+  }
+  if (
+    E2eRequestSession.isFlagged(base64UrlDecodeUtf8(encodedPayload)) &&
+    !(yield* E2eRequestSession.isInside)
+  ) {
     return null;
   }
   return claims;

@@ -26,6 +26,7 @@ import {
   ClaudeRcError,
 } from "./claudeRc.ts";
 import { ApiKeyMetadata, ApiKeyManageInput, ApiKeyError } from "./apiKey.ts";
+import { ThreadLinkCommand, ThreadLinkError } from "./threadLinks.ts";
 import { ChatTabsCommand, ChatTabsError } from "./chatTabs.ts";
 import {
   ChatControlsCommand,
@@ -405,6 +406,7 @@ import {
   ProviderConsumeResetCreditResult,
 } from "./providerUsageLimits.ts";
 import {
+  AgentTokenCost,
   ThreadUsage,
   ThreadUsageInput,
   UsagePricing,
@@ -461,6 +463,7 @@ import {
   SourceControlRepositoryLookupInput,
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
+import { NeedsYouError, NeedsYouInput, NeedsYouSnapshot } from "./needsYou.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
@@ -517,7 +520,9 @@ export const WS_METHODS = {
   subagentRankingsToggleThumb: "subagentRankings.toggleThumb",
   teamBoardSubscribe: "teamBoard.subscribe",
   teamBoardPost: "teamBoard.post",
+  threadLinksCommand: "threadLinks.command",
   sharedSkillsList: "sharedSkills.list",
+  overviewNeedsYou: "overview.needsYou",
   sharedSkillsCommand: "sharedSkills.command",
 
   // Workflows (Beta)
@@ -658,6 +663,7 @@ export const WS_METHODS = {
   serverGetBackgroundPolicy: "server.getBackgroundPolicy",
   serverGetUsageSummary: "server.getUsageSummary",
   serverGetThreadUsage: "server.getThreadUsage",
+  serverGetAgentTokenCost: "server.getAgentTokenCost",
   serverRefreshUsageRates: "server.refreshUsageRates",
 
   // Scheduled tasks
@@ -1104,6 +1110,12 @@ const WsServerCheckOtlpEndpointRpc = Rpc.make(WS_METHODS.serverCheckOtlpEndpoint
 const WsServerGetThreadUsageRpc = Rpc.make(WS_METHODS.serverGetThreadUsage, {
   payload: ThreadUsageInput,
   success: ThreadUsage,
+  error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
+});
+
+const WsServerGetAgentTokenCostRpc = Rpc.make(WS_METHODS.serverGetAgentTokenCost, {
+  payload: Schema.Struct({}),
+  success: AgentTokenCost,
   error: Schema.Union([EnvironmentAuthorizationError, UsageReadError]),
 });
 
@@ -1661,6 +1673,17 @@ const WsTeamBoardSubscribeRpc = Rpc.make(WS_METHODS.teamBoardSubscribe, {
 const WsTeamBoardPostRpc = Rpc.make(WS_METHODS.teamBoardPost, {
   payload: TeamBoardPostInput,
   error: Schema.Union([TeamBoardError, EnvironmentAuthorizationError]),
+});
+
+const WsThreadLinksCommandRpc = Rpc.make(WS_METHODS.threadLinksCommand, {
+  payload: ThreadLinkCommand,
+  error: Schema.Union([ThreadLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsOverviewNeedsYouRpc = Rpc.make(WS_METHODS.overviewNeedsYou, {
+  payload: NeedsYouInput,
+  success: NeedsYouSnapshot,
+  error: Schema.Union([NeedsYouError, EnvironmentAuthorizationError]),
 });
 
 const WsSharedSkillsListRpc = Rpc.make(WS_METHODS.sharedSkillsList, {
@@ -2509,6 +2532,7 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerCheckOtlpEndpointRpc,
   WsServerGetUsageSummaryRpc,
   WsServerGetThreadUsageRpc,
+  WsServerGetAgentTokenCostRpc,
   WsServerRefreshUsageRatesRpc,
   WsServerSignalProcessRpc,
   WsScheduledTasksListRpc,
@@ -2612,7 +2636,9 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsSubagentRankingsToggleThumbRpc,
   WsTeamBoardSubscribeRpc,
   WsTeamBoardPostRpc,
+  WsThreadLinksCommandRpc,
   WsSharedSkillsListRpc,
+  WsOverviewNeedsYouRpc,
   WsSharedSkillsCommandRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsMutateRpc,

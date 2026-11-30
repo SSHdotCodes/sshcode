@@ -1,6 +1,7 @@
 import { botThreadInfo, botToolVisible } from "../bots/botsRuntime.ts";
+import { BotToolkit } from "./toolkits/bots/tools.ts";
 import { XPostToolkit } from "./toolkits/xPost/tools.ts";
-import { CardToolkit } from "./toolkits/cards/tools.ts";
+import { CardToolkit, cardsAreEager } from "./toolkits/cards/tools.ts";
 import { DebugToolkit } from "./toolkits/debug/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflows/tools.ts";
 import { workflowsBetaEnabled } from "../workflows/workflowsBeta.ts";
@@ -18,14 +19,16 @@ import {
   isAgentToolEnabled,
 } from "@t3tools/contracts";
 import { isSubagentOrchestrationTool } from "@t3tools/shared/chatControls";
+import { T3_MCP_DISPATCH_TOOL } from "@t3tools/shared/t3McpToolPresentation";
 import * as Context from "effect/Context";
 import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import { callerUsesCompactCatalog, deferredMcpHarness } from "./EagerAgentToolCatalog.ts";
 import type * as ChatControls from "../sessionBoxes/chatControls.ts";
 import { DeviceToolkit } from "./toolkits/device/tools.ts";
-import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
@@ -41,6 +44,7 @@ import type { ThreadId } from "@t3tools/contracts";
  */
 const AGENT_TOOL_GROUPS = [
   ["orchestration", OrchestratorToolkit],
+  ["orchestration", MergeTaskToolkit],
   ["cards", CardToolkit],
   ["workflows", WorkflowToolkit],
   ["models", ModelPreferencesToolkit],
@@ -92,6 +96,13 @@ export const deviceAgentToolNames = namesOf(DeviceToolkit);
 export const previewAgentToolNames = namesOf(PreviewToolkit);
 const computerAgentToolNames = namesOf(ComputerToolkit);
 
+export const unsupportedHostToolMessage = (name: string, platform: NodeJS.Platform) => {
+  if (platform === "darwin") return undefined;
+  if (deviceAgentToolNames.has(name)) return "Device tools require a macOS server.";
+  if (computerAgentToolNames.has(name)) return "Computer control requires a macOS server.";
+  return undefined;
+};
+
 export const agentToolCatalog: ReadonlyArray<AgentToolDescriptorShape> = AGENT_TOOL_GROUPS.flatMap(
   ([group, toolkit]) => descriptorsFrom(group, toolkit),
 ).toSorted((left, right) => {
@@ -102,8 +113,9 @@ export const agentToolCatalog: ReadonlyArray<AgentToolDescriptorShape> = AGENT_T
 });
 
 /** The native discovery prompt uses the purpose of each tool as its index. */
+const discoveryTools = [...agentToolCatalog, ...descriptorsFrom("bots", BotToolkit)];
 export const agentToolDiscoveryCatalog = (visible: (name: string) => boolean) =>
-  agentToolCatalog
+  discoveryTools
     .filter(({ name }) => visible(name))
     .map(({ name, description, title }) => {
       const purpose = description.split(/(?<=[.!?])\s|\n/u, 1)[0]?.trim();
@@ -125,7 +137,9 @@ export const agentToolListVisible = (
   chatControls: Pick<ChatControls.ChatControls["Service"], "subagentsEnabled">,
   behavior: AgentBehaviorLevels = currentAgentBehavior(),
   teamBoardListed?: (threadId: ThreadId) => boolean,
+  hostPlatform: NodeJS.Platform = "darwin",
 ) => {
+  if (unsupportedHostToolMessage(name, hostPlatform)) return false;
   if (!isAgentToolEnabled(policy, name, scope?.thread?.providerInstanceId)) return false;
   if (name === TEAM_BOARD_TOOL) {
     return (
@@ -177,6 +191,47 @@ export const agentToolListVisible = (
   }
   return true;
 };
+
+/** The same availability rules feed the native prompt, tools/list and deferred calls. */
+export function agentToolListForScope(
+  settings: {
+    readonly policy: AgentToolPolicy;
+    readonly agentBehavior: AgentBehaviorLevels;
+    readonly providerInstances: Parameters<typeof callerUsesCompactCatalog>[0];
+    readonly hostPlatform?: NodeJS.Platform;
+  },
+  scope: McpInvocationScope | undefined,
+  chatControls: Pick<ChatControls.ChatControls["Service"], "subagentsEnabled">,
+  teamBoardListed?: (threadId: ThreadId) => boolean,
+) {
+  const instanceId = scope?.thread?.providerInstanceId;
+  const compact = callerUsesCompactCatalog(settings.providerInstances, instanceId);
+  const deferred = deferredMcpHarness(settings.providerInstances, instanceId);
+  const eagerCards = cardsAreEager(scope?.thread?.threadId, settings.agentBehavior);
+  const showCards =
+    eagerCards || !compact || deferred !== undefined || settings.agentBehavior.tokens === "low";
+  return {
+    compact,
+    deferred,
+    eagerCards,
+    visible: (name: string) =>
+      name !== T3_MCP_DISPATCH_TOOL &&
+      (name !== "show_card" || showCards) &&
+      (name !== "merge_task" ||
+        !compact ||
+        deferred !== undefined ||
+        settings.agentBehavior.tokens === "low") &&
+      agentToolListVisible(
+        settings.policy,
+        name,
+        scope,
+        chatControls,
+        settings.agentBehavior,
+        teamBoardListed,
+        settings.hostPlatform,
+      ),
+  };
+}
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -240,6 +295,21 @@ export const withoutGrades: ToolsListTransform = (tool) => {
   const { grades: _grades, ...rest } = properties;
   return { ...tool, inputSchema: { ...schema, properties: rest } };
 };
+
+export const withTeamBoardHandOffs =
+  (enabled: boolean): ToolsListTransform =>
+  (tool) => {
+    if (tool.name !== TEAM_BOARD_TOOL) return tool;
+    const schema = tool.inputSchema;
+    if (!isRecord(schema) || !isRecord(schema.properties)) return tool;
+    if (enabled)
+      return {
+        ...tool,
+        description: `${tool.description} wait.on sets a wait. Lead sets wait.for. wait.cancel clears it. plan checks lead branch merges.`,
+      };
+    const { wait: _wait, plan: _plan, ...properties } = schema.properties;
+    return { ...tool, inputSchema: { ...schema, properties } };
+  };
 
 /** Drivers whose models read tool schemas through Gemini's API. */
 const GEMINI_SCHEMA_DRIVERS: ReadonlySet<string> = new Set(["antigravity"]);

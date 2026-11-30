@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readAtom: vi.fn(),
   upload: vi.fn(),
+  encryptedFetch: vi.fn<typeof globalThis.fetch>(),
+  openFile: vi.fn(),
   writeFile: vi.fn(),
   deleteFile: vi.fn(),
   readBase64: vi.fn(),
@@ -61,6 +63,8 @@ vi.mock("./uuid", () => ({
   randomHex: () => "0000",
 }));
 
+vi.mock("./environmentFetch", () => ({ environmentFetch: mocks.encryptedFetch }));
+
 vi.mock("expo-file-system", () => ({
   File: class {
     readonly uri: string;
@@ -80,6 +84,10 @@ vi.mock("expo-file-system", () => ({
       return mocks.readBase64(this.uri);
     }
 
+    open() {
+      return mocks.openFile();
+    }
+
     upload(url: string, options: unknown) {
       return mocks.upload(this.uri, url, options);
     }
@@ -91,6 +99,7 @@ vi.mock("expo-file-system", () => ({
     },
   },
   UploadType: { BINARY_CONTENT: 0 },
+  FileMode: { ReadOnly: "r" },
 }));
 
 import {
@@ -205,6 +214,8 @@ describe("prepareTurnAttachments", () => {
     mocks.runAtomCommand.mockReset();
     mocks.readAtom.mockReset();
     mocks.upload.mockReset();
+    mocks.openFile.mockReset();
+    mocks.encryptedFetch.mockReset();
     mocks.writeFile.mockReset();
     mocks.deleteFile.mockReset();
     mocks.readBase64.mockReset();
@@ -223,6 +234,65 @@ describe("prepareTurnAttachments", () => {
         : { _tag: "Success", value: undefined },
     );
     mocks.upload.mockResolvedValue({ status: 204, body: "", headers: {} });
+  });
+
+  it("does not fall back to the native uploader for encrypted POSTs", async () => {
+    mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "https://mac.e2e.invalid" }));
+    const close = vi.fn();
+    mocks.openFile.mockReturnValue({ size: BigInt(file.sizeBytes), close });
+    mocks.encryptedFetch.mockRejectedValue(new Error("Encrypted session closed"));
+    await expect(prepareTurnAttachments({ environmentId, attachments: [file] })).rejects.toThrow(
+      "Encrypted session closed",
+    );
+    expect(mocks.encryptedFetch).toHaveBeenCalledTimes(1);
+    expect(mocks.upload).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("sends a 50 MiB upload in bounded chunks when Expo returns a BigInt file size", async () => {
+    mocks.readAtom.mockReturnValue(Option.some({ httpBaseUrl: "https://mac.e2e.invalid" }));
+    const total = 50 * 1024 * 1024;
+    const chunk = 256 * 1024;
+    let read = 0;
+    let received = 0;
+    const close = vi.fn();
+    mocks.openFile.mockReturnValue({
+      size: BigInt(total),
+      close,
+      readBytes: async (count: number) => {
+        expect(read).toBe(received);
+        expect(count).toBe(chunk);
+        read += count;
+        return new Uint8Array(count);
+      },
+    });
+    mocks.encryptedFetch.mockImplementation(async (_url, init) => {
+      expect(init?.method).toBe("POST");
+      expect(new Headers(init?.headers).get("content-length")).toBe(String(total));
+      const body = init?.body;
+      if (!(body instanceof ReadableStream)) throw new Error("Expected a streaming upload.");
+      const reader = body.getReader();
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          received += next.value.byteLength;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      return new Response(null, { status: 204 });
+    });
+    await expect(
+      prepareTurnAttachments({
+        environmentId,
+        attachments: [{ ...file, sizeBytes: total }],
+      }),
+    ).resolves.toMatchObject({ status: "ready" });
+    expect(read).toBe(total);
+    expect(received).toBe(total);
+    expect(mocks.upload).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("does not mint or transfer attachments without task operation access", async () => {

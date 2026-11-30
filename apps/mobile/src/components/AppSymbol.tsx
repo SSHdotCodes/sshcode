@@ -44,6 +44,7 @@ import IconCircle from "@tabler/icons-react-native/IconCircle";
 import IconCircleCheck from "@tabler/icons-react-native/IconCircleCheck";
 import IconCircleDashed from "@tabler/icons-react-native/IconCircleDashed";
 import IconCircleDot from "@tabler/icons-react-native/IconCircleDot";
+import IconCircleX from "@tabler/icons-react-native/IconCircleX";
 import IconCircleXFilled from "@tabler/icons-react-native/IconCircleXFilled";
 import IconTicket from "@tabler/icons-react-native/IconTicket";
 import IconClock from "@tabler/icons-react-native/IconClock";
@@ -292,6 +293,7 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   wifi: IconWifi,
   "wifi.slash": IconWifiOff,
   xmark: IconX,
+  "xmark.circle": IconCircleX,
   "xmark.circle.fill": IconCircleXFilled,
 } satisfies Partial<
   Record<

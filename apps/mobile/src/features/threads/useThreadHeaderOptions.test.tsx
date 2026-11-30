@@ -32,6 +32,10 @@ const harness = vi.hoisted(() => ({
     pinnedMessages?: ReadonlyArray<{ messageId: string; pinnedAt: string; preview?: string }>;
   },
   jumps: [] as unknown[],
+  linkPeer: null as null | { id: string; title: string },
+  linkItems: [] as Array<{ id: string; label: string; icon: string }>,
+  linkPicks: [] as string[],
+  openedPeers: [] as string[],
 }));
 
 vi.mock("@react-navigation/native", () => {
@@ -90,7 +94,9 @@ vi.mock("../settings/appearance/AppearancePreferencesProvider", () => ({
 vi.mock("../computer-use/useComputerUseStatus", () => ({
   useComputerUseStatus: () => null,
 }));
-vi.mock("../../state/entities", () => ({ useThreadShell: () => harness.threadShell }));
+vi.mock("../../state/entities", () => ({
+  useThreadShell: () => harness.threadShell,
+}));
 // Bots are off in these chats.
 vi.mock("../bots/state", () => ({
   useBotEntries: () => [],
@@ -112,6 +118,22 @@ vi.mock("../../state/teamBoard", async () => {
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: { set: (_atom: unknown, value: unknown) => harness.jumps.push(value) },
 }));
+
+// Link's own menu logic is tested in client-runtime; here only where the header puts it.
+vi.mock("./useThreadHeaderLink", () => ({
+  useThreadHeaderLink: () => ({
+    linkPeer: harness.linkPeer,
+    linkMenu: {
+      items: harness.linkItems,
+      handle: (id: string) => {
+        harness.linkPicks.push(id);
+        return true;
+      },
+    },
+    openThread: (peer: { id: string }) => harness.openedPeers.push(peer.id),
+  }),
+}));
+vi.mock("./LinkedChatHeaderTitle", () => ({ LinkedChatHeaderTitle: () => null }));
 
 import { ThreadHeader } from "./ThreadHeader";
 
@@ -208,6 +230,10 @@ afterEach(() => {
   harness.navigatedRoutes = [];
   harness.threadShell = null;
   harness.jumps = [];
+  harness.linkPeer = null;
+  harness.linkItems = [];
+  harness.linkPicks = [];
+  harness.openedPeers = [];
 });
 
 describe("ThreadHeader", () => {
@@ -271,6 +297,32 @@ describe("ThreadHeader", () => {
     expect(harness.jumps).toEqual([
       expect.objectContaining({ messageId: "message-old", projectId: "project-1" }),
     ]);
+  });
+
+  it("puts Link in the More menu and shows the linked chat under the title", () => {
+    const moreItem = () =>
+      (harness.renderedRightItems.at(-1) ?? []).find(
+        (item) => item.identifier === "thread-right-more",
+      ) as { menu: { items: Array<{ label: string; onPress: () => void }> } } | undefined;
+    render(<Header gitStatus={status([])} />);
+    expect(moreItem()).toBeUndefined();
+    expect(typeof harness.lastOptions.headerTitle).toBe("string");
+
+    harness.linkPeer = { id: "thread-2", title: "API work" };
+    harness.linkItems = [
+      { id: "open-linked-chat", label: "Open linked chat", icon: "arrow.up.right.square" },
+      { id: "unlink-chat", label: "Unlink", icon: "xmark.circle" },
+    ];
+    render(<Header gitStatus={status([])} />);
+    expect(moreItem()?.menu.items.map((item) => item.label)).toEqual([
+      "Open linked chat",
+      "Unlink",
+    ]);
+    act(() => moreItem()?.menu.items[1]?.onPress());
+    expect(harness.linkPicks).toEqual(["unlink-chat"]);
+    // The linked line replaces the subtitle and is drawn by the title component.
+    expect(typeof harness.lastOptions.headerTitle).toBe("function");
+    expect(harness.lastOptions.unstable_headerSubtitle).toBeUndefined();
   });
 
   it("does not re-apply options for re-renders with equivalent header content", () => {

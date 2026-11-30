@@ -10,6 +10,7 @@ import {
   collectLimitPools,
   cursorUsageWindowDetails,
   formatAsOf,
+  formatUsageBalance,
   isUsageWindowAlmostOut,
   mistralPayAsYouGoNotices,
   monthlyBudgetDetail,
@@ -98,6 +99,13 @@ function ProviderLimitsCard({
       ? windows.find((window) => window.members.length === 1)
       : undefined;
   const soleMember = soleAccountWindow?.members[0];
+  const incidents = [
+    ...new Map(
+      accounts.flatMap((account) =>
+        account.incident === undefined ? [] : [[account.incident.url, account.incident] as const],
+      ),
+    ).values(),
+  ];
   const forecastWindows = headlineWindows(pool.driver, windows);
   const forecast = poolForecast(forecastWindows, now);
   const forecastText = forecast ? describeLimitForecast(forecast, now) : null;
@@ -131,6 +139,24 @@ function ProviderLimitsCard({
           <Text className="max-w-[60%] text-right text-xs text-foreground-muted">{plan}</Text>
         ) : null}
       </View>
+      {incidents.map((incident) => (
+        <Pressable
+          key={incident.url}
+          accessibilityRole="link"
+          accessibilityLabel={`Provider incident: ${incident.title}`}
+          onPress={() => void Linking.openURL(incident.url).catch(() => undefined)}
+          className="min-h-11 flex-row items-center gap-2 active:opacity-60"
+        >
+          <SymbolView
+            name="exclamationmark.triangle"
+            size={15}
+            tintColorClassName="accent-warning-foreground"
+          />
+          <Text className="min-w-0 flex-1 text-sm text-warning-foreground" numberOfLines={2}>
+            {incident.title}
+          </Text>
+        </Pressable>
+      ))}
       {mistralPayAsYouGoNotices(windows).map((notice) => (
         <Text key={notice} className="text-sm text-foreground-muted">
           {notice}
@@ -224,6 +250,28 @@ function ProviderLimitsCard({
             ))}
           </View>
         );
+      })}
+      {pool.accounts.flatMap((account) => {
+        const balance = account.limits.balance;
+        if (balance === undefined) return [];
+        return [
+          <View key={`balance:${account.key}`} className="gap-1">
+            <View className="flex-row items-baseline justify-between gap-3">
+              <Text className="min-w-0 flex-1 text-sm text-foreground" numberOfLines={1}>
+                {balance.label ?? "Balance"}
+              </Text>
+              <Text className="text-sm font-t3-medium tabular-nums text-foreground">
+                {formatUsageBalance(balance)}
+              </Text>
+            </View>
+            {account.asOf !== undefined ? (
+              <Text className="text-xs tabular-nums text-foreground-muted">
+                {account.limits.refreshing ? "Refreshing · reading" : "Reading"}{" "}
+                {formatAsOf(account.asOf, now)}
+              </Text>
+            ) : null}
+          </View>,
+        ];
       })}
       {soleAccountWindow && soleMember ? (
         <Pressable
@@ -354,8 +402,13 @@ export function UsageLimitsSection({
     recentUseBySource(selected),
   );
   const summaries = new Map(summarizeProviderLimits(pools).map((entry) => [entry.pool.key, entry]));
-  // Every plan keeps its card: with bars, or with only its notice.
-  const cards = pools.filter((pool) => summaries.has(pool.key) || pool.unread.length > 0);
+  // Every plan keeps its card: with bars, a balance, or its notice.
+  const cards = pools.filter(
+    (pool) =>
+      summaries.has(pool.key) ||
+      pool.unread.length > 0 ||
+      pool.accounts.some((account) => account.limits.balance !== undefined),
+  );
   const startsNewChats = newSessionAccountKeys(selected, now);
   const notices = collectLimitNotices(selected, now);
   // A selected machine on its first connection attempt, or connected without

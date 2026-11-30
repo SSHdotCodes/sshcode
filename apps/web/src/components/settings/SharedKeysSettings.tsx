@@ -1,4 +1,9 @@
-import type { EnvironmentId, ServerSettings, SharedKeyId } from "@t3tools/contracts";
+import {
+  MODELSCOPE_SHARED_KEY_ID,
+  type EnvironmentId,
+  type ServerSettings,
+  type SharedKeyId,
+} from "@t3tools/contracts";
 import { PlusIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -50,6 +55,38 @@ export function sharedKeyUsers(
   return users;
 }
 
+const FIXED_SHARED_KEY_DEFAULTS: ReadonlyMap<string, string> = new Map([
+  [MODELSCOPE_SHARED_KEY_ID, "ModelScope"],
+]);
+
+/**
+ * Sorted shared keys to show, including fixed-id slots linked by built-in
+ * providers (such as `modelscope`) before a token has been saved.
+ */
+export function visibleSharedKeyEntries(
+  sharedKeys: ServerSettings["sharedKeys"],
+  users: ReadonlyMap<string, ReadonlyArray<string>>,
+): ReadonlyArray<
+  readonly [
+    string,
+    { readonly label: string; readonly value: string; readonly valueRedacted?: boolean },
+  ]
+> {
+  const linkedUnconfiguredEntries: Array<
+    readonly [
+      string,
+      { readonly label: string; readonly value: string; readonly valueRedacted?: boolean },
+    ]
+  > = [];
+  for (const [fixedId, defaultLabel] of FIXED_SHARED_KEY_DEFAULTS) {
+    if (fixedId in sharedKeys || !users.has(fixedId)) continue;
+    linkedUnconfiguredEntries.push([fixedId, { label: defaultLabel, value: "" }]);
+  }
+  return [...Object.entries(sharedKeys), ...linkedUnconfiguredEntries].toSorted(([, a], [, b]) =>
+    a.label.localeCompare(b.label),
+  );
+}
+
 /**
  * API keys pasted once per environment. A provider's variable links one
  * instead of holding its own copy, under whatever name that harness reads.
@@ -67,10 +104,8 @@ export function SharedKeysSettings({
 }) {
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
   const [adding, setAdding] = useState(false);
-  const entries = Object.entries(sharedKeys).toSorted(([, a], [, b]) =>
-    a.label.localeCompare(b.label),
-  );
   const users = sharedKeyUsers(providerInstances);
+  const entries = visibleSharedKeyEntries(sharedKeys, users);
   // The stored value round-trips as redacted; only a typed value replaces it.
   const keep = (id: string) => {
     const key = sharedKeys[id as SharedKeyId];
@@ -135,7 +170,7 @@ export function SharedKeysSettings({
                     updateSettings({ sharedKeys: { [id]: { label: key.label, value } } })
                   }
                 />
-                {!readOnly ? (
+                {!readOnly && id in sharedKeys ? (
                   <RemoveSharedKeyButton
                     label={key.label}
                     usedBy={usedBy}

@@ -8,6 +8,7 @@ import {
   type ServerSettingsError,
 } from "@t3tools/contracts";
 import { isSubagentOrchestrationTool } from "@t3tools/shared/chatControls";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { McpSchema } from "effect/ai";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -19,7 +20,8 @@ import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import {
   agentToolCatalog,
   agentToolDiscoveryCatalog,
-  agentToolListVisible,
+  agentToolListForScope,
+  unsupportedHostToolMessage,
 } from "./AgentToolCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { ToolDiscoveryCatalog } from "./McpSessionRegistry.ts";
@@ -39,10 +41,11 @@ export class AgentToolPolicy extends Context.Service<
 
 const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
+  const hostPlatform = yield* HostProcess.Platform;
   const state = settings.getSettings.pipe(
     Effect.map((value): AgentToolsState => ({
       policy: value.agentToolPolicy ?? DEFAULT_AGENT_TOOL_POLICY,
-      tools: agentToolCatalog.slice(),
+      tools: agentToolCatalog.filter(({ name }) => !unsupportedHostToolMessage(name, hostPlatform)),
     })),
   );
   return AgentToolPolicy.of({ state });
@@ -53,12 +56,15 @@ export const layer = Layer.effect(AgentToolPolicy, make);
 const unavailablePolicy = { enabled: false, tools: {}, providers: {} };
 
 export const currentAgentToolPolicyState = Effect.gen(function* () {
+  const hostPlatform = yield* HostProcess.Platform;
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   if (Option.isNone(settings))
     return {
       available: true,
+      hostPlatform,
       policy: DEFAULT_AGENT_TOOL_POLICY,
       grading: true,
+      teamBoardHandOffs: false,
       agentBehavior: DEFAULT_AGENT_BEHAVIOR,
       providerInstances: {},
     };
@@ -66,9 +72,11 @@ export const currentAgentToolPolicyState = Effect.gen(function* () {
     Effect.match({
       onSuccess: (value) => ({
         available: true,
+        hostPlatform,
         policy: value.agentToolPolicy ?? DEFAULT_AGENT_TOOL_POLICY,
         /** Settings' grading switch; off hides the `grades` input. */
         grading: value.subagentGrading,
+        teamBoardHandOffs: value.teamBoardHandOffs === true,
         /** Settings > Agents behavior levels (low tokens defers MCP tools). */
         agentBehavior: agentBehaviorLevels(value.agentBehavior),
         /** Which driver a calling chat runs on, for schemas its model's API accepts. */
@@ -76,8 +84,10 @@ export const currentAgentToolPolicyState = Effect.gen(function* () {
       }),
       onFailure: () => ({
         available: false,
+        hostPlatform,
         policy: unavailablePolicy,
         grading: true,
+        teamBoardHandOffs: false,
         agentBehavior: DEFAULT_AGENT_BEHAVIOR,
         providerInstances: {},
       }),
@@ -104,19 +114,17 @@ export const layerDiscovery = Layer.effect(
     );
     return (scope) =>
       policyState.pipe(
-        Effect.map(({ policy, agentBehavior }) =>
+        Effect.map((current) =>
           // In Low token mode `t3_tool` already carries the 1-line index in `tools/list`.
-          agentBehavior.tokens === "low"
+          !current.available || current.agentBehavior.tokens === "low"
             ? ""
-            : agentToolDiscoveryCatalog((name) =>
-                agentToolListVisible(
-                  policy,
-                  name,
+            : agentToolDiscoveryCatalog(
+                agentToolListForScope(
+                  current,
                   scope,
                   chatControls,
-                  agentBehavior,
                   Option.getOrUndefined(board)?.toolListed,
-                ),
+                ).visible,
               ),
         ),
       );
@@ -176,6 +184,12 @@ const subagentsOffResult = new McpSchema.CallToolResult({
  */
 export const refuseUnavailableAgentTool = (name: string) =>
   Effect.gen(function* () {
+    const unsupported = unsupportedHostToolMessage(name, yield* HostProcess.Platform);
+    if (unsupported)
+      return new McpSchema.CallToolResult({
+        isError: true,
+        content: [{ type: "text", text: unsupported }],
+      });
     const disabled = yield* refuseDisabledAgentTool(name);
     if (disabled !== undefined) return disabled;
     const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);

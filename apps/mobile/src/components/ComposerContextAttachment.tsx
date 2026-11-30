@@ -7,7 +7,8 @@ import { composerAttachmentInlineUri, isFileBackedComposerAttachment } from "../
 import { loadLocalAttachmentPreview } from "../lib/localAttachmentPreview";
 import { downloadAndShareAttachment } from "../lib/attachmentDownload";
 import { assetImageSource } from "../lib/assetImageSource";
-import { useAssetUrlState, useRefreshAssetUrl } from "../state/assets";
+import { useRefreshAssetUrl } from "../state/assets";
+import { useMediaAssetUrlState } from "../state/useMediaAssetUrl";
 import { AppText as Text } from "./AppText";
 import { FilePreviewModal } from "./FilePreviewModal";
 import { PresentationSource } from "./NativePresentation";
@@ -32,7 +33,7 @@ export function ComposerContextAttachment(props: {
     : undefined;
   const inlineUri = composerAttachmentInlineUri(attachment);
   const remoteEnvironmentId = local || inlineUri ? null : (props.environmentId ?? null);
-  const asset = useAssetUrlState(remoteEnvironmentId, resource);
+  const asset = useMediaAssetUrlState(remoteEnvironmentId, resource);
   const refresh = useRefreshAssetUrl(remoteEnvironmentId, resource);
   const [localUri, setLocalUri] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +78,7 @@ export function ComposerContextAttachment(props: {
         await downloadAndShareAttachment({
           url,
           attachment: record,
+          resource,
           signal: controller.signal,
           sourceIdentifier: shareSourceIdentifier,
         });

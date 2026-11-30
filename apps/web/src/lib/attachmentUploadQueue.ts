@@ -31,6 +31,7 @@ import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
 import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
+import { environmentFetch, isEncryptedEnvironmentUrl } from "./environmentFetch";
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
 const UPLOAD_TIMEOUT_MS = 5 * 60_000;
@@ -159,6 +160,29 @@ function uploadBytes(input: {
   readonly mimeType: string;
   readonly onProgress: (progress: number) => void;
 }): { readonly done: Promise<void>; readonly abort: () => void } {
+  if (isEncryptedEnvironmentUrl(input.url)) {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error("Upload timed out")),
+      UPLOAD_TIMEOUT_MS,
+    );
+    const done = environmentFetch(input.url, {
+      method: "POST",
+      headers: { "Content-Type": input.mimeType, "Content-Length": String(input.file.size) },
+      body: input.file.stream(),
+      signal: controller.signal,
+      onUploadProgress: (sent) => {
+        if (input.file.size > 0) input.onProgress(sent / input.file.size);
+      },
+    })
+      .then(async (response) => {
+        await response.body?.cancel();
+        if (!response.ok) throw new Error(`Upload rejected (${response.status})`);
+      })
+      .finally(() => clearTimeout(timer));
+    return { done, abort: () => controller.abort(new Error("Upload cancelled")) };
+  }
+  // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Native progress for existing plaintext uploads.
   const xhr = new XMLHttpRequest();
   const done = new Promise<void>((resolve, reject) => {
     xhr.open("POST", input.url, true);

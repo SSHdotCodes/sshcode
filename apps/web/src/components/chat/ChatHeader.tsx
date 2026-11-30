@@ -1,3 +1,6 @@
+import { linkedChatRef, LinkChatDialog, useUnlinkChat } from "./LinkChatDialog";
+import { linkDirectionNote } from "@t3tools/client-runtime/thread-links";
+import { useOpenChatBeside } from "../../hooks/useOpenChatBeside";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { DiscordMemberList } from "../discord/DiscordMemberList";
 import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
@@ -23,6 +26,7 @@ import {
   SearchIcon,
   ImagesIcon,
   CornerUpLeftIcon,
+  Link2Icon,
 } from "lucide-react";
 import { fileBasename } from "@t3tools/shared/path";
 import {
@@ -42,7 +46,6 @@ import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -56,7 +59,7 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { useUiMode } from "../../hooks/useTheme";
 import { useEnvironment } from "../../state/environments";
-import { useThreadShell } from "../../state/entities";
+import { useLinkedThreadShell, useLinkSourceShell, useThreadShell } from "../../state/entities";
 import { requestThreadFindOpen } from "./threadFindActionBus";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
@@ -135,15 +138,18 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
-  const displayThreadTitle = privateLabel("Chat", activeThreadId, activeThreadTitle);
   const parentTitle = parentThreadLink
     ? privateLabel("Chat", parentThreadLink.threadId, parentThreadLink.title)
     : "";
   const [uiMode] = useUiMode();
   const environment = useEnvironment(uiMode === "discord" ? activeThreadEnvironmentId : null);
-  const headerThread = useThreadShell(
-    uiMode === "discord" ? scopeThreadRef(activeThreadEnvironmentId, activeThreadId) : null,
+  const [linkDialogFor, setLinkDialogFor] = useState<ThreadId | null>(null);
+  const scope = isServerThread ? scopeThreadRef(activeThreadEnvironmentId, activeThreadId) : null;
+  const headerShell = useThreadShell(
+    uiMode === "discord" || linkDialogFor === activeThreadId ? scope : null,
   );
+  const linkSourceShell = useLinkSourceShell(scope);
+  const headerThread = headerShell ?? linkSourceShell;
   const [membersOpen, setMembersOpen] = useLocalStorage(
     "t3code:discord:members-open:v1",
     true,
@@ -277,11 +283,63 @@ export const ChatHeader = memo(function ChatHeader({
     },
     [activeThreadEnvironmentId, activeThreadId, activeThreadTitle, renaming, updateThreadMetadata],
   );
+  const peerRef = linkedChatRef(activeThreadRef, headerThread);
+  const peer = useLinkedThreadShell(peerRef);
+  const openBeside = useOpenChatBeside();
+  const unlink = useUnlinkChat();
+  const openLinkedChat = () => {
+    if (peerRef !== null) void openBeside(peerRef, activeThreadRef);
+  };
+  const unlinkChat = () => {
+    const linkId = headerThread?.threadLink?.id;
+    if (linkId !== undefined) unlink(activeThreadRef, linkId);
+  };
   const { openMenu, closeMenu } = useThreadActionMenu({
     threadRef: isServerThread ? activeThreadRef : null,
     projectCwd: activeProjectCwd,
     onStartRename: startRename,
+    onLinkChat: () => setLinkDialogFor(activeThreadId),
+    onOpenLinkedChat: openLinkedChat,
+    onUnlinkChat: unlinkChat,
   });
+  // Declared after the rename callbacks: linkDirectionNote below takes it, and the React Compiler
+  // would otherwise widen its range over those callbacks and skip compiling ChatHeader.
+  const displayThreadTitle = privateLabel("Chat", activeThreadId, activeThreadTitle);
+  const peerTitle = peer === null ? null : privateLabel("Chat", peer.id, peer.title);
+  const direction =
+    headerThread && peer && peerTitle
+      ? linkDirectionNote(headerThread, peer, displayThreadTitle, peerTitle)
+      : null;
+  const linkedChatControl =
+    peerTitle === null ? null : (
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <button
+              type="button"
+              onClick={openLinkedChat}
+              aria-label={`Linked with “${peerTitle}”. Click to open it beside this chat.`}
+              className="inline-flex min-w-0 max-w-[45%] shrink items-center gap-1 whitespace-nowrap rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-ring"
+            />
+          }
+        >
+          <Link2Icon aria-hidden className="size-3.5 shrink-0" />
+          <span className="truncate">{peerTitle}</span>
+        </TooltipTrigger>
+        <TooltipPopup side="top">
+          Linked with “{peerTitle}”. Click to open it beside this chat.
+          {direction && <div>{direction}</div>}
+        </TooltipPopup>
+      </Tooltip>
+    );
+  const linkDialog =
+    linkDialogFor === activeThreadId && headerThread ? (
+      <LinkChatDialog
+        key={activeThreadId}
+        source={headerThread}
+        onClose={() => setLinkDialogFor(null)}
+      />
+    ) : null;
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const titleMenuTimerRef = useRef<number | null>(null);
   const cancelPendingTitleMenu = useCallback(() => {
@@ -419,6 +477,8 @@ export const ChatHeader = memo(function ChatHeader({
             <h2>{displayThreadTitle}</h2>
           </button>
         )}
+        {linkedChatControl}
+        {linkDialog}
         {activeProject ? (
           <Tooltip>
             <TooltipTrigger
@@ -648,7 +708,10 @@ export const ChatHeader = memo(function ChatHeader({
             </WorkspaceBreadcrumbSeparator>
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1">
+        <WorkspaceBreadcrumbItem
+          current
+          className={cn("min-w-10 flex-1", linkedChatControl && "gap-2 whitespace-nowrap")}
+        >
           {renamingTitle !== null ? (
             <input
               autoFocus
@@ -708,8 +771,10 @@ export const ChatHeader = memo(function ChatHeader({
               <TooltipPopup side="top">{displayThreadTitle}</TooltipPopup>
             </Tooltip>
           )}
+          {linkedChatControl}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
+      {linkDialog}
       {casualVoice ? (
         <CasualVoiceControl
           plain

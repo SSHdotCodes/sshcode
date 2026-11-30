@@ -78,6 +78,14 @@ import {
   ToolActivitySource,
 } from "./providerRuntime.ts";
 import { ThreadTokenUsageSnapshot } from "./providerRuntime.ts";
+import {
+  ThreadLink,
+  ThreadLinkGuard,
+  ThreadLinkPeer,
+  ThreadLinks,
+  ThreadLinkShell,
+  ThreadLinkShells,
+} from "./threadLinks.ts";
 
 export const OrchestrationV2Actor = Schema.Literals(["user", "agent", "system"]);
 export type OrchestrationV2Actor = typeof OrchestrationV2Actor.Type;
@@ -410,6 +418,10 @@ export type ThreadPinnedMessage = typeof ThreadPinnedMessage.Type;
 export const THREAD_PINNED_MESSAGES_LIMIT = 200;
 
 export const OrchestrationV2AppThread = Schema.Struct({
+  /** Mirrors `threadLinks[0]` for builds that read one link. */
+  threadLink: Schema.optional(ThreadLink),
+  threadLinks: Schema.optional(ThreadLinks),
+  threadLinkGuard: Schema.optional(ThreadLinkGuard),
   ...OrchestrationV2CreationFields,
   /** Creation receipt only; independent chats have no parent lineage. */
   createdChat: Schema.optional(
@@ -621,6 +633,7 @@ export const OrchestrationV2WorkspacePreparation = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("worktree"),
     baseRef: TrimmedNonEmptyString,
+    baseBranch: Schema.optional(TrimmedNonEmptyString),
     sourcePath: Schema.optional(TrimmedNonEmptyString),
     parentSnapshot: Schema.optional(TrimmedNonEmptyString),
     branch: Schema.optional(TrimmedNonEmptyString),
@@ -1127,6 +1140,32 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   itemIdentityVersion: Schema.optional(Schema.Literal(2)),
   /** Codex deduplicates additional context in memory; this survives its restart. */
   codexAdditionalContextDigest: Schema.optional(TrimmedNonEmptyString),
+  /** ACP instruction blocks the native session already holds; survives runtime restarts. */
+  acpInstructions: Schema.optional(
+    Schema.Struct({
+      sessionId: TrimmedNonEmptyString,
+      /** Digest per delivered block ("" for an empty block); absent when none were delivered. */
+      blocks: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+      /** Context was compacted after delivery, so the next prompt resends every block. */
+      compacted: Schema.optional(Schema.Literal(true)),
+      deliveredAt: Schema.optional(IsoDateTime),
+      /** Settled turns since a trusted context reading or a full delivery; 20 owes a full resend. */
+      promptsWithoutReading: Schema.optional(NonNegativeInt),
+    }),
+  ),
+  /** The instruction text a Muse session already holds; survives runtime restarts. */
+  museInstructions: Schema.optional(
+    Schema.Struct({
+      sessionId: TrimmedNonEmptyString,
+      /** Digest of the delivered text; absent when none was delivered. */
+      digest: Schema.optional(Schema.String),
+      /** Digest of the delivered text without the bot block, so a bot's memory edit is not a change. */
+      rulesDigest: Schema.optional(Schema.String),
+      /** Context was compacted after delivery, so the next prompt resends it. */
+      compacted: Schema.optional(Schema.Literal(true)),
+      deliveredAt: Schema.optional(IsoDateTime),
+    }),
+  ),
 });
 export type OrchestrationV2ProviderThreadNativeMetadata =
   typeof OrchestrationV2ProviderThreadNativeMetadata.Type;
@@ -1495,6 +1534,7 @@ export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Typ
 const threadSendFields = {
   /** The sending agent's thread in this environment. */
   senderThreadId: Schema.optional(ThreadId),
+  linkedPeer: Schema.optional(ThreadLinkPeer),
   /** An independent thread's agent requested this run's result. */
   notifySenderOnCompletion: Schema.optional(Schema.Boolean),
 };
@@ -1556,6 +1596,91 @@ export const OrchestrationV2UserInputQuestion = Schema.Struct({
   waitsForUser: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2UserInputQuestion = typeof OrchestrationV2UserInputQuestion.Type;
+
+export interface OrchestrationV2ConditionalUserInputQuestion extends OrchestrationV2UserInputQuestion {
+  readonly when?: string | undefined;
+}
+
+const WHEN_RECOMMENDED_SUFFIX = /\s*\(recommended\)\s*$/iu;
+
+/**
+ * The label a `when` condition names: trimmed, with a trailing `(Recommended)` suffix removed.
+ * An option whose whole label is `(Recommended)` stays as written.
+ */
+export function normalizeUserInputWhenLabel(label: string): string {
+  const trimmed = label.trim();
+  const stripped = trimmed.replace(WHEN_RECOMMENDED_SUFFIX, "").trim();
+  return stripped.length > 0 ? stripped : trimmed;
+}
+
+/** True when the question's `when` (if set) names an option label of an earlier question. */
+export function userInputWhenIsValid(
+  questions: ReadonlyArray<{
+    readonly options?: ReadonlyArray<{ readonly label: string }> | undefined;
+    readonly when?: string | undefined;
+  }>,
+  index: number,
+): boolean {
+  const when = questions[index]?.when;
+  if (when === undefined) return true;
+  if (index === 0) return false;
+  const wanted = normalizeUserInputWhenLabel(when);
+  if (wanted.length === 0) return false;
+  return questions
+    .slice(0, index)
+    .some((question) =>
+      (question.options ?? []).some(
+        (option) => normalizeUserInputWhenLabel(option.label) === wanted,
+      ),
+    );
+}
+
+/** Labels inferably chosen in an answer payload when explicit selection metadata is absent. */
+export function inferUserInputSelectedOptionLabels(
+  question: Pick<OrchestrationV2UserInputQuestion, "options">,
+  answer: unknown,
+): ReadonlyArray<string> {
+  const values = Array.isArray(answer) ? answer : [answer];
+  return values.flatMap((value) => {
+    if (typeof value !== "string") return [];
+    const normalized = normalizeUserInputWhenLabel(value);
+    if (normalized.length === 0) return [];
+    return question.options
+      .filter(
+        (option) =>
+          (option.value ?? option.label) === value ||
+          normalizeUserInputWhenLabel(option.label) === normalized,
+      )
+      .slice(0, 1)
+      .map((option) => option.label);
+  });
+}
+
+/** Questions visible given earlier picked option labels, evaluated in card order. */
+export function shownUserInputQuestions<
+  Question extends { readonly id: string; readonly when?: string | undefined },
+>(
+  questions: ReadonlyArray<Question>,
+  selectedOptionLabelsByQuestionId: Readonly<Record<string, ReadonlyArray<string> | undefined>>,
+): ReadonlyArray<Question> {
+  const shown: Question[] = [];
+  for (const question of questions) {
+    const wanted =
+      question.when === undefined ? undefined : normalizeUserInputWhenLabel(question.when);
+    if (
+      wanted === undefined ||
+      (wanted.length > 0 &&
+        shown.some((earlier) =>
+          (selectedOptionLabelsByQuestionId[earlier.id] ?? []).some(
+            (label) => normalizeUserInputWhenLabel(label) === wanted,
+          ),
+        ))
+    ) {
+      shown.push(question);
+    }
+  }
+  return shown;
+}
 
 const OrchestrationV2PlanArtifactBaseFields = {
   id: PlanId,
@@ -1795,6 +1920,8 @@ const OrchestrationV2SecretRequestFields = {
   secretStatus: OrchestrationV2SecretRequestStatus,
 } as const;
 
+export const ASSISTANT_TURN_FRAMING_NOTICE_PREFIX = "assistant-turn-framing:";
+
 export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -1828,6 +1955,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     type: Schema.Literal("assistant_message"),
     messageId: MessageId,
     text: Schema.String,
+    cutText: Schema.optional(Schema.String),
     textOmitted: DedupedBodyMarker,
     attachments: Schema.optional(Schema.Array(ChatAttachment)),
     streaming: Schema.Boolean,
@@ -2137,6 +2265,8 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.model-selection-updated",
       "thread.provider-switched",
     ]),
+    threadLinkChanged: Schema.optional(Schema.Literal(true)),
+    threadLinkResumed: Schema.optional(Schema.Literal(true)),
     payload: OrchestrationV2AppThread,
   }),
   Schema.Struct({
@@ -2331,6 +2461,9 @@ export const OrchestrationV2ReplyAttention = Schema.Literals([
 export type OrchestrationV2ReplyAttention = typeof OrchestrationV2ReplyAttention.Type;
 
 export const OrchestrationV2ThreadShell = Schema.Struct({
+  /** Mirrors `threadLinks[0]` for builds that read one link. */
+  threadLink: Schema.optional(ThreadLinkShell),
+  threadLinks: Schema.optional(ThreadLinkShells),
   ...OrchestrationV2CreationFields,
   id: ThreadId,
   projectId: ProjectId,
@@ -2785,6 +2918,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     type: Schema.Literal("assistant_message"),
     messageId: MessageId,
     text: Schema.String,
+    cutText: Schema.optional(Schema.String),
     attachments: Schema.optional(Schema.Array(ChatAttachment)),
     streaming: Schema.Boolean,
   }),
@@ -3126,6 +3260,8 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.model-selection-updated",
       "thread.provider-switched",
     ]),
+    threadLinkChanged: Schema.optional(Schema.Literal(true)),
+    threadLinkResumed: Schema.optional(Schema.Literal(true)),
     payload: OrchestrationV2AppThreadJson,
   }),
   Schema.Struct({
@@ -3886,17 +4022,28 @@ type PreparedDelegatedTaskRequest = Omit<
 export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
-      { readonly type: "delegated_task.request" | "message.dispatch" }
+      { readonly type: "delegated_task.request" | "message.dispatch" | "runtime-request.respond" }
     >
+  | (Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }> & {
+      readonly mcpCallerThreadId?: ThreadId;
+      /** Server-side proof of picked option labels (e.g. automatic pick or explicit metadata). */
+      readonly selectedOptionLabelsByQuestionId?: Readonly<Record<string, ReadonlyArray<string>>>;
+    })
   | (typeof OrchestrationV2MessageDispatchCommand.Type & {
       /** Server-owned redelivery after the adapter returned an unsupported steer. */
       readonly declinedSteerTurnId?: ProviderTurnId;
+      readonly linkedPeer?: ThreadLinkPeer;
+      readonly mcpAttachmentSend?: true;
       readonly notifySenderOnCompletion?: boolean;
       /** A completion delivered under the recipient's thread lock. */
       readonly threadSendCompletion?: true;
     })
   | PreparedDelegatedTaskRequest
-  | OrchestrationV2InternalCommand;
+  | Exclude<OrchestrationV2InternalCommand, { readonly type: "user_question.ask" }>
+  | (Extract<OrchestrationV2InternalCommand, { readonly type: "user_question.ask" }> & {
+      /** Full conditional question sequence for server-stepped `ask_user` follow-up cards. */
+      readonly conditionalQuestions?: ReadonlyArray<OrchestrationV2ConditionalUserInputQuestion>;
+    });
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",

@@ -1402,8 +1402,14 @@ const make = Effect.gen(function* () {
     agentSessionId?: string,
   ): Promise<PreviewAutomationStatus> => {
     if (!tab) {
+      const systemChrome = previewBrowser.systemChrome;
+      const available =
+        systemChrome !== undefined && Option.isSome(await Effect.runPromise(systemChrome));
       return {
-        available: false,
+        available,
+        ...(systemChrome && !available
+          ? { unavailableReason: PreviewBrowser.MISSING_SYSTEM_CHROME }
+          : {}),
         visible: false,
         tabId: null,
         url: null,
@@ -1780,6 +1786,15 @@ const make = Effect.gen(function* () {
           request.agentSessionId,
         );
       case "open": {
+        if (
+          previewBrowser.systemChrome &&
+          Option.isNone(await Effect.runPromise(previewBrowser.systemChrome))
+        ) {
+          throw new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationOperationError",
+            PreviewBrowser.MISSING_SYSTEM_CHROME,
+          );
+        }
         if (!request.agentSessionId)
           throw new BrowserControlInterrupted(
             "The agent session is missing. Reconnect the provider.",
@@ -1954,7 +1969,17 @@ const make = Effect.gen(function* () {
         );
       const generation = tab.control.generation;
       try {
-        return await executeTabOperation(tab, request);
+        // The caller stops waiting at its timeout. Free the queue then too, so
+        // work that never settles cannot hold up every request behind it.
+        return await ServerBrowserPage.withDeadline(
+          executeTabOperation(tab, request),
+          request.timeoutMs,
+          () =>
+            new ServerBrowserPage.ServerBrowserOperationError(
+              "PreviewAutomationTimeoutError",
+              `${request.operation} did not finish within ${request.timeoutMs}ms.`,
+            ),
+        );
       } finally {
         if (generation !== tab.control.generation) ServerBrowserPage.invalidateRefs(tab.page);
       }
@@ -2006,6 +2031,8 @@ const make = Effect.gen(function* () {
             ...tab,
             renderScale: RENDER_SCALE,
             captureScreenshot: options.captureScreenshot !== false,
+            // Short of the request's own deadline, so the screenshot's reason reaches the agent.
+            screenshotTimeoutMs: Math.floor(request.timeoutMs * 0.8),
             compact: options.mode !== "full",
           }),
         );

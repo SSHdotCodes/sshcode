@@ -1,6 +1,6 @@
 import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { useModelMentionCatalog } from "./use-model-mention-catalog";
-import { resolveNewChatLayout } from "./new-chat-layout";
+import { resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
 import { useChatBackdropEnabled, useNewChatDashboardEnabled } from "./useNewChatDashboard";
 import { markCloudSettle } from "./NewChatBackdrop";
 import { NewChatBackdrop, NewChatDashboard } from "./NewChatDashboard";
@@ -192,6 +192,7 @@ import {
   resolveScratchStart,
 } from "./new-task-project-selection";
 import {
+  newTaskModelFallbackNote,
   resolveNewTaskBranchLabel,
   resolveNewTaskWorkspaceLabel,
 } from "./new-task-context-presentation";
@@ -325,6 +326,8 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const [composerDockHeight, setComposerDockHeight] = useState<number | null>(null);
   /** The resting composer's top in this screen, so the horizon's crown sits on it. */
   const [composerTop, setComposerTop] = useState<number | null>(null);
+  /** The scratch hero without its mascot, so the mascot can give way when the composer grows. */
+  const [heroTextHeight, setHeroTextHeight] = useState<number | null>(null);
   const dashboardHeight = dashboardShownHeight ?? Math.min(340, dashboardRoom);
   const controlsBottomPadding = Math.max(insets.bottom, 10);
   const [newChatDashboardEnabled] = useNewChatDashboardEnabled();
@@ -357,6 +360,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     fontScale,
     composerTop,
     isProjectDraft: !flow.isScratchDraft,
+    scratchHeroTextHeight: heroTextHeight,
   });
   const dashboardHeroClearance =
     dashboardHeight +
@@ -389,6 +393,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
       resolveScratchStart({
         environments: machineEnvironments,
         usualEnvironmentId: flow.usualEnvironmentId,
+        preferredEnvironmentId: flow.preferredEnvironmentId,
         selectedEnvironmentId: flow.selectedEnvironmentId,
         offersScratch: (environmentId) => {
           const environment = machineEnvironments.find(
@@ -409,6 +414,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     [
       flow.selectedEnvironmentId,
       flow.usualEnvironmentId,
+      flow.preferredEnvironmentId,
       machineEnvironments,
       projects,
       serverConfigs,
@@ -1470,6 +1476,11 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
       (environment) => environment.environmentId === flow.selectedEnvironmentId,
     )?.environmentLabel ?? "Environment",
   );
+  const modelFallbackNote = newTaskModelFallbackNote(
+    flow.unavailableSwitchedModel,
+    selectedEnvironmentLabel,
+    flow.selectedModelOption?.label ?? flow.selectedModel?.model ?? null,
+  );
   const availableCurrentBranchName =
     flow.availableBranches.find((branch) => branch.current)?.name ??
     flow.availableBranches.find((branch) => branch.isDefault)?.name ??
@@ -2186,7 +2197,11 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   const hero = flow.isScratchDraft ? (
     <View
       ref={heroRef}
-      onLayout={measureHeroVisibility}
+      onLayout={(event) => {
+        measureHeroVisibility();
+        const text = scratchHeroTextHeight(event.nativeEvent.layout.height, layout.heroSize);
+        setHeroTextHeight((previous) => (previous === text ? previous : text));
+      }}
       className="items-center gap-2 px-6"
       testID="new-task-hero"
     >
@@ -2478,6 +2493,10 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
             anchorX={modelButtonX}
             onApply={flow.applyDraftModelSelection}
           />
+        ) : null}
+
+        {modelFallbackNote ? (
+          <Text className="px-3 py-2 text-xs text-foreground-muted">{modelFallbackNote}</Text>
         ) : null}
 
         <Animated.View layout={COMPOSER_LAYOUT_TRANSITION} collapsable={false}>

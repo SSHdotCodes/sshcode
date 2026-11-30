@@ -374,7 +374,11 @@ export const layerExecutor: Layer.Layer<
             const deliver = boardSteer
               ? Effect.uninterruptibleMask((restore) =>
                   Effect.suspend(() => {
-                    const receipt = teamBoard?.reserveSteer(effect.threadId, request.messageId);
+                    const receipt = teamBoard?.reserveSteer(
+                      effect.threadId,
+                      request.messageId,
+                      effect.commandId,
+                    );
                     if (receipt === undefined) return Effect.void;
                     return restore(steer).pipe(
                       Effect.onExit((exit) => receipt.finish(Exit.isSuccess(exit))),

@@ -6,6 +6,17 @@ import {
 } from "./agentMessagePresentation";
 
 describe("resolveAgentMessagePresentation", () => {
+  it("names a linked chat's message by that chat, never as the owner's own", () => {
+    const presentation = resolveAgentMessagePresentation({
+      text: "Inspect the diff.",
+      senderTitle: "Renamed since",
+      linkedPeerTitle: "API work",
+      inputIntent: "steer",
+    });
+    expect(presentation.label).toBe("From “API work”");
+    expect(presentation.accessibilityLabel).toBe("From “API work”: Inspect the diff.");
+  });
+
   it("previews delegated tasks using context labels and the shared markdown cleanup", () => {
     expect(
       resolveAgentMessagePresentation({

@@ -175,6 +175,7 @@ export function useMediaActions(
       {
         uri,
         attachment: { name: source.name, mimeType: source.mimeType },
+        ...("resource" in source ? { resource: source.resource } : {}),
         signal,
         ...(onProgress ? { onProgress } : {}),
       },
@@ -200,6 +201,7 @@ export function useMediaActions(
       if (uri === null) throw new Error("The file could not be loaded. Reconnect and try again.");
       const input = {
         attachment: { name: source.name, mimeType: source.mimeType },
+        ...("resource" in source ? { resource: source.resource } : {}),
         signal,
         sourceIdentifier: source.sourceIdentifier,
       };

@@ -18,6 +18,7 @@ import {
   ServerSettingsError,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -51,13 +52,13 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { DeviceToolkit } from "./toolkits/device/tools.ts";
-import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
 
-const namesIn = (toolkit: { readonly tools: Record<string, unknown> }) =>
-  Object.keys(toolkit.tools).toSorted();
+const namesIn = (...toolkits: ReadonlyArray<{ readonly tools: Record<string, unknown> }>) =>
+  toolkits.flatMap((toolkit) => Object.keys(toolkit.tools)).toSorted();
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const threadId = ThreadId.make("thread-mcp-test");
@@ -113,7 +114,7 @@ const agentToolListVisible = (
 it("derives the agent catalog from the registered toolkits", () => {
   const names = agentToolCatalog.map((tool) => tool.name);
   expect(names).toEqual([
-    ...namesIn(OrchestratorToolkit),
+    ...namesIn(OrchestratorToolkit, MergeTaskToolkit),
     ...namesIn(CardToolkit),
     ...namesIn(WorkflowToolkit),
     ...namesIn(ModelPreferencesToolkit),
@@ -128,6 +129,7 @@ it("derives the agent catalog from the registered toolkits", () => {
   ]);
   expect(new Set(names).size).toBe(names.length);
   expect(names).toContain("delegate_task");
+  expect(names).toContain("merge_task");
   expect(names).not.toContain("cloud_session_move");
   expect(names).toContain("t3_pending_request_list");
   expect(names).toContain("computer_open");
@@ -191,6 +193,39 @@ it("hides device and browser tools unless the credential grants them", () => {
     ),
   ).toBe(false);
 });
+
+it.effect("omits both native toolsets on Linux and explains cached calls", () =>
+  Effect.gen(function* () {
+    const scope = invocation(["orchestration", "device", "preview"]);
+    for (const [platform, available] of [
+      ["linux", false],
+      ["darwin", true],
+    ] as const) {
+      const isVisible = (name: string) =>
+        listVisible(
+          DEFAULT_AGENT_TOOL_POLICY,
+          name,
+          scope,
+          chatControls,
+          undefined,
+          undefined,
+          platform,
+        );
+      for (const tool of [...namesIn(DeviceToolkit), ...namesIn(ComputerToolkit)])
+        expect(isVisible(tool)).toBe(available);
+      expect(isVisible("preview_open")).toBe(true);
+    }
+    for (const [name, message] of [
+      ["device_list", "Device tools require a macOS server."],
+      ["computer_status", "Computer control requires a macOS server."],
+    ]) {
+      const refused = yield* AgentToolPolicy.refuseUnavailableAgentTool(name!).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+      );
+      expect(refused?.content).toEqual([{ type: "text", text: message }]);
+    }
+  }),
+);
 
 it.effect("hides delegation tools for a chat with subagents off", () =>
   Effect.gen(function* () {
@@ -395,6 +430,8 @@ it.effect("serves the stored policy with the derived catalog", () =>
         ),
       ),
     ),
+    // The whole catalog: Mac-only tools are left out on other hosts.
+    Effect.provideService(HostProcess.Platform, "darwin"),
   ),
 );
 

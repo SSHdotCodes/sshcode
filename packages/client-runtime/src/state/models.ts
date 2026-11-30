@@ -102,6 +102,8 @@ function threadRunStatusIsActive(status: ThreadRuntimeSummary["status"]): boolea
 
 export interface EnvironmentThreadShell {
   readonly environmentId: EnvironmentId;
+  readonly threadLink?: NonNullable<OrchestrationV2ThreadShell["threadLink"]>;
+  readonly threadLinks?: NonNullable<OrchestrationV2ThreadShell["threadLinks"]>;
   readonly id: ThreadId;
   readonly projectId: ProjectId;
   readonly title: string;
@@ -276,6 +278,8 @@ export function presentThreadShell(
         } satisfies ThreadRunSummary);
   return {
     environmentId,
+    ...(thread.threadLink === undefined ? {} : { threadLink: thread.threadLink }),
+    ...(thread.threadLinks === undefined ? {} : { threadLinks: thread.threadLinks }),
     id: thread.id,
     projectId: thread.projectId,
     title:

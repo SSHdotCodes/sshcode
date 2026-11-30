@@ -124,6 +124,28 @@ export function shouldUseCompactComposerPrimaryActions(
   return width !== null && width < COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX;
 }
 
+export interface ComposerControlBlockSpec {
+  readonly id: string;
+  /**
+   * Order in which this block collapses its label to icon-only. Lower numbers give way first.
+   */
+  readonly iconOnlyPriority?: number;
+  /**
+   * Order in which this block hides from the inline toolbar. Lower numbers give way first.
+   */
+  readonly hidePriority?: number;
+  /**
+   * When true, this block never moves into the `…` overflow menu. Its label only collapses
+   * after the flexible model picker shrinks to its minimum readable width.
+   */
+  readonly neverOverflow?: boolean;
+  /**
+   * Block id that absorbs this block's control when hidden while that target block remains
+   * visible, avoiding an unnecessary `…` overflow button.
+   */
+  readonly absorbedByBlockId?: string;
+}
+
 export interface RestingComposerControlsMeasurement {
   gap: number;
   naturalFixedWidth: number;
@@ -131,6 +153,17 @@ export interface RestingComposerControlsMeasurement {
   blockWidths: readonly number[];
   overflowWidth: number;
   iconOnlyBlockWidths?: readonly number[];
+  blockSpecs?: readonly ComposerControlBlockSpec[];
+}
+
+export interface RestingComposerControlsLayout {
+  hiddenCount: number;
+  iconOnlyCount?: number;
+  visible: boolean;
+  hiddenBlockIds?: readonly string[];
+  iconOnlyBlockIds?: readonly string[];
+  showOverflow?: boolean;
+  step?: number;
 }
 
 function restingComposerControlsWidth(
@@ -183,13 +216,166 @@ export function resolveRestingComposerControlsNaturalWidth(
  */
 const RESTING_CONTROLS_SLACK_PX = 1;
 
+interface BlockCompactionAction {
+  readonly kind: "iconOnly" | "hide";
+  readonly index: number;
+  readonly priority: number;
+  readonly afterMinimumFixed: boolean;
+}
+
+function buildCompactionActions(
+  specs: readonly ComposerControlBlockSpec[],
+  blockWidths: readonly number[],
+  iconOnlyBlockWidths?: readonly number[],
+): {
+  normal: readonly BlockCompactionAction[];
+  afterMinimumFixed: readonly BlockCompactionAction[];
+} {
+  const normal: BlockCompactionAction[] = [];
+  const afterMinimumFixed: BlockCompactionAction[] = [];
+  for (let index = 0; index < specs.length; index += 1) {
+    const spec = specs[index]!;
+    const hasCollapsibleLabel =
+      iconOnlyBlockWidths !== undefined &&
+      (iconOnlyBlockWidths[index] ?? blockWidths[index]!) < blockWidths[index]!;
+    if (spec.iconOnlyPriority !== undefined && hasCollapsibleLabel) {
+      const action: BlockCompactionAction = {
+        kind: "iconOnly",
+        index,
+        priority: spec.iconOnlyPriority,
+        afterMinimumFixed: spec.neverOverflow === true,
+      };
+      if (action.afterMinimumFixed) {
+        afterMinimumFixed.push(action);
+      } else {
+        normal.push(action);
+      }
+    }
+    if (spec.neverOverflow !== true && spec.hidePriority !== undefined) {
+      normal.push({
+        kind: "hide",
+        index,
+        priority: spec.hidePriority,
+        afterMinimumFixed: false,
+      });
+    }
+  }
+  const byPriority = (left: BlockCompactionAction, right: BlockCompactionAction) =>
+    left.priority - right.priority || right.index - left.index;
+  normal.sort(byPriority);
+  afterMinimumFixed.sort(byPriority);
+  return { normal, afterMinimumFixed };
+}
+
+function evaluateSpecState(
+  input: RestingComposerControlsMeasurement,
+  specs: readonly ComposerControlBlockSpec[],
+  actions: readonly BlockCompactionAction[],
+  appliedCount: number,
+  fixedWidth: number,
+): {
+  width: number;
+  hiddenIndices: ReadonlySet<number>;
+  iconOnlyIndices: ReadonlySet<number>;
+  showOverflow: boolean;
+} {
+  const hiddenIndices = new Set<number>();
+  const iconOnlyIndices = new Set<number>();
+  for (let i = 0; i < appliedCount; i += 1) {
+    const action = actions[i]!;
+    if (action.kind === "hide") {
+      hiddenIndices.add(action.index);
+    } else {
+      iconOnlyIndices.add(action.index);
+    }
+  }
+  let showOverflow = false;
+  for (const hiddenIndex of hiddenIndices) {
+    const absorberId = specs[hiddenIndex]?.absorbedByBlockId;
+    if (!absorberId) {
+      showOverflow = true;
+      break;
+    }
+    const absorberIndex = specs.findIndex((spec) => spec.id === absorberId);
+    if (absorberIndex === -1 || hiddenIndices.has(absorberIndex)) {
+      showOverflow = true;
+      break;
+    }
+  }
+  let visibleCount = 0;
+  let blocksWidth = 0;
+  for (let i = 0; i < input.blockWidths.length; i += 1) {
+    if (hiddenIndices.has(i)) continue;
+    visibleCount += 1;
+    blocksWidth += iconOnlyIndices.has(i)
+      ? (input.iconOnlyBlockWidths?.[i] ?? input.blockWidths[i]!)
+      : input.blockWidths[i]!;
+  }
+  const width =
+    fixedWidth +
+    blocksWidth +
+    (showOverflow ? input.overflowWidth : 0) +
+    input.gap * (visibleCount + (showOverflow ? 1 : 0));
+  return { width, hiddenIndices, iconOnlyIndices, showOverflow };
+}
+
 export function resolveRestingComposerControlsLayout(
   input: RestingComposerControlsMeasurement & {
     hostWidth: number;
-    previous?: { hiddenCount: number; iconOnlyCount?: number; visible: boolean };
+    previous?: RestingComposerControlsLayout;
   },
-): { hiddenCount: number; iconOnlyCount?: number; visible: boolean } {
-  const { blockWidths, hostWidth, previous } = input;
+): RestingComposerControlsLayout {
+  const { blockWidths, blockSpecs, hostWidth, previous } = input;
+  if (blockSpecs && blockSpecs.length === blockWidths.length) {
+    const { normal, afterMinimumFixed } = buildCompactionActions(
+      blockSpecs,
+      blockWidths,
+      input.iconOnlyBlockWidths,
+    );
+    const allActions = [...normal, ...afterMinimumFixed];
+    const previousStep = previous?.step ?? 0;
+    let step = 0;
+    while (
+      step < normal.length &&
+      evaluateSpecState(input, blockSpecs, allActions, step, input.naturalFixedWidth).width >
+        hostWidth - (step < previousStep ? RESTING_CONTROLS_SLACK_PX : 0)
+    ) {
+      step += 1;
+    }
+    while (
+      step < allActions.length &&
+      evaluateSpecState(input, blockSpecs, allActions, step, input.minimumFixedWidth).width >
+        hostWidth - (step < previousStep ? RESTING_CONTROLS_SLACK_PX : 0)
+    ) {
+      step += 1;
+    }
+    const finalState = evaluateSpecState(
+      input,
+      blockSpecs,
+      allActions,
+      step,
+      input.minimumFixedWidth,
+    );
+    const visible =
+      previous && !previous.visible
+        ? finalState.width <= hostWidth - RESTING_CONTROLS_SLACK_PX
+        : finalState.width <= hostWidth;
+    const hiddenBlockIds = blockSpecs
+      .filter((_, index) => finalState.hiddenIndices.has(index))
+      .map((spec) => spec.id);
+    const iconOnlyBlockIds = blockSpecs
+      .filter((_, index) => finalState.iconOnlyIndices.has(index))
+      .map((spec) => spec.id);
+    return {
+      hiddenCount: hiddenBlockIds.length,
+      ...(input.iconOnlyBlockWidths ? { iconOnlyCount: iconOnlyBlockIds.length } : {}),
+      visible,
+      hiddenBlockIds,
+      iconOnlyBlockIds,
+      showOverflow: finalState.showOverflow,
+      step,
+    };
+  }
   const iconSteps = input.iconOnlyBlockWidths ? blockWidths.length : 0;
   const previousStep = previous
     ? previous.hiddenCount > 0

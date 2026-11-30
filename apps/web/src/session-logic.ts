@@ -1,6 +1,7 @@
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   type AssetResource,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
@@ -103,6 +104,8 @@ export interface WorkLogEntry {
   readonly projectedItem?: OrchestrationV2ProjectedTurnItem;
   /** A thought still streaming, shown as it grows (`liveThoughts`). */
   readonly liveThought?: boolean;
+  /** On an Antigravity cut notice: the text cut from the reply it follows. */
+  readonly cutText?: string;
 }
 
 export type PendingApproval = ThreadPendingApproval;
@@ -629,6 +632,32 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
   );
   const nodeById = new Map((input.nodes ?? []).map((node) => [node.id, node] as const));
   const planById = new Map((input.plans ?? []).map((plan) => [plan.id, plan] as const));
+  // A cut notice follows the reply it cut, wherever it was stored, and shows the cut
+  // text. With nothing kept, it stands where the reply would have been.
+  const cutTextByItemId = new Map<string, string>(
+    input.visibleTurnItems.flatMap(({ item }) =>
+      item.type === "assistant_message" && item.cutText !== undefined
+        ? [[item.id, item.cutText] as const]
+        : [],
+    ),
+  );
+  const cutNoticeByReplyId = new Map<string, OrchestrationV2ProjectedTurnItem>();
+  for (const row of input.visibleTurnItems) {
+    const replyId = cutNoticeReplyId(row.item);
+    if (replyId !== undefined && cutTextByItemId.has(replyId)) cutNoticeByReplyId.set(replyId, row);
+  }
+  const pushCutNotice = (replyId: string) => {
+    const row = cutNoticeByReplyId.get(replyId);
+    if (row === undefined) return;
+    const attempt = resolveAttempt(row.item);
+    entries.push({
+      id: row.item.id,
+      kind: "work",
+      createdAt: projectedItemCreatedAt(row),
+      entry: { ...projectedWorkEntry(row), cutText: cutTextByItemId.get(replyId)! },
+      ...(attempt === undefined ? {} : { attempt }),
+    });
+  };
 
   const resolveAttempt = (item: OrchestrationV2TurnItem): TimelineAttempt | undefined => {
     if (item.nodeId === null || item.runId === null) return undefined;
@@ -679,6 +708,8 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     )
       continue;
     if (resumedRestartNotices.has(item.id)) continue;
+    const noticeReplyId = cutNoticeReplyId(item);
+    if (noticeReplyId !== undefined && cutNoticeByReplyId.has(noticeReplyId)) continue;
     // Task progress belongs in the composer, not between conversation entries.
     if (item.type === "todo_list" || item.type === "checkpoint") continue;
     // A thought joins the transcript as a collapsed row once it is complete; while it
@@ -707,6 +738,11 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
+      if (item.type === "assistant_message" && item.cutText !== undefined && item.text === "") {
+        committedMessageIds.add(item.messageId);
+        pushCutNotice(item.id);
+        continue;
+      }
       const message: ChatMessage = {
         id: item.messageId,
         role: item.type === "user_message" ? "user" : "assistant",
@@ -727,6 +763,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
               createdBy: item.createdBy,
               creationSource: item.creationSource,
               ...(item.senderThreadId !== undefined ? { senderThreadId: item.senderThreadId } : {}),
+              ...(item.linkedPeer === undefined ? {} : { linkedPeer: item.linkedPeer }),
               ...(item.scheduledTaskId !== undefined
                 ? { scheduledTaskId: item.scheduledTaskId }
                 : {}),
@@ -751,6 +788,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         projectedItem: row,
         ...attemptMetadata,
       });
+      if (item.type === "assistant_message") pushCutNotice(item.id);
       continue;
     }
 
@@ -1033,6 +1071,21 @@ function isIndependentWorkItemUpdate(
   }
 }
 
+/** The reply an Antigravity cut notice belongs to. */
+function cutNoticeReplyId(item: OrchestrationV2TurnItem) {
+  return item.type === "system_notice" && item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX)
+    ? item.id.slice(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX.length)
+    : undefined;
+}
+
+/** A cut notice reads its reply's cut text, so a change to either needs the full projection. */
+function readsCutText(item: OrchestrationV2TurnItem) {
+  return (
+    (item.type === "assistant_message" && item.cutText !== undefined) ||
+    item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX)
+  );
+}
+
 function reuseTimelineEntries(
   input: TimelineEntriesInput,
   previous: TimelineEntriesProjection,
@@ -1067,7 +1120,8 @@ function reuseTimelineEntries(
       .some(
         ({ item }) =>
           (item.type === "user_input_request" && item.questionAnswer !== undefined) ||
-          (item.type === "user_message" && item.messageId.startsWith("async-answer:")),
+          (item.type === "user_message" && item.messageId.startsWith("async-answer:")) ||
+          readsCutText(item),
       )
   )
     return null;
@@ -1079,6 +1133,7 @@ function reuseTimelineEntries(
   for (const [index, previousItem] of before.visibleTurnItems.entries()) {
     const item = input.visibleTurnItems[index]!;
     if (item === previousItem) continue;
+    if (readsCutText(item.item)) return null;
     // A streaming thought has no entry yet, so its text changes nothing.
     if (
       !input.liveThoughts &&

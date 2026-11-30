@@ -70,10 +70,11 @@ import type {
   OrchestrationV2UserMessageInputIntent,
   RunAttemptId,
   ScheduledTaskId,
+  ThreadLinkPeer,
   TurnItemId,
   UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { ASSISTANT_TURN_FRAMING_NOTICE_PREFIX, RunId, ThreadId } from "@t3tools/contracts";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -135,8 +136,10 @@ export interface ThreadFeedActivity {
     | "globe"
     | "search"
     | "hammer"
+    | "link"
     | "lock"
     | "message"
+    | "unlink"
     | "warning"
     | "wrench"
     | "zap";
@@ -146,6 +149,8 @@ export interface ThreadFeedActivity {
   readonly status: "success" | "failure" | "neutral" | null;
   readonly lifecycleStatus: WorkLogToolLifecycleStatus;
   readonly workEntry: WorkLogPresentationEntry;
+  /** On an Antigravity cut notice: the text cut from the reply it follows. */
+  readonly cutText?: string;
   readonly groupedToolDetail?: boolean;
   readonly live?: boolean;
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
@@ -166,6 +171,8 @@ export interface ThreadFeedMessage {
   readonly creationSource?: OrchestrationV2CreationSource;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
+  /** The linked chat whose agent sent this message, as it was at the send. */
+  readonly linkedPeer?: ThreadLinkPeer;
   /** Set on the message that answers an `ask_user` card, which shows as a folded answer row. */
   readonly questionAnswer?: UserInputAttachmentAnswerPayload;
   readonly visibility: OrchestrationV2ProjectedTurnItem["visibility"];
@@ -660,9 +667,13 @@ function itemIcon(item: OrchestrationV2TurnItem): ThreadFeedActivity["icon"] {
       return isJavaScriptReplTool(item.toolName) ? "code" : "wrench";
     case "subagent":
       return "hammer";
+    case "system_notice":
+      // Link notices ("Linked with “…”", "Unlinked from “…”") carry `link:` ids.
+      if (item.id.startsWith("link:"))
+        return item.message.startsWith("Unlinked") ? "unlink" : "link";
+      return "warning";
     case "run_interrupt_request":
     case "run_interrupt_result":
-    case "system_notice":
       return "warning";
     case "error":
       return item.failure.class === "usage_limit"
@@ -2177,6 +2188,33 @@ const nodesById = indexBy((node: OrchestrationV2ExecutionNode) => node.id);
  * It deliberately preserves the incoming order and never rebuilds chat from
  * separate message, plan, or work-entry collections.
  */
+/** Moves each cut notice to just after its reply, or to where a fully cut reply would be. */
+function placeCutNotices(
+  entries: RawThreadFeedEntry[],
+  noticeIndexByReplyId: ReadonlyMap<string, number>,
+  replyEndByReplyId: ReadonlyMap<string, number>,
+) {
+  const noticesByPosition = new Map<number, number[]>();
+  const moved = new Set<number>();
+  for (const [replyId, noticeIndex] of noticeIndexByReplyId) {
+    const replyEnd = replyEndByReplyId.get(replyId);
+    if (replyEnd === undefined) continue;
+    moved.add(noticeIndex);
+    noticesByPosition.set(replyEnd, [...(noticesByPosition.get(replyEnd) ?? []), noticeIndex]);
+  }
+  if (moved.size === 0) return;
+  const placed: RawThreadFeedEntry[] = [];
+  for (let index = 0; index <= entries.length; index += 1) {
+    for (const noticeIndex of noticesByPosition.get(index) ?? []) {
+      const notice = entries[noticeIndex];
+      if (notice) placed.push(notice);
+    }
+    const entry = entries[index];
+    if (entry && !moved.has(index)) placed.push(entry);
+  }
+  entries.splice(0, entries.length, ...placed);
+}
+
 export function buildThreadFeed(
   visibleTurnItems: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
   options?: {
@@ -2210,9 +2248,14 @@ export function buildThreadFeed(
   // An `ask_user` answer arrives as its own message; it carries the question
   // and answer so it can show as a folded "Answered question" row.
   const answerByMessageId = new Map<string, UserInputAttachmentAnswerPayload>();
+  // A cut notice shows the text cut from its reply, which may have no visible text left.
+  const cutTextByItemId = new Map<string, string>();
   for (const { item } of visibleTurnItems) {
     if (item.type === "user_input_request" && item.questionAnswer) {
       answerByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.questionAnswer);
+    }
+    if (item.type === "assistant_message" && item.cutText !== undefined) {
+      cutTextByItemId.set(item.id, item.cutText);
     }
   }
   // With its answer message loaded, an answered card shows once, as that folded row.
@@ -2225,6 +2268,9 @@ export function buildThreadFeed(
   const resumedRestartNotices = resumedRestartNoticeIds(visibleTurnItems);
   // The card's own row already says the secret was saved or declined.
   const repeatedSecretNotices = secretAnswerNoticeIds(visibleTurnItems);
+  // A cut notice is persisted before its reply, so it moves to just after the reply.
+  const cutNoticeIndexByReplyId = new Map<string, number>();
+  const cutReplyEndByReplyId = new Map<string, number>();
   for (const sourceRow of visibleTurnItems) {
     // A team board note is never something the person said; older chats recorded it as one.
     const boardNote = teamBoardNote(sourceRow.item);
@@ -2259,8 +2305,16 @@ export function buildThreadFeed(
     const cached = projectedEntriesCache.get(row);
     // An answer's row changes when its question loads, so it isn't cached.
     const isAnswer = item.type === "user_message" && item.messageId.startsWith("async-answer:");
-    if (cached?.attemptId === attemptId && !isAnswer) {
+    // A cut notice reads its reply's cut text, which can change without the notice changing.
+    const cutText =
+      item.type === "system_notice" && item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX)
+        ? cutTextByItemId.get(item.id.slice(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX.length))
+        : undefined;
+    if (cached?.attemptId === attemptId && !isAnswer && cutText === undefined) {
       entries.push(cached.entry);
+      if (item.type === "assistant_message" && item.cutText !== undefined) {
+        cutReplyEndByReplyId.set(item.id, entries.length);
+      }
       continue;
     }
     const createdAt = DateTime.formatIso(item.startedAt ?? item.updatedAt);
@@ -2315,6 +2369,10 @@ export function buildThreadFeed(
       continue;
     }
     if (item.type === "user_message" || item.type === "assistant_message") {
+      if (item.type === "assistant_message" && item.cutText !== undefined && item.text === "") {
+        cutReplyEndByReplyId.set(item.id, entries.length);
+        continue;
+      }
       const updatedAt = DateTime.formatIso(item.updatedAt);
       const entry: RawThreadFeedEntry = {
         type: "message",
@@ -2336,6 +2394,7 @@ export function buildThreadFeed(
                 creationSource: item.creationSource,
                 ...(item.scheduledTaskId ? { scheduledTaskId: item.scheduledTaskId } : {}),
                 ...(item.senderThreadId ? { senderThreadId: item.senderThreadId } : {}),
+                ...(item.linkedPeer === undefined ? {} : { linkedPeer: item.linkedPeer }),
                 ...(answerByMessageId.has(item.messageId)
                   ? { questionAnswer: answerByMessageId.get(item.messageId) }
                   : {}),
@@ -2350,9 +2409,13 @@ export function buildThreadFeed(
       };
       projectedEntriesCache.set(row, { attemptId, entry });
       entries.push(entry);
+      if (item.type === "assistant_message" && item.cutText !== undefined) {
+        cutReplyEndByReplyId.set(item.id, entries.length);
+      }
       continue;
     }
-    const activity = toFeedActivity(row, attemptId);
+    const projected = toFeedActivity(row, attemptId);
+    const activity = cutText === undefined ? projected : { ...projected, cutText };
     const entry: RawThreadFeedEntry = {
       type: "activity",
       id: activity.id,
@@ -2361,8 +2424,15 @@ export function buildThreadFeed(
       activity,
     };
     projectedEntriesCache.set(row, { attemptId, entry });
+    if (cutText !== undefined) {
+      cutNoticeIndexByReplyId.set(
+        item.id.slice(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX.length),
+        entries.length,
+      );
+    }
     entries.push(entry);
   }
+  placeCutNotices(entries, cutNoticeIndexByReplyId, cutReplyEndByReplyId);
   const finalizeCards = (list: RawThreadFeedEntry[]): ThreadFeedEntry[] => {
     for (let i = 0; i < list.length; i += 1) {
       const entry = list[i];

@@ -64,8 +64,12 @@ import { HttpClient, HttpClientRequest, HttpClientResponse, HttpServerRequest } 
 import type * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpServer from "effect/http/HttpServer";
 
-import { httpRequestProvenance, isDirectLocalRequest } from "../requestProvenance.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as OwnerSession from "../auth/OwnerSession.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
+import * as E2eRequire from "../e2e/E2eRequire.ts";
+import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
+import { httpRequestProvenance, isDirectLocalRequest } from "../requestProvenance.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -167,6 +171,16 @@ export class CloudLinkOriginInvalidError extends Schema.TaggedError<CloudLinkOri
     return this.origin === "endpoint"
       ? "Invalid managed endpoint origin."
       : "Could not resolve local environment origin.";
+  }
+}
+
+/** A link proof needs the owner's session (the desktop app) and this request has none. */
+export class CloudLinkOwnerRequiredError extends Schema.TaggedError<CloudLinkOwnerRequiredError>()(
+  "CloudLinkOwnerRequiredError",
+  {},
+) {
+  override get message(): string {
+    return "Cloud linking needs the SSHCode desktop app or the `t3 connect` command on that computer.";
   }
 }
 
@@ -412,6 +426,7 @@ export type CloudLinkError =
   | CloudLinkInternalError
   | CloudLinkNotLinkedError
   | CloudLinkOriginInvalidError
+  | CloudLinkOwnerRequiredError
   | CloudLinkProofRejectedError
   | CloudLinkProofReplayedError
   | CloudLinkRelayConfigInvalidError
@@ -441,15 +456,18 @@ export class CloudLink extends Context.Service<
   CloudLink,
   {
     /**
-     * Signs the proof the relay asks for to link this environment. The request
-     * must reach this server directly on the loopback origin it names.
+     * Signs the proof the relay asks for to link this environment. Needs the
+     * owner's session; with require off, a direct loopback request also does.
      */
     readonly linkProof: (
       request: RelayLinkProofRequest,
       httpRequest: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<
       RelayEnvironmentLinkProof,
-      CloudLinkOriginInvalidError | CloudLinkInternalError | EnvironmentAuth.ServerAuthInternalError
+      | CloudLinkOriginInvalidError
+      | CloudLinkOwnerRequiredError
+      | CloudLinkInternalError
+      | EnvironmentAuth.ServerAuthInternalError
     >;
     /** Installs the link the relay returned and, for a managed tunnel, confirms its origin. */
     readonly applyRelayConfig: (
@@ -566,6 +584,8 @@ export class CloudLink extends Context.Service<
 const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const devices = yield* E2eDeviceStore.E2eDeviceStore;
+  const requireService = yield* Effect.serviceOption(E2eRequire.E2eRequire);
   const endpointRuntime = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
   const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const cliTokenManager = yield* CliTokenManager.CloudCliTokenManager;
@@ -681,9 +701,22 @@ const make = Effect.gen(function* () {
 
   const linkProof = Effect.fn("environment.cloud.linkProof")(
     function* (request: RelayLinkProofRequest, httpRequest: HttpServerRequest.HttpServerRequest) {
+      // Under require the owner's own session is the credential, not locality: the relay
+      // can look direct-local (§9.2 row 4). With require off the pre-E0b direct-local check
+      // still admits the old callers. Read at entry; E2E and channel
+      // contexts never carry an owner session.
+      const owner = yield* OwnerSession.current;
       const requestUrl = HttpServerRequest.toURL(httpRequest);
-      if (Option.isNone(requestUrl) || !isDirectLocalRequest(httpRequestProvenance(httpRequest))) {
+      if (Option.isNone(requestUrl)) {
         return yield* new CloudLinkOriginInvalidError({ origin: "endpoint" });
+      }
+      if (Option.isNone(owner)) {
+        if ((yield* devices.requireState) !== "off") {
+          return yield* new CloudLinkOwnerRequiredError();
+        }
+        if (!isDirectLocalRequest(httpRequestProvenance(httpRequest))) {
+          return yield* new CloudLinkOriginInvalidError({ origin: "endpoint" });
+        }
       }
       const proof = yield* makeCloudLinkProof(request, requestUrl.value.href);
       return proof satisfies RelayEnvironmentLinkProof;
@@ -707,7 +740,9 @@ const make = Effect.gen(function* () {
           ) {
             return null;
           }
-          const status = yield* endpointRuntime.applyConfig(input.config);
+          const status = yield* endpointRuntime.applyConfig(input.config, {
+            originPort: input.origin.localHttpPort,
+          });
           if (status.status !== "running") {
             return yield* new CloudLinkEndpointUnavailableError({
               reason: "runtime-not-started",
@@ -786,7 +821,9 @@ const make = Effect.gen(function* () {
             return false;
           }
         }
-        const status = yield* endpointRuntime.applyConfig(config);
+        const status = yield* endpointRuntime.applyConfig(config, {
+          originPort: parsedOrigin.origin.localHttpPort,
+        });
         if (status.status !== "running") {
           return yield* new CloudLinkEndpointUnavailableError({
             reason: "runtime-not-started",
@@ -863,7 +900,9 @@ const make = Effect.gen(function* () {
           endpointRuntimeStatus: { status: "disabled" },
         } satisfies EnvironmentCloudRelayConfigResult;
       }
-      const endpointRuntimeStatus = yield* endpointRuntime.applyConfig(payload.endpointRuntime);
+      const endpointRuntimeStatus = yield* endpointRuntime.applyConfig(payload.endpointRuntime, {
+        originPort: options.confirmedOrigin.localHttpPort,
+      });
       if (endpointRuntimeStatus.status !== "running") {
         return yield* new CloudLinkEndpointUnavailableError({
           reason: "runtime-not-started",
@@ -1397,6 +1436,7 @@ const make = Effect.gen(function* () {
       ],
       { concurrency: 7 },
     );
+    const confinement = yield* endpointRuntime.confinementStatus;
     return {
       linked: Option.isSome(cloudUserId),
       linkRevoked: Option.isSome(cloudUserId) && Option.isSome(revoked),
@@ -1411,6 +1451,7 @@ const make = Effect.gen(function* () {
         : false,
       holdWebhooksWhileOffline:
         Option.isSome(holdWebhooks) && bytesToString(holdWebhooks.value) === "true",
+      ...(confinement !== null ? { managedTunnelConfinement: confinement } : {}),
     } satisfies EnvironmentCloudLinkStateResult;
   });
 
@@ -1696,13 +1737,20 @@ const make = Effect.gen(function* () {
       }
 
       const keyPair = yield* getOrCreateEnvironmentKeyPairFromSecretStore(secrets);
-      const issued = yield* environmentAuth.createPairingLink({
-        scopes: AuthStandardClientScopes,
-        subject: "cloud-connect",
-        ttl: Duration.minutes(2),
-        label: "T3 Connect connect",
-        proofKeyThumbprint: proof.clientProofKeyThumbprint,
-      });
+      // Under require the answer looks the same, but the credential is random and no
+      // pairing row exists, so `/oauth/token` refuses it with the declared 401 (A-E7a.5).
+      const issued = E2eRequire.currentOf(Option.getOrUndefined(requireService)).enforced
+        ? {
+            credential: Buffer.from(nodeNoisePrimitives.randomBytes(24)).toString("base64url"),
+            expiresAt: DateTime.add(now, { minutes: 2 }),
+          }
+        : yield* environmentAuth.createPairingLink({
+            scopes: AuthStandardClientScopes,
+            subject: "cloud-connect",
+            ttl: Duration.minutes(2),
+            label: "T3 Connect connect",
+            proofKeyThumbprint: proof.clientProofKeyThumbprint,
+          });
       const responsePayload = {
         iss: `t3-env:${environmentId}`,
         aud: normalizeRelayIssuer(relayIssuer),

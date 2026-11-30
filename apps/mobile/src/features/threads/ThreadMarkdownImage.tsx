@@ -10,7 +10,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { fetch } from "expo/fetch";
+import { environmentFetch } from "../../lib/environmentFetch";
 import { parse, SvgAst, type JsxAST } from "react-native-svg";
 import { ActivityIndicator, Pressable, StyleSheet, View, type ViewStyle } from "react-native";
 
@@ -22,7 +22,7 @@ import { MediaActionFeedbackBadge, MediaActionsMenu } from "../../components/Med
 import { PresentationSource } from "../../components/NativePresentation";
 import { useMediaActions } from "../../state/mediaActions";
 import type { MediaActionsSource } from "../../lib/mediaActionsSource";
-import { useAssetUrlState } from "../../state/assets";
+import { useMediaAssetUrlState } from "../../state/useMediaAssetUrl";
 import {
   MARKDOWN_IMAGE_MAX_WIDTH,
   type MarkdownImageDisplaySize,
@@ -89,12 +89,21 @@ export function ThreadMarkdownImageView(props: {
     availableWidth > 0 ? Math.min(availableWidth, MARKDOWN_IMAGE_MAX_WIDTH) : "100%";
   const frameStyle: ViewStyle = displaySize ?? { width: placeholderWidth, aspectRatio: 16 / 9 };
 
+  if (failed) {
+    // Nothing to see, so nothing is drawn. A cause the person can fix gets one line.
+    return props.unavailableDetail ? (
+      <Text className="text-xs text-foreground-muted">
+        {`Image unavailable. ${props.unavailableDetail}`}
+      </Text>
+    ) : null;
+  }
+
   return (
     <View
       onLayout={(event) => setMeasuredWidth(event.nativeEvent.layout.width)}
       style={{ alignSelf: "stretch", gap: 6 }}
     >
-      {props.uri === null || failed ? (
+      {props.uri === null ? (
         <MediaActionsMenu media={mediaActions}>
           <Pressable
             accessibilityRole="imagebutton"
@@ -105,15 +114,7 @@ export function ThreadMarkdownImageView(props: {
             className="items-center justify-center rounded-[10px] bg-md-code-bg"
             style={frameStyle}
           >
-            {failed ? (
-              <Text className="px-3 text-center text-xs text-foreground-muted">
-                {props.unavailableDetail
-                  ? `Image unavailable. ${props.unavailableDetail}`
-                  : "Image unavailable"}
-              </Text>
-            ) : (
-              <AppActivityIndicator />
-            )}
+            <AppActivityIndicator />
           </Pressable>
         </MediaActionsMenu>
       ) : (
@@ -230,7 +231,7 @@ function ThreadMarkdownSvg(props: {
             )
           : content;
       }
-      const response = await fetch(props.uri, { signal: controller.signal });
+      const response = await environmentFetch(props.uri, { signal: controller.signal });
       if (!response.ok && !(response.status === 0 && props.uri.startsWith("file://")))
         throw new Error(`SVG request failed: ${response.status}`);
       return response.text();
@@ -264,7 +265,7 @@ export function ThreadMarkdownImage(props: {
   readonly onPressPreview: (source: FilePreviewSource) => void;
 }) {
   const withGallery = useFilePreviewGallery();
-  const assetUrl = useAssetUrlState(props.environmentId, props.resource);
+  const assetUrl = useMediaAssetUrlState(props.environmentId, props.resource);
   // Tool output images carry no authored source; save and share the hosted bytes.
   const actionsSource = useMemo<MediaActionsSource>(
     () =>

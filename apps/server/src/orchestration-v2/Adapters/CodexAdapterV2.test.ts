@@ -804,6 +804,15 @@ describe("CodexAdapterV2 process spawning", () => {
     }
   });
 
+  it("adds the CLI launcher path to the Codex shell environment policy", () => {
+    const params = CodexAdapterV2.codexThreadRuntimeParams({
+      chatId: ThreadId.make("thread-codex-cli-path"),
+      cliPath: "/test/t3",
+      mcpSession: undefined,
+    });
+    assert.equal(params.config["shell_environment_policy.set.T3CODE_CLI_PATH"], "/test/t3");
+  });
+
   it.effect("resolves Windows command shims through the shared spawn policy", () =>
     Effect.gen(function* () {
       const command = yield* CodexAdapterV2.makeCodexAppServerSpawnCommand({
@@ -5253,6 +5262,404 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+  );
+
+  /**
+   * Turn 1 delivers the T3 context, turn 2 compacts, and its turn/completed
+   * starts the restore. Later turns run as the caller lays out the wire.
+   */
+  const makeCompactionRestoreScenario = Effect.fn(function* (input: {
+    readonly scenario: string;
+    readonly afterCompaction: (wire: {
+      readonly params: unknown;
+      readonly paramsWithoutContext: unknown;
+      readonly turn: (
+        id: number,
+        nativeTurnId: string,
+        params: unknown,
+      ) => Array<CodexReplay.CodexAppServerReplayEntry>;
+      readonly inject: (id: number, ok: boolean) => Array<CodexReplay.CodexAppServerReplayEntry>;
+    }) => Array<CodexReplay.CodexAppServerReplayEntry>;
+    readonly onRequest?: (method: string) => Effect.Effect<void>;
+  }) {
+    const nativeThreadId = `${input.scenario}-thread`;
+    const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+      nativeThreadId,
+      codexInput: [{ type: "text", text: "work" }],
+      runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      modelSelection: CODEX_TEST_MODEL_SELECTION,
+      hasT3Mcp: true,
+    });
+    const { additionalContext: _context, ...paramsWithoutContext } = params;
+    const turn = (
+      id: number,
+      nativeTurnId: string,
+      turnParams: unknown,
+      compacts = false,
+    ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+      {
+        type: "expect_outbound",
+        label: nativeTurnId,
+        frame: { id, method: "turn/start", params: turnParams },
+      },
+      {
+        type: "emit_inbound",
+        label: nativeTurnId,
+        frame: {
+          id,
+          result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+        },
+      },
+      {
+        type: "emit_inbound",
+        label: `${nativeTurnId} started`,
+        frame: {
+          method: "turn/started",
+          params: {
+            threadId: nativeThreadId,
+            turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+          },
+        },
+      },
+      ...(compacts
+        ? [
+            {
+              type: "emit_inbound" as const,
+              label: "compacted",
+              frame: {
+                method: "item/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  item: { type: "contextCompaction", id: "compact-context" },
+                },
+              },
+            },
+          ]
+        : []),
+      {
+        type: "emit_inbound",
+        label: `${nativeTurnId} done`,
+        frame: {
+          method: "turn/completed",
+          params: {
+            threadId: nativeThreadId,
+            turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+          },
+        },
+      },
+    ];
+    const inject = (id: number, ok: boolean): Array<CodexReplay.CodexAppServerReplayEntry> => [
+      {
+        type: "expect_outbound",
+        label: "restore context",
+        frame: {
+          id,
+          method: "thread/inject_items",
+          params: {
+            threadId: nativeThreadId,
+            items: Object.entries(params.additionalContext ?? {}).map(([key, entry]) => ({
+              type: "message",
+              role: "developer",
+              content: [{ type: "input_text", text: `<${key}>${entry.value}</${key}>` }],
+            })),
+          },
+        },
+      },
+      {
+        type: "emit_inbound",
+        label: "restore context",
+        frame: ok ? { id, result: {} } : { id, error: { code: -32603, message: "inject failed" } },
+      },
+    ];
+    const preamble = codexReplayPreamble({
+      nativeThreadId,
+      nativeTurnId: "unused",
+      prompt: "work",
+    });
+    const harness = yield* makeCodexReplayHarness(
+      withReplayNativeConfig(
+        makeCodexReplayTranscript({
+          scenario: input.scenario,
+          entries: [
+            ...preamble.slice(0, 5),
+            ...turn(3, "turn-1", params),
+            ...turn(4, "turn-2", paramsWithoutContext, true),
+            ...input.afterCompaction({ params, paramsWithoutContext, turn, inject }),
+          ],
+        }),
+      ),
+      undefined,
+      input.onRequest,
+    );
+    yield* (yield* McpProviderSessions.McpProviderSessions).set({
+      environmentId: EnvironmentId.make("test"),
+      threadId: harness.threadId,
+      providerSessionId: `${input.scenario}-session`,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer test",
+      browserToolsAvailable: true,
+    });
+    let runs = 0;
+    const runTurn = Effect.fn(function* () {
+      runs += 1;
+      const run = runs;
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`${input.scenario}-attempt-${run}`),
+          text: "work",
+        }),
+        runOrdinal: run,
+        providerTurnOrdinal: run,
+      });
+      yield* awaitUntil(() => harness.terminalEvents().length === run, `turn ${run} terminal`);
+    });
+    const latestDigest = () =>
+      harness.events.findLast((event) => event.type === "provider_thread.updated")?.providerThread
+        .nativeMetadata?.codexAdditionalContextDigest;
+    yield* runTurn();
+    yield* runTurn();
+    return { harness, runTurn, latestDigest };
+  });
+
+  it.effect("restores the context after a compaction and leaves it out of the next turn", () =>
+    Effect.gen(function* () {
+      const requests: Array<string> = [];
+      const { runTurn, latestDigest } = yield* makeCompactionRestoreScenario({
+        scenario: "restore-pinned",
+        afterCompaction: ({ paramsWithoutContext, turn, inject }) => [
+          ...inject(5, true),
+          ...turn(6, "turn-3", paramsWithoutContext),
+        ],
+        onRequest: (method) => Effect.sync(() => requests.push(method)),
+      });
+      // turn/completed started the restore without waiting; it records the digest.
+      yield* awaitUntil(() => latestDigest() !== undefined, "restored digest");
+      yield* runTurn();
+      assert.deepEqual(requests.slice(-2), ["thread/inject_items", "turn/start"]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect("after a failed post-compaction restore the next turn/start sends the context", () =>
+    Effect.gen(function* () {
+      const { runTurn, latestDigest } = yield* makeCompactionRestoreScenario({
+        scenario: "restore-failed",
+        afterCompaction: ({ params, paramsWithoutContext, turn, inject }) => [
+          ...inject(5, false),
+          // No second injection: turn 3 carries its own current context.
+          ...turn(6, "turn-3", params),
+          ...turn(7, "turn-4", paramsWithoutContext),
+        ],
+      });
+      yield* runTurn();
+      assert.isDefined(latestDigest(), "turn 3 delivered the context");
+      yield* runTurn();
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect("resends T3 context after a turn that went out without it", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "context-off-thread";
+      const paramsFor = (hasT3Mcp: boolean) =>
+        CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId,
+          codexInput: [{ type: "text", text: "work" }],
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          hasT3Mcp,
+        });
+      const withContext = yield* paramsFor(true);
+      const withoutTools = yield* paramsFor(false);
+      assert.isUndefined(withoutTools.additionalContext);
+      const turn = (id: number, nativeTurnId: string, params: unknown) => [
+        {
+          type: "expect_outbound" as const,
+          label: nativeTurnId,
+          frame: { id, method: "turn/start", params },
+        },
+        {
+          type: "emit_inbound" as const,
+          label: nativeTurnId,
+          frame: {
+            id,
+            result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+          },
+        },
+        {
+          type: "emit_inbound" as const,
+          label: `${nativeTurnId} done`,
+          frame: {
+            method: "turn/completed",
+            params: {
+              threadId: nativeThreadId,
+              turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+            },
+          },
+        },
+      ];
+      const preamble = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId: "unused",
+        prompt: "work",
+      });
+      const harness = yield* makeCodexReplayHarness(
+        withReplayNativeConfig(
+          makeCodexReplayTranscript({
+            scenario: "context-off",
+            entries: [
+              ...preamble.slice(0, 5),
+              ...turn(3, "turn-1", withContext),
+              ...turn(4, "turn-2", withoutTools),
+              // The digest from turn 1 must not hide the context again.
+              ...turn(5, "turn-3", withContext),
+            ],
+          }),
+        ),
+      );
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const setMcp = mcpSessions.set({
+        environmentId: EnvironmentId.make("test"),
+        threadId: harness.threadId,
+        providerSessionId: "context-off-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer test",
+        browserToolsAvailable: true,
+      });
+      for (const [run, before] of [
+        [1, setMcp],
+        [2, mcpSessions.clear(harness.threadId)],
+        [3, setMcp],
+      ] as const) {
+        yield* before;
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(`context-off-attempt-${run}`),
+            text: "work",
+          }),
+          runOrdinal: run,
+          providerTurnOrdinal: run,
+        });
+        yield* awaitUntil(() => harness.terminalEvents().length === run, `turn ${run} terminal`);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
+  it.effect(
+    "the turn after a failed post-compaction restore records its digest on its own row",
+    () =>
+      Effect.gen(function* () {
+        const { harness } = yield* makeCompactionRestoreScenario({
+          scenario: "restore-failed-row",
+          afterCompaction: ({ params, turn, inject }) => [
+            ...inject(5, false),
+            ...turn(6, "turn-3", params),
+          ],
+        });
+        const eventsBeforeTurn3 = harness.events.length;
+        // Turn 3 carries the orchestrator's updated active snapshot (lastRunOrdinal: 3).
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: {
+              ...harness.providerThread,
+              status: "active",
+              lastRunOrdinal: 3,
+            },
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("restore-failed-row-attempt-3"),
+            text: "work",
+          }),
+          runOrdinal: 3,
+          providerTurnOrdinal: 3,
+        });
+        yield* awaitUntil(() => harness.terminalEvents().length === 3, "turn 3 terminal");
+        const turn3ThreadUpdate = harness.events
+          .slice(eventsBeforeTurn3)
+          .findLast((event) => event.type === "provider_thread.updated")?.providerThread;
+        assert.isDefined(turn3ThreadUpdate?.nativeMetadata?.codexAdditionalContextDigest);
+        assert.equal(turn3ThreadUpdate?.lastRunOrdinal, 3, "turn 3 must not write turn 2's row");
+        assert.equal(
+          turn3ThreadUpdate?.status,
+          "active",
+          "turn 3 must not write turn 2's idle status",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  it.effect("a failed post-compaction restore injects nothing on a later turn without MCP", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "restore-failed-mcp-off-thread";
+      const withoutTools = yield* CodexAdapterV2.buildCodexTurnStartParams({
+        nativeThreadId,
+        codexInput: [{ type: "text", text: "work" }],
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        hasT3Mcp: false,
+      });
+      assert.isUndefined(withoutTools.additionalContext);
+      const requestsAfterTurn2: Array<string> = [];
+      let turn2Done = false;
+      const { harness, runTurn } = yield* makeCompactionRestoreScenario({
+        scenario: "restore-failed-mcp-off",
+        afterCompaction: ({ turn, inject }) => [
+          ...inject(5, false),
+          // Turn 3 has hasT3Mcp=false; it must not inject turn 2's stale MCP context.
+          ...turn(6, "turn-3", withoutTools),
+        ],
+        onRequest: (method) =>
+          Effect.sync(() => {
+            if (turn2Done) requestsAfterTurn2.push(method);
+          }),
+      });
+      yield* awaitUntil(
+        () =>
+          harness.events.filter((event) => event.type === "provider_thread.updated").length >= 2,
+        "compaction invalidation",
+      );
+      // Wait for the initial post-compaction restore failure to settle.
+      for (let step = 0; step < 50; step++) yield* Effect.yieldNow;
+      turn2Done = true;
+      yield* (yield* McpProviderSessions.McpProviderSessions).clear(harness.threadId);
+      yield* runTurn();
+      assert.deepEqual(
+        requestsAfterTurn2,
+        ["turn/start"],
+        "turn 3 without MCP must not inject the previous turn's instructions",
+      );
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
   );
 
   // regression: #25191 a restarted app-server re-appends unchanged context after thread/resume
@@ -12598,6 +13005,143 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
         ),
       ),
+  );
+
+  it.effect(
+    "audit: Codex forkThread preserves codexAdditionalContextDigest so the first forked turn does not re-send unchanged additionalContext",
+    () =>
+      Effect.gen(function* () {
+        const nativeThreadId = "codex-fork-digest-source";
+        const forkThreadId = "codex-fork-digest-target";
+        const preamble = codexReplayPreamble({
+          nativeThreadId,
+          nativeTurnId: "codex-fork-digest-turn-1",
+          prompt: "unused",
+        });
+        const transcript = makeCodexReplayTranscript({
+          scenario: "codex-fork-preserves-digest",
+          entries: [
+            ...preamble.slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "thread/fork",
+              frame: {
+                id: 3,
+                method: "thread/fork",
+                params: { threadId: nativeThreadId, config: CodexAdapterV2.CODEX_THREAD_CONFIG },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "thread/fork",
+              frame: {
+                id: 3,
+                result: codexReplayThreadResult({
+                  nativeThreadId: forkThreadId,
+                  forkedFromId: nativeThreadId,
+                }),
+              },
+            },
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        const sourceWithDigest: OrchestrationV2ProviderThread = {
+          ...harness.providerThread,
+          nativeMetadata: {
+            ...harness.providerThread.nativeMetadata,
+            codexAdditionalContextDigest: "a".repeat(64),
+          },
+        };
+        const forked = yield* harness.runtime.forkThread({
+          sourceProviderThread: sourceWithDigest,
+          targetThreadId: ThreadId.make("thread-codex-fork-digest-target"),
+        });
+        assert.equal(
+          forked.nativeMetadata?.codexAdditionalContextDigest,
+          "a".repeat(64),
+          "forked Codex provider thread must inherit codexAdditionalContextDigest so the first turn on the fork does not re-send unchanged additionalContext",
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
+      ),
+  );
+
+  it.effect("a Codex fork that cuts later turns resends the additional context", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "codex-fork-cut-source";
+      const preamble = codexReplayPreamble({
+        nativeThreadId,
+        nativeTurnId: "codex-fork-cut-turn-1",
+        prompt: "unused",
+      });
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "codex-fork-cut-drops-digest",
+          entries: [
+            ...preamble.slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "thread/fork",
+              frame: {
+                id: 3,
+                method: "thread/fork",
+                params: {
+                  threadId: nativeThreadId,
+                  lastTurnId: "native-turn-1",
+                  config: CodexAdapterV2.CODEX_THREAD_CONFIG,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              label: "thread/fork",
+              frame: {
+                id: 3,
+                result: codexReplayThreadResult({
+                  nativeThreadId: "codex-fork-cut-target",
+                  forkedFromId: nativeThreadId,
+                }),
+              },
+            },
+          ],
+        }),
+      );
+      const now = yield* DateTime.now;
+      const turn = (ordinal: number): OrchestrationV2ProviderTurn => ({
+        id: ProviderTurnId.make(`provider-turn-${ordinal}`),
+        providerThreadId: harness.providerThread.id,
+        nodeId: NodeId.make(`node-${ordinal}`),
+        runAttemptId: RunAttemptId.make(`run-attempt-${ordinal}`),
+        nativeTurnRef: {
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          nativeId: `native-turn-${ordinal}`,
+          strength: "strong",
+        },
+        ordinal,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      });
+      const forked = yield* harness.runtime.forkThread({
+        sourceProviderThread: {
+          ...harness.providerThread,
+          nativeMetadata: { codexAdditionalContextDigest: "a".repeat(64) },
+        },
+        sourceProviderTurns: [turn(1), turn(2)],
+        providerTurnId: ProviderTurnId.make("provider-turn-1"),
+        targetThreadId: ThreadId.make("thread-codex-fork-cut-target"),
+      });
+      // Turn 2 may be the one that delivered the current context.
+      assert.isUndefined(forked.nativeMetadata?.codexAdditionalContextDigest);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
   );
 
   it.effect(

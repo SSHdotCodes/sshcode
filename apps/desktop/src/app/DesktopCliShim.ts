@@ -63,8 +63,11 @@ export const renderCliShim = (input: {
             "chcp 65001 >nul",
           ]
         : []),
+      `if defined T3CODE_CLI_PATH (set "T3CODE_SHIM_PRIOR_T3CODE_CLI_PATH=%T3CODE_CLI_PATH%") else set "T3CODE_SHIM_UNSET_T3CODE_CLI_PATH=1"`,
       `set "T3CODE_CLI_PATH=${cmdText(input.shimPath)}"`,
+      `if defined T3CODE_HOME (set "T3CODE_SHIM_PRIOR_T3CODE_HOME=%T3CODE_HOME%") else set "T3CODE_SHIM_UNSET_T3CODE_HOME=1"`,
       `if not defined T3CODE_HOME set "T3CODE_HOME=${cmdText(input.t3Home)}"`,
+      `if defined ELECTRON_RUN_AS_NODE (set "T3CODE_SHIM_PRIOR_ELECTRON_RUN_AS_NODE=%ELECTRON_RUN_AS_NODE%") else set "T3CODE_SHIM_UNSET_ELECTRON_RUN_AS_NODE=1"`,
       'set "ELECTRON_RUN_AS_NODE=1"',
       // A goto, not a parenthesized block: "Program Files (x86)" would close the block early.
       `if exist ${cmdWord(target.executable)} goto run`,
@@ -82,10 +85,15 @@ export const renderCliShim = (input: {
   const header = [
     "#!/bin/sh",
     `# ${MARKER}`,
+    "unset T3CODE_SHIM_PRIOR_T3CODE_CLI_PATH T3CODE_SHIM_UNSET_T3CODE_CLI_PATH T3CODE_SHIM_PRIOR_T3CODE_HOME T3CODE_SHIM_UNSET_T3CODE_HOME T3CODE_SHIM_PRIOR_ELECTRON_RUN_AS_NODE T3CODE_SHIM_UNSET_ELECTRON_RUN_AS_NODE T3CODE_SHIM_PRIOR_APPIMAGE_EXTRACT_AND_RUN T3CODE_SHIM_UNSET_APPIMAGE_EXTRACT_AND_RUN",
+    'if [ -z "${T3CODE_CLI_PATH+x}" ]; then export T3CODE_SHIM_UNSET_T3CODE_CLI_PATH=1; else export T3CODE_SHIM_PRIOR_T3CODE_CLI_PATH="$T3CODE_CLI_PATH"; fi',
     `export T3CODE_CLI_PATH=${shellWord(input.shimPath)}`,
     `home=${shellWord(input.t3Home)}`,
+    'if [ -z "${T3CODE_HOME+x}" ]; then export T3CODE_SHIM_UNSET_T3CODE_HOME=1; else export T3CODE_SHIM_PRIOR_T3CODE_HOME="$T3CODE_HOME"; fi',
     'export T3CODE_HOME="${T3CODE_HOME:-$home}"',
+    'if [ -z "${ELECTRON_RUN_AS_NODE+x}" ]; then export T3CODE_SHIM_UNSET_ELECTRON_RUN_AS_NODE=1; else export T3CODE_SHIM_PRIOR_ELECTRON_RUN_AS_NODE="$ELECTRON_RUN_AS_NODE"; fi',
     "export ELECTRON_RUN_AS_NODE=1",
+    'if [ -z "${APPIMAGE_EXTRACT_AND_RUN+x}" ]; then export T3CODE_SHIM_UNSET_APPIMAGE_EXTRACT_AND_RUN=1; else export T3CODE_SHIM_PRIOR_APPIMAGE_EXTRACT_AND_RUN="$APPIMAGE_EXTRACT_AND_RUN"; fi',
     `app=${shellWord(target.kind === "appimage" ? target.appImage : target.executable)}`,
     'if [ ! -x "$app" ]; then',
     `  echo "${MOVED}" >&2`,

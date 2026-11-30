@@ -435,6 +435,20 @@ export const EnvironmentCloudLinkStateResult = Schema.Struct({
   // was deregistered from T3 Connect. The link stays stored until it is linked
   // again. Optional so newer clients tolerate older environment servers.
   linkRevoked: Schema.optional(Schema.Boolean),
+  // In-memory confinement state for the managed tunnel on this boot: whether
+  // the connector is confined, whether it fell back to unconfined, and the last
+  // self-test and fallback outcomes and ISO timestamps. Optional for compatibility.
+  managedTunnelConfinement: Schema.optional(
+    Schema.Struct({
+      confined: Schema.Boolean,
+      fallback: Schema.Boolean,
+      selfTestPassed: Schema.NullOr(Schema.Boolean),
+      selfTestCheckedAt: Schema.NullOr(Schema.String),
+      reason: Schema.optional(Schema.String),
+      fallbackAt: Schema.optional(Schema.String),
+      fallbackReason: Schema.optional(Schema.String),
+    }),
+  ),
 });
 export type EnvironmentCloudLinkStateResult = typeof EnvironmentCloudLinkStateResult.Type;
 

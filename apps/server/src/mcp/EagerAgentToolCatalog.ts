@@ -2,6 +2,48 @@ import { TEAM_BOARD_DESCRIPTION } from "../teamBoard/model.ts";
 import type { ToolsListTransform } from "./AgentToolCatalog.ts";
 import { compactAdvertisedInput } from "./advertisedJsonSchema.ts";
 const eagerRegistryAgents = new Set(["devin", "hermes", "kimi"]);
+const outputSchemaIgnoredRegistryAgents = new Set(["hermes", "kimi", "qwen-code"]);
+
+/**
+ * Harnesses proven never to forward MCP `outputSchema` to their model (verified from
+ * harness source/binaries and live A/B probes). Harnesses with Code Mode / programmatic
+ * tool calling (`codex`, `opencode`, `pi`, `mistral-vibe`) and opaque harnesses
+ * (`cursor`, `github-copilot-cli`, generic ACP, external clients) keep `outputSchema`.
+ * `devin`, `muse`, and Token use Low already omit `outputSchema` via `deferMcpCatalogFor`.
+ */
+export function callerIgnoresOutputSchema(
+  instances: Readonly<
+    Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
+  >,
+  instanceId: string | undefined,
+): boolean {
+  if (instanceId === undefined) return false;
+  const instance = instances[instanceId];
+  const driver = instance?.driver ?? instanceId;
+  if (driver === "claudeAgent" || driver === "antigravity" || driver === "grok") return true;
+  const config = instance?.config;
+  if (driver !== "acpRegistry" || typeof config !== "object" || config === null) return false;
+  if (
+    "agentId" in config &&
+    typeof config.agentId === "string" &&
+    outputSchemaIgnoredRegistryAgents.has(config.agentId.trim())
+  )
+    return true;
+  return (
+    "commandPath" in config &&
+    typeof config.commandPath === "string" &&
+    /(?:^|[/\\])(?:hermes(?:-acp)?|kimi(?:-steer)?|qwen(?:-code)?)(?:\.exe)?$/iu.test(
+      config.commandPath.trim(),
+    )
+  );
+}
+
+/** Drop wire `outputSchema` while leaving every model-facing field byte-identical. */
+export const withoutOutputSchema: ToolsListTransform = (tool) => {
+  if (!("outputSchema" in tool)) return tool;
+  const { outputSchema: _omitted, ...rest } = tool;
+  return rest;
+};
 
 /** ACP registry instance ids are user-defined. Match the configured harness. */
 export function callerUsesCompactCatalog(
@@ -29,6 +71,29 @@ export function callerUsesCompactCatalog(
       config.commandPath.trim(),
     )
   );
+}
+
+export function deferredMcpHarness(
+  instances: Readonly<
+    Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
+  >,
+  id: string | undefined,
+): "devin" | "muse" | undefined {
+  if (id === undefined) return undefined;
+  const instance = instances[id];
+  const driver = instance?.driver ?? id;
+  if (driver === "muse") return "muse";
+  if (driver !== "acpRegistry") return undefined;
+  const config = instance?.config;
+  if (typeof config !== "object" || config === null) return undefined;
+  return ("agentId" in config &&
+    typeof config.agentId === "string" &&
+    config.agentId.trim() === "devin") ||
+    ("commandPath" in config &&
+      typeof config.commandPath === "string" &&
+      /(?:^|[/\\])devin(?:\.exe|\.cmd)?$/iu.test(config.commandPath.trim()))
+    ? "devin"
+    : undefined;
 }
 
 const descriptions: Readonly<Record<string, string>> = {
@@ -105,6 +170,7 @@ const descriptions: Readonly<Record<string, string>> = {
   t3_thread_wait:
     "Wait for a thread run to finish (prefer wakes for subagents/peer sends); timeout leaves it running.",
   task_cancel: "Stop an owned subagent, later turns and nested work, or remove a queued send.",
+  merge_task: "Validate a finished subagent merge and return the exact apply command.",
   task_status:
     "Read one subagent’s status or clipped report (don’t poll—wakes deliver results); pass nextSummaryOffset as summaryOffset.",
   usage_limits: "Read provider usage limits, remaining capacity, and reset times.",
@@ -157,7 +223,7 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     itemId: "Read full item text; pass nextTextOffset as textOffset to continue.",
   },
   t3_thread_send: {
-    mode: "auto starts idle or steers/queues busy; queue, steer, or restart to choose explicitly.",
+    mode: "Leave auto (steers busy). queue only when asked to wait; steer or restart force.",
   },
 };
 

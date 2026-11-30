@@ -354,4 +354,37 @@ describe("plan use", () => {
     expect(ranked).toEqual(["mac:devin", "mac:claudeAgent", "mac:grok"]);
     expect(use.get("mac:grok")).toBe(6);
   });
+
+  it("emits no ring for a balance-only ModelScope pool with hideLimitRing", () => {
+    const modelScopePool: LimitPool = {
+      key: "acpRegistry",
+      driver: ProviderDriverKind.make("acpRegistry"),
+      label: "Qwen Code · ModelScope",
+      accounts: [
+        {
+          key: "mac:qwen_modelscope",
+          sourceKeys: ["mac:qwen_modelscope"],
+          driver: ProviderDriverKind.make("acpRegistry"),
+          displayName: "Qwen Code · ModelScope",
+          primary: true,
+          email: undefined,
+          plan: undefined,
+          accentColor: undefined,
+          hideRing: true,
+          environments: [],
+          sourceLabel: null,
+          redeem: null,
+          limits: {
+            checkedAt: "2026-10-15T11:59:00.000Z",
+            windows: [],
+            balance: { available: 2999.5, unit: "magicubes", label: "Magicubes" },
+          },
+        },
+      ],
+      windows: [],
+      unread: [],
+    };
+    expect(isLimitRingShown({ pool: modelScopePool }, {})).toBe(false);
+    expect(summarizeProviderLimits([modelScopePool])).toEqual([]);
+  });
 });

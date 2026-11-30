@@ -12,9 +12,11 @@ import {
 import { useRef, useState } from "react";
 import { Alert, Linking, Pressable, ScrollView, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useIsFocused } from "@react-navigation/native";
 
 import { AppText as Text } from "../../components/AppText";
 import { EmptyState } from "../../components/EmptyState";
+import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { ScreenScrollView } from "../../components/ScreenScrollView";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -31,6 +33,7 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 export function SettingsProviderAccountsRouteScreen() {
   const { selectedTargets } = useSettingsEnvironmentFilter();
   const insets = useSafeAreaInsets();
+  const focused = useIsFocused();
   return (
     <>
       <SettingsEnvironmentFilterHeader />
@@ -55,6 +58,7 @@ export function SettingsProviderAccountsRouteScreen() {
                   .filter(
                     (provider) =>
                       provider.setup?.canAuthenticate ||
+                      (provider.driver === "muse" && provider.installed) ||
                       (provider.driver === "acpRegistry" && provider.installed),
                   )
                   .map((provider) => (
@@ -62,11 +66,13 @@ export function SettingsProviderAccountsRouteScreen() {
                       key={provider.instanceId}
                       environment={environment}
                       provider={provider}
+                      focused={focused}
                     />
                   ))}
                 {!environment.serverConfig.providers.some(
                   (provider) =>
                     provider.setup?.canAuthenticate ||
+                    (provider.driver === "muse" && provider.installed) ||
                     (provider.driver === "acpRegistry" && provider.installed),
                 ) ? (
                   <Text className="p-4 text-foreground-muted">
@@ -85,14 +91,19 @@ export function SettingsProviderAccountsRouteScreen() {
 function ProviderAccount({
   environment,
   provider,
+  focused,
 }: {
   readonly environment: SettingsTarget;
   readonly provider: ServerProvider;
+  readonly focused: boolean;
 }) {
   const environmentId = environment.environmentId;
   const instanceId = provider.instanceId;
   const target = { environmentId, input: { instanceId } };
-  const auth = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
+  const muse = provider.driver === "muse";
+  const auth = useEnvironmentQuery(
+    focused || !muse ? serverEnvironment.providerAuthState(target) : null,
+  );
   const options = { reportFailure: false, reportDefect: false };
   const start = useAtomCommand(serverEnvironment.startProviderAuth, options);
   const respond = useAtomCommand(serverEnvironment.respondProviderAuth, options);
@@ -113,6 +124,9 @@ function ProviderAccount({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && state?.phase === "succeeded");
+  const canSignIn = muse
+    ? provider.setup?.canAuthenticate === true && !signedIn
+    : provider.setup?.canAuthenticate !== false;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -199,27 +213,45 @@ function ProviderAccount({
           {provider.displayName ?? PROVIDER_DISPLAY_NAMES[provider.driver] ?? provider.driver}
         </Text>
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-          {active || state?.phase === "failed" || state?.phase === "cancelled"
-            ? state.message
-            : signedIn
-              ? "Signed in."
-              : isDiscovering
-                ? "Discovering sign-in methods…"
-                : needsExternalSetup
-                  ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
-                  : usesCredentials
-                    ? "Connect to load models"
-                    : signInUnchecked
-                      ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
-                      : "Connect this provider."}
+          {interaction?.type === "deviceCode"
+            ? "Open the link and enter this code."
+            : active || state?.phase === "failed" || state?.phase === "cancelled"
+              ? state.message
+              : signedIn
+                ? "Signed in."
+                : isDiscovering
+                  ? "Discovering sign-in methods…"
+                  : needsExternalSetup
+                    ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
+                    : usesCredentials
+                      ? "Connect to load models"
+                      : signInUnchecked
+                        ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
+                        : muse
+                          ? (provider.message ??
+                            (canSignIn ? "Sign in on this computer." : "Muse is installed."))
+                          : "Connect this provider."}
         </Text>
         {signedIn && !active && provider.auth.email?.trim() ? (
           <ProviderAccountEmail key={provider.auth.email} email={provider.auth.email} />
         ) : null}
         {interaction?.type === "deviceCode" ? (
-          <Text selectable className="text-foreground">
-            Enter code {interaction.userCode} on the sign-in page.
-          </Text>
+          <>
+            <Text selectable className="font-mono text-2xl text-foreground">
+              {interaction.userCode}
+            </Text>
+            <SettingsActionRow
+              icon="doc.on.doc"
+              label="Copy code"
+              onPress={() => {
+                void tryCopyTextWithHaptic(interaction.userCode, { target: "sign-in code" }).then(
+                  (copied) => {
+                    if (!copied) setError("Could not copy the sign-in code.");
+                  },
+                );
+              }}
+            />
+          </>
         ) : null}
         {interaction?.type === "terminal" ? (
           <>
@@ -341,7 +373,7 @@ function ProviderAccount({
             void run(() => cancel({ environmentId, input: { instanceId, flowId: state.flowId! } }));
           }}
         />
-      ) : !active && !needsExternalSetup && provider.setup?.canAuthenticate !== false ? (
+      ) : !active && !needsExternalSetup && canSignIn ? (
         <SettingsActionRow
           icon="person.crop.circle"
           label={signedIn ? "Change account" : usesCredentials ? "Connect" : "Sign in"}
@@ -350,7 +382,10 @@ function ProviderAccount({
           onPress={chooseMethod}
         />
       ) : null}
-      {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
+      {!muse &&
+      !active &&
+      signedIn &&
+      (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
         <SettingsActionRow
           icon="person.crop.circle"
           label="Sign out"

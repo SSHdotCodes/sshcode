@@ -53,6 +53,28 @@ const claim = (board: TeamBoard.TeamBoard["Service"], who: BoardMember, ...files
 const history = (board: TeamBoard.TeamBoard["Service"]) =>
   board.subscribe({ threadId: leadId, details: true }).pipe(Stream.runHead);
 
+const addressable = {
+  ...neon,
+  taskId: NodeId.make("task-addressable-Neon"),
+  threadId: ThreadId.make("addressable-thread"),
+};
+it.effect.each([addressable.taskId, taskReference(addressable.taskId), addressable.threadId])(
+  "notifies the member addressed as %s",
+  (to) =>
+    Effect.gen(function* () {
+      const board = yield* TeamBoard.TeamBoard;
+      yield* board.updateTeam({ ...team, members: [sol, addressable, opus] });
+      const text = "Can you check this?";
+      yield* board.access(sol.threadId, { post: { kind: "question", text, to } });
+      const delivery = board.reserveNotices(addressable.threadId, addressable.runId);
+      expect(delivery?.text ?? "").toContain(text);
+      if (delivery) yield* delivery.finish(false);
+      const notice = yield* Stream.runHead(board.notices);
+      expect(notice).toMatchObject({ _tag: "Some", value: { threadId: addressable.threadId } });
+      expect(board.reserveNotices(opus.threadId, opus.runId)).toBeUndefined();
+    }).pipe(Effect.provide(layer)),
+);
+
 it("keeps a pinned decision within the retention window when the journal reaches its post cap", () => {
   const at = DateTime.makeUnsafe(0);
   const author = { name: "User", user: true };
@@ -211,55 +233,66 @@ it.effect(
     }).pipe(Effect.provide(layer)),
 );
 
-it.effect("batches targeted questions for two minutes and sends user posts at once", () =>
-  Effect.gen(function* () {
-    const board = yield* TeamBoard.TeamBoard;
-    yield* board.updateTeam(team);
-    yield* board.access(sol.threadId, { post: { kind: "finding", text: "General information" } });
-    yield* board.access(sol.threadId, {
-      post: { kind: "question", text: "A question", to: neon.name, files: ["index.ts"] },
-    });
-    const notice = yield* Stream.runHead(board.notices);
-    expect(notice._tag === "Some" && notice.value).toMatchObject({
-      threadId: neon.threadId,
-      text: expect.stringMatching(
-        /^SSHCode team board .*Sol asked you about index\.ts \(reply [a-f0-9]+\)\. A question$/u,
-      ),
-    });
-    yield* board.access(sol.threadId, {
-      post: { kind: "question", text: "Another question", to: neon.name, files: ["other.ts"] },
-    });
-    yield* TestClock.adjust("119 seconds");
-    yield* board.tick;
-    yield* board.postUser({
-      threadId: leadId,
-      text: "Keep the file format",
-      clientRequestId: "format",
-    });
-    yield* board.postUser({
-      threadId: leadId,
-      text: "Keep the file format",
-      clientRequestId: "format",
-    });
-    const users = yield* board.notices.pipe(Stream.take(3), Stream.runCollect);
-    expect(users.map(({ threadId }) => threadId)).toEqual([
-      sol.threadId,
-      neon.threadId,
-      opus.threadId,
-    ]);
-    expect(users.every(({ text }) => text === BOARD_USER_PREFIX + "Keep the file format")).toBe(
-      true,
-    );
-    yield* TestClock.adjust("1 second");
-    yield* board.tick;
-    const after = yield* Stream.runHead(board.notices);
-    expect(after._tag === "Some" && after.value).toMatchObject({
-      threadId: neon.threadId,
-      text: expect.stringMatching(
-        /^SSHCode team board .*Sol asked you about other\.ts \(reply [a-f0-9]+\)\. Another question$/u,
-      ),
-    });
-  }).pipe(Effect.provide(layer)),
+it.effect(
+  "batches targeted questions and sends user posts immediately where no note is waiting",
+  () =>
+    Effect.gen(function* () {
+      const board = yield* TeamBoard.TeamBoard;
+      yield* board.updateTeam(team);
+      yield* board.access(sol.threadId, { post: { kind: "finding", text: "General information" } });
+      yield* board.access(sol.threadId, {
+        post: { kind: "question", text: "A question", to: neon.name, files: ["index.ts"] },
+      });
+      const notice = yield* Stream.runHead(board.notices);
+      expect(notice._tag === "Some" && notice.value).toMatchObject({
+        threadId: neon.threadId,
+        text: expect.stringMatching(
+          /^SSHCode team board .*Sol asked you about index\.ts \(reply [a-f0-9]+\)\. A question$/u,
+        ),
+      });
+      if (notice._tag === "Some")
+        yield* board
+          .reserveSteer(notice.value.threadId, `team-board:${notice.value.id}`)!
+          .finish(true);
+      yield* board.access(sol.threadId, {
+        post: { kind: "question", text: "Another question", to: neon.name, files: ["other.ts"] },
+      });
+      yield* TestClock.adjust("119 seconds");
+      yield* board.tick;
+      yield* board.postUser({
+        threadId: leadId,
+        text: "Keep the file format",
+        clientRequestId: "format",
+      });
+      yield* board.postUser({
+        threadId: leadId,
+        text: "Keep the file format",
+        clientRequestId: "format",
+      });
+      const users = yield* board.notices.pipe(Stream.take(2), Stream.runCollect);
+      expect(users.map(({ threadId }) => threadId)).toEqual([sol.threadId, opus.threadId]);
+      expect(users.every(({ text }) => text === BOARD_USER_PREFIX + "Keep the file format")).toBe(
+        true,
+      );
+      yield* TestClock.adjust("1 second");
+      yield* board.tick;
+      const after = yield* Stream.runHead(board.notices);
+      expect(after._tag === "Some" && after.value).toMatchObject({
+        threadId: neon.threadId,
+        text: expect.stringMatching(
+          /^SSHCode team board .*Sol asked you about other\.ts \(reply [a-f0-9]+\)\. Another question$/u,
+        ),
+      });
+      if (after._tag === "Some")
+        yield* board
+          .reserveSteer(after.value.threadId, `team-board:${after.value.id}`)!
+          .finish(true);
+      const delayedUser = yield* Stream.runHead(board.notices);
+      expect(delayedUser).toMatchObject({
+        _tag: "Some",
+        value: { threadId: neon.threadId, text: BOARD_USER_PREFIX + "Keep the file format" },
+      });
+    }).pipe(Effect.provide(layer)),
 );
 
 it.effect(
@@ -308,6 +341,8 @@ it.effect(
       });
       const early = yield* board.notices.pipe(Stream.take(2), Stream.runCollect);
       expect(early.every(({ text }) => !text.includes("abc1234"))).toBe(true);
+      for (const notice of early)
+        yield* board.reserveSteer(notice.threadId, `team-board:${notice.id}`)!.finish(true);
       yield* TestClock.adjust("120 seconds");
       yield* board.tick;
       const notices = yield* board.notices.pipe(Stream.take(2), Stream.runCollect);
@@ -847,7 +882,9 @@ it.effect("includes live claims and current pinned decisions in bounded kickoff 
     yield* posted.finish(true);
     yield* board.queueGuidance(neon.threadId, neon.runId);
     const kickoff = board.reserveNotices(neon.threadId, neon.runId)!;
-    expect(kickoff.text).toContain("with your next SSHCode tool result. Don't poll with read.");
+    expect(kickoff.text).toContain("by steer or tool result");
+    expect(kickoff.text).toContain("Up to 3 direct or person notes carry for 24h on open boards.");
+    expect(kickoff.text).toContain("Don't poll.");
     expect(kickoff.text).toContain("Pinned decisions: User: Use E_TAGS.");
     expect(kickoff.text).toContain("Live claims: Sol holds settings.ts#parse.");
     expect(Buffer.byteLength(kickoff.text)).toBeLessThanOrEqual(BOARD_NOTICE_BYTES);
@@ -936,7 +973,7 @@ it.effect("delivers the actual batched posts and leaves overflow for the next to
   }).pipe(Effect.provide(layer)),
 );
 
-it.effect("discards notices when a member's run or push ends", () =>
+it.effect("holds directed notes after a run ends and discards them when the push closes", () =>
   Effect.gen(function* () {
     const board = yield* TeamBoard.TeamBoard;
     yield* board.updateTeam(team);
@@ -949,14 +986,15 @@ it.effect("discards notices when a member's run or push ends", () =>
     expect(board.hasNotices(sol.threadId)).toBe(true);
     board.endRunNotices(sol.threadId, sol.runId);
     expect(board.reserveNotices(sol.threadId, sol.runId)).toBeUndefined();
-    expect(board.hasNotices(sol.threadId)).toBe(false);
+    expect(board.hasNotices(sol.threadId)).toBe(true);
     yield* board.endRun(sol);
     expect(board.available(leadId)).toBe(true);
     expect(board.reserveNotices(sol.threadId, followUp)).toBeUndefined();
-    expect(board.hasNotices(sol.threadId)).toBe(false);
+    expect(board.hasNotices(sol.threadId)).toBe(true);
     yield* board.endRun(neon);
     yield* board.endRun(opus);
     expect(board.reserveNotices(sol.threadId, followUp)).toBeUndefined();
+    expect(board.hasNotices(sol.threadId)).toBe(false);
   }).pipe(Effect.provide(layer)),
 );
 

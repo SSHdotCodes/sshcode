@@ -19,8 +19,11 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { parseBotWake } from "@t3tools/shared/bots";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -32,6 +35,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { claudeInstructionSettingsKey } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import type * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { resolveAgentAwarenessRelayActiveThreadIds } from "../relay/AgentAwarenessRelay.ts";
@@ -39,7 +43,12 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as BotService from "./BotService.ts";
 import { formatWatches } from "./botFiles.ts";
-import { botToolVisible, guardBotToolCall, holdBotRoutine } from "./botsRuntime.ts";
+import {
+  botAllowsSubagents,
+  botToolVisible,
+  guardBotToolCall,
+  holdBotRoutine,
+} from "./botsRuntime.ts";
 
 type Command = Parameters<Orchestrator.OrchestratorV2["Service"]["dispatch"]>[0];
 
@@ -485,6 +494,227 @@ describe("BotService", () => {
         ).toBeNull();
       }),
     ),
+  );
+
+  it.effect("a memory note keeps a Claude chat's process; a personality edit replaces it", () =>
+    withBots({ enabled: true, list: [savedBot({ personality: "Dry humor." })] }, (harness) =>
+      Effect.gen(function* () {
+        const bot = savedBot();
+        // The key a live Claude process for the bot's chat stores and compares.
+        const key = () =>
+          claudeInstructionSettingsKey({
+            threadId: bot.threadId,
+            subagentsEnabled: () => true,
+            isSubagent: false,
+            hasT3Mcp: true,
+          });
+        const before = key();
+        expect(before).toContain("You are Pip");
+        yield* harness.bots.memory(bot.threadId, { add: "Prefers updates before 9 AM." });
+        expect(botInstructionsFor(bot.threadId)).toContain("Prefers updates before 9 AM.");
+        expect(botInstructionsFor(bot.threadId, { memory: false })).not.toContain("9 AM");
+        expect(key()).toBe(before);
+
+        yield* harness.bots.mutate({ type: "update", botId: bot.id, personality: "Formal." });
+        expect(key()).not.toBe(before);
+        expect(key()).toContain("Formal.");
+      }),
+    ),
+  );
+
+  it.effect("a settings change never hides another bot's chat while new bots load", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bots-swap-" });
+      const alpha = savedBot({
+        id: "bot-alpha",
+        name: "Alpha",
+        threadId: ThreadId.make("thread:bot:bot-alpha"),
+      });
+      const beta = savedBot({
+        id: "bot-beta",
+        name: "Beta",
+        threadId: ThreadId.make("thread:bot:bot-beta"),
+      });
+      const gamma = savedBot({
+        id: "bot-gamma",
+        name: "Gamma",
+        threadId: ThreadId.make("thread:bot:bot-gamma"),
+      });
+      const settings = yield* SubscriptionRef.make(
+        decodeSettings({ bots: { enabled: true, list: [alpha, beta] } }),
+      );
+      const readingGamma = yield* Deferred.make<void>();
+      const releaseGamma = yield* Deferred.make<void>();
+      const gatedFs = FileSystem.FileSystem.of({
+        ...fs,
+        readFileString: (filePath, encoding) =>
+          filePath.includes("bot-gamma")
+            ? Deferred.succeed(readingGamma, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseGamma)),
+                Effect.andThen(fs.readFileString(filePath, encoding)),
+              )
+            : fs.readFileString(filePath, encoding),
+      });
+      const built = yield* Layer.build(
+        BotService.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+            } as ServerConfig.ServerConfig["Service"]),
+          ),
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, gatedFs)),
+          Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          Layer.provide(
+            Layer.mock(ServerSettingsService.ServerSettingsService)({
+              getSettings: SubscriptionRef.get(settings),
+              subscribeChanges: Effect.succeed(
+                SubscriptionRef.changes(settings).pipe(Stream.drop(1)),
+              ),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              streamDomainEvents: Stream.empty,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "",
+              ensureScratchProject: Effect.succeed({ projectId: scratch, workspaceRoot: stateDir }),
+            }),
+          ),
+        ),
+      );
+      const betaBlock = botInstructionsFor(beta.threadId);
+      expect(betaBlock).toContain("You are Beta");
+
+      const update = yield* SubscriptionRef.set(
+        settings,
+        decodeSettings({ bots: { enabled: true, list: [gamma, alpha, beta] } }),
+      ).pipe(Effect.forkScoped);
+      // Gamma's files are still being read: Beta is untouched meanwhile.
+      yield* Deferred.await(readingGamma);
+      expect(isBotThread(beta.threadId)).toBe(true);
+      expect(botInstructionsFor(beta.threadId)).toBe(betaBlock);
+      expect(isBotThread(gamma.threadId)).toBe(false);
+
+      // The service publishes its state when applyView is done.
+      const applied = yield* Context.get(built, BotService.BotService)
+        .subscribe()
+        .pipe(
+          Stream.filter((state) => state.bots.some((entry) => entry.botId === gamma.id)),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+      yield* Deferred.succeed(releaseGamma, undefined);
+      yield* Fiber.join(update);
+      yield* Fiber.join(applied);
+      expect(isBotThread(gamma.threadId)).toBe(true);
+      expect(botInstructionsFor(beta.threadId)).toBe(betaBlock);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("a save that removes a bot while another loads switches its rules in one step", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bots-remove-" });
+      const alpha = savedBot({
+        id: "bot-alpha",
+        name: "Alpha",
+        threadId: ThreadId.make("thread:bot:bot-alpha"),
+        permissions: {
+          manageChats: true,
+          answerQuestions: false,
+          startSubagents: false,
+          messageFirst: true,
+        },
+      });
+      const gamma = savedBot({
+        id: "bot-gamma",
+        name: "Gamma",
+        threadId: ThreadId.make("thread:bot:bot-gamma"),
+      });
+      const settings = yield* SubscriptionRef.make(
+        decodeSettings({ bots: { enabled: true, list: [alpha] } }),
+      );
+      const readingGamma = yield* Deferred.make<void>();
+      const releaseGamma = yield* Deferred.make<void>();
+      const gatedFs = FileSystem.FileSystem.of({
+        ...fs,
+        readFileString: (filePath, encoding) =>
+          filePath.includes("bot-gamma")
+            ? Deferred.succeed(readingGamma, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseGamma)),
+                Effect.andThen(fs.readFileString(filePath, encoding)),
+              )
+            : fs.readFileString(filePath, encoding),
+      });
+      const built = yield* Layer.build(
+        BotService.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+            } as ServerConfig.ServerConfig["Service"]),
+          ),
+          Layer.provide(Layer.succeed(FileSystem.FileSystem, gatedFs)),
+          Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          Layer.provide(
+            Layer.mock(ServerSettingsService.ServerSettingsService)({
+              getSettings: SubscriptionRef.get(settings),
+              subscribeChanges: Effect.succeed(
+                SubscriptionRef.changes(settings).pipe(Stream.drop(1)),
+              ),
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              streamDomainEvents: Stream.empty,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "",
+              ensureScratchProject: Effect.succeed({ projectId: scratch, workspaceRoot: stateDir }),
+            }),
+          ),
+        ),
+      );
+      // Alpha's chat as its Claude process would see it: bot block and subagent switch.
+      const alphaKey = () =>
+        claudeInstructionSettingsKey({
+          threadId: alpha.threadId,
+          subagentsEnabled: (threadId) =>
+            threadId === undefined ? true : botAllowsSubagents(threadId),
+          isSubagent: false,
+          hasT3Mcp: true,
+        });
+      const before = alphaKey();
+      expect(botAllowsSubagents(alpha.threadId)).toBe(false);
+
+      const applied = yield* Context.get(built, BotService.BotService)
+        .subscribe()
+        .pipe(
+          Stream.filter((state) => state.bots.some((entry) => entry.botId === gamma.id)),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+      const update = yield* SubscriptionRef.set(
+        settings,
+        decodeSettings({ bots: { enabled: true, list: [gamma] } }),
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(readingGamma);
+      // Gamma is loading: Alpha is still wholly the old bot.
+      expect(alphaKey()).toBe(before);
+      expect(botAllowsSubagents(alpha.threadId)).toBe(false);
+
+      yield* Deferred.succeed(releaseGamma, undefined);
+      yield* Fiber.join(update);
+      yield* Fiber.join(applied);
+      expect(isBotThread(alpha.threadId)).toBe(false);
+      expect(botAllowsSubagents(alpha.threadId)).toBe(true);
+      expect(alphaKey()).not.toBe(before);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("memory: add, edit and remove dated notes; turns see the newest", () =>

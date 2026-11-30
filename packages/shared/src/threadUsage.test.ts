@@ -100,7 +100,7 @@ describe("chat usage rows", () => {
       () => "3:42 PM",
     );
     expect(rows[0]?.details).toContain("Last: unknown → 25K, 3:42 PM");
-    expect(rows[1]?.value).toBe("1 · 300");
+    expect(rows[1]?.value).toBe("1 run · 300 tokens");
   });
 });
 

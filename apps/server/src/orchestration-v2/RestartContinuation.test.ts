@@ -20,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeNeedsYouTracker, NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import { restartContinuationRun, continueRestartedRun } from "./RestartContinuation.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
@@ -356,7 +357,8 @@ it.effect.each([
           ),
         ),
       );
-      yield* recovery.reconcile("startup");
+      const tracker = makeNeedsYouTracker();
+      yield* recovery.reconcile("startup").pipe(Effect.provideService(NeedsYouTracker, tracker));
       assert.isDefined(committed);
       assert.isTrue(
         committed!.events.some(
@@ -365,6 +367,11 @@ it.effect.each([
       );
       const expectContinuation = projectOverride ?? enabled ?? true;
       assert.lengthOf(committed!.effects, expectContinuation ? 1 : 0);
+      // Overview lists the cut run the person chose not to continue.
+      assert.deepEqual(
+        tracker.stoppedRuns().map(({ runId, reason }) => ({ runId, reason })),
+        expectContinuation ? [] : [{ runId, reason: "setting" }],
+      );
       if (expectContinuation)
         assert.deepEqual(committed!.effects[0]?.request, {
           type: "provider-runtime.continue",
@@ -1112,7 +1119,18 @@ it.effect("stops continuing after three automatic restart continuations in a row
         run.id === first ? { ...run, restartContinuationOfRunId: RunId.make("run:root") } : run,
       ),
     } as unknown as OrchestrationV2ThreadProjection;
-    assert.lengthOf(yield* continuationTexts(withThreeLinks), 0);
+    const tracker = makeNeedsYouTracker();
+    assert.lengthOf(
+      yield* continuationTexts(withThreeLinks).pipe(
+        Effect.provideService(NeedsYouTracker, tracker),
+      ),
+      0,
+    );
+    // Overview lists the run that stopped for good.
+    assert.deepEqual(
+      tracker.stoppedRuns().map(({ runId, reason }) => ({ runId, reason })),
+      [{ runId: cut.runs[0]!.id, reason: "limit" }],
+    );
     const afterAccountMove = {
       ...withThreeLinks,
       runs: withThreeLinks.runs.map((run) =>

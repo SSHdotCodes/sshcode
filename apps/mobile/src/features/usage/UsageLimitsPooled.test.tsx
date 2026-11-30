@@ -4,7 +4,11 @@ import { createRoot } from "react-dom/client";
 import { formatAsOf, type LimitAccount } from "@t3tools/shared/usageLimits";
 import { EnvironmentId, ProviderDriverKind } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
-const state = vi.hoisted(() => ({ accounts: [] as LimitAccount[], navigate: vi.fn() }));
+const state = vi.hoisted(() => ({
+  accounts: [] as LimitAccount[],
+  navigate: vi.fn(),
+  openUrl: vi.fn(),
+}));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => new Map() }));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: state.navigate }),
@@ -38,7 +42,9 @@ vi.mock("react-native", () => ({
   Pressable: ({ children, onPress }: { children: ReactNode; onPress: () => void }) => (
     <button onClick={onPress}>{children}</button>
   ),
-  Linking: {},
+  Linking: {
+    openURL: (url: string) => (state.openUrl(url), Promise.resolve()),
+  },
 }));
 import { UsageLimitsSection } from "./UsageLimitsPooled";
 
@@ -230,6 +236,93 @@ it("keeps a plan whose probe read nothing as its own row, and dates an older rea
     expect(host.textContent).toContain("52% used");
     expect(host.textContent).toContain(formatAsOf(readAt, now));
     expect(host.textContent).not.toContain(notice);
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows an incident mark on the phone limits screen and opens the status page", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const now = Date.parse("2026-11-10T12:00:00Z");
+  state.openUrl.mockClear();
+  state.accounts = [
+    {
+      key: "personal",
+      sourceKeys: [],
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Personal",
+      primary: true,
+      email: undefined,
+      plan: undefined,
+      accentColor: undefined,
+      environments: [],
+      sourceLabel: null,
+      redeem: null,
+      incident: {
+        title: "Elevated API errors",
+        since: "2026-11-10T11:35:00Z",
+        url: "https://status.example/incident",
+        impact: "major",
+      },
+      limits: {
+        checkedAt: "2026-11-10T12:00:00Z",
+        windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 40 }],
+      },
+    },
+  ];
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+    expect(host.textContent).toContain("Elevated API errors");
+    const button = [...host.querySelectorAll("button")].find((candidate) =>
+      candidate.textContent?.includes("Elevated API errors"),
+    );
+    expect(button).toBeDefined();
+    act(() => button!.click());
+    expect(state.openUrl).toHaveBeenCalledWith("https://status.example/incident");
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows remaining magicubes balance on the phone limits screen without a ring or call estimate", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const now = Date.parse("2026-11-10T12:00:00Z");
+  state.accounts = [
+    {
+      key: "mac:qwen_modelscope",
+      sourceKeys: ["mac:qwen_modelscope"],
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Qwen Code · ModelScope",
+      primary: true,
+      email: undefined,
+      plan: undefined,
+      accentColor: undefined,
+      hideRing: true,
+      environments: [],
+      sourceLabel: null,
+      redeem: null,
+      limits: {
+        checkedAt: "2026-11-10T11:55:00Z",
+        windows: [],
+        balance: { available: 2999.5, unit: "magicubes", label: "Magicubes" },
+      },
+    },
+  ];
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+    expect(host.textContent).toContain("Qwen Code · ModelScope");
+    expect(host.textContent).toContain("Magicubes");
+    expect(host.textContent).toContain("2,999.5 magicubes left");
   } finally {
     act(() => root.unmount());
     vi.unstubAllGlobals();

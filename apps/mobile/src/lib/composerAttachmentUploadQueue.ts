@@ -131,6 +131,7 @@ export function createComposerAttachmentUploadQueue(options: {
   ) => Promise<boolean>;
   readonly onChange: (states: Readonly<Record<string, ComposerAttachmentUploadState>>) => void;
 }) {
+  const { upload: uploadAttachment } = options;
   const jobs = new Map<
     string,
     { readonly controller: AbortController; readonly done: Promise<void> }
@@ -166,7 +167,7 @@ export function createComposerAttachmentUploadQueue(options: {
       // Publish the job before starting async work, including synchronous test transports.
       const done = Promise.resolve()
         .then(() =>
-          options.upload(request, controller.signal, (progress) => {
+          uploadAttachment(request, controller.signal, (progress) => {
             if (controller.signal.aborted) return;
             setState(key, {
               status: "uploading",

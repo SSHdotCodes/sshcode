@@ -2,8 +2,8 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   currentOverviewThread,
   makeOverviewThreadId,
-  overviewModelSelection,
   overviewEntries,
+  overviewFailure,
   overviewIsWorking,
   type OverviewEntry,
 } from "@t3tools/client-runtime/overview";
@@ -15,8 +15,8 @@ import {
   MessageId,
   OVERVIEW_THREAD_TITLE,
   type EnvironmentId,
+  type ModelSelection,
   type OrchestrationV2ShellSnapshot,
-  type ServerProvider,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useCallback, useMemo, useState } from "react";
@@ -25,7 +25,6 @@ import { uuidv4 } from "../../lib/uuid";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { projectEnvironment } from "../../state/projects";
 import { threadEnvironment } from "../../state/threads";
-import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useThreadProjection } from "../../state/use-thread-detail";
 import { useWorkspaceState } from "../../state/workspace";
@@ -34,9 +33,6 @@ const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
 
 const NO_SNAPSHOT_ATOM = Atom.make<OrchestrationV2ShellSnapshot | null>(null).pipe(
   Atom.withLabel("mobile-overview:no-snapshot"),
-);
-const NO_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider> | null>(null).pipe(
-  Atom.withLabel("mobile-overview:no-providers"),
 );
 
 /** On unless switched off; off until preferences load, so the row never flashes. */
@@ -58,26 +54,33 @@ export function useOverviewEnvironmentId(): EnvironmentId | null {
   );
 }
 
-export function useOverviewThread(environmentId: EnvironmentId | null) {
+export function useOverviewThread(
+  environmentId: EnvironmentId | null,
+  instanceId?: ModelSelection["instanceId"],
+) {
   const snapshot = useAtomValue(
     environmentId === null ? NO_SNAPSHOT_ATOM : threadEnvironment.snapshotAtom(environmentId),
   );
-  return useMemo(() => currentOverviewThread(snapshot?.threads ?? []), [snapshot]);
+  return useMemo(
+    () => currentOverviewThread(snapshot?.threads ?? [], instanceId),
+    [snapshot, instanceId],
+  );
 }
 
-/** The machine's one Overview conversation, which keeps its history, and sending to it. */
-export function useOverview(environmentId: EnvironmentId | null) {
-  const thread = useOverviewThread(environmentId);
+/**
+ * The machine's Overview conversation, which keeps its history, and sending to
+ * it on `selection`. A conversation started on another account is left alone.
+ */
+export function useOverview(
+  environmentId: EnvironmentId | null,
+  selection: ModelSelection | null,
+  now: number,
+) {
+  const thread = useOverviewThread(environmentId, selection?.instanceId);
   const projection = useThreadProjection({
     environmentId,
     threadId: thread?.id ?? null,
   })?.projection;
-  const providers = useAtomValue(
-    environmentId === null
-      ? NO_PROVIDERS_ATOM
-      : serverEnvironment.providersValueAtom(environmentId),
-  );
-  const modelSelection = useMemo(() => overviewModelSelection(providers), [providers]);
   const startTurn = useAtomCommand(threadEnvironment.startTurn, COMMAND_OPTIONS);
   const openScratch = useAtomCommand(projectEnvironment.openScratch, COMMAND_OPTIONS);
   // Shown until the server echoes the message back.
@@ -94,7 +97,7 @@ export function useOverview(environmentId: EnvironmentId | null) {
   const send = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (environmentId === null || trimmed.length === 0) return;
+      if (environmentId === null || selection === null || trimmed.length === 0) return;
       const messageId = MessageId.make(uuidv4());
       const createdAt = new Date().toISOString();
       const message = { messageId, role: "user" as const, text: trimmed, attachments: [] };
@@ -124,14 +127,14 @@ export function useOverview(environmentId: EnvironmentId | null) {
           input: {
             threadId: makeOverviewThreadId(uuidv4()),
             message,
-            modelSelection,
+            modelSelection: selection,
             runtimeMode: "full-access",
             interactionMode: "default",
             bootstrap: {
               createThread: {
                 projectId: project.value.id,
                 title: OVERVIEW_THREAD_TITLE,
-                modelSelection,
+                modelSelection: selection,
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 branch: null,
@@ -151,8 +154,11 @@ export function useOverview(environmentId: EnvironmentId | null) {
         }
       }
     },
-    [environmentId, modelSelection, openScratch, startTurn, thread],
+    [environmentId, openScratch, selection, startTurn, thread],
   );
 
-  return { threadId: thread?.id ?? null, entries, working, error, send };
+  // A run that fails inside the conversation says why instead of going quiet.
+  const failure = working ? null : overviewFailure(thread, now);
+
+  return { threadId: thread?.id ?? null, entries, working, error, failure, send };
 }

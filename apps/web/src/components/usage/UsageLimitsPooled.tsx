@@ -11,6 +11,7 @@ import {
   formatAsOf,
   formatReadTime,
   formatResetsIn,
+  formatUsageBalance,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -211,6 +212,17 @@ function SegmentPopover({
           <span className="truncate">
             {account.displayName ?? providerClients.get(account.driver)?.label ?? account.driver}
           </span>
+          {account.incident ? (
+            <a
+              href={account.incident.url}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`Provider incident: ${account.incident.title}`}
+              className="inline-flex shrink-0 text-warning-foreground"
+            >
+              <AlertTriangleIcon className="size-3.5" aria-hidden />
+            </a>
+          ) : null}
         </span>
         {account.email ? (
           <RedactedSensitiveText
@@ -605,6 +617,21 @@ function PoolWindowCard({
   );
 }
 
+function IncidentLink({ incident }: { readonly incident: LimitAccount["incident"] }) {
+  if (!incident) return null;
+  return (
+    <a
+      href={incident.url}
+      target="_blank"
+      rel="noreferrer"
+      className="flex min-w-0 items-center gap-1.5 text-xs text-warning-foreground underline-offset-2 hover:underline"
+    >
+      <AlertTriangleIcon className="size-3.5 shrink-0" aria-hidden />
+      <span className="truncate">{incident.title}</span>
+    </a>
+  );
+}
+
 /**
  * Where the provider is heading at its faster recent or average pace: when the tightest window
  * runs dry before its reset, or that the longest one makes it. A Google plan's headline follows
@@ -654,6 +681,13 @@ function PoolSection({
   const label = pool.label ?? providerClients.get(pool.driver)?.label ?? String(pool.driver);
   const windows = displayLimitWindows(pool);
   const clock = (ms: number) => formatClockTime(ms, timestampFormat);
+  const incidents = [
+    ...new Map(
+      [...pool.accounts, ...pool.unread].flatMap((account) =>
+        account.incident === undefined ? [] : [[account.incident.url, account.incident] as const],
+      ),
+    ).values(),
+  ];
   const older = pool.accounts.flatMap((account) => {
     if (account.asOf === undefined) return [];
     const name = pool.accounts.length > 1 ? `${account.displayName ?? label} · ` : "";
@@ -678,6 +712,9 @@ function PoolSection({
           </span>
         ) : null}
       </h2>
+      {incidents.map((incident) => (
+        <IncidentLink key={incident.url} incident={incident} />
+      ))}
       {older.length > 0 ? (
         <p className="text-xs text-muted-foreground tabular-nums">{older.join(" · ")}</p>
       ) : null}
@@ -701,6 +738,28 @@ function PoolSection({
             note={shared ? describeLimitForecast(shared, now, clock).text : undefined}
           />
         );
+      })}
+      {pool.accounts.flatMap((account) => {
+        const balance = account.limits.balance;
+        if (balance === undefined) return [];
+        return [
+          <div
+            key={`balance:${account.key}`}
+            className="flex flex-col gap-1 rounded-lg border border-border/60 p-4"
+          >
+            <div className="flex items-baseline justify-between gap-3">
+              <span className="text-sm font-medium text-foreground">
+                {balance.label ?? "Balance"}
+              </span>
+              <span className="text-sm font-medium tabular-nums text-foreground">
+                {formatUsageBalance(balance)}
+              </span>
+            </div>
+            {pool.accounts.length > 1 ? (
+              <span className="text-xs text-muted-foreground">{account.displayName ?? label}</span>
+            ) : null}
+          </div>,
+        ];
       })}
       {pool.unread.map((account) => (
         <UnreadPlan key={account.key} account={account} />

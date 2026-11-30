@@ -1,3 +1,4 @@
+import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import * as Schema from "effect/Schema";
 import { isEmojiOnlyMessage } from "@t3tools/shared/emoji";
 import { useEmojiSupport } from "~/hooks/useEmojiSupport";
@@ -219,6 +220,7 @@ import { ClipboardWriteError, writeTextToClipboard } from "../hooks/useCopyToCli
 import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import {
   isBrowserPreviewFile,
+  opensAsEncryptedDownload,
   openFileInPreview,
   openUrlInPreview,
   BrowserPreviewUnavailableError,
@@ -1460,8 +1462,9 @@ const CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME = cn(
 
 /**
  * A standalone image holds a 16:9 slot (or its authored size) until it has
- * decoded, and keeps that slot if it fails, so a timeline row moves at most
- * once: when the natural size arrives. A bare `<img>` is zero height until
+ * decoded, so a timeline row moves at most once: when the natural size arrives.
+ * An image that cannot load is not shown at all: an empty "unavailable" box is
+ * only clutter to the person reading. A cause they can fix gets one line. A bare `<img>` is zero height until
  * then. Once decoded the image renders bare again so its box, hit area, and
  * alignment are exactly the image's own. Inline images (badges, icons in a
  * sentence) skip the slot: a placeholder taller than the image would move the
@@ -1492,8 +1495,10 @@ function ChatMarkdownImage(props: {
 }) {
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const src = props.src ?? loadedSrc;
-  const failed = props.sourceFailed === true || (src !== null && failedSrc === src);
+  const display = useEnvironmentObjectUrl(props.src);
+  const src = display.encrypted ? display.url : (props.src ?? loadedSrc);
+  const failed =
+    display.error !== null || props.sourceFailed === true || (src !== null && failedSrc === src);
   // A failure forgets the decoded image so the next URL loads behind the slot.
   const settled = src !== null && !failed && (!props.standalone || loadedSrc !== null);
   // Cached images are complete before `onLoad` can fire.
@@ -1521,6 +1526,18 @@ function ChatMarkdownImage(props: {
     },
   });
 
+  if (failed) {
+    // Nothing to see, so nothing is drawn. The one exception is a cause the person can fix
+    // (SSHCode has no access to the file): that gets a one-line note, never an empty box.
+    return props.unavailableDetail ? (
+      <ChatMarkdownImageFallback
+        alt={props.alt}
+        copyMarkdown={props.copyMarkdown}
+        actionsSource={props.actionsSource}
+        detail={props.unavailableDetail}
+      />
+    ) : null;
+  }
   if (settled) {
     return (
       <MediaActions source={props.actionsSource}>
@@ -1545,14 +1562,7 @@ function ChatMarkdownImage(props: {
     );
   }
   if (!props.standalone) {
-    return failed ? (
-      <ChatMarkdownImageFallback
-        alt={props.alt}
-        copyMarkdown={props.copyMarkdown}
-        actionsSource={props.actionsSource}
-        detail={props.unavailableDetail}
-      />
-    ) : (
+    return (
       <span
         id={props.imageProps?.id}
         data-markdown-copy={props.copyMarkdown}
@@ -1573,15 +1583,10 @@ function ChatMarkdownImage(props: {
           "relative",
         )}
         style={props.style}
-        {...(failed
-          ? { role: "alert" as const }
-          : { role: "status" as const, "aria-label": "Loading image" })}
+        role="status"
+        aria-label="Loading image"
       >
-        {failed ? (
-          <span className="flex size-full items-center justify-center p-2 text-center text-xs text-muted-foreground">
-            <ChatMarkdownMediaUnavailableLabel alt={props.alt} detail={props.unavailableDetail} />
-          </span>
-        ) : src !== null ? (
+        {src !== null ? (
           <img
             ref={markLoadedIfComplete}
             src={src}
@@ -2650,9 +2655,14 @@ function useChatMarkdownState({
     },
     [canOperatePreview, openPreview, threadRef],
   );
+  const encrypted = preparedConnection._tag === "Some" && preparedConnection.value.e2e === true;
   const openMarkdownFileInPreview = useCallback(
     (path: string) => {
-      if (!threadRef || !canOperatePreview || preparedConnection._tag === "None") {
+      if (
+        !threadRef ||
+        preparedConnection._tag === "None" ||
+        (!canOperatePreview && !(encrypted && opensAsEncryptedDownload(path)))
+      ) {
         return Promise.resolve(
           AsyncResult.failure<void, BrowserPreviewUnavailableError>(
             Cause.fail(
@@ -2672,7 +2682,7 @@ function useChatMarkdownState({
         openPreview,
       });
     },
-    [canOperatePreview, createAssetUrl, cwd, openPreview, preparedConnection, threadRef],
+    [canOperatePreview, createAssetUrl, cwd, encrypted, openPreview, preparedConnection, threadRef],
   );
   const findWorkspaceBasenameMatch = useCallback(
     async (workspaceRelativePath: string) => {
@@ -2781,9 +2791,11 @@ function useChatMarkdownState({
           revealLabel={revealInFileManagerLabel}
           onOpenInBrowser={
             threadRef &&
-            canOperatePreview &&
-            isPreviewAvailableFor(threadRef.environmentId) &&
-            isBrowserPreviewFile(fileLinkMeta.filePath)
+            (encrypted
+              ? opensAsEncryptedDownload(fileLinkMeta.filePath)
+              : canOperatePreview &&
+                isPreviewAvailableFor(threadRef.environmentId) &&
+                isBrowserPreviewFile(fileLinkMeta.filePath))
               ? () => openMarkdownFileInPreview(fileLinkMeta.filePath)
               : undefined
           }
@@ -2793,6 +2805,7 @@ function useChatMarkdownState({
     [
       canUseShellActions,
       canOperatePreview,
+      encrypted,
       environmentId,
       fileLinkParentSuffixByPath,
       openFileInPanel,
@@ -3488,7 +3501,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
         />
       );
     }
-    return <ChatMarkdownImageFallback alt={altText} copyMarkdown={copyMarkdown} kind={kind} />;
+    // A source that can never load is not shown.
+    return null;
   },
   table: function MarkdownTableRenderer({ node: _node, ...props }) {
     return <MarkdownTable {...props} />;

@@ -604,11 +604,15 @@ it.effect.each(stores)(
 );
 
 it.live(
-  "bounds sparse search on a 20,000-item SQLite thread and resumes even after an empty page",
+  "searches a 20,000-item SQLite thread in one call and pages every match once, newest first",
   () =>
     Effect.gen(function* () {
+      const matchPositions = [18_999, 12_345, 500, 3];
       const items = Array.from({ length: 20_000 }, (_, index) =>
-        item(index, index === 18_999 ? "developer mode uses the phone" : "unrelated reply"),
+        item(
+          index,
+          matchPositions.includes(index) ? "developer mode uses the phone" : "unrelated reply",
+        ),
       );
       const { read, pages } = yield* makeHarness(items, true);
       const tailStart = performance.now();
@@ -621,37 +625,126 @@ it.live(
       const searchStart = performance.now();
       const first = yield* read({ query: "developer mode", limit: 1 });
       const searchMs = performance.now() - searchStart;
-      expect(first.items).toEqual([]);
-      expect(first).toMatchObject({
-        hasMore: true,
-        prevPosition: 19_000,
-        search: { scannedItems: 1_000, scanLimitReached: true, hasMoreMatches: null },
-      });
-      expect(pages).toHaveLength(10);
-      expect(pages.every((page) => page.limit === 100 && page.hydrated === 100)).toBe(true);
-      const second = yield* read({
-        query: "developer mode",
-        beforePosition: first.prevPosition!,
-        limit: 1,
-      });
-      expect(second.items.map((row) => row.position)).toEqual([18_999]);
-      expect(second).toMatchObject({
-        prevPosition: 18_000,
-        hasMore: true,
-        search: { scannedItems: 1_000, hasMoreMatches: null },
-      });
+      // A match 1,000 items back is found by the first call.
+      expect(first.items.map((row) => row.position)).toEqual([18_999]);
+      expect(first.hasMore).toBe(true);
+      // Batches grow, so a long scan does not pay a page per 100 items.
+      expect(pages.slice(0, 4).map((page) => page.limit)).toEqual([100, 200, 400, 800]);
+      expect(pages.every((page) => page.limit <= 2_000)).toBe(true);
+      const seen = first.items.map((row) => row.position);
+      let cursor = first;
+      while (cursor.search?.hasMoreMatches !== false) {
+        cursor = yield* read({
+          query: "developer mode",
+          beforePosition: cursor.prevPosition!,
+          limit: 1,
+        });
+        seen.push(...cursor.items.map((row) => row.position));
+      }
+      expect(seen).toEqual(matchPositions);
+      expect(cursor).toMatchObject({ prevPosition: null, hasMore: false });
+      // A whole-thread miss covers every item once, in as many calls as the budget needs.
+      let scanned = 0;
+      let none = yield* read({ query: "absent words" });
+      while (true) {
+        expect(none.items).toEqual([]);
+        scanned += none.search!.scannedItems;
+        if (none.search!.hasMoreMatches === false) break;
+        expect(none.search).toMatchObject({ scanLimitReached: true, hasMoreMatches: null });
+        none = yield* read({ query: "absent words", beforePosition: none.prevPosition! });
+      }
+      expect(scanned).toBe(20_000);
+      expect(none).toMatchObject({ prevPosition: null, hasMore: false });
       const exhausted = yield* read({ query: "developer mode", beforePosition: 10 });
       expect(exhausted).toMatchObject({
-        items: [],
+        items: [{ position: 3 }],
         prevPosition: null,
         hasMore: false,
         search: { scannedItems: 10, scanLimitReached: false, hasMoreMatches: false },
       });
       yield* Effect.logInfo(
-        `20,000-item SQLite thread: tail(10) ${tailMs.toFixed(1)}ms, bounded search(1,000) ${searchMs.toFixed(1)}ms`,
+        `20,000-item SQLite thread: tail(10) ${tailMs.toFixed(1)}ms, search to 18,999 ${searchMs.toFixed(1)}ms`,
       ).pipe(
         Effect.provideService(References.MinimumLogLevel, "Info"),
         Effect.provide(Logger.layer([Logger.consoleLogFmt])),
       );
     }).pipe(Effect.provide(layerSqlite)),
+);
+
+it.live(
+  "searches a 200,000-item thread within the time budget and resumes where it stopped",
+  () =>
+    Effect.gen(function* () {
+      const total = 200_000;
+      const { read } = yield* makeHarness([]);
+      // Bulk-insert synthetic items in SQL: encoding 200k items in JS would dominate the test.
+      const sql = yield* SqlClient.SqlClient;
+      const template = encodeItem(item(777_777, "__TEXT__"));
+      yield* sql`
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ${total})
+        INSERT INTO orchestration_v2_projection_turn_items
+          (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json)
+        SELECT 'item:mcp-read:' || i, ${threadId}, i, 'assistant_message', 'completed',
+          ${DateTime.formatIso(now)},
+          replace(replace(${template}, '777777', CAST(i AS TEXT)), '__TEXT__',
+            CASE WHEN i % 40000 = 7 THEN 'the meme coin launch plan' ELSE 'unrelated reply' END)
+        FROM n
+      `;
+      const expected = [160_007, 120_007, 80_007, 40_007, 7];
+      const seen: Array<number> = [];
+      let beforePosition: number | undefined;
+      let calls = 0;
+      while (true) {
+        const started = performance.now();
+        const result = yield* read({
+          query: "MEME coin",
+          limit: 50,
+          ...(beforePosition === undefined ? {} : { beforePosition }),
+        });
+        const elapsedMs = performance.now() - started;
+        calls++;
+        // The budget is checked between batches, so allow one batch past it.
+        expect(elapsedMs).toBeLessThan(6_000);
+        seen.push(...result.items.map((row) => row.position));
+        if (result.search?.hasMoreMatches === false) {
+          expect(result).toMatchObject({ prevPosition: null, hasMore: false });
+          break;
+        }
+        // Stopped by the budget: it says how far back it got and continues from there.
+        expect(result.search).toMatchObject({ scanLimitReached: true, hasMoreMatches: null });
+        expect(result.search!.scannedItems).toBeGreaterThan(1_000);
+        expect(result.prevPosition).toBe((beforePosition ?? total) - result.search!.scannedItems);
+        beforePosition = result.prevPosition!;
+        expect(calls).toBeLessThan(50);
+      }
+      expect(seen).toEqual(expected);
+      yield* Effect.logInfo(
+        `200,000-item SQLite thread: whole-thread search in ${calls} call(s)`,
+      ).pipe(
+        Effect.provideService(References.MinimumLogLevel, "Info"),
+        Effect.provide(Logger.layer([Logger.consoleLogFmt])),
+      );
+    }).pipe(Effect.provide(layerSqlite)),
+  120_000,
+);
+
+it.effect.each(stores)("$name: search returns nothing the plain read hides", ({ layerStore }) =>
+  Effect.gen(function* () {
+    const rolledBack = { ...boundedRun(1, "completed"), status: "rolled_back" as const };
+    const kept = boundedRun(2, "completed");
+    const items = [
+      { ...item(0, "hidden meme coin draft"), runId: rolledBack.id },
+      { ...item(1, "kept meme coin notes"), runId: kept.id },
+    ];
+    const { read } = yield* makeHarness(items, false, [rolledBack, kept]);
+    const plain = yield* read({ view: "activity", limit: 50 });
+    expect(plain.items.map((row) => row.itemId)).toEqual([items[1]!.id]);
+    for (const view of ["messages", "activity"] as const) {
+      const search = yield* read({ query: "meme coin", view });
+      expect(search.items.map((row) => row.itemId)).toEqual([items[1]!.id]);
+      expect(search.search).toMatchObject({ hasMoreMatches: false });
+    }
+    const direct = yield* read({ itemId: items[0]!.id });
+    expect(direct.items).toEqual([]);
+  }).pipe(Effect.provide(layerStore)),
 );

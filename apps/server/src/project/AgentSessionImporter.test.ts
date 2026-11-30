@@ -2,6 +2,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  DEFAULT_RUNTIME_MODE,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -17,6 +18,7 @@ import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionImporter from "./AgentSessionImporter.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -70,6 +72,10 @@ it.effect("imports messages once and preserves the provider native resume bindin
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(AgentSessionScanner.AgentSessionScanner, scanner),
+        ServerSettings.layerTest({
+          defaultRuntimeMode: "full-access",
+          projectSettingsOverrides: { [projectId]: { defaultRuntimeMode: "approval-required" } },
+        }),
         Layer.mock(ProjectService.ProjectService)({
           getById: () =>
             Effect.succeed(
@@ -131,6 +137,7 @@ it.effect("imports messages once and preserves the provider native resume bindin
       id: threadId,
       activeProviderThreadId: providerThread?.payload.id,
       historyOrigin: "v1_import",
+      runtimeMode: DEFAULT_RUNTIME_MODE === "full-access" ? "full-access" : "approval-required",
     });
     expect(providerThread?.payload).toMatchObject({
       appThreadId: threadId,
@@ -149,6 +156,7 @@ it.effect("imports messages once and preserves the provider native resume bindin
       expect.objectContaining({
         threadId,
         providerInstanceId,
+        runtimeMode: DEFAULT_RUNTIME_MODE === "full-access" ? "full-access" : "approval-required",
         resumeCursor: { threadId: providerSessionId },
       }),
     ]);

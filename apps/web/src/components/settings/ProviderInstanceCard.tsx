@@ -22,6 +22,7 @@ import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import {
+  isModelScopeQwenInstanceId,
   isProviderDriverKind,
   resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
@@ -401,6 +402,7 @@ export function ProviderEnvironmentSection(props: {
   readonly environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>;
   readonly onChange: (environment: ReadonlyArray<ProviderInstanceEnvironmentVariable>) => void;
   readonly sharedKeys?: ServerSettings["sharedKeys"] | undefined;
+  readonly description?: string | undefined;
 }) {
   const sharedKeyEntries = Object.entries(props.sharedKeys ?? {}).toSorted(([, a], [, b]) =>
     a.label.localeCompare(b.label),
@@ -501,7 +503,7 @@ export function ProviderEnvironmentSection(props: {
   return (
     <SettingsRow
       title="Variables"
-      description="API keys, base URLs, and other per-instance CLI settings."
+      description={props.description ?? "API keys, base URLs, and other per-instance CLI settings."}
       control={
         <Button type="button" size="sm" variant="outline" onClick={addVariable}>
           <PlusIcon className="size-3" />
@@ -824,15 +826,26 @@ export function ProviderInstanceCard({
 }: ProviderInstanceCardProps) {
   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
+  const isUnconfiguredModelScope =
+    enabled && isModelScopeQwenInstanceId(instanceId) && liveProvider === undefined;
   // A locally disabled provider reads "Disabled" with a muted dot even if its
   // last server status is stale. Enabled providers use the server status.
-  const statusKey: ProviderStatusKey = enabled ? providerStatusKey(liveProvider) : "disabled";
+  const statusKey: ProviderStatusKey = !enabled
+    ? "disabled"
+    : isUnconfiguredModelScope
+      ? "warning"
+      : providerStatusKey(liveProvider);
   const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
   // `liveProvider.enabled` is machine-wide; a project override can turn it on.
   const nowMs = useNowMinuteMs();
-  const summary = enabled
-    ? getProviderSummary(liveProvider && { ...liveProvider, enabled: true }, nowMs)
-    : { headline: "Disabled", detail: null };
+  const summary = !enabled
+    ? { headline: "Disabled", detail: null }
+    : isUnconfiguredModelScope
+      ? {
+          headline: "Not set up",
+          detail: "Paste your ModelScope token in the ModelScope row under Shared keys below.",
+        }
+      : getProviderSummary(liveProvider && { ...liveProvider, enabled: true }, nowMs);
   const authEmail = liveProvider?.auth.email?.trim();
   const isAuthenticated = enabled && liveProvider?.auth.status === "authenticated";
   const authLabel =
@@ -1452,6 +1465,11 @@ export function ProviderInstanceCard({
           environment={genericEnvironment}
           onChange={updateGenericEnvironment}
           sharedKeys={sharedKeys}
+          description={
+            isModelScopeQwenInstanceId(instanceId)
+              ? "API keys, base URLs, and other per-instance CLI settings. QWEN_HOME is managed automatically under the app state directory and ignored if set here."
+              : undefined
+          }
         />
       </SettingsSection>
       {environmentId !== undefined && liveProvider?.driver === "acpRegistry" ? (

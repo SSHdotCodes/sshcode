@@ -63,6 +63,10 @@ export function ProviderAuthenticationSection({
   const signedIn =
     provider.auth.status === "authenticated" ||
     (provider.auth.status === "unknown" && auth?.phase === "succeeded");
+  const muse = provider.driver === "muse";
+  const canSignIn = muse
+    ? provider.setup?.canAuthenticate === true && !signedIn
+    : provider.setup?.canAuthenticate !== false;
   const isDiscovering =
     provider.driver === "acpRegistry" &&
     !active &&
@@ -94,7 +98,9 @@ export function ProviderAuthenticationSection({
           ? "Complete sign-in in the terminal below."
           : interaction?.type === "credentials"
             ? "Enter your credentials below."
-            : "Finish signing in in your browser."
+            : interaction?.type === "deviceCode"
+              ? "Open the link and enter this code."
+              : "Finish signing in in your browser."
     : signedIn
       ? "Signed in."
       : isDiscovering
@@ -105,7 +111,9 @@ export function ProviderAuthenticationSection({
             ? `Connect on ${environmentLabel} to load models.`
             : signInUnchecked
               ? "Sign-in not checked yet. Checks on first chat, or sign in below."
-              : `Sign in on ${environmentLabel}.`;
+              : muse && !canSignIn
+                ? "Muse is installed."
+                : `Sign in on ${environmentLabel}.`;
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
@@ -233,7 +241,7 @@ export function ProviderAuthenticationSection({
                 disabled={disabled}
                 onClick={() => void openBrowser()}
               >
-                Open browser
+                {interaction?.type === "deviceCode" ? "Open sign-in link" : "Open browser"}
               </Button>
               <Tooltip>
                 <TooltipTrigger
@@ -287,7 +295,7 @@ export function ProviderAuthenticationSection({
               >
                 Cancel
               </Button>
-            ) : !active && !needsExternalSetup && provider.setup?.canAuthenticate !== false ? (
+            ) : !active && !needsExternalSetup && canSignIn ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -317,7 +325,10 @@ export function ProviderAuthenticationSection({
                       : "Sign in"}
               </Button>
             ) : null}
-            {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
+            {!muse &&
+            !active &&
+            signedIn &&
+            (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (
               <Button
                 size="sm"
                 variant="ghost"
@@ -347,11 +358,22 @@ export function ProviderAuthenticationSection({
       query.error ? (
         <>
           {interaction?.type === "deviceCode" ? (
-            <p className="py-2 text-sm text-muted-foreground">
-              Enter code{" "}
-              <code className="select-all font-mono text-foreground">{interaction.userCode}</code>{" "}
-              in your browser.
-            </p>
+            <div className="flex items-center gap-2 py-2">
+              <code className="select-all font-mono text-xl font-semibold text-foreground">
+                {interaction.userCode}
+              </code>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  void writeTextToClipboard(interaction.userCode, "Sign-in code").catch(() =>
+                    setError("Could not copy the sign-in code."),
+                  );
+                }}
+              >
+                Copy code
+              </Button>
+            </div>
           ) : null}
           {interaction?.type === "terminal" ? (
             <div className="py-2">

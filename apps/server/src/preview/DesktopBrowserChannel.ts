@@ -29,6 +29,7 @@ import * as Ndjson from "effect/encoding/Ndjson";
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
+import { timingSafeEqualText } from "../auth/utils.ts";
 import * as ServerConfig from "../config.ts";
 import { writeAllToFileDescriptor } from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 
@@ -39,6 +40,10 @@ export interface DesktopTabKey {
   readonly threadId: string;
   readonly tabId: string;
 }
+
+/** Whether a relay request's path is `/<secret>`, compared in constant time. */
+export const relayPathMatches = (url: string, secret: string) =>
+  timingSafeEqualText(url.split("?", 1)[0]!, `/${secret}`);
 
 const keyOf = ({ threadId, tabId }: DesktopTabKey) => `${threadId}\u0000${tabId}`;
 
@@ -148,7 +153,9 @@ const make = Effect.gen(function* () {
       const server = yield* NodeSocketServer.makeWebSocket({
         host: "127.0.0.1",
         port: 0,
-        path: `/${secret}`,
+        // Not ws's `path` option, which compares the secret with `!==`.
+        verifyClient: ({ req }: { req: { url?: string | undefined } }) =>
+          relayPathMatches(req.url ?? "", secret),
       }).pipe(Effect.orDie);
       const queue = yield* Queue.unbounded<string>();
       inbound.set(id, queue);

@@ -7,6 +7,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -19,6 +21,8 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -26,6 +30,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as Git from "../vcs/GitVcsDriver.ts";
 import * as TeamBoard from "./TeamBoard.ts";
 import { BOARD_CROSS_CHAT_PREFIX } from "./TeamBoardMailbox.ts";
+import * as TeamBoardGitTestkit from "./TeamBoardGit.testkit.ts";
 import * as TeamBoardRuntime from "./TeamBoardRuntime.ts";
 
 it.effect(
@@ -40,6 +45,12 @@ it.effect(
       const projectId = ProjectId.make("fixture");
       const instanceId = ProviderInstanceId.make("codex");
       const modelSelection = { instanceId, model: "fixture" };
+      const unsupported = ThreadId.make("second");
+      const sessionId = ProviderSessionId.make("nonsteerable-session");
+      const providerThreadId = ProviderThreadId.make("nonsteerable-thread");
+      const driver = ProviderDriverKind.make("codex");
+      const wakeDispatched = yield* Deferred.make<string>();
+      let unsupportedSteers = 0;
       let repositoryReads = 0;
       const crossChatNotices = new Map<ThreadId, string>();
       const delivered = yield* Deferred.make<void>();
@@ -56,8 +67,60 @@ it.effect(
         TeamBoardRuntime.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
+              TeamBoardGitTestkit.layerLabCheckouts,
               Layer.succeed(TeamBoard.TeamBoard, board),
-              Layer.succeed(ProjectionStore.ProjectionStoreV2, projections),
+              Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+                ...projections,
+                getThreadProviderContext: (id, instance) =>
+                  projections.getThreadProviderContext(id, instance).pipe(
+                    Effect.map((context) =>
+                      id === unsupported
+                        ? {
+                            thread: { ...context.thread, activeProviderThreadId: providerThreadId },
+                            providerThreads: [
+                              {
+                                id: providerThreadId,
+                                driver,
+                                providerInstanceId: instanceId,
+                                providerSessionId: sessionId,
+                                appThreadId: id,
+                                ownerNodeId: null,
+                                nativeThreadRef: null,
+                                nativeConversationHeadRef: null,
+                                status: "active",
+                                firstRunOrdinal: 1,
+                                lastRunOrdinal: 1,
+                                handoffIds: [],
+                                forkedFrom: null,
+                                createdAt: timestamp,
+                                updatedAt: timestamp,
+                              },
+                            ],
+                            providerSessions: [
+                              {
+                                id: sessionId,
+                                driver,
+                                providerInstanceId: instanceId,
+                                status: "running",
+                                cwd: "/lab/second",
+                                model: "fixture",
+                                createdAt: timestamp,
+                                updatedAt: timestamp,
+                                lastError: null,
+                                capabilities: {
+                                  ...CodexProviderCapabilitiesV2,
+                                  turns: {
+                                    ...CodexProviderCapabilitiesV2.turns,
+                                    supportsActiveSteering: false,
+                                  },
+                                },
+                              },
+                            ],
+                          }
+                        : context,
+                    ),
+                  ),
+              }),
               Layer.mock(ProjectStore.ProjectStoreV2)({
                 get: () =>
                   Effect.succeed(
@@ -82,8 +145,11 @@ it.effect(
                 stream: () => Stream.empty,
               }),
               Layer.mock(ThreadManagement.ThreadManagementService)({
-                sendToThread: ({ text, threadId }) =>
+                sendToThread: ({ text, threadId, mode }) =>
                   Effect.gen(function* () {
+                    if (threadId === unsupported && mode === "steer") unsupportedSteers++;
+                    if (threadId === unsupported && mode === "queue")
+                      yield* Deferred.succeed(wakeDispatched, text);
                     if (text.startsWith(BOARD_CROSS_CHAT_PREFIX + "Another chat")) {
                       crossChatNotices.set(threadId, text);
                       if (crossChatNotices.size === 1)
@@ -280,9 +346,26 @@ it.effect(
       expect(board.reserveNotices(outsideChat)).toBeUndefined();
       expect(board.available(outsideChat)).toBe(false);
       expect((yield* board.access(outsideChat, {}).pipe(Effect.exit))._tag).toBe("Failure");
+      expect(unsupportedSteers).toBe(0);
+      const fallback = board.reserveNotices(unsupported);
+      expect(fallback?.text).toContain("Private team finding");
+      yield* fallback!.finish(true);
+      yield* board.access(unsupported, { wait: { on: "first" } });
+      yield* projections.apply({
+        id: EventId.make("idle-waiter"),
+        type: "run.updated",
+        threadId: unsupported,
+        runId: RunId.make(`run-${unsupported}`),
+        occurredAt: timestamp,
+        payload: { ...run(unsupported, "running"), status: "completed", completedAt: timestamp },
+      });
+      yield* board.endRun({ threadId: unsupported, runId: RunId.make(`run-${unsupported}`) });
+      yield* board.endRun({ threadId: children[0]!, runId: RunId.make(`run-${children[0]}`) });
+      expect(yield* Deferred.await(wakeDispatched)).toContain("first stopped");
     }).pipe(
       Effect.provide(
         Layer.mergeAll(ProjectionStore.layerMemory, TeamBoard.layer).pipe(
+          Layer.provide(ServerSettings.layerTest({ teamBoardHandOffs: true })),
           Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "team-board-runtime-" })),
           Layer.provideMerge(NodeServices.layer),
         ),

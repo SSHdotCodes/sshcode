@@ -281,6 +281,11 @@ const FAMILY_LABELS: Readonly<Record<string, string>> = {
   mistral: "Mistral",
   muse: "Muse",
 };
+const ADDITIONAL_FAMILY_LABELS: Readonly<Record<string, string>> = {
+  swe: "Devin SWE",
+  inkling: "Inkling",
+  hy: "Tencent HY",
+};
 
 /** Vendors whose models come in named lines (Claude Opus, GPT Sol), keyed by the token before the line. */
 const LINE_MARKERS: Readonly<Record<string, string>> = {
@@ -315,7 +320,11 @@ export function modelFamilyLabel(family: string): string {
   const [vendor, line] = family.split(":");
   if (line && LINE_MARKERS[vendor!])
     return `${LINE_LABELS[vendor!] ?? FAMILY_LABELS[vendor!]} ${line[0]!.toUpperCase()}${line.slice(1)}`;
-  return FAMILY_LABELS[family] ?? family.replace(/^provider:/, "");
+  return (
+    FAMILY_LABELS[family] ??
+    ADDITIONAL_FAMILY_LABELS[family] ??
+    family.replace(/^(?:provider|instance):/, "")
+  );
 }
 
 /**
@@ -333,15 +342,49 @@ const FAMILY_PATTERNS = [
   ),
 ] as const;
 
+const ADDITIONAL_FAMILY_PATTERNS = [
+  ["swe", /(?:^|[/. :_-])swe(?:[/. :_-]|\d|$)/],
+  ["inkling", /(?:^|[/. :_-])inkling(?:[/. :_-]|\d|$)/],
+  ["mistral", /(?:^|[/. :_-])(?:devstral|codestral|ministral)(?:[/. :_-]|\d|$)/],
+  ["hy", /(?:^|[/. :_-])(?:hy\d+|hunyuan)(?:[/. :_-]|$)/],
+] as const;
+
+type ModelFamilySource = Pick<ServerProviderModel, "slug" | "subProvider" | "family">;
+type ModelFamilyProvider = {
+  readonly driver: string;
+  readonly instanceId?: string;
+  readonly displayName?: string | undefined;
+};
+
 /** Identify the model maker before the harness: Cursor/OpenCode can host several families. */
 export function modelRankingFamily(
-  model: Pick<ServerProviderModel, "slug" | "subProvider" | "family">,
-  provider: { readonly driver: string; readonly displayName?: string | undefined },
+  model: ModelFamilySource,
+  provider: ModelFamilyProvider,
+): string {
+  return resolveModelFamily(model, provider, false);
+}
+
+function resolveModelFamily(
+  model: ModelFamilySource,
+  provider: ModelFamilyProvider,
+  previous: boolean,
 ): string {
   if (model.family) return model.family;
-  const name = `${model.subProvider ?? ""}/${model.slug}`.toLowerCase();
+  const slug = model.slug.toLowerCase();
+  if (!previous) {
+    for (const [family, pattern] of ADDITIONAL_FAMILY_PATTERNS)
+      if (pattern.test(slug)) return family;
+  }
+  const claudeRoute = !previous && provider.driver === "claudeAgent";
+  const name = claudeRoute ? slug : `${model.subProvider?.toLowerCase() ?? ""}/${slug}`;
   for (const [family, pattern] of FAMILY_PATTERNS)
     if (pattern.test(name)) return modelRankingLineFamily(family, name);
+  if (claudeRoute) {
+    const alias = /^(opus|sonnet|haiku|fable)(?:\[1m\])?$/.exec(slug);
+    return alias
+      ? `claude:${alias[1]}`
+      : instanceModelFamily(provider.instanceId ?? provider.driver);
+  }
   const driverFamily = provider.driver === "claudeAgent" ? "claude" : provider.driver;
   if (FAMILY_LABELS[driverFamily]) return driverFamily;
   // Registry harnesses often expose a generic "default" model. Their display
@@ -349,8 +392,33 @@ export function modelRankingFamily(
   const label = provider.displayName?.toLowerCase() ?? "";
   for (const family of ["kimi", "claude", "grok", "gemini", "codex"])
     if (label.includes(family)) return family;
+  if (!previous && provider.driver === "acpRegistry")
+    return instanceModelFamily(provider.instanceId ?? provider.driver);
   const namespace = model.subProvider ?? model.slug.split("/").slice(0, -1).join("/");
   return `provider:${namespace || provider.driver}`.slice(0, 120);
+}
+
+const instanceModelFamily = (instanceId: string) => `instance:${instanceId}`.slice(0, 120);
+
+function previousRankingFamily(
+  model: ModelFamilySource,
+  provider: ModelFamilyProvider,
+  family: string,
+): string | undefined {
+  if (
+    model.family ||
+    (provider.driver !== "acpRegistry" &&
+      provider.driver !== "claudeAgent" &&
+      family !== "swe" &&
+      family !== "inkling" &&
+      family !== "hy" &&
+      family !== "mistral")
+  )
+    return undefined;
+  const previous = resolveModelFamily(model, provider, true);
+  return previous !== family && (previous.startsWith("provider:") || previous === "claude")
+    ? previous
+    : undefined;
 }
 
 export function modelRankingEntryKey(entry: ModelRankingEntry): string {
@@ -362,17 +430,22 @@ function legacyModelRankingFamily(
   entry: LegacyModelRankingEntry,
   instances: ServerSettings["providerInstances"],
   providers: ReadonlyArray<ServerProvider>,
+  previous = false,
 ): string {
   const provider = providers.find((item) => item.instanceId === entry.selection.instanceId);
   const model = provider?.models.find((item) => item.slug === entry.selection.model);
-  return modelRankingFamily(
+  return resolveModelFamily(
     model ?? { slug: entry.selection.model },
     provider ?? {
       driver: instances[entry.selection.instanceId]?.driver ?? entry.selection.instanceId,
+      instanceId: entry.selection.instanceId,
       displayName: instances[entry.selection.instanceId]?.displayName,
     },
+    previous,
   );
 }
+
+const provisionalFamily = (family: string) => /^(?:provider|instance):/.test(family);
 
 /**
  * The earliest ranked member supplies a family's tier/note. Archives preserve
@@ -402,24 +475,28 @@ export function migrateModelRankings(
     // Recover that active group once, then carry only its still-unresolved IDs.
     // Vendor families (Claude, Codex) later split into lines (Claude Opus, GPT Sol); recover them the same way.
     for (const entry of category.entries) {
-      if (
-        !("family" in entry) ||
-        !(entry.family.startsWith("provider:") || LINE_MARKERS[entry.family])
-      )
+      if (!("family" in entry) || !(provisionalFamily(entry.family) || LINE_MARKERS[entry.family]))
         continue;
       const original = category.legacy?.entries.find((saved) => saved.id === entry.id);
       if (!original) continue;
       const members = (category.legacy?.entries ?? []).filter((saved) =>
         entry.pendingLegacyIds
           ? entry.pendingLegacyIds.includes(saved.id)
-          : vendorFamily(legacyModelRankingFamily(saved, instances, [])) === entry.family,
+          : saved.id === entry.id ||
+            vendorFamily(legacyModelRankingFamily(saved, instances, [], true)) === entry.family ||
+            vendorFamily(legacyModelRankingFamily(saved, instances, [])) === entry.family,
       );
       if (
-        !members.some(
-          (saved) =>
-            catalogModel(saved) &&
-            legacyModelRankingFamily(saved, instances, providers) !== entry.family,
-        )
+        !members.some((saved) => {
+          if (legacyModelRankingFamily(saved, instances, providers) === entry.family) return false;
+          // An archived slug can identify a maker even after that release leaves the catalog.
+          return (
+            catalogModel(saved) !== undefined ||
+            (providers.some((provider) => provider.instanceId === saved.selection.instanceId) &&
+              legacyModelRankingFamily(saved, instances, [], true) !==
+                legacyModelRankingFamily(saved, instances, []))
+          );
+        })
       )
         continue;
       const ranked = entry.tier !== undefined || category.order.includes(entry.id);
@@ -493,7 +570,7 @@ export function migrateModelRankings(
         (active) =>
           "family" in active &&
           active.id === entry.id &&
-          active.family.startsWith("provider:") &&
+          provisionalFamily(active.family) &&
           resolved.get(entry.id) === active.family,
       ),
     );
@@ -517,7 +594,7 @@ export function migrateModelRankings(
         };
         byFamily.set(family, saved);
       }
-      if ("selection" in entry && family.startsWith("provider:") && !catalogModel(entry)?.family) {
+      if ("selection" in entry && provisionalFamily(family) && !catalogModel(entry)?.family) {
         const pending = [...(saved.pendingLegacyIds ?? [])];
         if (!pending.includes(entry.id)) pending.push(entry.id);
         saved = { ...saved, pendingLegacyIds: pending };
@@ -704,6 +781,8 @@ export function markSupersededModelsLegacy(
 
 export type ModelRankingContender = {
   readonly family: string;
+  /** Compatibility for saved family-only entries created under a former grouping. */
+  readonly previousFamily?: string;
   readonly selection: ModelSelection;
   readonly label: string;
   readonly providerLabel: string;
@@ -756,6 +835,8 @@ export function modelRankingCatalog(
       const selection = { instanceId: provider.instanceId, model: model.slug };
       const providerLabel = provider.displayName ?? provider.instanceId;
       const replacement = superseded.get(modelRankingSelectionKey(selection));
+      const family = modelRankingFamily(model, provider);
+      const previousFamily = previousRankingFamily(model, provider, family);
       const unavailableReason =
         provider.availability === "unavailable"
           ? "Provider unavailable"
@@ -775,7 +856,8 @@ export function modelRankingCatalog(
                         ? "Legacy model; choose a current model"
                         : null;
       return {
-        family: modelRankingFamily(model, provider),
+        family,
+        ...(previousFamily === undefined ? {} : { previousFamily }),
         selection,
         label: model.name,
         providerLabel,
@@ -810,11 +892,13 @@ export function currentModelRankingCandidate(
     .filter(
       (item) =>
         (item.family === entry.family ||
-          (vendorWide && vendorFamily(item.family) === entry.family)) &&
+          (vendorWide && vendorFamily(item.family) === entry.family) ||
+          item.previousFamily === entry.family) &&
         !item.unavailableReason,
     )
     .sort(
       (a, b) =>
+        Number(a.previousFamily === entry.family) - Number(b.previousFamily === entry.family) ||
         Number(isRouted(a)) - Number(isRouted(b)) ||
         Number(b.isDefault) - Number(a.isDefault) ||
         newerFirst(a, b) ||
@@ -918,7 +1002,9 @@ export function modelRankingRows(
   return [...families]
     .flatMap(([family, entry]) => {
       const candidate = currentModelRankingCandidate(entry, catalog);
-      const internal = /^(?:provider:)?(?:acpRegistry|blackwell(?:[-:]|$))/i.test(family);
+      const internal =
+        /^(?:provider:)?(?:acpRegistry|blackwell(?:[-:]|$))/i.test(family) &&
+        !(family === "provider:acpRegistry" && positions.has(entry.id));
       const background =
         older.has(family) ||
         family.startsWith("provider:") ||
@@ -967,16 +1053,16 @@ export function modelRankingTierLookup(
   return (instanceId, slug) => {
     const provider = providers.find((item) => item.instanceId === instanceId);
     if (!provider) return null;
-    const family = modelRankingFamily(
-      provider.models.find((item) => item.slug === slug) ?? { slug },
-      provider,
-    );
+    const model = provider.models.find((item) => item.slug === slug) ?? { slug };
+    const family = modelRankingFamily(model, provider);
+    const previous = previousRankingFamily(model, provider, family);
     const entry =
       ranked.find((saved) => saved.family === family) ??
       ranked.find(
         (saved) =>
           LINE_MARKERS[saved.family] !== undefined && vendorFamily(family) === saved.family,
-      );
+      ) ??
+      ranked.find((saved) => saved.family === previous);
     return entry ? rankedEntryTier(category, entry) : null;
   };
 }

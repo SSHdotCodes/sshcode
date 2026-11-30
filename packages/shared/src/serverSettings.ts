@@ -15,6 +15,7 @@ import {
   type ProjectSettingsOverrides,
   ProviderDriverKind,
   ProviderInstanceId,
+  REMEMBER_CHAT_RUNTIME_MODE,
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
@@ -476,6 +477,7 @@ export function applyServerSettingsPatch(
   const selectionPatch = patch.textGenerationModelSelection;
   const {
     dismissAccountTipForThread,
+    rememberChatRuntimeMode: runtimeModePick,
     accountTipDismissedThreads,
     migrateModelPreferences,
     setModelFavorites,
@@ -613,8 +615,30 @@ export function applyServerSettingsPatch(
     };
   }
   const next = deepMerge(current, patchForMerge);
+  let projectSettingsOverrides = next.projectSettingsOverrides;
+  if (projectSettingsOverridesPatch !== undefined) {
+    projectSettingsOverrides = Object.fromEntries(
+      Object.entries(
+        mergeProjectSettingsOverridesPatch(projectSettingsOverrides, projectSettingsOverridesPatch),
+      ).filter(([, entry]) => Object.keys(entry).length > 0),
+    );
+  }
+  const rememberChatRuntimeMode = REMEMBER_CHAT_RUNTIME_MODE ? runtimeModePick : undefined;
+  const runtimeProjectId = rememberChatRuntimeMode?.projectId;
+  if (rememberChatRuntimeMode && runtimeProjectId !== undefined) {
+    const override = projectSettingsOverrides[runtimeProjectId];
+    // Keep the current project's explicit default in step with the chat picker.
+    if (override?.defaultRuntimeMode !== undefined) {
+      projectSettingsOverrides = {
+        ...projectSettingsOverrides,
+        [runtimeProjectId]: { ...override, defaultRuntimeMode: rememberChatRuntimeMode.mode },
+      };
+    }
+  }
   const nextWithReplacementsBase = {
     ...next,
+    projectSettingsOverrides,
+    defaultRuntimeMode: rememberChatRuntimeMode?.mode ?? next.defaultRuntimeMode,
     ...(dismissAccountTipForThread === undefined && accountTipDismissedThreads === undefined
       ? {}
       : {
@@ -699,18 +723,6 @@ export function applyServerSettingsPatch(
               ]),
             ),
           },
-        }
-      : {}),
-    ...(projectSettingsOverridesPatch !== undefined
-      ? {
-          projectSettingsOverrides: Object.fromEntries(
-            Object.entries(
-              mergeProjectSettingsOverridesPatch(
-                current.projectSettingsOverrides,
-                projectSettingsOverridesPatch,
-              ),
-            ).filter(([, entry]) => Object.keys(entry).length > 0),
-          ),
         }
       : {}),
     ...(patch.defaultModelSelection !== undefined

@@ -1,4 +1,5 @@
 // @effect-diagnostics globalDate:off -- A fixed instant keeps calendar-window assertions deterministic.
+import { ThreadId, type ThreadUsage } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -8,6 +9,7 @@ import {
   formatPercent,
   formatRelativeHourShort,
   makeWindow,
+  threadUsageRows,
 } from "./usageFormat.ts";
 
 describe("formatPercent", () => {
@@ -124,5 +126,51 @@ describe("hourly usage formatting", () => {
     } finally {
       resolvedOptions.mockRestore();
     }
+  });
+});
+
+describe("threadUsageRows", () => {
+  const emptyTotals = {
+    tokens: {
+      uncachedInputTokens: 0,
+      cachedInputTokens: 0,
+      cacheCreationTokens: 0,
+      outputTokens: 0,
+      reasoningTokens: 0,
+    },
+    costUsd: 0,
+    unpricedTokens: 0,
+  };
+
+  it("labels Subagents telemetry values with run and token units", () => {
+    const singleRun: ThreadUsage = {
+      readAt: "2026-11-29T12:00:00.000Z",
+      allTime: emptyTotals,
+      today: emptyTotals,
+      weeklyShare: null,
+      compactions: { count: 0, summarizedTokens: 0, unknownSizes: 0, last: null },
+      subagentRuns: 1,
+      subagents: [{ model: "qa-balanced", runs: 1, tokens: 0 }],
+      notes: [],
+    };
+    const multiRun: ThreadUsage = {
+      ...singleRun,
+      subagentRuns: 2,
+      subagents: [{ model: "qa-balanced", runs: 2, tokens: 12_500 }],
+    };
+
+    const [singleRow] = threadUsageRows(singleRun, ThreadId.make("t-1"), () => "12:00 PM");
+    expect(singleRow).toMatchObject({
+      label: "Subagents",
+      value: "1 run · 0 tokens",
+      details: ["qa-balanced 1 run · 0 tokens"],
+    });
+
+    const [multiRow] = threadUsageRows(multiRun, ThreadId.make("t-1"), () => "12:00 PM");
+    expect(multiRow).toMatchObject({
+      label: "Subagents",
+      value: "2 runs · 12.5K tokens",
+      details: ["qa-balanced 2 runs · 12.5K tokens"],
+    });
   });
 });

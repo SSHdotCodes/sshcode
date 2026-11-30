@@ -2,6 +2,7 @@ import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Runtime from "effect/Runtime";
 import { Argument, Command } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
@@ -14,6 +15,9 @@ import { appCommand } from "./cli/app.ts";
 import { browserCommand } from "./cli/browser.ts";
 import { connectCommand } from "./cli/connect.ts";
 import { pairCommand } from "./cli/pair.ts";
+import { e2eCommand } from "./cli/e2e.ts";
+import { heavyCommand } from "./cli/heavy.ts";
+import { heavyCommandExitOverride } from "./heavy/queue.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
@@ -87,6 +91,8 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}): T3Cli =>
       serveCommand,
       appCommand,
       pairCommand,
+      e2eCommand,
+      heavyCommand,
       authCommand,
       browserCommand,
       projectCommand,
@@ -114,9 +120,18 @@ export function runCli() {
   dropInheritedAgentSessionMarkers(process.env);
   extendConnectionAttemptTimeout();
   keepOutboundFetchOnHttp1();
-  Command.run(cli, { version: packageJson.version }).pipe(
+  const program = Command.run(cli, { version: packageJson.version }).pipe(
     Effect.scoped,
     Effect.provide(layerCliRuntime),
-    NodeRuntime.runMain,
   );
+  NodeRuntime.runMain(program, {
+    teardown: (exit, onExit) => {
+      const heavyExit = heavyCommandExitOverride();
+      if (heavyExit !== undefined) {
+        onExit(heavyExit);
+        return;
+      }
+      Runtime.defaultTeardown(exit, onExit);
+    },
+  });
 }

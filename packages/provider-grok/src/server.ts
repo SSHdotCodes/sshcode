@@ -4,7 +4,11 @@
  * @module provider-grok/server
  */
 export { GrokDriver, type GrokDriverEnv } from "./server/driver.ts";
-export { GrokAdapterV2Driver, type GrokAdapterV2DriverEnv } from "./server/adapter.ts";
+export {
+  GrokAdapterV2Driver,
+  type GrokAdapterV2DriverEnv,
+  grokMcpDiscoveryInstructions,
+} from "./server/adapter.ts";
 
 export {
   GROK_USAGE_URL,

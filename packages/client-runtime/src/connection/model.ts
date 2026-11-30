@@ -130,10 +130,26 @@ export type PreparedHttpAuthorization =
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
+  /** Where requests go. On an encrypted connection, the pseudo-origin `https://<label>.e2e.invalid`. */
   readonly httpBaseUrl: string;
+  /**
+   * The real address, for what users see and for identity (webhook address, links, favicon and
+   * history keys, update polling, routing). Absent: the same as `httpBaseUrl`. Read it with
+   * {@link displayBaseUrl}.
+   */
+  readonly displayBaseUrl?: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;
+  /** Set on an end-to-end encrypted connection; `socketUrl` is then the route's address. */
+  readonly e2e?: true;
+}
+
+/** The address to show for a connection, or to key its identity by (§8.4). */
+export function displayBaseUrl(
+  connection: Pick<PreparedConnection, "httpBaseUrl" | "displayBaseUrl">,
+): string {
+  return connection.displayBaseUrl ?? connection.httpBaseUrl;
 }
 
 export type SupervisorConnectionPhase =

@@ -23,6 +23,7 @@ import {
   deriveThreadRuntime,
 } from "./threadExecution.ts";
 import { presentThreadShell } from "./models.ts";
+import { threadLinksOf } from "../threadLinks.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import {
   arrayElementsEqual,
@@ -520,7 +521,14 @@ export function threadDetailToShell(
     : undefined;
   const pendingRequest =
     projection.runtimeRequests.find((request) => request.status === "pending") ?? null;
+  const links = threadLinksOf(thread).map((link) => ({
+    id: link.id,
+    anchorThreadId: link.anchorThreadId,
+    memberIds: link.memberIds,
+    ...(link.pausedAt === undefined ? {} : { pausedAt: link.pausedAt }),
+  }));
   const shell = presentThreadShell(environmentId, {
+    ...(links.length === 0 ? {} : { threadLink: links[0]!, threadLinks: links }),
     id: thread.id,
     projectId: thread.projectId,
     title: thread.title,

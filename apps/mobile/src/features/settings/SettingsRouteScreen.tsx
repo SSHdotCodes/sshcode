@@ -147,7 +147,7 @@ function OverviewSwitchRow() {
       icon={{ ios: "binoculars", android: "visibility" }}
       iconTint={SETTINGS_TINT.red}
       label="Overview"
-      subtitle="Prototype: ask what your chats are up to."
+      subtitle="What waits on you across your chats, and questions about them."
       value={enabled}
       onValueChange={setEnabled}
     />

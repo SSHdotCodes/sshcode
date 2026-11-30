@@ -13,7 +13,7 @@ import {
 } from "../../components/FilePreviewModal";
 import { SymbolView } from "../../components/AppSymbol";
 import { VideoThumbnailImage } from "../../components/VideoThumbnailImage";
-import { useAssetUrl } from "../../state/assets";
+import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import { threadMediaPageCommand } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 
@@ -58,7 +58,7 @@ function Tile(props: {
   onPress: () => void;
 }) {
   const target = props.item.target;
-  const asset = useAssetUrl(
+  const asset = useMediaAssetUrl(
     target.type === "asset" ? props.environmentId : null,
     target.type === "asset" ? target.resource : null,
   );

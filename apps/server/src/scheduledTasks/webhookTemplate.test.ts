@@ -1,6 +1,12 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { renderWebhookPrompt, type WebhookRequest } from "./webhookTemplate.ts";
+import {
+  renderWebhookPrompt,
+  templateUsesUnsignedRequestParts,
+  WEBHOOK_UNSIGNED_BLOCK_HEADER,
+  WEBHOOK_UNSIGNED_VALUE_PREFIX,
+  type WebhookRequest,
+} from "./webhookTemplate.ts";
 
 const githubPullRequest: WebhookRequest = {
   method: "POST",
@@ -119,5 +125,53 @@ describe("renderWebhookPrompt", () => {
       githubPullRequest,
     );
     assert.equal(rendered.prompt, "");
+  });
+
+  // Attack: relay modifies unsigned headers, query, method, path, or content-type on a signed hook.
+  it("strips unsigned request parts in strip mode and ignores content-type header", () => {
+    const tampered: WebhookRequest = {
+      ...githubPullRequest,
+      method: "PUT",
+      path: "/api/hooks/tampered",
+      query: "x=evil",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-github-event": "evil_event",
+      },
+    };
+    const rendered = renderWebhookPrompt(
+      "action={{body.action}}|q={{query.x}}|h={{headers.x-github-event}}|H={{headers}}|Q={{query}}|R={{request}}",
+      tampered,
+      "strip",
+    );
+    assert.equal(rendered.prompt, `action=opened|q=|h=|H=|Q=|R=${githubPullRequest.bodyText}`);
+    assert.deepEqual(rendered.missing, ["query.x", "headers.x-github-event", "headers", "query"]);
+  });
+
+  it("marks unsigned request parts with exact agent-facing prefixes in mark mode", () => {
+    const rendered = renderWebhookPrompt(
+      "q={{query.source}}|h={{headers.x-github-event}}|H={{headers}}|Q={{query}}|R={{request}}|m={{query.missing}}",
+      githubPullRequest,
+      "mark",
+    );
+    assert.include(rendered.prompt, `q=${WEBHOOK_UNSIGNED_VALUE_PREFIX}github|`);
+    assert.include(rendered.prompt, `h=${WEBHOOK_UNSIGNED_VALUE_PREFIX}pull_request|`);
+    assert.include(rendered.prompt, `H=${WEBHOOK_UNSIGNED_BLOCK_HEADER}\n{`);
+    assert.include(rendered.prompt, `Q=${WEBHOOK_UNSIGNED_BLOCK_HEADER}\n{`);
+    assert.include(
+      rendered.prompt,
+      `R=${WEBHOOK_UNSIGNED_BLOCK_HEADER}\nPOST /api/hooks/task-1?source=github\n`,
+    );
+    assert.isTrue(rendered.prompt.endsWith("|m="));
+    assert.deepEqual(rendered.missing, ["query.missing"]);
+  });
+
+  it("detects templates that reference unsigned request parts", () => {
+    assert.isFalse(templateUsesUnsignedRequestParts("Review {{body.pull_request.url}} {{body}}"));
+    assert.isTrue(templateUsesUnsignedRequestParts("Event {{headers.x-github-event}}"));
+    assert.isTrue(templateUsesUnsignedRequestParts("All {{headers}}"));
+    assert.isTrue(templateUsesUnsignedRequestParts("Query {{ query.x }}"));
+    assert.isTrue(templateUsesUnsignedRequestParts("All {{query}}"));
+    assert.isTrue(templateUsesUnsignedRequestParts("Raw {{request}}"));
   });
 });

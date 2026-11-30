@@ -1,3 +1,4 @@
+import { assistantRowEnters, isFreshTimestamp } from "../../lib/feedEntrance";
 import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
 import { BotInboundNote, BotWakeNote } from "../bots/BotChat";
 import { botInboundLines, botWakeMessageId } from "../bots/botInboundNotes";
@@ -70,9 +71,13 @@ import {
   type OrchestrationV2UserMessageInputIntent,
   type OrchestrationV2ProjectedTurnItem,
   type RunId,
+  type ThreadLinkPeer,
   type TurnItemId,
   type UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
+import { harnessMascotAgentId } from "@t3tools/shared/harnessMascots";
+import { HarnessMascot } from "../../components/HarnessMascot";
+import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { formatSteerWaitElapsed, type SteerWait } from "@t3tools/client-runtime/state/steer-wait";
 import {
   collectAssistantCitations,
@@ -294,15 +299,12 @@ import { AgentCard, AgentCardSkeleton, CardReplyGlyph } from "./AgentCard";
 import { htmlRenderRowHeight, ThreadHtmlRender } from "./HtmlRenderWebView";
 import { ThreadMcpApp } from "./McpAppWebView";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
-import {
-  assetEnvironment,
-  useAssetUrl,
-  useAssetUrlState,
-  useRefreshAssetUrl,
-} from "../../state/assets";
+import { assetEnvironment, useRefreshAssetUrl } from "../../state/assets";
+import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { usePreparedConnection } from "../../state/session";
 import {
+  useEnvironmentServerConfig,
   useLinkedThreadTitle,
   useLiveThreadLinkLabels,
   useThreadShell,
@@ -361,15 +363,6 @@ const THREAD_FEED_USER_ENTER = FadeInUp.duration(180)
 const THREAD_FEED_ASSISTANT_ENTER = FadeIn.duration(180)
   .easing(THREAD_FEED_MESSAGE_EASING)
   .reduceMotion(ReduceMotion.System);
-
-// Entering animations must only play for rows born just now — LegendList
-// remounts rows when they scroll back into view, and replaying an entrance for
-// old content would be its own kind of jank.
-const FRESH_ENTRY_WINDOW_MS = 3_000;
-function isFreshTimestamp(input: string): boolean {
-  const timestamp = Date.parse(input);
-  return Number.isFinite(timestamp) && Date.now() - timestamp < FRESH_ENTRY_WINDOW_MS;
-}
 
 export interface ThreadFeedHistoryControls {
   readonly hasMoreHistory: boolean;
@@ -592,7 +585,7 @@ function MessageAttachmentImage(props: {
     }),
     [props.attachmentId, props.name, props.mimeType],
   );
-  const uri = useAssetUrl(props.environmentId, resource);
+  const uri = useMediaAssetUrl(props.environmentId, resource);
   const refreshAssetUrl = useRefreshAssetUrl(props.environmentId, resource);
   const retriedImage = useRef(false);
   const imageStyle = useResolveClassNames(props.className);
@@ -741,7 +734,7 @@ function MessageAttachmentFile(props: {
     ? "PDF"
     : (attachment.name.match(/\.([a-z0-9]{1,8})$/i)?.[1]?.toUpperCase() ?? "File");
   const sizeLabel = formatAttachmentSize(attachment.sizeBytes);
-  const thumbnailUrl = useAssetUrl(
+  const thumbnailUrl = useMediaAssetUrl(
     props.environmentId,
     videoType === null
       ? null
@@ -797,6 +790,12 @@ function MessageAttachmentFile(props: {
         await downloadAndShareAttachment({
           url,
           attachment,
+          resource: {
+            _tag: "attachment",
+            attachmentId: attachment.id,
+            fileName: attachment.name,
+            mimeType: attachment.mimeType,
+          },
           signal: controller.signal,
           sourceIdentifier,
         });
@@ -1269,6 +1268,8 @@ function FoldedMessageRow(props: {
   readonly anchorKey: string;
   readonly symbolName: AppSymbolName;
   readonly symbolTintClassName: string;
+  /** Drawn in place of the symbol, such as a linked chat's mascot. */
+  readonly icon?: ReactNode;
   readonly label: string;
   readonly preview: string;
   readonly status?: string | null;
@@ -1305,12 +1306,14 @@ function FoldedMessageRow(props: {
         }}
       >
         <WorkLogIconSlot>
-          <SymbolView
-            name={props.symbolName}
-            size={18}
-            tintColorClassName={props.symbolTintClassName}
-            type="monochrome"
-          />
+          {props.icon ?? (
+            <SymbolView
+              name={props.symbolName}
+              size={18}
+              tintColorClassName={props.symbolTintClassName}
+              type="monochrome"
+            />
+          )}
         </WorkLogIconSlot>
         <WorkLogLabel>
           <Text className="font-t3-medium text-foreground-muted">{props.label}</Text>
@@ -1352,6 +1355,7 @@ function AgentMessageRow(props: {
   readonly anchorKey: string;
   readonly environmentId: EnvironmentId;
   readonly senderThreadId?: ThreadId;
+  readonly linkedPeer?: ThreadLinkPeer;
   readonly text: string;
   readonly inputIntent?: OrchestrationV2UserMessageInputIntent;
   readonly status?: OrchestrationV2TurnItemStatus;
@@ -1364,9 +1368,15 @@ function AgentMessageRow(props: {
   const navigation = useNavigation();
   const senderThreadId = props.senderThreadId;
   const senderTitle = useLinkedThreadTitle(props.environmentId, senderThreadId);
+  const privateLabel = usePrivacyLabel();
+  const linkedPeer = props.linkedPeer;
   const presentation = resolveAgentMessagePresentation({
     text: props.text,
     senderTitle,
+    linkedPeerTitle:
+      linkedPeer === undefined
+        ? null
+        : privateLabel("Chat", senderThreadId ?? linkedPeer.linkId, linkedPeer.title),
     inputIntent: props.inputIntent,
     status: props.status,
   });
@@ -1376,6 +1386,11 @@ function AgentMessageRow(props: {
       anchorKey={props.anchorKey}
       symbolName="bubble.left.and.bubble.right"
       symbolTintClassName="accent-adaptive-sky-600-400"
+      icon={
+        linkedPeer === undefined ? undefined : (
+          <LinkedPeerMascot environmentId={props.environmentId} peer={linkedPeer} />
+        )
+      }
       label={presentation.label}
       preview={presentation.preview}
       status={presentation.status}
@@ -1404,6 +1419,36 @@ function AgentMessageRow(props: {
         </Pressable>
       ) : null}
     </FoldedMessageRow>
+  );
+}
+
+function linkedPeerDriver(
+  config: ReturnType<typeof useEnvironmentServerConfig>,
+  peer: ThreadLinkPeer,
+): string {
+  const instanceId = peer.providerInstanceId;
+  return (
+    config?.providers.find((candidate) => candidate.instanceId === instanceId)?.driver ??
+    instanceId.split(":")[0] ??
+    instanceId
+  );
+}
+
+/** The linked chat's agent, drawn as its harness mascot like the Mac timeline. */
+function LinkedPeerMascot(props: {
+  readonly environmentId: EnvironmentId;
+  readonly peer: ThreadLinkPeer;
+}) {
+  const config = useEnvironmentServerConfig(props.environmentId);
+  const instanceId = props.peer.providerInstanceId;
+  const driver = linkedPeerDriver(config, props.peer);
+  return (
+    <HarnessMascot
+      driver={driver}
+      agentId={harnessMascotAgentId(driver, config?.settings.providerInstances[instanceId]?.config)}
+      size={18}
+      still
+    />
   );
 }
 
@@ -2153,6 +2198,7 @@ function renderFeedEntry(
           anchorKey={entry.id}
           environmentId={props.environmentId}
           senderThreadId={message.senderThreadId}
+          {...(message.linkedPeer === undefined ? {} : { linkedPeer: message.linkedPeer })}
           text={renderedText}
           inputIntent={message.agentWasWaiting ? undefined : message.inputIntent}
           status={message.projectedItem?.item.status}
@@ -2180,7 +2226,7 @@ function renderFeedEntry(
     // bubbles: wide markdown blocks cause children to be positioned at
     // intrinsic width before the container is clamped, overlapping the
     // timestamp/copy button row. Pinning the width removes that pass.
-    const enterAnimated = isFreshTimestamp(message.createdAt);
+    const enterAnimated = assistantRowEnters(message);
     const assistantImageAttachments = attachments.filter(isImageAttachment);
     return (
       <Animated.View
@@ -2651,6 +2697,8 @@ function DiscordFeedRow(props: {
   readonly avatar?: ReturnType<typeof discordAvatarIdentity> | undefined;
   readonly grouped: boolean;
 }) {
+  const privateLabel = usePrivacyLabel();
+  const config = useEnvironmentServerConfig(props.discord ? props.environmentId : null);
   if (!props.discord) {
     if (
       props.casualVoice &&
@@ -2670,27 +2718,32 @@ function DiscordFeedRow(props: {
     }
     return props.children;
   }
-  if (props.entry.type === "message")
+  if (props.entry.type === "message") {
+    const message = props.entry.message;
+    // A linked chat's message carries that chat's title and harness, not this chat's.
+    const peer = message.role === "assistant" ? undefined : message.linkedPeer;
     return (
       <DiscordMessage
         author={
-          props.entry.message.role === "assistant"
+          message.role === "assistant"
             ? props.agentLabel
-            : props.entry.message.senderThreadId
-              ? "Agent"
-              : "You"
+            : peer
+              ? // Never the bare title: a chat renamed "You" must not read as the person.
+                `From “${privateLabel("Chat", message.senderThreadId ?? peer.linkId, peer.title)}”`
+              : message.senderThreadId
+                ? "Agent"
+                : "You"
         }
-        assistant={
-          props.entry.message.role === "assistant" || Boolean(props.entry.message.senderThreadId)
-        }
-        driver={props.agentDriver}
-        avatar={props.avatar}
+        assistant={message.role === "assistant" || Boolean(message.senderThreadId) || !!peer}
+        driver={peer ? linkedPeerDriver(config, peer) : props.agentDriver}
+        avatar={peer ? undefined : props.avatar}
         timestamp={props.entry.message.createdAt}
         grouped={props.grouped && props.entry.message.role !== "assistant"}
       >
         {props.children}
       </DiscordMessage>
     );
+  }
   if (props.entry.type === "activity-group" || props.entry.type === "work-toggle")
     return (
       <View className="my-1 ml-[52px] rounded border-l-[3px] border-primary bg-card px-2 py-1">

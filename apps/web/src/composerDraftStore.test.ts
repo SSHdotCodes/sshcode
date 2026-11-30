@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import {
   defaultInstanceIdForDriver,
+  DEFAULT_RUNTIME_MODE,
   EnvironmentId,
   MessageId,
   ProjectId,
@@ -1322,7 +1323,7 @@ describe("composerDraftStore project draft thread mapping", () => {
       branch: "feature/test",
       worktreePath: "/tmp/worktree-test",
       envMode: "worktree",
-      runtimeMode: "full-access",
+      runtimeMode: DEFAULT_RUNTIME_MODE,
       interactionMode: "default",
       createdAt: "2026-01-01T00:00:00.000Z",
     });
@@ -1333,7 +1334,7 @@ describe("composerDraftStore project draft thread mapping", () => {
       branch: "feature/test",
       worktreePath: "/tmp/worktree-test",
       envMode: "worktree",
-      runtimeMode: "full-access",
+      runtimeMode: DEFAULT_RUNTIME_MODE,
       interactionMode: "default",
       createdAt: "2026-01-01T00:00:00.000Z",
     });

@@ -3,8 +3,8 @@ import {
   currentOverviewThread,
   makeOverviewThreadId,
   OVERVIEW_ENABLED_STORAGE_KEY,
-  overviewModelSelection,
   overviewEntries,
+  overviewFailure,
   overviewIsWorking,
   overviewMessageText,
   type OverviewEntry,
@@ -14,8 +14,8 @@ import {
   OVERVIEW_THREAD_TITLE,
   type EnvironmentId,
   type MessageId,
+  type ModelSelection,
   type OrchestrationV2ShellSnapshot,
-  type ServerProvider,
   type OrchestrationMessageContext,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
@@ -25,37 +25,35 @@ import { useCallback, useMemo, useState } from "react";
 import { newMessageId, randomUUID } from "../lib/utils";
 import { useThreadProjection } from "../state/entities";
 import { threadEnvironment } from "../state/threads";
-import { serverEnvironment } from "../state/server";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useLocalStorage } from "./useLocalStorage";
+import { useNowMinute } from "./useNowMinute";
 import { useScratchProject } from "./useScratchProject";
 
 const NO_SNAPSHOT_ATOM = Atom.make<OrchestrationV2ShellSnapshot | null>(null).pipe(
   Atom.withLabel("overview:no-snapshot"),
-);
-const NO_PROVIDERS_ATOM = Atom.make<ReadonlyArray<ServerProvider> | null>(null).pipe(
-  Atom.withLabel("overview:no-providers"),
 );
 
 export function useOverviewEnabled() {
   return useLocalStorage(OVERVIEW_ENABLED_STORAGE_KEY, true, Schema.Boolean);
 }
 
-/** The machine's one Overview conversation, which keeps its history, and sending to it. */
-export function useOverview(environmentId: EnvironmentId | null) {
+/**
+ * The machine's Overview conversation, which keeps its history, and sending to
+ * it on `selection`. A conversation started on another account is left alone.
+ */
+export function useOverview(environmentId: EnvironmentId | null, selection: ModelSelection | null) {
   const snapshot = useAtomValue(
     environmentId === null ? NO_SNAPSHOT_ATOM : threadEnvironment.snapshotAtom(environmentId),
   );
-  const thread = useMemo(() => currentOverviewThread(snapshot?.threads ?? []), [snapshot]);
+  const instanceId = selection?.instanceId;
+  const thread = useMemo(
+    () => currentOverviewThread(snapshot?.threads ?? [], instanceId),
+    [snapshot, instanceId],
+  );
   const projection = useThreadProjection(
     environmentId === null || thread === null ? null : { environmentId, threadId: thread.id },
   )?.projection;
-  const providers = useAtomValue(
-    environmentId === null
-      ? NO_PROVIDERS_ATOM
-      : serverEnvironment.providersValueAtom(environmentId),
-  );
-  const modelSelection = useMemo(() => overviewModelSelection(providers), [providers]);
   const startTurn = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
   const { openScratchProject } = useScratchProject();
   // Shown until the server echoes the message back.
@@ -72,7 +70,7 @@ export function useOverview(environmentId: EnvironmentId | null) {
   const send = useCallback(
     async (text: string, context?: OrchestrationMessageContext) => {
       const trimmed = text.trim();
-      if (environmentId === null || trimmed.length === 0) return;
+      if (environmentId === null || selection === null || trimmed.length === 0) return;
       const messageId = newMessageId();
       const createdAt = new Date().toISOString();
       const message = {
@@ -107,14 +105,14 @@ export function useOverview(environmentId: EnvironmentId | null) {
           input: {
             threadId: makeOverviewThreadId(randomUUID()),
             message,
-            modelSelection,
+            modelSelection: selection,
             runtimeMode: "full-access",
             interactionMode: "default",
             bootstrap: {
               createThread: {
                 projectId: project.id,
                 title: OVERVIEW_THREAD_TITLE,
-                modelSelection,
+                modelSelection: selection,
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 branch: null,
@@ -132,8 +130,12 @@ export function useOverview(environmentId: EnvironmentId | null) {
         setError(cause instanceof Error ? cause.message : "Overview couldn't send that.");
       }
     },
-    [environmentId, modelSelection, openScratchProject, startTurn, thread],
+    [environmentId, openScratchProject, selection, startTurn, thread],
   );
 
-  return { threadId: thread?.id ?? null, entries, working, error, send };
+  const nowMinute = useNowMinute();
+  // A run that fails inside the conversation says why instead of going quiet.
+  const failure = working ? null : overviewFailure(thread, Date.parse(`${nowMinute}:00.000Z`));
+
+  return { threadId: thread?.id ?? null, entries, working, error, failure, send };
 }

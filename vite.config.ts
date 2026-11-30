@@ -364,6 +364,34 @@ export default defineConfig({
         rules: { "t3code/no-hermes-unsupported-apis": "error" },
       },
       {
+        // design-v3 §8.6 and A-E10a: environment I/O goes through the encrypted session.
+        files: ["apps/web/src/**", "apps/mobile/src/**", "packages/client-runtime/src/**"],
+        excludeFiles: ["**/*.test.ts", "**/*.test.tsx", "**/*.test-fixtures.ts"],
+        rules: { "t3code/no-plaintext-environment-io": "error" },
+      },
+      {
+        files: ["packages/client-runtime/src/e2e/**", "packages/shared/src/e2e/client/**"],
+        excludeFiles: ["**/*.test.ts", "**/*.test-fixtures.ts"],
+        rules: { "t3code/no-plaintext-environment-io": ["error", { bufferedAmount: true }] },
+      },
+      {
+        // Reviewed list. External or bundled only: never an environment URL.
+        files: [
+          "apps/mobile/src/features/settings/environment-maintenance.ts",
+          "apps/web/src/components/settings/AcpRegistryIcon.tsx",
+          "apps/web/src/components/settings/OpenSourceLicenses.tsx",
+          "apps/web/src/openVsxThemes.ts",
+          "apps/web/src/terminal/ghostty/runtime.ts",
+          "apps/web/src/threadNotifications.ts",
+          // Waiting for their conversion piece (each still fails closed on an encrypted connection):
+          // E15c channels.
+          "apps/mobile/src/features/browser/PreviewStreamWebView.tsx",
+          "packages/client-runtime/src/device/stream.ts",
+          "packages/client-runtime/src/preview/serverBrowserStream.ts",
+        ],
+        rules: { "t3code/no-plaintext-environment-io": "off" },
+      },
+      {
         // Reviewed native and third-party interop boundaries that cannot consume a className.
         files: [
           "apps/mobile/src/features/archive/ArchivedThreadsScreen.tsx",

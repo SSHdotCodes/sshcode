@@ -172,6 +172,7 @@ async function importAttachment(
   const url = resolveAssetUrl(connection.value.httpBaseUrl, result.value.relativeUrl);
   if (!url) throw new Error("Attachment URL unavailable");
   const temporary = await downloadAttachmentForPreview({
+    resource: { _tag: "attachment", attachmentId: record.attachmentId, fileName: record.name },
     attachment: { name: record.name, mimeType: record.mimeType },
     url,
     signal,

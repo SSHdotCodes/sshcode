@@ -6,6 +6,7 @@ import type {
   TeamBoardSnapshot,
   ThreadId,
 } from "@t3tools/contracts";
+import { TEAM_BOARD_CLAUSE_START } from "@t3tools/shared/teamBoardNote";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
@@ -19,9 +20,8 @@ export const PRESENCE_MS = 10 * 60_000;
 export const NOTICE_BATCH_MS = 2 * 60_000;
 export const TEAM_BOARD_TOOL = "team_board";
 export const TEAM_BOARD_DESCRIPTION =
-  "Use with live siblings. Claim path or path#symbol before shared edits. New posts arrive by steer or with your next SSHCode tool result. Don't poll with read. Read for missing details. Writes include unread posts. Reuse handoffs. Done releases claims. Reply to replace a pin.";
-export const TEAM_BOARD_CLAUSE =
-  "Claim exact paths or path#symbols on team_board before shared edits. Ask the owner if held. Reuse matching handoffs before editing. Post only what changes a sibling's work. New posts arrive by steer or with your next SSHCode tool result. Don't poll with read. Read when a receipt lacks needed details. Writes include unread posts. Done releases claims.";
+  "Claim path or path#symbol. Done releases claims. Reuse handoffs. Notices arrive by steer or tool result. Up to 3 direct or person notes carry for 24h on open boards. Read for details. Don't poll. Writes include unread posts.";
+export const TEAM_BOARD_CLAUSE = `${TEAM_BOARD_CLAUSE_START} Ask the owner if held. Reuse handoffs. Post what changes a sibling's work. Notices arrive by steer or tool result. Up to 3 direct or person notes carry for 24h on open boards. Read for details. Don't poll. Writes include unread posts. Done releases claims. Reply to replace a pin.`;
 export const EMPTY_BOARD_READ = "Nothing new. New posts reach you automatically.";
 export const NO_BOARD_SIBLINGS = "No sibling subagents right now.";
 export const EMPTY_BOARD_STATE = "Board is empty.";
@@ -102,6 +102,18 @@ export interface OpenPush {
   readonly ended?: ReadonlyArray<EndedMember>;
   readonly liveEdits?: ReadonlyArray<{ readonly threadId: ThreadId; readonly edit: StoredEdit }>;
   readonly pairs?: ReadonlyArray<BoardPair>;
+  readonly waits?: ReadonlyArray<BoardWait>;
+  readonly dependencies?: ReadonlyArray<Pick<BoardWait, "waiter" | "on">>;
+}
+
+export interface BoardWait {
+  readonly id: string;
+  readonly on: NodeId;
+  readonly onThreadId?: ThreadId;
+  readonly waiter: NodeId;
+  readonly target: BoardTarget;
+  readonly files?: ReadonlyArray<string>;
+  readonly settled?: true;
 }
 
 export interface EndedMember {
@@ -116,13 +128,14 @@ export type StoredEdit = Omit<EditState, "committed"> & {
 
 export interface ArchivedPush extends Omit<
   OpenPush,
-  "ended" | "liveEdits" | "pairs" | "namesByThread" | "implicitNotices"
+  "ended" | "liveEdits" | "pairs" | "namesByThread" | "implicitNotices" | "waits"
 > {
   readonly id: string;
   readonly endedAt: number;
   readonly posts: ReadonlyArray<StoredPost>;
   readonly files: ReadonlyArray<TeamBoardFile>;
   readonly overlapCount: number;
+  readonly memberThreads?: Readonly<Record<string, ThreadId>>;
 }
 
 export interface BoardStats {

@@ -572,3 +572,112 @@ describe("progressive composer controls", () => {
     }
   });
 });
+
+describe("resolveRestingComposerControlsLayout priority narrowing (blockSpecs)", () => {
+  const baseWidths = {
+    gap: 4,
+    naturalFixedWidth: 158,
+    minimumFixedWidth: 52,
+    overflowWidth: 34,
+  };
+
+  it("hides an off fast bolt (absorbed by traits) before collapsing traits label", () => {
+    // picker 158, traits 137/50, speed 28, default mode 50.
+    // All inline: 158 + 137 + 28 + 50 + 12 = 385.
+    // Speed absorbed into traits: 158 + 137 + 50 + 8 = 353 (no overflow button).
+    // Traits icon-only + speed absorbed: 158 + 50 + 50 + 8 = 266.
+    const measurement = {
+      ...baseWidths,
+      blockWidths: [137, 28, 50],
+      iconOnlyBlockWidths: [50, 28, 50],
+      blockSpecs: [
+        { id: "traits", iconOnlyPriority: 2, hidePriority: 4 },
+        { id: "speed", hidePriority: 1, absorbedByBlockId: "traits" },
+        { id: "mode", iconOnlyPriority: 5, hidePriority: 6 },
+      ],
+    };
+
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 385 })).toMatchObject({
+      hiddenBlockIds: [],
+      iconOnlyBlockIds: [],
+      showOverflow: false,
+      visible: true,
+    });
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 360 })).toMatchObject({
+      hiddenBlockIds: ["speed"],
+      iconOnlyBlockIds: [],
+      showOverflow: false,
+      visible: true,
+    });
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 352 })).toMatchObject({
+      hiddenBlockIds: ["speed"],
+      iconOnlyBlockIds: ["traits"],
+      showOverflow: false,
+      visible: true,
+    });
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 260 })).toMatchObject({
+      hiddenBlockIds: ["traits", "speed"],
+      iconOnlyBlockIds: ["traits"],
+      showOverflow: true,
+      visible: true,
+    });
+  });
+
+  it("collapses traits label before hiding an active fast bolt", () => {
+    const measurement = {
+      ...baseWidths,
+      blockWidths: [137, 28, 50],
+      iconOnlyBlockWidths: [50, 28, 50],
+      blockSpecs: [
+        { id: "traits", iconOnlyPriority: 2, hidePriority: 4 },
+        { id: "speed", hidePriority: 3 },
+        { id: "mode", iconOnlyPriority: 5, hidePriority: 6 },
+      ],
+    };
+
+    // Traits icon-only + lit bolt + mode = 158 + 50 + 28 + 50 + 12 = 298.
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 320 })).toMatchObject({
+      hiddenBlockIds: [],
+      iconOnlyBlockIds: ["traits"],
+      showOverflow: false,
+      visible: true,
+    });
+    // Below 298, lit bolt and traits both move into overflow so the overflow dot can flag speed.
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 280 })).toMatchObject({
+      hiddenBlockIds: ["traits", "speed"],
+      showOverflow: true,
+      visible: true,
+    });
+  });
+
+  it("never moves a non-default permission mode into overflow and keeps its label while picker can shrink", () => {
+    // Non-default Supervised mode = 130 natural / 50 icon-only.
+    const measurement = {
+      ...baseWidths,
+      blockWidths: [137, 28, 130],
+      iconOnlyBlockWidths: [50, 28, 50],
+      blockSpecs: [
+        { id: "traits", iconOnlyPriority: 2, hidePriority: 4 },
+        { id: "speed", hidePriority: 1, absorbedByBlockId: "traits" },
+        { id: "mode", iconOnlyPriority: 6, neverOverflow: true },
+      ],
+    };
+
+    // At 311px: traits + speed overflow, Supervised stays visible with its full label
+    // because picker (min 52) + Supervised (130) + overflow (34) + 8 = 224 <= 311.
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 311 })).toMatchObject({
+      hiddenBlockIds: ["traits", "speed"],
+      iconOnlyBlockIds: ["traits"],
+      showOverflow: true,
+      visible: true,
+    });
+
+    // Even at 180px (below 224), Supervised collapses its label last but still never overflows.
+    expect(resolveRestingComposerControlsLayout({ ...measurement, hostWidth: 180 })).toMatchObject({
+      hiddenBlockIds: ["traits", "speed"],
+      iconOnlyBlockIds: ["traits", "mode"],
+      showOverflow: true,
+      visible: true,
+    });
+  });
+});

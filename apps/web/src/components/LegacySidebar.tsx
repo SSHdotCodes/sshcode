@@ -1,4 +1,14 @@
-import { useOpenChatBeside } from "../hooks/useOpenChatBeside";
+import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
+import { isSplittableChat, useOpenChatBeside } from "../hooks/useOpenChatBeside";
+import { useSplitChatStore } from "../splitChatStore";
+import { LinkChatDialogFor, useUnlinkChat } from "./chat/LinkChatDialog";
+import {
+  linkedPeerIds,
+  threadLinkMenuItems,
+  threadLinkWith,
+} from "@t3tools/client-runtime/thread-links";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import { serverEnvironment } from "../state/server";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
@@ -93,6 +103,7 @@ import {
   readThreadShell,
   useSidebarProjects,
   useThreadShells,
+  useServerConfigs,
   useThreadShellsForProjectRefs,
   waitForProjectRemoval,
 } from "../state/entities";
@@ -446,6 +457,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const localLastVisitedAt = useUiStateStore((state) => state.threadLastVisitedAtById[threadKey]);
   const lastVisitedAt = resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt);
   const isSelected = useThreadSelectionStore((state) => state.selectedThreadKeys.has(threadKey));
+  const isSplitSecondary = useSplitChatStore((state) => {
+    const split = state.split;
+    if (!split || isActive) return false;
+    return split.panes.some((ref) => scopedThreadKey(ref) === threadKey);
+  });
   const runningTerminalIds = useThreadRunningTerminalIds({
     environmentId: thread.environmentId,
     threadId: thread.id,
@@ -771,9 +787,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           "relative isolate flex h-8 w-full min-w-0 cursor-pointer select-none items-center gap-2 overflow-hidden rounded-md px-2 text-left text-xs outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring group-data-[collapsible=icon]:hidden [&>span:last-child]:truncate [&>svg:not([class*='size-'])]:size-4 [&>svg]:shrink-0 [&>svg]:text-sidebar-muted-foreground",
           isActive
             ? "bg-sidebar-row-active font-medium text-sidebar-foreground hover:bg-sidebar-row-active"
-            : isSelected
-              ? "bg-sidebar-row-selected text-sidebar-foreground hover:bg-sidebar-row-active"
-              : "text-sidebar-muted-foreground/80 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+            : isSplitSecondary
+              ? "bg-sidebar-row-active/55 text-sidebar-foreground hover:bg-sidebar-row-active"
+              : isSelected
+                ? "bg-sidebar-row-selected text-sidebar-foreground hover:bg-sidebar-row-active"
+                : "text-sidebar-muted-foreground/80 hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
           isFileDragOver && "ring-1 ring-inset ring-primary/70",
         )}
         onClick={handleRowClick}
@@ -822,6 +840,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             </a>
           ) : null}
           {threadStatus && <ThreadStatusLabel status={threadStatus} />}
+          {linkedPeerIds(thread).length > 0 ? <LinkedChatGlyph thread={thread} /> : null}
           {canOperateThread && !privacy && renamingThreadKey === threadKey ? (
             <input
               ref={handleRenameInputRef}
@@ -1203,6 +1222,9 @@ interface SidebarProjectItemProps {
 
 const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjectItemProps) {
   const openBeside = useOpenChatBeside();
+  const serverConfigs = useServerConfigs();
+  const unlinkChat = useUnlinkChat();
+  const [linkDialogFor, setLinkDialogFor] = useState<ScopedThreadRef | null>(null);
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const {
@@ -2360,9 +2382,22 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         thread.environmentId,
         AuthOrchestrationOperateScope,
       );
+      // This layout has no guest sharing item, so Link follows Open beside.
+      const supportsLink =
+        serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLinks === true;
+      const linkItems = threadLinkMenuItems({
+        thread,
+        supported: supportsLink,
+        permitted:
+          supportsLink &&
+          appAtomRegistry.get(
+            serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
+          ),
+      });
       const clicked = await api.contextMenu.show(
         [
           { id: "open-beside", label: "Open beside" },
+          ...linkItems,
           ...(thread.branch
             ? [{ id: "new-thread-on-branch", label: `New chat on ${thread.branch}` }]
             : []),
@@ -2384,6 +2419,32 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
       if (clicked === "open-beside") {
         await openBeside(threadRef);
+        return;
+      }
+      if (clicked === "open-linked-chat") {
+        const peerId = linkedPeerIds(thread)[0];
+        if (peerId === undefined) return;
+        const peerRef = { environmentId: thread.environmentId, threadId: peerId };
+        // Side by side with this chat when both can split, otherwise just go to it.
+        if (isSplittableChat(threadRef) && isSplittableChat(peerRef))
+          await openBeside(peerRef, threadRef);
+        else await navigateToThread(peerRef);
+        return;
+      }
+      if (clicked === "link-chat" || clicked === "unlink-chat") {
+        // The grant can change while the native menu is open.
+        if (
+          !appAtomRegistry.get(
+            serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
+          )
+        )
+          return;
+        if (clicked === "link-chat") setLinkDialogFor(threadRef);
+        else {
+          const peerId = linkedPeerIds(thread)[0];
+          const link = peerId === undefined ? undefined : threadLinkWith(thread, peerId);
+          if (link !== undefined) unlinkChat(threadRef, link.id);
+        }
         return;
       }
       if (clicked === "project-settings") {
@@ -2479,6 +2540,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
       copyPathToClipboard,
       copyThreadIdToClipboard,
       openBeside,
+      navigateToThread,
+      serverConfigs,
+      unlinkChat,
       deleteThread,
       handleNewThread,
       isMobile,
@@ -2494,6 +2558,9 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
 
   return (
     <>
+      {linkDialogFor ? (
+        <LinkChatDialogFor threadRef={linkDialogFor} onClose={() => setLinkDialogFor(null)} />
+      ) : null}
       <div className="group/project-header relative">
         <SidebarMenuButton
           ref={isManualProjectSorting ? dragHandleProps?.setActivatorNodeRef : undefined}

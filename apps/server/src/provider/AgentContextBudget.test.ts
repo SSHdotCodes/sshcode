@@ -1,14 +1,28 @@
+import {
+  linkedPeerPrompt,
+  LINK_PEER_REPLY_NOTICE,
+  LINK_PEER_RESTART_DENIED,
+  LINK_PEER_TEXT_ONLY,
+  LINK_PEER_WRITE_DENIED,
+  LINK_SUBAGENT_DENIED,
+  quietHistoryFrame,
+  threadLinkAwareness,
+} from "../orchestration-v2/ThreadLinks.ts";
 import * as DebugLog from "../debug/DebugLog.ts";
 import { QaSandbox } from "../preview/QaSandbox.ts";
 import { ComputerUseService } from "../computer/ComputerUseService.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AGENT_SUBAGENT_LEVELS,
+  AGENT_TOKEN_LEVELS,
   DEFAULT_AGENT_BEHAVIOR,
+  CommandId,
   EnvironmentId,
   MessageId,
   ProviderInstanceId,
   ThreadId,
+  type AgentBehaviorLevels,
 } from "@t3tools/contracts";
 import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -49,6 +63,10 @@ import { ProjectService } from "../project/ProjectService.ts";
 import { ProjectSetupScriptRunner } from "../project/ProjectSetupScriptRunner.ts";
 import { PullRequestReviewGuideService } from "../pullRequest/PullRequestReviewGuideService.ts";
 import { ScheduledTaskService } from "../scheduledTasks/ScheduledTaskService.ts";
+import {
+  WEBHOOK_UNSIGNED_BLOCK_HEADER,
+  WEBHOOK_UNSIGNED_VALUE_PREFIX,
+} from "../scheduledTasks/webhookTemplate.ts";
 import { SecretRequests } from "../secrets/SecretRequests.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { SourceControlRepositoryService } from "../sourceControl/SourceControlRepositoryService.ts";
@@ -61,6 +79,7 @@ import {
 import {
   orchestrationInstructionsFor,
   registerAgentBehavior,
+  registerHeavyOptIn,
   t3AcpInstructionState,
   t3AcpPromptWithInstructions,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
@@ -75,32 +94,43 @@ import { auditToolSchemas } from "../../../../scripts/lib/agentQuality.ts";
 import { EMPTY_BOARD_STATE, TEAM_BOARD_CLAUSE, TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import {
+  agentToolCatalog,
   agentToolDiscoveryCatalog,
+  agentToolListForScope,
   agentToolListVisible,
   rewriteToolsListBody,
   type ToolsListTransform,
   type ToolsCatalogTransform,
   withGeminiSafeEnums,
+  withTeamBoardHandOffs,
   withTeamBoardToolMeta,
 } from "../mcp/AgentToolCatalog.ts";
-import { withCompactAgentCatalog } from "../mcp/EagerAgentToolCatalog.ts";
+import {
+  callerIgnoresOutputSchema,
+  deferredMcpHarness,
+  withCompactAgentCatalog,
+  withoutOutputSchema,
+} from "../mcp/EagerAgentToolCatalog.ts";
 import {
   deferMcpCatalog,
   deferMcpCatalogFor,
   deferMcpCatalogLow,
-  deferredMcpHarness,
 } from "../mcp/DeferredMcpCatalog.ts";
 import { PreviewSnapshotTool } from "../mcp/toolkits/preview/tools.ts";
 import { Tool } from "effect/ai";
 import { buildCodexDeveloperInstructions } from "./CodexDeveloperInstructions.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import { antigravityMcpDiscoveryInstructions } from "./acp/AntigravityAcpSupport.ts";
+import { ANTIGRAVITY_FRAMING_NOTE } from "./acp/AntigravityFramingNote.ts";
+import { prependAcpPromptNote } from "@t3tools/provider-acp/server/adapter";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import { agentFixedText } from "./AgentTokenCost.ts";
 import { RESTART_LOST_REQUEST_NOTE } from "../orchestration-v2/RestartBackgroundNote.ts";
 import { DEFAULT_AGENT_TOOL_POLICY, DEFAULT_BOT_PERMISSIONS } from "@t3tools/contracts";
 import { botInstructions, memoryNotes } from "../bots/botInstructions.ts";
 import { setBotThreads } from "../bots/botsRuntime.ts";
 import type { McpInvocationScope } from "../mcp/McpInvocationContext.ts";
+import * as MergeTaskMcpServiceTestkit from "../mcp/MergeTaskMcpService.testkit.ts";
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
@@ -119,6 +149,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
+  MergeTaskMcpServiceTestkit.layerStub,
   Layer.mock(McpProviderSessions)({}),
   Layer.mock(OrchestratorV2)({}),
   Layer.mock(PreviewAutomationBroker)({}),
@@ -303,16 +334,29 @@ const toolListBytes = (
   part: "input" | "output",
   transform?: ToolsListTransform,
   includeTool: (name: string) => boolean = (name) => name !== TEAM_BOARD_TOOL,
+  boardHandOffs = false,
 ) =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
+    if (part === "output" && transform !== undefined) {
+      return utf8Bytes(
+        JSON.stringify(
+          mcp.tools
+            .filter(({ tool }) => includeTool(tool.name))
+            .map(({ tool }) => transform({ ...tool }).outputSchema)
+            .filter((schema) => schema !== undefined),
+        ),
+      );
+    }
     return utf8Bytes(
       JSON.stringify(
         mcp.tools
           .filter(({ tool }) => includeTool(tool.name))
           .map(({ tool }) => {
             if (part === "output") return tool.outputSchema ?? null;
-            const advertised = transform ? transform({ ...tool }) : tool;
+            const advertised = withTeamBoardHandOffs(boardHandOffs)(
+              transform ? transform({ ...tool }) : { ...tool },
+            );
             return {
               name: advertised.name,
               description: advertised.description,
@@ -353,7 +397,7 @@ const toolInventory = Effect.gen(function* () {
   };
 }).pipe(
   Effect.provide(
-    McpHttpServer.layerAgentTools.pipe(
+    Layer.mergeAll(McpHttpServer.layerAgentTools, McpHttpServer.layerMergeTaskToolkit).pipe(
       Layer.provideMerge(McpServer.McpServer.layer),
       Layer.provide(toolHandlerServices),
     ),
@@ -366,9 +410,12 @@ it.effect("the eager catalog round-trips and compiles with the MCP SDK", () =>
     const catalog = mcp.tools.map(({ tool }) => tool);
     const boardTool = catalog.find(({ name }) => name === TEAM_BOARD_TOOL)!;
     for (const advertised of [boardTool, withCompactAgentCatalog({ ...boardTool })]) {
-      expect(advertised.description).toContain("your next SSHCode tool result");
-      expect(advertised.description).toContain("Don't poll with read.");
-      expect(advertised.description).toContain("Read for missing details.");
+      expect(advertised.description).toContain("by steer or tool result");
+      expect(advertised.description).toContain(
+        "Up to 3 direct or person notes carry for 24h on open boards.",
+      );
+      expect(advertised.description).toContain("Don't poll.");
+      expect(advertised.description).toContain("Read for details.");
       expect(advertised.description).toContain("Writes include unread posts");
       expect(advertised.description).toContain("Done releases claims");
     }
@@ -558,7 +605,13 @@ it.effect("keeps forbidden guidance words out of every tool description", () => 
 
 it.effect("agent context matches the committed budget", () =>
   Effect.gen(function* () {
-    const discovery = agentToolDiscoveryCatalog((name) => name !== TEAM_BOARD_TOOL);
+    const inventoryNames = new Set(agentToolCatalog.map(({ name }) => name));
+    const discoveryWithoutBoard = (name: string) =>
+      inventoryNames.has(name) && name !== TEAM_BOARD_TOOL;
+    const discovery = agentToolDiscoveryCatalog(discoveryWithoutBoard);
+    const compactDiscovery = agentToolDiscoveryCatalog(
+      (name) => discoveryWithoutBoard(name) && name !== "show_card",
+    );
     const caller = {
       environmentId: EnvironmentId.make("board-budget"),
       requestNamespace: "board-budget",
@@ -639,6 +692,7 @@ it.effect("agent context matches the committed budget", () =>
     const deferredBytes = (
       includeBoard: boolean,
       transform: ToolsCatalogTransform = deferMcpCatalog,
+      boardHandOffs = false,
     ) =>
       Effect.gen(function* () {
         const server = yield* McpServer.McpServer;
@@ -647,12 +701,16 @@ it.effect("agent context matches the committed budget", () =>
         );
         return utf8Bytes(
           JSON.stringify(
-            transform(visible.map(({ tool }) => withCompactAgentCatalog({ ...tool }))),
+            transform(
+              visible.map(({ tool }) =>
+                withTeamBoardHandOffs(boardHandOffs)(withCompactAgentCatalog({ ...tool })),
+              ),
+            ),
           ),
         );
       }).pipe(
         Effect.provide(
-          McpHttpServer.layerAgentTools.pipe(
+          Layer.mergeAll(McpHttpServer.layerAgentTools, McpHttpServer.layerMergeTaskToolkit).pipe(
             Layer.provideMerge(McpServer.McpServer.layer),
             Layer.provide(toolHandlerServices),
           ),
@@ -667,20 +725,92 @@ it.effect("agent context matches the committed budget", () =>
       eagerCards: false,
       eagerTeamBoard: true,
     });
+    const boardInput = (enabled: boolean) =>
+      toolListBytes(
+        McpHttpServer.layerAgentTools,
+        "input",
+        withCompactAgentCatalog,
+        (name) => name === TEAM_BOARD_TOOL,
+        enabled,
+      );
+    const untouchedPrompt = "Keep the original prompt.\n";
+    expect(linkedPeerPrompt(undefined, untouchedPrompt)).toBe(untouchedPrompt);
+    const linkedId = ThreadId.make("review");
+    const linkedPeer = {
+      id: linkedId,
+      title: "Review",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "Codex" },
+    };
+    const peerFrame = linkedPeerPrompt(
+      {
+        linkId: CommandId.make("review-link"),
+        title: linkedPeer.title,
+        providerInstanceId: linkedPeer.modelSelection.instanceId,
+      },
+      "Hello\nAgain",
+      linkedId,
+    );
+    const headerEnd = peerFrame.indexOf("\n") + 1;
+    expect(
+      utf8Bytes(
+        threadLinkAwareness({
+          peer: {
+            id: ThreadId.make("x".repeat(64)),
+            title: "界".repeat(200),
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "界".repeat(200),
+            },
+          },
+          directory: "/very/deep/" + "界".repeat(200),
+        }),
+      ),
+    ).toBeLessThanOrEqual(300);
     const measured = {
+      linkedChatAwarenessBytes: utf8Bytes(
+        threadLinkAwareness({
+          peer: linkedPeer,
+          directory: "/repo",
+        }),
+      ),
+      linkedChatReadOnlyAwarenessBytes: utf8Bytes(
+        threadLinkAwareness({ peer: linkedPeer, directory: "/repo", canSend: false }),
+      ),
+      linkedPeerMessageHeaderBytes: utf8Bytes(peerFrame.slice(0, headerEnd)),
+      linkedPeerQuotePrefixBytesPerLine:
+        (utf8Bytes(peerFrame.slice(headerEnd)) - utf8Bytes("Hello\nAgain")) / 2,
+      linkedPeerReplyNoticeBytes: utf8Bytes(LINK_PEER_REPLY_NOTICE),
+      linkedPeerRestartRefusalBytes: utf8Bytes(LINK_PEER_RESTART_DENIED),
+      linkedPeerWriteRefusalBytes: utf8Bytes(LINK_PEER_WRITE_DENIED),
+      linkedSubagentRefusalBytes: utf8Bytes(LINK_SUBAGENT_DENIED),
+      linkedPeerTextOnlyRefusalBytes: utf8Bytes(LINK_PEER_TEXT_ONLY),
+      linkedQuietHistoryFrameBytes: utf8Bytes(quietHistoryFrame("")),
+      unlinkedChatPromptAddedBytes:
+        utf8Bytes(linkedPeerPrompt(undefined, untouchedPrompt)) - utf8Bytes(untouchedPrompt),
+
       teamBoardWithoutSiblingsBytes:
         utf8Bytes(
-          agentToolDiscoveryCatalog((name) => name !== TEAM_BOARD_TOOL || boardVisible(false)),
+          agentToolDiscoveryCatalog(
+            (name) =>
+              discoveryWithoutBoard(name) || (name === TEAM_BOARD_TOOL && boardVisible(false)),
+          ),
         ) - utf8Bytes(discovery),
       teamBoardDiscoveryAddedBytes:
         utf8Bytes(
-          agentToolDiscoveryCatalog((name) => name !== TEAM_BOARD_TOOL || boardVisible(true)),
+          agentToolDiscoveryCatalog(
+            (name) =>
+              discoveryWithoutBoard(name) || (name === TEAM_BOARD_TOOL && boardVisible(true)),
+          ),
         ) - utf8Bytes(discovery),
       teamBoardDeferredCatalogAddedBytes: (yield* deferredBytes(true)) - ordinaryDeferredBytes,
       teamBoardHighDeferredCatalogAddedBytes:
         (yield* deferredBytes(true, highDeferred)) - ordinaryHighDeferredBytes,
       teamBoardLowDeferredCatalogAddedBytes:
         (yield* deferredBytes(true, liveLowDeferred)) - ordinaryLowDeferredBytes,
+      teamBoardHandOffsEagerAddedBytes: (yield* boardInput(true)) - (yield* boardInput(false)),
+      teamBoardHandOffsLowDeferredAddedBytes:
+        (yield* deferredBytes(true, liveLowDeferred, true)) -
+        (yield* deferredBytes(true, liveLowDeferred)),
       teamBoardSubagentClauseAddedBytes: utf8Bytes(
         `${BOARD_NOTICE_PREFIX}${TEAM_BOARD_CLAUSE} ${EMPTY_BOARD_STATE}\n\n`,
       ),
@@ -709,6 +839,21 @@ it.effect("agent context matches the committed budget", () =>
         projectComposerContextForProvider({ text: `Use ${citation}`, records: [] }),
       ),
       subagentOrchestrationBytes: utf8Bytes(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT),
+      heavyClauseAddedBytes: (() => {
+        registerHeavyOptIn((threadId) => threadId === "heavy-thread");
+        const priorCliPath = process.env.T3CODE_CLI_PATH;
+        process.env.T3CODE_CLI_PATH = "/test/t3";
+        try {
+          return (
+            utf8Bytes(orchestrationInstructionsFor("heavy-thread")) -
+            utf8Bytes(orchestrationInstructionsFor("plain-thread"))
+          );
+        } finally {
+          if (priorCliPath === undefined) delete process.env.T3CODE_CLI_PATH;
+          else process.env.T3CODE_CLI_PATH = priorCliPath;
+          registerHeavyOptIn(() => false);
+        }
+      })(),
       subagentAcpBootstrapAddedBytes:
         utf8Bytes(
           t3AcpPromptWithInstructions({
@@ -729,6 +874,20 @@ it.effect("agent context matches the committed budget", () =>
         0,
       ),
       restartLostRequestNoteBytes: utf8Bytes(RESTART_LOST_REQUEST_NOTE),
+      webhookUnsignedValuePrefixBytes: utf8Bytes(WEBHOOK_UNSIGNED_VALUE_PREFIX),
+      webhookUnsignedBlockHeaderBytes: utf8Bytes(WEBHOOK_UNSIGNED_BLOCK_HEADER),
+      antigravityFramingNoteAddedBytes:
+        utf8Bytes(
+          prependAcpPromptNote([{ type: "text", text: prompt }], ANTIGRAVITY_FRAMING_NOTE)
+            .flatMap((block) => (block.type === "text" ? [block.text] : []))
+            .join(""),
+        ) - utf8Bytes(prompt),
+      antigravityNormalPromptAddedBytes:
+        utf8Bytes(
+          prependAcpPromptNote([{ type: "text", text: prompt }], undefined)
+            .flatMap((block) => (block.type === "text" ? [block.text] : []))
+            .join(""),
+        ) - utf8Bytes(prompt),
       codexBackgroundWakeAsciiBytes: utf8Bytes(
         codexBackgroundCommandDetail({
           command: "a".repeat(201),
@@ -783,15 +942,43 @@ it.effect("agent context matches the committed budget", () =>
         withCompactAgentCatalog,
       ),
       antigravityMcpDiscoveryCatalogBytes: discoveryBytes(
-        antigravityMcpDiscoveryInstructions(discovery),
+        antigravityMcpDiscoveryInstructions(compactDiscovery),
       ),
-      kimiMcpDiscoveryCatalogBytes: discoveryBytes(kimiMcpDiscoveryInstructions(discovery)),
+      kimiMcpDiscoveryCatalogBytes: discoveryBytes(kimiMcpDiscoveryInstructions(compactDiscovery)),
       codexMcpDiscoveryCatalogBytes: utf8Bytes(
         codex.additionalContext?.t3_code_tool_catalog?.value ?? "",
       ),
       agentMcpToolOutputSchemaJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
         "output",
+      ),
+      strippedAgentMcpToolOutputSchemaJsonBytes: yield* toolListBytes(
+        McpHttpServer.layerAgentTools,
+        "output",
+        withoutOutputSchema,
+      ),
+      museBootstrapAddedBytes: utf8Bytes(
+        `<t3_code_orchestration_instructions>${(t3OrchestrationSystemPrompt(true) ?? "").trim()}</t3_code_orchestration_instructions>\n\n${buildRuntimeInstructions({ harness: "Muse Code" })}\n\n`,
+      ),
+      // Pi's extension appends the rules the adapter renders at launch, at Settings' levels.
+      piSystemBytes: utf8Bytes(
+        `${orchestrationInstructionsFor(undefined).trim()}\n\n${buildRuntimeInstructions({ harness: "Pi" })}`,
+      ),
+      lowTokenPiSystemBytes: (() => {
+        registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, tokens: "low" }));
+        try {
+          return utf8Bytes(
+            `${orchestrationInstructionsFor(undefined).trim()}\n\n${buildRuntimeInstructions({ harness: "Pi" })}`,
+          );
+        } finally {
+          registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+        }
+      })(),
+      openCodeMcpDiscoveryCatalogBytes: utf8Bytes(
+        `\n\nAvailable t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: name, limit: 1}).\n${discovery}`,
+      ),
+      piMcpDiscoveryCatalogBytes: utf8Bytes(
+        `\n\nAvailable t3-code MCP tools. For a tool absent from your current definitions, use tool_search with its exact name and limit 1, then call it.\n${discovery}`,
       ),
       // Settings > Bots, counted only while Bots are on with a bot.
       botInstructionsBytes: botInstructionBytes(false),
@@ -821,6 +1008,22 @@ it.effect("agent context matches the committed budget", () =>
               }),
             ) - utf8Bytes(prompt);
           const lowSubagent = utf8Bytes(orchestrationInstructionsFor(undefined, () => true, true));
+          registerAgentBehavior(() => ({
+            ...DEFAULT_AGENT_BEHAVIOR,
+            tokens: "low",
+            subagents: "low",
+          }));
+          const lowTokenLowSubagentsOrchestrationBytes = utf8Bytes(
+            orchestrationInstructionsFor(undefined),
+          );
+          registerAgentBehavior(() => ({
+            ...DEFAULT_AGENT_BEHAVIOR,
+            tokens: "low",
+            subagents: "high",
+          }));
+          const lowTokenHighSubagentsOrchestrationBytes = utf8Bytes(
+            orchestrationInstructionsFor(undefined),
+          );
 
           registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, tokens: "high" }));
           const highClaude = utf8Bytes(claudeSystemAppend());
@@ -838,6 +1041,8 @@ it.effect("agent context matches the committed budget", () =>
             lowTokenCodexAdditionalContextBytes: lowCodex,
             lowTokenAcpBootstrapAddedBytes: lowAcp,
             lowTokenSubagentOrchestrationBytes: lowSubagent,
+            lowTokenLowSubagentsOrchestrationBytes,
+            lowTokenHighSubagentsOrchestrationBytes,
             lowTokenDeferredMcpCatalogJsonBytes: ordinaryLowDeferredBytes,
             highTokenClaudeSystemAppendBytes: highClaude,
             highTokenCodexAdditionalContextBytes: highCodex,
@@ -871,11 +1076,40 @@ it.effect("agent context matches the committed budget", () =>
     expect(measured.highTokensEagerAgentMcpToolListJsonBytes).toBeLessThan(35_000);
     expect(measured.lowTokenDeferredMcpCatalogJsonBytes).toBeLessThanOrEqual(4_000);
     expect(
-      measured.lowTokenDeferredMcpCatalogJsonBytes + measured.teamBoardLowDeferredCatalogAddedBytes,
+      measured.lowTokenDeferredMcpCatalogJsonBytes +
+        measured.teamBoardLowDeferredCatalogAddedBytes +
+        measured.teamBoardHandOffsLowDeferredAddedBytes,
     ).toBeLessThanOrEqual(4_000);
     expect(measured.deferredMcpCatalogHighTokensJsonBytes).toBeLessThan(14_000);
     expect(measured).toEqual(budget);
   }),
+);
+
+it.effect("advertises board wait and plan inputs only when handoffs are enabled", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const tool = mcp.tools.find(({ tool }) => tool.name === TEAM_BOARD_TOOL)?.tool;
+    expect(tool).toBeDefined();
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [tool] } });
+    const catalog = (enabled: boolean) =>
+      JSON.parse(
+        rewriteToolsListBody(body, new Set(["1"]), () => true, withTeamBoardHandOffs(enabled)),
+      ).result.tools[0];
+    expect(catalog(false).inputSchema.properties).not.toHaveProperty("wait");
+    expect(catalog(false).inputSchema.properties).not.toHaveProperty("plan");
+    expect(catalog(false).outputSchema.properties).not.toHaveProperty("mergePlan");
+    expect(catalog(true).inputSchema.properties).toHaveProperty("wait");
+    expect(catalog(true).inputSchema.properties).toHaveProperty("plan");
+    expect(catalog(true).inputSchema.properties.wait.properties).toHaveProperty("cancel");
+    expect(catalog(true).outputSchema).toEqual(catalog(false).outputSchema);
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerAgentTools.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(toolHandlerServices),
+      ),
+    ),
+  ),
 );
 
 it("keeps removed prompt mechanics in their advertised tool descriptions", () => {
@@ -909,3 +1143,360 @@ it("keeps removed prompt mechanics in their advertised tool descriptions", () =>
   ])
     expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).toContain(policy);
 });
+
+it.effect(
+  "measures every harness across token and subagent levels and verifies withoutOutputSchema preserves model-facing fields",
+  () =>
+    Effect.gen(function* () {
+      const mcp = yield* McpServer.McpServer;
+      const rawTools = mcp.tools.map(({ tool }) => ({ ...tool }) as Record<string, unknown>);
+
+      // Mechanical byte-identity proof: withoutOutputSchema drops only outputSchema.
+      const beforeModelFields = JSON.stringify(
+        rawTools.map(({ outputSchema: _o, ...rest }) => rest),
+      );
+      const strippedRaw = rawTools.map((tool) => withoutOutputSchema({ ...tool }));
+      expect(strippedRaw.every((tool) => !("outputSchema" in tool))).toBe(true);
+      expect(JSON.stringify(strippedRaw)).toBe(beforeModelFields);
+
+      const providerInstances: Readonly<
+        Record<string, { readonly driver: string; readonly config?: unknown }>
+      > = {
+        claudeAgent: { driver: "claudeAgent" },
+        codex: { driver: "codex" },
+        antigravity: { driver: "antigravity" },
+        grok: { driver: "grok" },
+        opencode: { driver: "opencode" },
+        cursor: { driver: "cursor" },
+        muse: { driver: "muse" },
+        pi: { driver: "pi" },
+        devin: { driver: "acpRegistry", config: { agentId: "devin" } },
+        kimi: { driver: "acpRegistry", config: { agentId: "kimi" } },
+        hermes: { driver: "acpRegistry", config: { agentId: "hermes" } },
+        "mistral-vibe": { driver: "acpRegistry", config: { agentId: "mistral-vibe" } },
+        "qwen-code": { driver: "acpRegistry", config: { agentId: "qwen-code" } },
+        "github-copilot-cli": { driver: "acpRegistry", config: { agentId: "github-copilot-cli" } },
+        "acp-generic": { driver: "acpRegistry", config: { agentId: "other" } },
+      };
+
+      const harnesses = [
+        "claudeAgent",
+        "codex",
+        "antigravity",
+        "grok",
+        "opencode-v2",
+        "opencode-v1",
+        "cursor",
+        "muse",
+        "pi",
+        "devin",
+        "kimi",
+        "hermes",
+        "mistral-vibe",
+        "qwen-code",
+        "github-copilot-cli",
+        "acp-generic",
+      ] as const;
+
+      const prompt = "Continue.";
+      const rows: Array<{
+        readonly harness: string;
+        readonly tokens: AgentBehaviorLevels["tokens"];
+        readonly subagents: AgentBehaviorLevels["subagents"];
+        readonly toolCount: number;
+        readonly instrBytes: number;
+        readonly discBytes: number;
+        readonly wireInBytes: number;
+        readonly wireOutBytes: number;
+        readonly estTokensNoOut: number;
+      }> = [];
+
+      try {
+        for (const tokens of AGENT_TOKEN_LEVELS) {
+          for (const subagents of AGENT_SUBAGENT_LEVELS) {
+            const behavior: AgentBehaviorLevels = { ...DEFAULT_AGENT_BEHAVIOR, tokens, subagents };
+            registerAgentBehavior(() => behavior);
+            const subagentsAllowed = subagents !== "none";
+            const chatControls = { subagentsEnabled: () => subagentsAllowed };
+
+            for (const harness of harnesses) {
+              const instanceKey = harness.startsWith("opencode-") ? "opencode" : harness;
+              const scope = {
+                environmentId: EnvironmentId.make("env-matrix"),
+                requestNamespace: `thread:${harness}`,
+                thread: {
+                  threadId: ThreadId.make(`thread-${harness}`),
+                  providerInstanceId: ProviderInstanceId.make(instanceKey),
+                },
+                capabilities: new Set(["orchestration", "device", "preview"]),
+                issuedAt: 1,
+              } as unknown as McpInvocationScope;
+
+              const listInfo = agentToolListForScope(
+                { policy: DEFAULT_AGENT_TOOL_POLICY, agentBehavior: behavior, providerInstances },
+                scope,
+                chatControls,
+                () => false,
+              );
+              const visibleTools = rawTools.filter((tool) => listInfo.visible(String(tool.name)));
+              const lowTokens = tokens === "low";
+              const useCompact = lowTokens || listInfo.deferred !== undefined || listInfo.compact;
+              const useGemini = harness === "antigravity";
+              const stripOutput = callerIgnoresOutputSchema(providerInstances, instanceKey);
+
+              let advertised = visibleTools.map((tool) => {
+                let next = { ...tool };
+                if (useCompact) next = withCompactAgentCatalog(next);
+                if (stripOutput) next = withoutOutputSchema(next);
+                if (useGemini) next = withGeminiSafeEnums(next);
+                return next;
+              });
+              if (lowTokens || listInfo.deferred !== undefined) {
+                advertised = deferMcpCatalogFor({
+                  low: lowTokens,
+                  eagerCards: listInfo.eagerCards,
+                  eagerTeamBoard: false,
+                })(advertised) as Array<Record<string, unknown>>;
+              }
+
+              const wireInBytes = utf8Bytes(
+                JSON.stringify(
+                  advertised.map((tool) => ({
+                    name: tool.name,
+                    description: tool.description,
+                    inputSchema: tool.inputSchema,
+                  })),
+                ),
+              );
+              const wireOutBytes = utf8Bytes(
+                JSON.stringify(
+                  advertised
+                    .filter((tool) => tool.outputSchema !== undefined)
+                    .map((tool) => tool.outputSchema),
+                ),
+              );
+              const discoveryPlain = lowTokens ? "" : agentToolDiscoveryCatalog(listInfo.visible);
+
+              let instrBytes = 0;
+              let discBytes = 0;
+              if (harness === "claudeAgent") {
+                const { systemPrompt } = makeClaudeQueryOptions({
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make(CLAUDE_PROVIDER),
+                    model: "claude-opus-5-5",
+                  },
+                  nativeThreadId: "matrix",
+                  resume: false,
+                  cwd: null,
+                  mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+                  subagentsEnabled: () => subagentsAllowed,
+                });
+                instrBytes = utf8Bytes(
+                  typeof systemPrompt === "object" && "append" in systemPrompt
+                    ? systemPrompt.append
+                    : "",
+                );
+              } else if (harness === "codex") {
+                const turn = yield* buildCodexTurnStartParams({
+                  nativeThreadId: "matrix",
+                  codexInput: [{ type: "text", text: prompt, text_elements: [] }],
+                  runtimePolicy: {
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    cwd: null,
+                  },
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("codex"),
+                    model: "gpt-6.2-sol",
+                  },
+                  hasT3Mcp: true,
+                  browserToolsAvailable: true,
+                  deviceToolsAvailable: true,
+                  toolDiscoveryCatalog: discoveryPlain,
+                });
+                instrBytes = Object.entries(turn.additionalContext ?? {})
+                  .filter(([key]) => key !== "t3_code_tool_catalog")
+                  .reduce((sum, [, entry]) => sum + utf8Bytes(entry.value), 0);
+                discBytes = utf8Bytes(turn.additionalContext?.t3_code_tool_catalog?.value ?? "");
+              } else if (harness === "antigravity" || harness === "kimi") {
+                const baseState = t3AcpInstructionState({
+                  ...(harness === "antigravity" ? { runtimeHarness: "Antigravity" } : {}),
+                  interactionMode: "default",
+                  hasT3Mcp: true,
+                  subagentsEnabled: subagentsAllowed,
+                });
+                const withDisc = t3AcpInstructionState({
+                  ...baseState,
+                  toolDiscoveryInstructions: discoveryPlain
+                    ? harness === "antigravity"
+                      ? antigravityMcpDiscoveryInstructions(discoveryPlain)
+                      : kimiMcpDiscoveryInstructions(discoveryPlain)
+                    : undefined,
+                });
+                instrBytes =
+                  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state: baseState })) -
+                  utf8Bytes(prompt);
+                discBytes =
+                  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state: withDisc })) -
+                  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state: baseState }));
+              } else if (harness === "opencode-v2" || harness === "opencode-v1") {
+                instrBytes = utf8Bytes(
+                  [
+                    buildRuntimeInstructions({ harness: "OpenCode" }),
+                    t3OrchestrationSystemPrompt(true, undefined, () => subagentsAllowed, false),
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                );
+                discBytes =
+                  harness === "opencode-v2" && discoveryPlain
+                    ? utf8Bytes(
+                        `\n\nAvailable t3-code MCP tools. Find a deferred tool's definition with Code Mode search({query: name, limit: 1}).\n${discoveryPlain}`,
+                      )
+                    : 0;
+              } else if (harness === "cursor") {
+                instrBytes =
+                  utf8Bytes(
+                    `${t3OrchestrationPromptForFirstRun({
+                      prompt,
+                      runOrdinal: 1,
+                      hasT3Mcp: true,
+                      subagentsEnabled: () => subagentsAllowed,
+                    })}\n\n${buildRuntimeInstructions({ harness: "Cursor" })}`,
+                  ) - utf8Bytes(prompt);
+              } else if (harness === "muse") {
+                const rules = t3OrchestrationSystemPrompt(
+                  true,
+                  undefined,
+                  () => subagentsAllowed,
+                  false,
+                );
+                instrBytes = utf8Bytes(
+                  `${
+                    rules === undefined
+                      ? ""
+                      : `<t3_code_orchestration_instructions>${rules.trim()}</t3_code_orchestration_instructions>\n\n`
+                  }${buildRuntimeInstructions({ harness: "Muse Code" })}\n\n`,
+                );
+              } else if (harness === "pi") {
+                instrBytes = utf8Bytes(
+                  orchestrationInstructionsFor(undefined, () => subagentsAllowed, false).trim(),
+                );
+                // At Low, t3_tool's own description is the index.
+                discBytes =
+                  !lowTokens && advertised.length > 0
+                    ? utf8Bytes(
+                        `\n\nAvailable t3-code MCP tools. For a tool absent from your current definitions, use tool_search with its exact name and limit 1, then call it.\n${advertised
+                          .map((tool) => {
+                            const desc = String(tool.description ?? "");
+                            const purpose = desc.split(/(?<=[.!?])\s|\n/u, 1)[0]?.trim();
+                            const title = (tool.annotations as { title?: string } | undefined)
+                              ?.title;
+                            return `${tool.name} — ${purpose && purpose.length <= 120 ? purpose : (title ?? tool.name)}`;
+                          })
+                          .join("\n")}`,
+                      )
+                    : 0;
+              } else {
+                const baseState = t3AcpInstructionState({
+                  interactionMode: "default",
+                  hasT3Mcp: true,
+                  subagentsEnabled: subagentsAllowed,
+                });
+                instrBytes =
+                  utf8Bytes(t3AcpPromptWithInstructions({ prompt, state: baseState })) -
+                  utf8Bytes(prompt);
+              }
+
+              // Settings' cost line measures with production code; it must match these bytes.
+              if (harness === "claudeAgent" || harness === "codex" || harness === "antigravity") {
+                const fixed = agentFixedText({
+                  harness: harness === "claudeAgent" ? "claudeCode" : harness,
+                  instanceId: instanceKey,
+                  current: {
+                    policy: DEFAULT_AGENT_TOOL_POLICY,
+                    agentBehavior: behavior,
+                    providerInstances,
+                    grading: true,
+                    teamBoardHandOffs: false,
+                  },
+                  capabilities: new Set(["orchestration", "device", "preview"]),
+                  tools: rawTools,
+                });
+                expect(fixed?.rulesBytes, `${harness} ${tokens}/${subagents}`).toBe(
+                  instrBytes + discBytes,
+                );
+                if (harness === "antigravity") expect(fixed?.toolBytes).toBe(wireInBytes);
+                if (harness !== "antigravity" && subagents === "default") {
+                  expect(instrBytes).toBe(
+                    tokens === "low"
+                      ? budget.lowTokenClaudeSystemAppendBytes
+                      : tokens === "high"
+                        ? budget.highTokenClaudeSystemAppendBytes
+                        : budget.claudeSystemAppendBytes,
+                  );
+                }
+              }
+
+              rows.push({
+                harness,
+                tokens,
+                subagents,
+                toolCount: advertised.length,
+                instrBytes,
+                discBytes,
+                wireInBytes,
+                wireOutBytes,
+                estTokensNoOut: Math.ceil((instrBytes + discBytes + wireInBytes) / 4),
+              });
+            }
+          }
+        }
+      } finally {
+        registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+      }
+
+      expect(rows.length).toBe(
+        harnesses.length * AGENT_TOKEN_LEVELS.length * AGENT_SUBAGENT_LEVELS.length,
+      );
+      for (const stripped of [
+        "claudeAgent",
+        "antigravity",
+        "grok",
+        "kimi",
+        "hermes",
+        "qwen-code",
+      ]) {
+        const row = rows.find(
+          (entry) =>
+            entry.harness === stripped &&
+            entry.tokens === "default" &&
+            entry.subagents === "default",
+        );
+        expect(row?.wireOutBytes, stripped).toBe(2);
+      }
+      for (const kept of [
+        "codex",
+        "opencode-v2",
+        "pi",
+        "cursor",
+        "mistral-vibe",
+        "github-copilot-cli",
+      ]) {
+        const row = rows.find(
+          (entry) =>
+            entry.harness === kept && entry.tokens === "default" && entry.subagents === "default",
+        );
+        expect(row?.wireOutBytes, kept).toBeGreaterThan(60_000);
+      }
+
+      yield* Effect.promise(() => writeAgentQualityArtifact("harness-context-matrix", { rows }));
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAgentTools.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(toolHandlerServices),
+        ),
+      ),
+    ),
+);

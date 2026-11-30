@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   connectionCatalogDisplayUrl,
+  displayBaseUrl,
   hasRelayRoute,
   type EnvironmentPresentation as BaseEnvironmentPresentation,
 } from "@t3tools/client-runtime/connection";
@@ -92,6 +93,12 @@ export function usePrimaryEnvironment(): EnvironmentPresentation | null {
 export function useEnvironmentHttpBaseUrl(environmentId: EnvironmentId | null): string | null {
   const prepared = usePreparedConnection(environmentId);
   return Option.isSome(prepared) ? prepared.value.httpBaseUrl : null;
+}
+
+/** The environment's real address, for what users see and identity keys (§8.4). */
+export function useEnvironmentDisplayBaseUrl(environmentId: EnvironmentId | null): string | null {
+  const prepared = usePreparedConnection(environmentId);
+  return Option.isSome(prepared) ? displayBaseUrl(prepared.value) : null;
 }
 
 export function useRelayEnvironmentDiscovery(): Discovery.RelayEnvironmentDiscoveryState {

@@ -246,6 +246,55 @@ describe("shouldShowInstanceBadge", () => {
     expect(shouldShowInstanceBadge(linked, [linked, own].values())).toBe(false);
   });
 
+  const claudeOnMac = {
+    instanceId: "claudeAgent",
+    driverKind: claude,
+    displayName: "Home",
+    continuationGroupKey: "claude:home:/mac/main",
+  };
+  const workOnMac = {
+    ...claudeOnMac,
+    instanceId: "claude_work",
+    displayName: "Work",
+  };
+  const claudeOnTower = {
+    ...claudeOnMac,
+    continuationGroupKey: "claude:home:/tower/first/.claude",
+  };
+  const workOnTower = {
+    ...workOnMac,
+    continuationGroupKey: "claude:home:/tower/second/.claude",
+  };
+
+  it("keeps Work unbadged on the primary computer", () => {
+    expect(shouldShowInstanceBadge(workOnMac, [claudeOnMac, workOnMac])).toBe(false);
+  });
+
+  it("keeps Work unbadged when the second computer reports the link", () => {
+    const linked = { ...workOnTower, continuationGroupKey: claudeOnTower.continuationGroupKey };
+    expect(shouldShowInstanceBadge(linked, [claudeOnTower, linked], [claudeOnMac, workOnMac])).toBe(
+      false,
+    );
+  });
+
+  it("keeps the copied Work unbadged even when the second computer omits the link", () => {
+    expect(
+      shouldShowInstanceBadge(workOnTower, [claudeOnTower, workOnTower], [claudeOnMac, workOnMac]),
+    ).toBe(false);
+  });
+
+  it("keeps the badge across computers for genuinely unlinked look-alike accounts", () => {
+    const unlinked = { ...workOnTower, displayName: claudeOnTower.displayName };
+    const unlinkedPrimary = {
+      ...workOnMac,
+      displayName: claudeOnMac.displayName,
+      continuationGroupKey: "claude:home:/mac/second",
+    };
+    expect(
+      shouldShowInstanceBadge(unlinked, [claudeOnTower, unlinked], [claudeOnMac, unlinkedPrimary]),
+    ).toBe(true);
+  });
+
   it("shows the badge when two entries share a driver, even without an accent", () => {
     const first = { driverKind: codex, accentColor: undefined };
     const second = { driverKind: codex, accentColor: undefined };

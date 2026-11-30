@@ -54,7 +54,12 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as ClaudeKeepWarm from "../ClaudeKeepWarm.ts";
-import { registerAgentBehavior } from "@t3tools/provider-core/server/orchestrationInstructions";
+import {
+  SubagentsEnabled,
+  registerAgentBehavior,
+  registerBotInstructions,
+  registerBotThreadCheck,
+} from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -3156,6 +3161,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       toolUseId: string,
     ) => Effect.Effect<boolean, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly environment?: NodeJS.ProcessEnv;
+    readonly launchEnvironment?: (
+      environment: NodeJS.ProcessEnv,
+    ) => Effect.Effect<NodeJS.ProcessEnv>;
     readonly subagentLaunchToolUseId?: string;
     readonly nativeSessionId?: string;
     readonly scopedLimitName?: string;
@@ -3225,6 +3233,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
         environment: options?.environment ?? {},
+        ...(options?.launchEnvironment === undefined
+          ? {}
+          : { launchEnvironment: options.launchEnvironment }),
         scopedLimitNames: yield* Ref.make({ overageIncluded: options?.scopedLimitName }),
         attachmentsDir,
         fileSystem,
@@ -3258,6 +3269,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   stopTask: options?.stopTask ?? (() => Effect.void),
                   interrupt: Effect.void,
                   close: Queue.shutdown(processMessages),
+                  askSideQuestion: () => Effect.succeed({ response: "answer", synthetic: false }),
                 };
               }
               processQueues.push(sdkMessages);
@@ -3356,6 +3368,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             event.type === "turn.terminal",
         );
       return {
+        adapter,
         attachmentsDir,
         runtime,
         providerThread,
@@ -4499,6 +4512,266 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
           ),
         ),
+      ),
+    );
+  });
+
+  describe("live process instructions", () => {
+    // A new process re-reads the whole prompt cache, so only a change the user
+    // made to this chat's settings may replace it.
+    const makeInstructionsHarnessWith = Effect.fnUntraced(function* (options?: {
+      readonly launchEnvironment?: (
+        environment: NodeJS.ProcessEnv,
+      ) => Effect.Effect<NodeJS.ProcessEnv>;
+    }) {
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+          registerBotThreadCheck(() => false);
+          registerBotInstructions(() => null);
+        }),
+      );
+      const harness = yield* makeWakeHarnessWithOptions({
+        close: (messages) => Queue.shutdown(messages),
+        freshQueueOnReopen: true,
+        ...options,
+      });
+      // T3 tools attached, so the append carries the orchestration rules.
+      yield* (yield* McpProviderSessions.McpProviderSessions).set({
+        environmentId: EnvironmentId.make("env-claude-instructions"),
+        threadId: harness.threadId,
+        providerSessionId: "mcp-claude-instructions",
+        providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        endpoint: "http://127.0.0.1:43123/mcp",
+        authorizationHeader: "Bearer claude-instructions-token",
+        browserToolsAvailable: true,
+      });
+      const now = yield* DateTime.now;
+      const startTurn = (ordinal: number, asSubagent = false) => {
+        const turn = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make(`attempt-claude-instructions:${ordinal}`),
+          text: `Request ${ordinal}`,
+          attachments: [],
+          providerTurnOrdinal: ordinal,
+        });
+        return harness.runtime.startTurn(
+          asSubagent
+            ? {
+                ...turn,
+                appThread: {
+                  ...turn.appThread,
+                  lineage: {
+                    parentThreadId: ThreadId.make("thread-claude-lead"),
+                    relationshipToParent: "subagent",
+                    rootThreadId: ThreadId.make("thread-claude-lead"),
+                  },
+                },
+              }
+            : turn,
+        );
+      };
+      const settle = Effect.gen(function* () {
+        yield* harness.offerAndWait(turnOneResult);
+        yield* Queue.take(harness.terminalReceipts);
+      });
+      const append = () => {
+        const prompt = harness.getOpenedOptions()?.systemPrompt;
+        return typeof prompt === "object" && prompt !== null && "append" in prompt
+          ? (prompt.append ?? "")
+          : "";
+      };
+      return { harness, startTurn, settle, append };
+    });
+    const makeInstructionsHarness = makeInstructionsHarnessWith();
+    const layer = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer);
+
+    it.effect("keeps the process for identical turns", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle } = yield* makeInstructionsHarness;
+          yield* startTurn(1);
+          const originalOptions = harness.getOpenedOptions();
+          yield* settle;
+          yield* startTurn(2);
+          yield* settle;
+          yield* startTurn(3);
+          assert.lengthOf(harness.processQueues, 1);
+          assert.strictEqual(harness.getOpenedOptions(), originalOptions);
+          assert.lengthOf(harness.offeredMessages, 3);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect("replaces the process when Settings > Agents changes its instructions", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle, append } = yield* makeInstructionsHarness;
+          yield* startTurn(1);
+          yield* settle;
+          const before = append();
+          assert.notInclude(harness.getOpenedOptions()?.disallowedTools ?? [], "Agent");
+
+          registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, tokens: "low" }));
+          yield* startTurn(2);
+          assert.lengthOf(harness.processQueues, 2);
+          assert.notEqual(append(), before);
+          // The replacement resumes the same Claude session.
+          assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect("replaces the process when the chat's Subagents switch turns off", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle, append } = yield* makeInstructionsHarness;
+          yield* startTurn(1);
+          yield* settle;
+          const before = append();
+
+          yield* startTurn(2).pipe(Effect.provideService(SubagentsEnabled, () => false));
+          assert.lengthOf(harness.processQueues, 2);
+          assert.notEqual(append(), before);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect("keeps the process when a bot saves memory", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle, append } = yield* makeInstructionsHarness;
+          let memory = "- first note";
+          let personality = "Dry humor.";
+          registerBotThreadCheck((threadId) => threadId === harness.threadId);
+          registerBotInstructions((_threadId, options) =>
+            options?.memory === false
+              ? `## You are Juno\n${personality}`
+              : `## You are Juno\n${personality}\n\nYour saved notes:\n${memory}`,
+          );
+          yield* startTurn(1);
+          yield* settle;
+          assert.include(append(), "- first note");
+
+          memory = "- first note\n- second note";
+          yield* startTurn(2);
+          yield* settle;
+          assert.lengthOf(harness.processQueues, 1);
+
+          // The user edits the bot's personality: a new process.
+          personality = "Formal.";
+          yield* startTurn(3);
+          assert.lengthOf(harness.processQueues, 2);
+          assert.include(append(), "Formal.");
+          assert.include(append(), "- second note");
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect(
+      "keeps a process running background work and applies new instructions when the work ends",
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { harness, startTurn, settle } = yield* makeInstructionsHarness;
+            yield* startTurn(1);
+            const originalOptions = harness.getOpenedOptions();
+            yield* harness.offerAndWait(wakeTaskStarted);
+            yield* settle;
+            assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+            registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, subagents: "none" }));
+            // Not refused, and the background shell keeps running.
+            yield* startTurn(2);
+            yield* settle;
+            assert.lengthOf(harness.processQueues, 1);
+            assert.strictEqual(harness.getOpenedOptions(), originalOptions);
+
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "background_tasks_changed",
+                tasks: [],
+                uuid: "00000000-0000-4000-8000-000000000530",
+                session_id: WAKE_NATIVE_SESSION,
+              }),
+            );
+            assert.isFalse(yield* harness.hasPendingBackgroundWork);
+            yield* startTurn(3);
+            assert.lengthOf(harness.processQueues, 2);
+            assert.include(harness.getOpenedOptions()?.disallowedTools ?? [], "Agent");
+            assert.lengthOf(harness.offeredMessages, 3);
+          }).pipe(Effect.provide(layer)),
+        ),
+    );
+
+    // Settings change while the launch is being prepared (environment, skills).
+    const changingDuringLaunch = () => {
+      let launches = 0;
+      return (environment: NodeJS.ProcessEnv) =>
+        Effect.sync(() => {
+          launches += 1;
+          if (launches === 1) {
+            registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, tokens: "low" }));
+          }
+          return environment;
+        });
+    };
+
+    it.effect("keeps a process that got settings changed during its launch", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle } = yield* makeInstructionsHarnessWith({
+            launchEnvironment: changingDuringLaunch(),
+          });
+          yield* startTurn(1);
+          yield* settle;
+          yield* startTurn(2);
+          assert.lengthOf(harness.processQueues, 1);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect("replaces a process whose launch got other settings than the turn asks for", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle, append } = yield* makeInstructionsHarnessWith({
+            launchEnvironment: changingDuringLaunch(),
+          });
+          yield* startTurn(1);
+          yield* settle;
+          const lowAppend = append();
+          registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR);
+          yield* startTurn(2);
+          assert.lengthOf(harness.processQueues, 2);
+          assert.notEqual(append(), lowAppend);
+        }).pipe(Effect.provide(layer)),
+      ),
+    );
+
+    it.effect("gives a subagent's /btw fork the subagent's own instructions", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { harness, startTurn, settle, append } = yield* makeInstructionsHarness;
+          yield* startTurn(1, true);
+          yield* settle;
+          const subagentAppend = append();
+          assert.include(subagentAppend, "You are a subagent");
+          // The chat's session is still attached (its T3 tools too); no CLI is asked.
+          const side = yield* harness.adapter.openSideChat!({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+            isSubagent: true,
+          });
+          yield* side.ask({ prompt: "Quick question", onUpdate: () => Effect.void });
+          assert.lengthOf(harness.processQueues, 2);
+          assert.equal(harness.getOpenedOptions()?.forkSession, true);
+          assert.equal(append(), subagentAppend);
+        }).pipe(Effect.provide(layer)),
       ),
     );
   });
@@ -17612,6 +17885,158 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "replaces the live query when Settings > Agents Subagents = None changes systemPrompt.append and disallowedTools",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-v2-behavior-change-",
+          });
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => registerAgentBehavior(() => DEFAULT_AGENT_BEHAVIOR)),
+          );
+          const openedOptions: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOptions> = [];
+          const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+            instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            settings: DEFAULT_CLAUDE_SETTINGS,
+            environment: {},
+            attachmentsDir,
+            fileSystem,
+            path: yield* Path.Path,
+            crypto: yield* Crypto.Crypto,
+            idAllocator,
+            queryRunner: {
+              allocateSessionId: Effect.succeed("native-behavior-change"),
+              open: ({ options }) =>
+                Effect.gen(function* () {
+                  openedOptions.push(options);
+                  const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+                  let offered = 0;
+                  return {
+                    messages: Stream.fromQueue(sdkMessages),
+                    offer: (_message, onQueued) =>
+                      Effect.gen(function* () {
+                        onQueued?.();
+                        offered += 1;
+                        yield* Queue.offer(sdkMessages, {
+                          type: "result",
+                          subtype: "success",
+                          duration_ms: 10,
+                          duration_api_ms: 10,
+                          is_error: false,
+                          num_turns: 1,
+                          result: "Done.",
+                          stop_reason: "end_turn",
+                          total_cost_usd: 0,
+                          usage: {
+                            input_tokens: 1,
+                            output_tokens: 1,
+                            cache_creation_input_tokens: 0,
+                            cache_read_input_tokens: 0,
+                          },
+                          modelUsage: {},
+                          permission_denials: [],
+                          terminal_reason: "completed",
+                          uuid: `00000000-0000-4000-8000-00000000090${offered}`,
+                          session_id: "native-behavior-change",
+                        } as unknown as SDKMessage);
+                      }),
+                    setModel: () => Effect.void,
+                    applyFlagSettings: () => Effect.void,
+                    setPermissionMode: () => Effect.void,
+                    backgroundTasks: () => Effect.succeed(false),
+                    stopTask: () => Effect.void,
+                    interrupt: Effect.void,
+                    close: Queue.shutdown(sdkMessages),
+                  };
+                }),
+              forkSession: () => Effect.die("unused forkSession"),
+              subagentLaunchToolUseId: () => Effect.succeed(null),
+              assertComplete: Effect.void,
+            },
+          });
+          const threadId = ThreadId.make("thread-claude-behavior-change");
+          yield* (yield* McpProviderSessions.McpProviderSessions).set({
+            environmentId: EnvironmentId.make("env-claude-behavior-change"),
+            threadId,
+            providerSessionId: "mcp-claude-behavior-change",
+            providerInstanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer claude-behavior-token",
+            browserToolsAvailable: true,
+          });
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("provider-session-claude-behavior-change"),
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          const terminals =
+            yield* Queue.unbounded<
+              Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "turn.terminal" }>
+            >();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) =>
+              event.type === "turn.terminal" ? Queue.offer(terminals, event) : Effect.void,
+            ),
+            Effect.forkScoped,
+          );
+          const providerThread = yield* runtime.ensureThread({
+            threadId,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+          });
+          const now = yield* DateTime.now;
+          yield* runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId,
+              providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-behavior-1"),
+              text: "Turn one.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+            }),
+          );
+          yield* Queue.take(terminals);
+          assert.lengthOf(openedOptions, 1);
+
+          // User sets Settings > Agents Subagents = None mid-session.
+          registerAgentBehavior(() => ({ ...DEFAULT_AGENT_BEHAVIOR, subagents: "none" }));
+          yield* runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId,
+              providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-claude-behavior-2"),
+              text: "Turn two after disabling subagents.",
+              attachments: [],
+              providerTurnOrdinal: 2,
+            }),
+          );
+          yield* Queue.take(terminals);
+          assert.lengthOf(
+            openedOptions,
+            2,
+            "Claude must open a fresh query when Settings > Agents changes systemPrompt.append and disallowedTools",
+          );
+          assert.include(openedOptions[1]?.disallowedTools ?? [], "Agent");
+          const appendOf = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) => {
+            const prompt = options?.systemPrompt;
+            return typeof prompt === "object" && "append" in prompt ? prompt.append : undefined;
+          };
+          assert.notEqual(appendOf(openedOptions[1]), appendOf(openedOptions[0]));
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+          ),
+        ),
+      ),
   );
 });
 

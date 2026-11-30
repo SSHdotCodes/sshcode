@@ -3,7 +3,11 @@ import * as NodeCrypto from "node:crypto";
 
 import { assert, describe, it } from "@effect/vitest";
 
-import { verifyWebhookSignature } from "./webhookVerification.ts";
+import {
+  verifyWebhookSignature,
+  verifyWebhookSignatureMac,
+  webhookSignatureDedupeKey,
+} from "./webhookVerification.ts";
 
 const body = new TextEncoder().encode('{"action":"opened"}');
 const secret = "shared-secret";
@@ -55,6 +59,44 @@ describe("verifyWebhookSignature", () => {
         headers: { "x-signature": hmac().digest("base64") },
         body,
       }),
+    );
+  });
+
+  // Attack: relay replays a verified signature with upper-cased hex, upper-cased prefix, or whitespace.
+  it("produces one canonical sig: key across case, prefix, and whitespace variants and changes on secret change", () => {
+    const hex = hmac().digest("hex");
+    const variants = [
+      `sha256=${hex}`,
+      `sha256=${hex.toUpperCase()}`,
+      `SHA256=${hex}`,
+      `  SHA256=${hex.toUpperCase()}  \t`,
+    ];
+    const keys = variants.map((value) => {
+      const mac = verifyWebhookSignatureMac({
+        signature: github,
+        secret,
+        headers: { "x-hub-signature-256": value },
+        body,
+      });
+      assert.isNotNull(mac);
+      return webhookSignatureDedupeKey({ taskId: "task-1", mac: mac!, body });
+    });
+    assert.equal(new Set(keys).size, 1);
+    assert.isTrue(keys[0]!.startsWith("sig:"));
+
+    // Different secret produces a different mac and therefore a different sig: key.
+    const otherSecretMac = verifyWebhookSignatureMac({
+      signature: github,
+      secret: "rotated-secret",
+      headers: {
+        "x-hub-signature-256": `sha256=${NodeCrypto.createHmac("sha256", "rotated-secret").update(body).digest("hex")}`,
+      },
+      body,
+    });
+    assert.isNotNull(otherSecretMac);
+    assert.notEqual(
+      webhookSignatureDedupeKey({ taskId: "task-1", mac: otherSecretMac!, body }),
+      keys[0],
     );
   });
 });

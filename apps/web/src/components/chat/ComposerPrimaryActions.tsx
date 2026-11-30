@@ -182,7 +182,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
         type="button"
         className={cn(
           // Neutral, like the native apps: stopping is routine, not an alarm.
-          "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground text-background shadow-xs inset-shadow-control-highlight transition-[background-color,box-shadow,scale] duration-120 ease-out motion-reduce:transition-none hover:bg-foreground/85 active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:active:scale-100 disabled:cursor-default disabled:opacity-50 disabled:active:scale-100 [&_svg]:pointer-events-none",
+          "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-foreground text-background shadow-xs inset-shadow-control-highlight transition-[background-color,box-shadow,scale] duration-120 ease-out motion-reduce:transition-none hover:bg-foreground/85",
+          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+          "active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:active:scale-100 disabled:cursor-default disabled:opacity-50 disabled:active:scale-100 [&_svg]:pointer-events-none",
           insidePendingAction ? "size-8 sm:size-7" : "size-8 sm:h-8 sm:w-8",
         )}
         {...pointerFocusProps}
@@ -386,7 +388,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       type={isStopPrimary || showResume ? "button" : "submit"}
       data-composer-primary-mode={isStopPrimary ? "stop" : "send"}
       className={cn(
-        "relative isolate flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full shadow-xs transition-[background-color,color,box-shadow,scale,filter] duration-150 ease-motion motion-reduce:transition-none enabled:cursor-pointer enabled:inset-shadow-control-highlight active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:hover:scale-100 motion-reduce:active:scale-100 disabled:shadow-none disabled:hover:scale-100 disabled:active:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
+        "relative isolate flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full shadow-xs transition-[background-color,color,box-shadow,scale,filter] duration-150 ease-motion motion-reduce:transition-none enabled:cursor-pointer enabled:inset-shadow-control-highlight",
+        "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background",
+        "active:scale-[0.94] active:inset-shadow-control-pressed active:shadow-none motion-reduce:hover:scale-100 motion-reduce:active:scale-100 disabled:shadow-none disabled:hover:scale-100 disabled:active:scale-100 sm:h-8 sm:w-8 [&_svg]:pointer-events-none",
         isStopPrimary
           ? // Neutral, like the native apps: stopping is routine, not an alarm.
             "bg-foreground text-background hover:bg-foreground/85 disabled:cursor-default disabled:opacity-50"

@@ -18,11 +18,11 @@ SSHCode also watches what each subagent really changes. If two of them edit the 
 
 While a board has posts, a **Team board** pill sits above the composer of the lead chat, with the number of posts and overlaps. On iPhone it is part of the working pill.
 
-- **Posts** lists everything, newest first. Filter by **Claims**, **Questions** or **Overlaps**.
+- **Posts** lists everything, newest first, each with its author, model and provider; clicking an author opens that chat. Filter by **Editing** (what each subagent is working on), **Questions**, **Overlaps** or **Direct**.
 - **Files** lists every file two or more subagents claimed or changed, who touched which lines, and whether their work will conflict when merged.
-- **Message the team** sends your note to every working subagent at once.
+- **Message the team** sends your note to every working subagent. Earlier notices can arrive first.
 
-Subagent rows show what each one holds right now. After the team finishes, the chat's menu keeps **Team board** so you can read what happened; past teams are listed there too.
+The three newest directed or person notes can follow a subagent into its next turn for up to 24 hours while the board stays open. With handoffs enabled, a completed wait can wake an idle subagent even if the board has closed. The board shows what each subagent holds right now. After the team finishes, you can reread the board from the chat menu.
 
 ## What it costs
 

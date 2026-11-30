@@ -162,6 +162,17 @@ it("uses only the anchored generated role prefix, metadata and catalog family", 
     )?.kind,
   ).toBe("review");
   expect(terminalRunRecord(task({ title: "design workflow box" }), metadata)?.kind).toBe("ui");
+  const registryInstance = ProviderInstanceId.make("registry-hermes");
+  expect(
+    terminalRunRecord(
+      task({
+        driver: ProviderDriverKind.make("acpRegistry"),
+        providerInstanceId: registryInstance,
+        modelSelection: { instanceId: registryInstance, model: "opaque" },
+      }),
+      metadata,
+    )?.family,
+  ).toBe("instance:registry-hermes");
   expect(
     terminalRunRecord(
       task({ title: "worker", model: "opaque", modelSelection: { instanceId, model: "opaque" } }),

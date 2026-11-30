@@ -491,3 +491,33 @@ it.effect(
       assert.isUndefined(page.nextCursor);
     }).pipe(Effect.scoped),
 );
+
+it.effect("keeps a real reply when an older index ranks its board note first", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert([
+      doc("team-board:old-note", "one", "quartzlark"),
+      {
+        ...doc("one:reply", "one", "A longer reply that mentions quartzlark once."),
+        source: "assistant",
+      },
+      doc("team-board:only-note", "two", "quartzlark"),
+    ]);
+    const pending = yield* index.pending();
+    yield* index.storeVectors(
+      pending.map((chunk) => ({
+        ...chunk,
+        vector: chunk.id.startsWith("team-board:") ? [1, 0] : [0.9, 0.1],
+      })),
+    );
+    assert.deepEqual(
+      (yield* index.keyword("quartzlark")).matches.map(({ messageId }) => String(messageId)),
+      ["one:reply"],
+    );
+    assert.deepEqual(
+      (yield* index.semantic([1, 0])).matches.map(({ messageId }) => String(messageId)),
+      ["one:reply"],
+    );
+  }).pipe(Effect.scoped),
+);

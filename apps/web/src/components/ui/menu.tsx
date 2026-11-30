@@ -36,9 +36,22 @@ function Menu({ actionsRef, ...props }: MenuPrimitive.Root.Props) {
   return <MenuPrimitive.Root actionsRef={internalActionsRef} {...props} />;
 }
 
-function MenuTrigger({ className, children, ...props }: MenuPrimitive.Trigger.Props) {
+function MenuTrigger({
+  className,
+  variant = "default",
+  children,
+  ...props
+}: MenuPrimitive.Trigger.Props & { variant?: "default" | "inline" }) {
   return (
-    <MenuPrimitive.Trigger className={className} data-slot="menu-trigger" {...props}>
+    <MenuPrimitive.Trigger
+      className={cn(
+        variant === "inline" &&
+          "inline-flex items-center gap-0.5 rounded-sm px-1 hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+        className,
+      )}
+      data-slot="menu-trigger"
+      {...props}
+    >
       {children}
     </MenuPrimitive.Trigger>
   );

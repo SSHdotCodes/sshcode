@@ -347,6 +347,10 @@ const applyGrokSessionModelSelection: NonNullable<AcpAdapterV2Flavor["applyModel
     return appliedModelId;
   });
 
+/** Grok defers MCP schemas behind search_tool, so its first prompt carries the tool index. */
+export const grokMcpDiscoveryInstructions = (catalog: string) =>
+  `Available t3-code MCP tools. Load a deferred schema with search_tool using its exact name and limit 1. Pass the returned name to use_tool.\n${catalog}`;
+
 /** The flavor runs Grok's launcher through the adapter's spawner. */
 export function makeGrokAcpAdapterFlavor(
   options: GrokAdapterV2Options,
@@ -423,8 +427,7 @@ export function makeGrokAcpAdapterFlavor(
     },
     supportsImagePrompts: true,
     supportsCompaction: true,
-    mcpDiscoveryInstructions: (catalog) =>
-      `Available t3-code MCP tools. Load a deferred schema with search_tool using its exact name and limit 1. Pass the returned name to use_tool.\n${catalog}`,
+    mcpDiscoveryInstructions: grokMcpDiscoveryInstructions,
     resolveModelId: (selection) => resolveGrokAcpBaseModelId(selection.model),
     applyModelSelection: applyGrokSessionModelSelection,
     ownedModelOptionIds: [GROK_REASONING_EFFORT_OPTION_ID],

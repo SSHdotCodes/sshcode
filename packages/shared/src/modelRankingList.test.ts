@@ -82,7 +82,7 @@ it("lists usable families without adding contenders and labels their current rel
   const catalog = modelRankingCatalog(settings, providers);
   const rows = modelRankingRows(empty, catalog, providers);
   // Mistral comes only through an OpenCode route, so it waits behind Show all.
-  expect(rows.map((row) => row.entry.label)).toEqual(["Claude Opus", "GPT Sol"]);
+  expect(rows.map((row) => row.entry.label)).toEqual(["acpRegistry", "Claude Opus", "GPT Sol"]);
   expect(rows.find((row) => row.entry.id === "claude:opus")).toMatchObject({
     modelLabel: "Opus 5.5",
     rank: null,
@@ -98,10 +98,10 @@ it("lists usable families without adding contenders and labels their current rel
     modelRankingRows(empty, catalog, providers, false, new Set(["mistral"])).map(
       (row) => row.entry.label,
     ),
-  ).toEqual(["Claude Opus", "GPT Sol", "Mistral"]);
+  ).toEqual(["acpRegistry", "Claude Opus", "GPT Sol", "Mistral"]);
   expect(empty.entries).toEqual([]);
   expect(modelRankingRows(empty, catalog, providers, true).map((row) => row.entry.id)).toContain(
-    "provider:acpRegistry",
+    "instance:acpRegistry",
   );
   expect(modelRankingRows(empty, catalog, providers, true).map((row) => row.entry.id)).toContain(
     "provider:blackwell-internal",

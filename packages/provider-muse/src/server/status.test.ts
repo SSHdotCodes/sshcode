@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { MuseSettings } from "../settings.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -126,6 +127,33 @@ it.layer(NodeServices.layer)("Muse status", (it) => {
         expect(host.close).toHaveBeenCalledOnce();
       }),
     ),
+  );
+
+  it.effect("offers sign-in only when the CLI confirms it is signed out", () =>
+    Effect.gen(function* () {
+      const binaryPath = yield* fakeCli(`
+        if (process.argv[2] === "usage") {
+          process.stderr.write("not logged in: run muse login first\\n");
+          process.exit(1);
+        }
+        console.log("muse 1.0.3-R2198.1");
+      `);
+      const snapshot = yield* checkMuseProviderStatus(
+        settings({ enabled: true, binaryPath }),
+        { PATH: (yield* HostProcess.Environment).PATH },
+        undefined,
+        async () => {
+          throw new Error("compose serve model client");
+        },
+      );
+      expect(snapshot).toMatchObject({
+        installed: true,
+        auth: { status: "unauthenticated" },
+        setup: { canAuthenticate: true },
+        message:
+          "Muse isn't signed in on this computer. Sign in from its card in Settings › Providers.",
+      });
+    }),
   );
 
   it.effect("closes the host after malformed metadata and reports unavailable", () =>

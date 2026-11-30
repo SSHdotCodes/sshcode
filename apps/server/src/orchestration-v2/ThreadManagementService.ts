@@ -150,6 +150,8 @@ export interface ThreadManagementSendInput {
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly senderThreadId?: ThreadId;
   readonly notifySenderOnCompletion?: boolean;
+  readonly mcpAttachmentSend?: true;
+  readonly linkedPeer?: import("@t3tools/contracts").ThreadLinkPeer;
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
@@ -396,6 +398,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error
   >;
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
+  readonly mayHaveThreadLink: Orchestrator.OrchestratorV2["Service"]["mayHaveThreadLink"];
   readonly listProjectThreads: (input: {
     readonly projectId: ProjectId;
     readonly includeSubagents: boolean;
@@ -1003,6 +1006,8 @@ const make = Effect.gen(function* () {
         ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
         ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
         ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
+        ...(input.mcpAttachmentSend === true ? { mcpAttachmentSend: true } : {}),
+        ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
         text: input.text,
         attachments: input.attachments,
         ...(input.steerExistingOnly === true && steerableRun !== undefined
@@ -1675,6 +1680,7 @@ const make = Effect.gen(function* () {
     getShellSnapshot: orchestrator.getShellSnapshot,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,
+    mayHaveThreadLink: orchestrator.mayHaveThreadLink,
     listProjectThreads,
     sendToThread,
     assertProviderInstanceEnabled,

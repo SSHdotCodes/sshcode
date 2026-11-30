@@ -122,12 +122,19 @@ const make = Effect.gen(function* () {
     }
     const answers = unansweredQuestionAnswers(item.questions, request.responseCapability.type);
     if (answers === null) return;
+    const selectedOptionLabelsByQuestionId = Object.fromEntries(
+      item.questions.map((question) => [
+        question.id,
+        recommendedOptions(question).map((option) => option.label),
+      ]),
+    );
     yield* engine.dispatch({
       type: "runtime-request.respond",
       commandId: CommandId.make(`server:unanswered-question:${requestId}`),
       threadId,
       requestId,
       answers,
+      selectedOptionLabelsByQuestionId,
     });
   });
 

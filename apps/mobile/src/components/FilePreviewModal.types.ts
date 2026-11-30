@@ -27,11 +27,13 @@ export type FilePreviewSource = FilePreviewItem & {
 };
 
 export interface ResolvedFilePreviewSource extends FilePreviewMetadata {
+  readonly encrypted?: boolean;
   readonly uri: string;
   /** Items still being resolved carry an empty `uri`; the viewer shows them as loading. */
   readonly gallery?: readonly (FilePreviewMetadata & {
     readonly uri: string;
     readonly unavailable?: boolean;
+    readonly encrypted?: boolean;
   })[];
   /** This item's position in `gallery`. */
   readonly galleryIndex?: number;

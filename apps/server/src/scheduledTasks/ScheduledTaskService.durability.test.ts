@@ -12,6 +12,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -52,6 +53,7 @@ const serviceLayer = (
         Layer.mock(ThreadLaunch.ThreadLaunchService)({ launch }),
         Layer.mock(Threads.ThreadManagementService)(threads),
         Layer.mock(Secrets.SecretRequests)({}),
+        Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
       ),
     ),
   );

@@ -1019,9 +1019,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         const client = runtime.createOpenCodeSdkClient({
           baseUrl: connection.url,
           directory: cwd,
-          ...(connection.external && options.settings.serverPassword
-            ? { serverPassword: options.settings.serverPassword }
-            : {}),
+          // A server T3 started has its own password; a configured one has the setting's.
+          ...(connection.external
+            ? options.settings.serverPassword
+              ? { serverPassword: options.settings.serverPassword }
+              : {}
+            : connection.serverPassword !== undefined
+              ? { serverPassword: connection.serverPassword }
+              : {}),
         });
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
@@ -3092,6 +3097,34 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
 
         // Native commands wait for generation, unlike promptAsync. A user-message
         // receipt admits the run while the scoped request continues in the background.
+        /** The system prompt and agent a turn's prompts carry, so a steer stays in the turn's mode. */
+        const promptOptionsFor = (
+          turn: Pick<
+            ActiveOpenCodeTurn,
+            "threadId" | "appThread" | "modelSelection" | "runtimePolicy"
+          >,
+        ) => {
+          const system = [
+            t3OrchestrationSystemPrompt(
+              hasT3Mcp,
+              turn.threadId,
+              subagentsEnabledFor,
+              turn.appThread.lineage.relationshipToParent === "subagent",
+            ),
+            buildRuntimeInstructions({ harness: "OpenCode", model: turn.modelSelection.model }),
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+          const agent =
+            getModelSelectionStringOptionValue(turn.modelSelection, "agent") ??
+            (turn.runtimePolicy.interactionMode === "plan" ? "plan" : undefined);
+          const variant = getModelSelectionStringOptionValue(turn.modelSelection, "variant");
+          return {
+            ...(agent === undefined ? {} : { agent }),
+            ...(variant === undefined ? {} : { variant }),
+            system,
+          };
+        };
         const submitPrompt = Effect.fn("OpenCode.submitPrompt")(function* (
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
@@ -3445,27 +3478,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 );
                 return;
               }
-              const systemPrompt = [
-                t3OrchestrationSystemPrompt(
-                  hasT3Mcp,
-                  turnInput.threadId,
-                  subagentsEnabledFor,
-                  turnInput.appThread.lineage.relationshipToParent === "subagent",
-                ),
-                buildRuntimeInstructions({
-                  harness: "OpenCode",
-                  model: turnInput.modelSelection.model,
-                }),
-              ]
-                .filter(Boolean)
-                .join("\n\n");
-              const agent =
-                getModelSelectionStringOptionValue(turnInput.modelSelection, "agent") ??
-                (turnInput.runtimePolicy.interactionMode === "plan" ? "plan" : undefined);
-              const variant = getModelSelectionStringOptionValue(
-                turnInput.modelSelection,
-                "variant",
-              );
               yield* submitPrompt(
                 state,
                 turn,
@@ -3473,9 +3485,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   sessionID: sessionId,
                   messageID: turn.admissionMessageId!,
                   model: parsedModel,
-                  ...(agent === undefined ? {} : { agent }),
-                  ...(variant === undefined ? {} : { variant }),
-                  system: systemPrompt,
+                  ...promptOptionsFor(turn),
                   parts,
                 },
                 admissionAbortController!,
@@ -3587,6 +3597,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   sessionID: sessionId,
                   messageID: turn.admissionMessageId,
                   model: parsedModel,
+                  ...promptOptionsFor(turn),
                   parts,
                 },
                 admissionAbortController!,

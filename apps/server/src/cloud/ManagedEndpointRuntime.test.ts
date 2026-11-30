@@ -14,11 +14,20 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
 import * as RelayClient from "@t3tools/shared/relayClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
+import {
+  CONFINEMENT_PAUSED_MESSAGE,
+  ManagedTunnelConfinement,
+  SANDBOX_EXEC_PATH,
+  type ConfinementSelfTestResult,
+  type ManagedTunnelConfinementShape,
+} from "./tunnelConfinement.ts";
 
 const layerRelayClientAvailable = Layer.succeed(
   RelayClient.RelayClient,
@@ -1606,4 +1615,777 @@ describe("CloudManagedEndpointRuntime", () => {
       expect(yield* Deferred.await(spawned)).toBe(pinnedClient.executablePath);
     }),
   );
+
+  describe("confinement", () => {
+    const buildConfinedRuntime = (input: {
+      readonly spawner: ReturnType<typeof ChildProcessSpawner.make>;
+      readonly confineManagedTunnel?: boolean;
+      readonly runSelfTest: ManagedTunnelConfinementShape["runSelfTest"];
+    }) =>
+      Effect.gen(function* () {
+        const settingsLayer = Layer.mock(ServerSettingsService)({
+          getSettings: Effect.succeed({
+            ...DEFAULT_SERVER_SETTINGS,
+            ...(input.confineManagedTunnel !== undefined
+              ? { confineManagedTunnel: input.confineManagedTunnel }
+              : {}),
+          }),
+        });
+        const confinementLayer = Layer.succeed(ManagedTunnelConfinement, {
+          platform: "darwin",
+          sandboxExecPath: SANDBOX_EXEC_PATH,
+          resolveExecutablePaths: (executablePath) => Effect.succeed([executablePath]),
+          allowLoopbackDns: () => false,
+          runSelfTest: input.runSelfTest,
+        });
+        const context = yield* Layer.build(
+          ManagedEndpointRuntime.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(runtimeDependencies(input.spawner), settingsLayer, confinementLayer),
+            ),
+          ),
+        );
+        return yield* Effect.service(ManagedEndpointRuntime.CloudManagedEndpointRuntime).pipe(
+          Effect.provide(context),
+        );
+      });
+
+    const passingSelfTest = (
+      checkedAt = "2026-11-28T23:10:00.000Z",
+    ): ConfinementSelfTestResult => ({
+      passed: true,
+      checkedAt,
+      mainPort: 41234,
+      mainPortConnected: true,
+      tcpCanaryUntouched: true,
+      unixCanaryUntouched: true,
+    });
+
+    const failingSelfTest = (
+      reason = "Confinement self-test reached the canary Unix socket.",
+      checkedAt = "2026-11-28T23:10:00.000Z",
+    ): ConfinementSelfTestResult => ({
+      passed: false,
+      checkedAt,
+      mainPort: 41234,
+      mainPortConnected: true,
+      tcpCanaryUntouched: true,
+      unixCanaryUntouched: false,
+      reason,
+    });
+
+    it.effect("stays unconfined by default without running the self-test", () =>
+      Effect.gen(function* () {
+        let selfTestCalls = 0;
+        const spawned: Array<ChildProcess.StandardCommand> = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+            spawned.push(command);
+            const handle = makeHandle({ pid: 2001, onKill: () => {} });
+            yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+            return handle;
+          }),
+        );
+        const runtime = yield* buildConfinedRuntime({
+          spawner,
+          runSelfTest: () =>
+            Effect.sync(() => {
+              selfTestCalls += 1;
+              return passingSelfTest();
+            }),
+        });
+
+        const status = yield* runtime.applyConfig(
+          { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+          { originPort: 41234 },
+        );
+
+        expect(selfTestCalls).toBe(0);
+        expect(status).toMatchObject({ status: "running", pid: 2001 });
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]!.command).toBe("cloudflared");
+        expect(yield* runtime.confinementStatus).toBeNull();
+      }),
+    );
+
+    it.effect(
+      "spawns cloudflared under sandbox-exec when enabled and self-test passes, and stays confined once connected",
+      () =>
+        Effect.gen(function* () {
+          const output = yield* Queue.unbounded<Uint8Array>();
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const seenProfiles: Array<string> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const handle = makeHandle({
+                pid: 2010 + spawned.length,
+                onKill: () => {},
+                output: Stream.fromQueue(output),
+              });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: ({ profile, mainPort }) =>
+              Effect.sync(() => {
+                seenProfiles.push(profile);
+                return { ...passingSelfTest(), mainPort };
+              }),
+          });
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234 },
+          );
+
+          expect(status).toMatchObject({ status: "running", confined: true });
+          expect(seenProfiles).toHaveLength(1);
+          expect(seenProfiles[0]).toContain(
+            '(allow network-outbound (remote tcp "localhost:41234"))',
+          );
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+          expect(spawned[0]!.args[0]).toBe("-p");
+          expect(spawned[0]!.args[1]).toBe(seenProfiles[0]);
+          expect(spawned[0]!.args[2]).toBe("cloudflared");
+          expect(spawned[0]!.args.slice(3)).toEqual([
+            "tunnel",
+            "--no-autoupdate",
+            "--loglevel",
+            "info",
+            "--output",
+            "default",
+            "--metrics",
+            "127.0.0.1:0",
+            "run",
+          ]);
+          expect(yield* runtime.confinementStatus).toEqual({
+            confined: true,
+            fallback: false,
+            selfTestPassed: true,
+            selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+          });
+
+          // Once the tunnel registers within 30s, it stays confined with no fallback.
+          yield* Queue.offer(
+            output,
+            new TextEncoder().encode(
+              "2026-11-28T23:10:05Z INF Registered tunnel connection connIndex=0\n",
+            ),
+          );
+          yield* Stream.runHead(runtime.tunnelConnected);
+          yield* TestClock.adjust(Duration.seconds(60));
+          expect(spawned).toHaveLength(1);
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: true,
+            fallback: false,
+          });
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "falls back to unconfined once if a confined tunnel fails to connect within 30 seconds (without mustConfine)",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const killed: Array<number> = [];
+          const secondSpawned = yield* Deferred.make<void>();
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const pid = 2020 + spawned.length;
+              if (spawned.length === 2) {
+                yield* Deferred.succeed(secondSpawned, undefined);
+              }
+              const handle = makeHandle({
+                pid,
+                onKill: () => {
+                  killed.push(pid);
+                },
+              });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234 },
+          );
+          expect(status).toMatchObject({ status: "running", confined: true });
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+
+          // At 29s still waiting on confined connector.
+          yield* TestClock.adjust(Duration.seconds(29));
+          expect(spawned).toHaveLength(1);
+
+          // At 30s falls back to unconfined once with fallback timestamp and reason.
+          yield* TestClock.adjust(Duration.seconds(1));
+          yield* Deferred.await(secondSpawned);
+          expect(killed).toEqual([2021]);
+          expect(spawned).toHaveLength(2);
+          expect(spawned[1]!.command).toBe("cloudflared");
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: false,
+            fallback: true,
+            selfTestPassed: true,
+            selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+            reason: "Confined tunnel did not connect within 30 seconds; fell back to unconfined.",
+            fallbackReason:
+              "Confined tunnel did not connect within 30 seconds; fell back to unconfined.",
+          });
+          expect((yield* runtime.confinementStatus)?.fallbackAt).toEqual(expect.any(String));
+
+          // If the unconfined fallback ALSO fails to connect within 30s, the cause
+          // was network/edge rather than confinement: clear fallback (retaining last
+          // fallbackAt/fallbackReason) without respawning again.
+          yield* TestClock.adjust(Duration.seconds(30));
+          expect(spawned).toHaveLength(2);
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: false,
+            fallback: false,
+            fallbackReason:
+              "Confined tunnel did not connect within 30 seconds; fell back to unconfined.",
+          });
+          expect((yield* runtime.confinementStatus)?.fallbackAt).toEqual(expect.any(String));
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect("falls back to unconfined once when the self-test fails without mustConfine", () =>
+      Effect.gen(function* () {
+        const spawned: Array<ChildProcess.StandardCommand> = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+            spawned.push(command);
+            const handle = makeHandle({ pid: 2031, onKill: () => {} });
+            yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+            return handle;
+          }),
+        );
+        const runtime = yield* buildConfinedRuntime({
+          spawner,
+          confineManagedTunnel: true,
+          runSelfTest: () => Effect.succeed(failingSelfTest()),
+        });
+
+        const status = yield* runtime.applyConfig(
+          { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+          { originPort: 41234 },
+        );
+
+        expect(status).toMatchObject({
+          status: "running",
+          pid: 2031,
+          confinementFallback: true,
+        });
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]!.command).toBe("cloudflared");
+        expect(yield* runtime.confinementStatus).toEqual({
+          confined: false,
+          fallback: true,
+          selfTestPassed: false,
+          selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+          reason: "Confinement self-test reached the canary Unix socket.",
+          fallbackAt: "2026-11-28T23:10:00.000Z",
+          fallbackReason: "Confinement self-test reached the canary Unix socket.",
+        });
+      }),
+    );
+
+    it.effect(
+      "under mustConfine, a failing self-test never spawns cloudflared and pauses T3 Connect",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const handle = makeHandle({ pid: 2041, onKill: () => {} });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: false,
+            runSelfTest: () => Effect.succeed(failingSelfTest()),
+          });
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234, mustConfine: true },
+          );
+
+          expect(spawned).toHaveLength(0);
+          expect(status).toEqual({
+            status: "failed",
+            providerKind: "cloudflare_tunnel",
+            failure: "confinement-failed",
+            reason: CONFINEMENT_PAUSED_MESSAGE,
+            tunnelId: "t1",
+          });
+          expect(ManagedEndpointRuntime.isRetryableManagedEndpointRuntimeStatus(status)).toBe(
+            false,
+          );
+          expect(yield* runtime.confinementStatus).toEqual({
+            confined: false,
+            fallback: false,
+            selfTestPassed: false,
+            selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+            reason: CONFINEMENT_PAUSED_MESSAGE,
+          });
+        }),
+    );
+
+    it.effect(
+      "under mustConfine, a confined spawn failure or slow connect never spawns unconfined",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              return yield* Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "ChildProcess",
+                  method: "spawn",
+                  description: "sandbox-exec refused profile",
+                }),
+              );
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234, mustConfine: true },
+          );
+
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+          expect(status).toEqual({
+            status: "failed",
+            providerKind: "cloudflare_tunnel",
+            failure: "confinement-failed",
+            reason: CONFINEMENT_PAUSED_MESSAGE,
+            tunnelId: "t1",
+          });
+          expect(yield* runtime.confinementStatus).toEqual({
+            confined: false,
+            fallback: false,
+            selfTestPassed: true,
+            selfTestCheckedAt: "2026-11-28T23:10:00.000Z",
+            reason: CONFINEMENT_PAUSED_MESSAGE,
+          });
+        }),
+    );
+
+    it.effect(
+      "under mustConfine, a running confined connector never falls back to unconfined after 30 seconds",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const handle = makeHandle({ pid: 2051, onKill: () => {} });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234, mustConfine: true },
+          );
+          expect(status).toMatchObject({ status: "running", confined: true });
+
+          yield* TestClock.adjust(Duration.seconds(90));
+          expect(spawned).toHaveLength(1);
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: true,
+            fallback: false,
+          });
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "stops an already-running unconfined connector when mustConfine turns on and self-test fails",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const killed: Array<number> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const pid = 2060 + spawned.length;
+              const handle = makeHandle({
+                pid,
+                onKill: () => {
+                  killed.push(pid);
+                },
+              });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: false,
+            runSelfTest: () => Effect.succeed(failingSelfTest()),
+          });
+
+          const config = {
+            providerKind: "cloudflare_tunnel" as const,
+            connectorToken: "token",
+            tunnelId: "t1",
+          };
+          const initial = yield* runtime.applyConfig(config, { originPort: 41234 });
+          expect(initial).toMatchObject({ status: "running", pid: 2061 });
+
+          const confined = yield* runtime.applyConfig(config, {
+            originPort: 41234,
+            mustConfine: true,
+          });
+          expect(confined).toMatchObject({ status: "failed", failure: "confinement-failed" });
+          expect(killed).toEqual([2061]);
+          expect(spawned).toHaveLength(1);
+        }),
+    );
+
+    // CloudLink.saveRelayConfig (CloudLink.ts:870) calls applyConfig(config)
+    // with no options while the same tunnel already runs confined.
+    it.effect(
+      "a repeat applyConfig without options keeps a healthy confined connector running",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const killed: Array<number> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const pid = 2100 + spawned.length;
+              const handle = makeHandle({ pid, onKill: () => killed.push(pid) });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+          const config = {
+            providerKind: "cloudflare_tunnel",
+            connectorToken: "token",
+            tunnelId: "t1",
+          } as const;
+
+          const first = yield* runtime.applyConfig(config, { originPort: 41234 });
+          expect(first).toMatchObject({ status: "running", pid: 2101, confined: true });
+
+          const second = yield* runtime.applyConfig(config);
+          expect(killed).toEqual([]);
+          expect(spawned).toHaveLength(1);
+          expect(second).toMatchObject({ status: "running", pid: 2101, confined: true });
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: true,
+            fallback: false,
+          });
+        }),
+    );
+
+    it.effect("a later applyConfig without options never drops mustConfine", () =>
+      Effect.gen(function* () {
+        const spawned: Array<ChildProcess.StandardCommand> = [];
+        const spawner = ChildProcessSpawner.make((command) =>
+          Effect.gen(function* () {
+            if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+            spawned.push(command);
+            const handle = makeHandle({ pid: 2200 + spawned.length, onKill: () => {} });
+            yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+            return handle;
+          }),
+        );
+        const runtime = yield* buildConfinedRuntime({
+          spawner,
+          confineManagedTunnel: true,
+          runSelfTest: () => Effect.succeed(passingSelfTest()),
+        });
+        const config = {
+          providerKind: "cloudflare_tunnel",
+          connectorToken: "token",
+          tunnelId: "t1",
+        } as const;
+
+        yield* runtime.applyConfig(config, { originPort: 41234, mustConfine: true });
+        yield* runtime.applyConfig(config);
+        expect(spawned.map((command) => command.command)).not.toContain("cloudflared");
+      }),
+    );
+
+    it.effect(
+      "a fallback that connects stays running until restart, then the next start tries confined again (F2)",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const outputs: Array<Queue.Queue<Uint8Array>> = [];
+          const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
+          const secondSpawned = yield* Deferred.make<void>();
+          const thirdSpawned = yield* Deferred.make<void>();
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              const index = spawned.length;
+              spawned.push(command);
+              const output = yield* Queue.unbounded<Uint8Array>();
+              const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+              outputs.push(output);
+              exits.push(exit);
+              if (index === 1) yield* Deferred.succeed(secondSpawned, undefined);
+              if (index === 2) yield* Deferred.succeed(thirdSpawned, undefined);
+              const handle = makeHandle({
+                pid: 2300 + index,
+                output: Stream.fromQueue(output),
+                exitCode: Deferred.await(exit),
+                onKill: () => {},
+              });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const runtime = yield* buildConfinedRuntime({
+            spawner,
+            confineManagedTunnel: true,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+          const config = {
+            providerKind: "cloudflare_tunnel",
+            connectorToken: "token",
+            tunnelId: "t1",
+          } as const;
+
+          yield* runtime.applyConfig(config, { originPort: 41234 });
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+
+          // Confined connector times out at 30s -> falls back to unconfined.
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* Deferred.await(secondSpawned);
+          expect(spawned[1]!.command).toBe("cloudflared");
+
+          // Fallback connector connects -> stays running (never killed just to retry confinement).
+          yield* Queue.offer(
+            outputs[1]!,
+            new TextEncoder().encode(
+              "2026-11-28T23:10:40Z INF Registered tunnel connection connIndex=0\n",
+            ),
+          );
+          yield* Stream.runHead(runtime.tunnelConnected);
+          yield* TestClock.adjust(Duration.seconds(60));
+          expect(spawned).toHaveLength(2);
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: false,
+            fallback: true,
+          });
+
+          // When the fallback connector later exits, the next start tries confined again.
+          yield* Deferred.succeed(exits[1]!, ChildProcessSpawner.ExitCode(1));
+          yield* Deferred.await(thirdSpawned);
+          expect(spawned[2]!.command).toBe(SANDBOX_EXEC_PATH);
+          expect(yield* runtime.confinementStatus).toMatchObject({
+            confined: true,
+            fallback: false,
+          });
+        }).pipe(Effect.provide(TestClock.layer())),
+    );
+
+    it.effect(
+      "never reads settings on a same-config fast path, keeps mode on settings defect, and applies setting changes only on next start (F3)",
+      () =>
+        Effect.gen(function* () {
+          let settingValue = true;
+          let failSettingsWithDefect = false;
+          let settingsReads = 0;
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const exits: Array<Deferred.Deferred<ChildProcessSpawner.ExitCode>> = [];
+          const secondSpawned = yield* Deferred.make<void>();
+          const thirdSpawned = yield* Deferred.make<void>();
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              const index = spawned.length;
+              spawned.push(command);
+              const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+              exits.push(exit);
+              if (index === 1) yield* Deferred.succeed(secondSpawned, undefined);
+              if (index === 2) yield* Deferred.succeed(thirdSpawned, undefined);
+              const handle = makeHandle({
+                pid: 2400 + index,
+                exitCode: Deferred.await(exit),
+                onKill: () => {},
+              });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const settingsLayer = Layer.mock(ServerSettingsService)({
+            getSettings: Effect.suspend(() => {
+              settingsReads += 1;
+              if (failSettingsWithDefect) {
+                return Effect.die("settings storage defect");
+              }
+              return Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                confineManagedTunnel: settingValue,
+              });
+            }),
+          });
+          const confinementLayer = Layer.succeed(ManagedTunnelConfinement, {
+            platform: "darwin",
+            sandboxExecPath: SANDBOX_EXEC_PATH,
+            resolveExecutablePaths: (executablePath) => Effect.succeed([executablePath]),
+            allowLoopbackDns: () => false,
+            runSelfTest: () => Effect.succeed(passingSelfTest()),
+          });
+          const context = yield* Layer.build(
+            ManagedEndpointRuntime.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(runtimeDependencies(spawner), settingsLayer, confinementLayer),
+              ),
+            ),
+          );
+          const runtime = yield* Effect.service(
+            ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+          ).pipe(Effect.provide(context));
+          const config = {
+            providerKind: "cloudflare_tunnel",
+            connectorToken: "token",
+            tunnelId: "t1",
+          } as const;
+
+          yield* runtime.applyConfig(config, { originPort: 41234 });
+          expect(settingsReads).toBe(1);
+          expect(spawned[0]!.command).toBe(SANDBOX_EXEC_PATH);
+
+          // Flipping the setting off + calling applyConfig for the same config must not
+          // read settings or restart the healthy connector.
+          settingValue = false;
+          const repeat = yield* runtime.applyConfig(config, { originPort: 41234 });
+          expect(repeat).toMatchObject({ status: "running", pid: 2400, confined: true });
+          expect(settingsReads).toBe(1);
+          expect(spawned).toHaveLength(1);
+
+          // Simulate a defect when reading settings on restart (with a fresh config key
+          // so it starts cleanly): keeps the last known mode (`true` -> confined) and does not die.
+          failSettingsWithDefect = true;
+          yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token-2", tunnelId: "t1" },
+            { originPort: 41234 },
+          );
+          yield* Deferred.await(secondSpawned);
+          expect(settingsReads).toBe(2);
+          expect(spawned[1]!.command).toBe(SANDBOX_EXEC_PATH);
+
+          // Once settings reads succeed with `false`, the next start runs unconfined.
+          failSettingsWithDefect = false;
+          yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token-3", tunnelId: "t1" },
+            { originPort: 41234 },
+          );
+          yield* Deferred.await(thirdSpawned);
+          expect(spawned[2]!.command).toBe("cloudflared");
+        }),
+    );
+
+    it.effect(
+      "returns confinement-failed instead of crashing when executable path contains a newline (F5)",
+      () =>
+        Effect.gen(function* () {
+          const spawned: Array<ChildProcess.StandardCommand> = [];
+          const spawner = ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("expected standard");
+              spawned.push(command);
+              const handle = makeHandle({ pid: 2500, onKill: () => {} });
+              yield* Effect.addFinalizer(() => handle.kill().pipe(Effect.ignore));
+              return handle;
+            }),
+          );
+          const badBinaryLayer = Layer.succeed(
+            RelayClient.RelayClient,
+            RelayClient.RelayClient.of({
+              resolve: Effect.succeed({
+                status: "available",
+                executablePath: "/tmp/bad\ncloudflared",
+                source: "override",
+                version: RelayClient.CLOUDFLARED_VERSION,
+              }),
+              install: Effect.die("unused"),
+              installWithProgress: () => Effect.die("unused"),
+              pruneManagedVersions: Effect.void,
+            }),
+          );
+          const confinementLayer = Layer.succeed(ManagedTunnelConfinement, {
+            platform: "darwin",
+            sandboxExecPath: SANDBOX_EXEC_PATH,
+            resolveExecutablePaths: (executablePath) => Effect.succeed([executablePath]),
+            allowLoopbackDns: () => false,
+            runSelfTest: () => Effect.die("self-test should not run on invalid path"),
+          });
+          const context = yield* Layer.build(
+            ManagedEndpointRuntime.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(runtimeDependencies(spawner, badBinaryLayer), confinementLayer),
+              ),
+            ),
+          );
+          const runtime = yield* Effect.service(
+            ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+          ).pipe(Effect.provide(context));
+
+          const status = yield* runtime.applyConfig(
+            { providerKind: "cloudflare_tunnel", connectorToken: "token", tunnelId: "t1" },
+            { originPort: 41234, mustConfine: true },
+          );
+          expect(spawned).toHaveLength(0);
+          expect(status).toEqual({
+            status: "failed",
+            providerKind: "cloudflare_tunnel",
+            failure: "confinement-failed",
+            reason: CONFINEMENT_PAUSED_MESSAGE,
+            tunnelId: "t1",
+          });
+        }),
+    );
+  });
 });

@@ -1239,6 +1239,19 @@ const resolveCodexForkRollbackTurnCount = Effect.fn("CodexAdapterV2.resolveForkR
 );
 
 /**
+ * True when a fork copies every source turn, so its history keeps whichever
+ * turn delivered the source's additional context.
+ */
+const codexForkKeepsEverySourceTurn = (
+  input: ProviderAdapter.ProviderAdapterV2ForkThreadInput,
+): boolean => {
+  if (input.providerTurnId === undefined || input.sourceProviderTurns === undefined) return true;
+  const turns = providerTurnsForThread(input.sourceProviderTurns, input.sourceProviderThread);
+  const boundaryTurn = turns.find((turn) => turn.id === input.providerTurnId);
+  return boundaryTurn !== undefined && !turns.some((turn) => turn.ordinal > boundaryTurn.ordinal);
+};
+
+/**
  * Prefer a native `thread/fork` turn boundary over the fork-then-rollback
  * fallback. `lastTurnId` is inclusive on the Codex side, so a fork requested at
  * the selected turn omits every later turn atomically. That matters for
@@ -1670,6 +1683,7 @@ export function codexThreadRuntimeParams(input: {
   /** The user's stdio MCP servers, which Codex starts per thread outside the shell policy. */
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly chatTempDir?: string | undefined;
+  readonly cliPath?: string | undefined;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly modelSelection?: { readonly model: string };
   readonly runtimePolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
@@ -1703,6 +1717,9 @@ export function codexThreadRuntimeParams(input: {
             "shell_environment_policy.set.TMP": input.chatTempDir,
             "shell_environment_policy.set.TEMP": input.chatTempDir,
           }),
+      ...(input.cliPath?.trim()
+        ? { "shell_environment_policy.set.T3CODE_CLI_PATH": input.cliPath.trim() }
+        : {}),
       ...(currentAgentBehavior().subagents === "none" ? { "agents.enabled": false } : {}),
       ...(mcpSession === undefined
         ? {}
@@ -2027,6 +2044,7 @@ export const createCodexAdapterV2 = (
         homeLayout,
         yield* mergeCodexEnvironment(environment, hostEnvironment),
       ),
+      cliPath: hostEnvironment.T3CODE_CLI_PATH,
       clientFactory,
       crypto,
       fileSystem,
@@ -2068,6 +2086,7 @@ const layer: Layer.Layer<
       instanceId: CODEX_DEFAULT_INSTANCE_ID,
       settings: DEFAULT_CODEX_SETTINGS,
       environment: hostEnvironment,
+      cliPath: hostEnvironment.T3CODE_CLI_PATH,
       clientFactory,
       crypto,
       fileSystem,
@@ -2082,6 +2101,7 @@ export interface CodexAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
+  readonly cliPath?: string | undefined;
   readonly clientFactory: CodexAppServerClientFactoryShape;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   readonly getUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
@@ -2222,9 +2242,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
         // Absent falls back to persisted metadata; undefined means the context is invalidated.
         const deliveredContextDigests = new Map<string, string | undefined>();
-        // Codex drops client developer messages during compaction but only
-        // resends additionalContext when it changes. Restore the current entries
-        // after turn/completed: items injected mid-turn make the turn sample again.
+        // Codex 0.172 skips an additionalContext entry equal to one it delivered
+        // in this app-server process, and across compaction keeps only the entries
+        // it delivered itself (none before 0.171). Context delivered by an earlier
+        // process is lost, so restore the current entries after turn/completed:
+        // items injected mid-turn make the turn sample again. A failed restore
+        // leaves the digest unset; the next turn/start then sends the context.
         const threadsAwaitingContextRestore = new Set<string>();
         const restoreAdditionalContext = (threadId: string) =>
           Effect.gen(function* () {
@@ -2366,6 +2389,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             chatId,
             mcpSession: yield* readMcpSession(chatId),
             chatTempDir: yield* prepareChatTempDir(chatId),
+            cliPath: adapterOptions.cliPath,
             ...(chatId === null
               ? {}
               : { stdioMcpServers: yield* readStdioMcpServers(options.runtimePolicy?.cwd) }),
@@ -7580,6 +7604,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             );
             if (contextDigest !== undefined && contextDigest !== deliveredDigest)
               yield* recordAdditionalContextDigest(threadId, contextDigest);
+            // A turn without context must not let a later one skip delivery.
+            if (contextDigest === undefined && deliveredDigest !== undefined)
+              yield* invalidateAdditionalContext(threadId);
             // The notification path may have registered and settled this turn already.
             if ((yield* Ref.get(pendingRootTurns)).get(threadId) !== pending) return;
             const providerThread = rootProviderThreads.get(threadId) ?? turnInput.providerThread;
@@ -8759,7 +8786,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ),
                 )).thread;
               }
-              return providerThreadFromCodexThread({
+              const forkedProviderThread = providerThreadFromCodexThread({
                 appThreadId: threadInput.targetThreadId,
                 idAllocator,
                 ownerNodeId: threadInput.ownerNodeId ?? null,
@@ -8773,6 +8800,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { providerTurnId: threadInput.providerTurnId }),
                 },
               });
+              // thread/fork copies the source history, so a fork that keeps every
+              // turn already holds the delivered context. Any cut resends it.
+              const contextDigest = codexForkKeepsEverySourceTurn(threadInput)
+                ? withCurrentContextDigest(threadId, threadInput.sourceProviderThread)
+                    .nativeMetadata?.codexAdditionalContextDigest
+                : undefined;
+              return contextDigest === undefined
+                ? forkedProviderThread
+                : {
+                    ...forkedProviderThread,
+                    nativeMetadata: { codexAdditionalContextDigest: contextDigest },
+                  };
             }).pipe(
               Effect.scoped,
               Effect.mapError(
@@ -8817,6 +8856,17 @@ const codexSideTurnText = (turn: CodexSideTurn) =>
  * with the thread's permissions; approval prompts are declined because the
  * side chat has nowhere to show them.
  */
+export const digestCodexAdditionalContext = Effect.fn("CodexAdapterV2.digestSideChatContext")(
+  function* (crypto: Crypto.Crypto, context: typeof CodexAdditionalContext.Type) {
+    return Hex.encode(
+      yield* crypto.digest(
+        "SHA-256",
+        new TextEncoder().encode(yield* encodeCodexAdditionalContextJson(context)),
+      ),
+    );
+  },
+);
+
 const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
   function* (
     adapterOptions: CodexAdapterV2Options,
@@ -8860,6 +8910,11 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
 
     let sideThreadId: string | null = null;
     let current: CodexSideTurn | null = null;
+    // What this side chat delivered. The first ask always sends: the fork may
+    // carry the thread's copy, but this app-server never delivered it, so Codex
+    // would not restore it after the side thread compacts.
+    let deliveredContextDigest: string | undefined;
+    let sideCompactions = 0;
     const forSideThread = (threadId: string, run: (turn: CodexSideTurn) => Effect.Effect<void>) =>
       threadId === sideThreadId && current !== null ? run(current) : Effect.void;
     const updateActivity = (
@@ -8922,6 +8977,10 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
     );
     yield* client.handleServerNotification("item/completed", (payload) =>
       forSideThread(payload.threadId, (turn) => {
+        if (payload.item.type === "contextCompaction") {
+          sideCompactions++;
+          deliveredContextDigest = undefined;
+        }
         const item = payload.item;
         if (item.type === "agentMessage") {
           turn.messages.set(item.id, item.text);
@@ -8976,6 +9035,7 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
         ...codexThreadRuntimeParams({
           chatId: sideInput.threadId,
           chatTempDir,
+          cliPath: adapterOptions.cliPath,
           mcpSession,
           modelSelection: sideInput.modelSelection,
           runtimePolicy: sideInput.runtimePolicy,
@@ -9019,6 +9079,7 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
           };
           current = turn;
           const params = yield* buildCodexTurnStartParams({
+            isSubagent: sideInput.isSubagent === true,
             nativeThreadId: forkedThreadId,
             codexInput: [{ type: "text", text: prompt }],
             runtimePolicy: { ...sideInput.runtimePolicy, interactionMode: "default" },
@@ -9041,9 +9102,22 @@ const openCodexSideChat = Effect.fn("CodexAdapterV2.openSideChat")(
             omitServiceTier: adapterOptions.resolveRuntime !== undefined,
             threadId: sideInput.threadId,
           }).pipe(Effect.mapError(protocolError("Could not prepare the side conversation turn")));
+          const { additionalContext, ...paramsWithoutContext } = params;
+          const contextDigest =
+            additionalContext === undefined
+              ? undefined
+              : yield* digestCodexAdditionalContext(adapterOptions.crypto, additionalContext).pipe(
+                  Effect.mapError(protocolError("Could not prepare the side conversation turn")),
+                );
+          const compactionsBefore = sideCompactions;
           yield* client
-            .request("turn/start", params)
+            .request(
+              "turn/start",
+              contextDigest === deliveredContextDigest ? paramsWithoutContext : params,
+            )
             .pipe(Effect.mapError(protocolError("Codex did not start the side conversation turn")));
+          // A compaction during this turn may have dropped what it carried.
+          if (sideCompactions === compactionsBefore) deliveredContextDigest = contextDigest;
           // Only turn/completed settles the answer, so a side app-server that
           // exits mid-turn must fail it rather than leave the chat busy forever.
           const exited =

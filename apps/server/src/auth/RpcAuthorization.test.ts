@@ -17,6 +17,7 @@ import {
   AuthRelayWriteScope,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
+  clientRpcRequiredScopes,
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
@@ -34,6 +35,14 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("requires chat operate permission for Link on the server and client", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.threadLinksCommand)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.threadLinksCommand, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+  });
   it("requires owner settings access to record Auto model feedback", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.serverRecordAutoModelFeedback)).toBe(
       AuthSettingsWriteScope,

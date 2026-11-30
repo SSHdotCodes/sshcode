@@ -1,13 +1,15 @@
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { httpRequestProvenance, isDirectLocalRequest } from "../requestProvenance.ts";
+import { registerRoute } from "../http/routeRegistry.ts";
 import * as ApiKeyStore from "./ApiKeyStore.ts";
 
 /** Separate from MCP results and environment RPCs: only a local, one-use CLI ticket can read it. */
-export const layer = HttpRouter.add(
+export const layer = registerRoute(
+  "apiKeyTicket",
   "POST",
   "/mcp/api-key",
   Effect.gen(function* () {

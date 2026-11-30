@@ -51,12 +51,20 @@ export function quoteTerminalWord(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
+/**
+ * Whether "open in Terminal" may run on this Mac for a `/ws` client. The
+ * session subject `desktop-bootstrap` is the credential (only the desktop
+ * app's own grant exchange issues it); the locality checks stay as extras,
+ * since the relay can look direct-local (§9.2 row 3).
+ */
 export function isLocalTerminalClient(input: {
   readonly provenance: ReturnType<typeof requestProvenance>;
   readonly surface: string | undefined;
   readonly connectionMethod: unknown;
+  readonly subject: string | undefined;
 }): boolean {
   return (
+    input.subject === "desktop-bootstrap" &&
     isDirectLocalRequest(input.provenance) &&
     input.surface !== "mobile" &&
     input.connectionMethod !== "ssh" &&

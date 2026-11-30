@@ -1,3 +1,7 @@
+import {
+  isThreadLinkMutationDenied,
+  LINK_PEER_WRITE_DENIED,
+} from "../../../orchestration-v2/ThreadLinks.ts";
 import { MessageId, ThreadId, OrchestratorMcpFailure, ProjectId } from "@t3tools/contracts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
@@ -13,6 +17,7 @@ import * as Repositories from "../../../sourceControl/SourceControlRepositorySer
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  linkOwner,
   newCommandId,
   readCaller,
   resolveProjectId,
@@ -22,7 +27,11 @@ import {
 import { ProjectListToolkit, ProjectToolkit } from "./tools.ts";
 
 function projectFailure(error: Project.ProjectServiceError) {
-  if (error._tag === "ProjectOperationError") return unavailable();
+  if (error._tag === "ProjectOperationError") {
+    return isThreadLinkMutationDenied(error.cause)
+      ? new OrchestratorMcpFailure({ code: "capability_denied", message: LINK_PEER_WRITE_DENIED })
+      : unavailable();
+  }
   const message =
     error._tag === "ProjectNotFoundError"
       ? "The project was not found."
@@ -305,7 +314,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         .pipe(Effect.mapError(projectFailure));
     }),
   ),
-  t3_project_delete: McpToolAccess.writesEnvironment((input) =>
+  t3_project_delete: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
       const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
       if (yield* folders.isScratchProject(input.projectId))
@@ -315,8 +324,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             '"No project" is the built-in scratch project and cannot be deleted through MCP.',
         });
       const projects = yield* Project.ProjectService;
+      const { caller, threads } = yield* check;
+      // A linked chat's subagent deletes as that chat for the link's limits.
+      const actor = (yield* linkOwner(threads, caller)) ?? caller;
       return yield* projects
-        .delete({ ...input, commandId: yield* newCommandId() })
+        .delete({
+          ...input,
+          commandId: yield* newCommandId(),
+          ...(actor === undefined ? {} : { mcpCallerThreadId: actor.id }),
+        })
         .pipe(Effect.mapError(projectFailure));
     }),
   ),

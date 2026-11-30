@@ -110,46 +110,44 @@ it("keeps original hosted image bytes and filenames available on every swipeable
   }
 });
 
-it.each(["authorization", "decoding"])(
-  "shows an unavailable tile when image %s fails",
-  (failure) => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const settled = assetUrlState.current;
-    if (failure === "authorization") assetUrlState.current = { _tag: "Failure" };
-    const host = document.createElement("div");
-    const root = createRoot(host);
-    try {
-      act(() =>
-        root.render(
-          <ThreadImageStrip
-            items={[
-              {
-                key: "guest",
+it.each(["authorization", "decoding"])("shows nothing for an image when %s fails", (failure) => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const settled = assetUrlState.current;
+  if (failure === "authorization") assetUrlState.current = { _tag: "Failure" };
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() =>
+      root.render(
+        <ThreadImageStrip
+          items={[
+            {
+              key: "guest",
+              name: "Guest image",
+              preview: {
+                kind: "image",
                 name: "Guest image",
-                preview: {
-                  kind: "image",
-                  name: "Guest image",
-                  environmentId: EnvironmentId.make("environment"),
-                  resource: { _tag: "attachment", attachmentId: "image" },
-                },
+                environmentId: EnvironmentId.make("environment"),
+                resource: { _tag: "attachment", attachmentId: "image" },
               },
-            ]}
-            height={180}
-            ownGallery
-            onPressPreview={() => {}}
-          />,
-        ),
-      );
-      if (failure === "decoding")
-        act(() => host.querySelector("img")!.dispatchEvent(new Event("error")));
-      expect(host.textContent).toContain("Image unavailable");
-      expect(host.querySelector("button")).toBeNull();
-    } finally {
-      assetUrlState.current = settled;
-      act(() => root.unmount());
-    }
-  },
-);
+            },
+          ]}
+          height={180}
+          ownGallery
+          onPressPreview={() => {}}
+        />,
+      ),
+    );
+    if (failure === "decoding")
+      act(() => host.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(host.textContent).not.toContain("unavailable");
+    expect(host.querySelector("img")).toBeNull();
+    expect(host.querySelector("button")).toBeNull();
+  } finally {
+    assetUrlState.current = settled;
+    act(() => root.unmount());
+  }
+});
 
 it("shows the loading state while a tile's signed URL resolves", () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

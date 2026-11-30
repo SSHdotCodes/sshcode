@@ -54,7 +54,7 @@ export async function openServer(input: {
     // The check creates its own project through the client RPC.
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
     T3CODE_LOG_LEVEL: "Debug",
-    AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     DISABLE_AUTOUPDATER: "1",
     GROK_DISABLE_AUTOUPDATER: "1",
     MUSE_NO_AUTO_UPDATE: "1",

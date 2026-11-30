@@ -120,6 +120,8 @@ export const layer = HttpApiBuilder.group(
             return json(404, { error: "hook_not_found" }, "not_found");
           case "rejected_signature":
             return json(401, { error: "invalid_signature" }, "rejected_signature");
+          case "signature_required":
+            return json(403, { error: "signature_required" }, "signature_required");
           case "disabled":
             return json(409, { error: "hook_disabled" }, "disabled");
           case "rate_limited":

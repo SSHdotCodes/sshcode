@@ -240,4 +240,63 @@ describe("usage limits report", () => {
       expect(report.providers[0]?.windows[0]).toMatchObject({ usedPercent: 100, limited });
     },
   );
+
+  it("keeps the no-incident payload byte-identical and measures one incident's cost", () => {
+    const baseline = collectUsageLimits([provider], [], now, {});
+    const baselineJson = JSON.stringify(baseline);
+    expect(baselineJson).toBe(
+      JSON.stringify({
+        createdAt: checkedAt,
+        providers: [
+          {
+            providerInstanceId: "claudeAgent",
+            driver: "claudeAgent",
+            displayName: "claudeAgent",
+            checkedAt,
+            stale: false,
+            windows: [
+              {
+                kind: "weekly",
+                label: "Weekly Fable",
+                usedPercent: 87,
+                recentPercentPerHour: 13,
+                resetsAt: "2026-11-11T12:00:00.000Z",
+                runOutInMinutes: 60,
+              },
+            ],
+          },
+        ],
+        sources: [],
+      }),
+    );
+    expect("incident" in baseline.providers[0]!).toBe(false);
+
+    const withIncident = collectUsageLimits(
+      [
+        {
+          ...provider,
+          incident: {
+            title: "STATUSPAGE_MARKER_DO_NOT_LEAK",
+            since: "2026-11-10T20:35:00.000Z",
+            url: "https://status.example/incident",
+            impact: "major",
+          },
+        },
+      ],
+      [],
+      now,
+      {},
+    );
+    const note = withIncident.providers[0]?.incident;
+    expect(note).toBe("major incident since Nov 10, 8:35 PM UTC");
+    expect(JSON.stringify(withIncident)).not.toContain("STATUSPAGE_MARKER_DO_NOT_LEAK");
+    const addedBytes =
+      new TextEncoder().encode(JSON.stringify(withIncident)).length -
+      new TextEncoder().encode(baselineJson).length;
+    expect(addedBytes).toBe(
+      new TextEncoder().encode(',"incident":').length +
+        new TextEncoder().encode(JSON.stringify(note)).length,
+    );
+    expect(addedBytes).toBe(54);
+  });
 });

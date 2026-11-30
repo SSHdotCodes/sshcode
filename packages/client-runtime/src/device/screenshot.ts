@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off - This browser transport runs without an Effect runtime, like the live stream.
+import { environmentFetchWithoutSession } from "../e2e/directFetch.ts";
 import { withDeviceHubQuery } from "./hubAccess.ts";
 import type { DeviceStreamTarget } from "./stream.ts";
 
@@ -12,13 +12,17 @@ export class DeviceScreenshotError extends Error {
 }
 
 /** Captures native pixels through the same host and credentials as the live stream, in either presentation. */
-export async function captureDeviceScreenshot(target: DeviceStreamTarget, signal: AbortSignal) {
+export async function captureDeviceScreenshot(
+  target: DeviceStreamTarget,
+  signal: AbortSignal,
+  environmentFetch = environmentFetchWithoutSession,
+) {
   const vendor = target.platform === "ios" ? "serve-sim" : "serve-emu";
   const url = withDeviceHubQuery(
     `${target.access.httpBase}/vendor/${vendor}/api/screenshot?device=${encodeURIComponent(target.deviceId)}`,
     target.access,
   );
-  const response = await fetch(url, {
+  const response = await environmentFetch(url, {
     method: "POST",
     credentials: target.access.credentials ? "include" : "omit",
     signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),

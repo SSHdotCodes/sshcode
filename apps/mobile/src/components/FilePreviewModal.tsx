@@ -1,3 +1,6 @@
+import { useEnvironmentFile } from "../lib/useEnvironmentFile";
+import { requireNativePresentationUri } from "../lib/nativePresentationUri";
+import { usePreparedConnection } from "../state/session";
 import { useNavigation } from "@react-navigation/native";
 import {
   useCallback,
@@ -42,11 +45,17 @@ function PreviewItemResolver(props: {
   readonly onUnavailable?: () => void;
 }) {
   const { source } = props;
-  const environmentId = "environmentId" in source ? source.environmentId : null;
-  const refreshAssetUrl = useRefreshAssetUrl(
-    environmentId,
-    "resource" in source ? source.resource : null,
-  );
+  const hosted =
+    "resource" in source
+      ? source
+      : source.actionsSource && "resource" in source.actionsSource
+        ? source.actionsSource
+        : null;
+  const environmentId = hosted?.environmentId ?? null;
+  const resource = hosted?.resource ?? null;
+  const connection = usePreparedConnection(environmentId);
+  const encrypted = connection._tag === "Some" && connection.value.e2e === true;
+  const refreshAssetUrl = useRefreshAssetUrl(environmentId, resource);
   // Resolve once per presentation; background URL refreshes must not reopen the native viewer.
   const [uri, setUri] = useState<string | null>("uri" in source ? source.uri : null);
   const onRequestClose = useEffectEvent(props.onRequestClose);
@@ -57,8 +66,9 @@ function PreviewItemResolver(props: {
     onRequestClose();
   });
   useEffect(() => Keyboard.dismiss(), []);
+  const needsRefresh = "resource" in source && uri === null;
   useEffect(() => {
-    if (environmentId === null || uri !== null) return;
+    if (!needsRefresh) return;
     let cancelled = false;
     // A cached URL may have expired while the app was suspended. Await reauthorization
     // before handing a URL to Quick Look or ACTION_VIEW, which retain that URL.
@@ -78,7 +88,7 @@ function PreviewItemResolver(props: {
     return () => {
       cancelled = true;
     };
-  }, [environmentId, uri, refreshAssetUrl, source.srcFragment]);
+  }, [needsRefresh, refreshAssetUrl, source.srcFragment]);
   useEffect(() => {
     if (!("attachment" in source)) return;
     const controller = new AbortController();
@@ -103,10 +113,23 @@ function PreviewItemResolver(props: {
     };
   }, [source]);
 
+  const local = useEnvironmentFile(uri, resource);
   const onResolved = useEffectEvent(props.onResolved);
   useEffect(() => {
-    if (uri !== null) onResolved({ ...source, name: filePreviewName(source), uri });
-  }, [uri, source]);
+    if (local.error !== null) onResolutionError(local.error, "The file could not be downloaded.");
+    else if (local.uri !== null) {
+      try {
+        onResolved({
+          ...source,
+          name: filePreviewName(source),
+          uri: requireNativePresentationUri(local.uri, encrypted),
+          ...(encrypted ? { encrypted } : {}),
+        });
+      } catch (error) {
+        onResolutionError(error, "The file could not be downloaded.");
+      }
+    }
+  }, [local.uri, local.error, encrypted, source]);
   return null;
 }
 

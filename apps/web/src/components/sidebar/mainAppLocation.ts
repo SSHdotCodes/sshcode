@@ -1,15 +1,15 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect } from "react";
 
-// Settings, Usage, Workflows and Pull Requests replace the sidebar utility row with a
-// Back button. Everything else is the main app. Legacy `/projects/<key>` links
-// redirect into settings, so they count too and are never remembered.
+// Settings, Workflows and Pull Requests replace the sidebar utility row with a
+// Back button. Everything else (including Overview, Notes and Usage) keeps the
+// utility row. Legacy `/projects/<key>` links redirect into settings, so they
+// count too and are never remembered.
 export function isSidebarUtilityPage(pathname: string) {
   return (
     pathname === "/settings" ||
     pathname.startsWith("/settings/") ||
     pathname.startsWith("/projects/") ||
-    pathname === "/usage" ||
     pathname === "/workflows" ||
     pathname.startsWith("/workflows/") ||
     pathname === "/pull-requests"

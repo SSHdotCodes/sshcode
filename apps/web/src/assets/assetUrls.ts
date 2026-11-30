@@ -15,6 +15,7 @@ import { assetEnvironment } from "~/state/assets";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { usePreparedConnection } from "~/state/session";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
+import { useEnvironmentObjectUrls } from "./useEnvironmentObjectUrl";
 
 export { resolveAssetUrl, type AssetUrlState } from "@t3tools/client-runtime/state/assets";
 
@@ -57,6 +58,7 @@ export function useAssetUrlRefresh(
 export function useAssetUrls(
   environmentId: EnvironmentId,
   resources: ReadonlyArray<AssetResource>,
+  options?: { readonly signedUrlsOnly?: boolean },
 ): ReadonlyArray<string | null> {
   const preparedConnection = usePreparedConnection(environmentId);
   const { canReadFiles } = useFilesystemReadAccess(environmentId);
@@ -78,7 +80,7 @@ export function useAssetUrls(
       resources: allowedResources,
     }),
   );
-  return useMemo(() => {
+  const urls = useMemo(() => {
     if (preparedConnection._tag === "None") return resources.map(() => null);
     let resultIndex = 0;
     return resources.map((resource) => {
@@ -95,4 +97,10 @@ export function useAssetUrls(
         : null;
     });
   }, [canReadFiles, preparedConnection, resources, results]);
+  return useEnvironmentObjectUrls(
+    urls,
+    !options?.signedUrlsOnly &&
+      preparedConnection._tag === "Some" &&
+      preparedConnection.value.e2e === true,
+  );
 }

@@ -7,7 +7,7 @@ import { videoMimeType } from "@t3tools/shared/video";
 import { Pressable, View } from "react-native";
 import { Image } from "expo-image";
 import { AppText } from "../../components/AppText";
-import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
+import { useMediaAssetUrlState, useRefreshMediaAssetUrl } from "../../state/useMediaAssetUrl";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/VideoPreviewModal";
@@ -31,8 +31,8 @@ export function usePullRequestMediaUrl(url: string) {
     () => (context && fetchUrl ? { _tag: "github-media", cwd: context.cwd, url: fetchUrl } : null),
     [context, fetchUrl],
   );
-  const asset = useAssetUrlState(context?.environmentId ?? null, resource);
-  const refresh = useRefreshAssetUrl(context?.environmentId ?? null, resource);
+  const asset = useMediaAssetUrlState(context?.environmentId ?? null, resource);
+  const refresh = useRefreshMediaAssetUrl(context?.environmentId ?? null, resource);
   return {
     uri: asset._tag === "Success" ? asset.url : resource ? null : url,
     unavailable: resource !== null && asset._tag === "Failure",

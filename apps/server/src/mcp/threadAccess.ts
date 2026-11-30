@@ -12,7 +12,15 @@ import {
   type OrchestratorMcpThreadReference,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import {
+  LINK_PEER_WRITE_DENIED,
+  LINK_SUBAGENT_DENIED,
+  linkById,
+  linksOf,
+} from "../orchestration-v2/ThreadLinks.ts";
+import { shortLinkId } from "@t3tools/provider-core/server/linkedPeerText";
 import * as Effect from "effect/Effect";
 
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
@@ -64,7 +72,10 @@ export interface Caller {
   readonly limits: CallerLimits;
 }
 
-/** Resolve a caller-owned delegated task handle to the child's thread. Unknown input is unchanged. */
+/**
+ * Resolve a caller-owned delegated task handle to the child's thread, or the short id Link
+ * notes show for the caller's linked chat to that chat. Unknown input is unchanged.
+ */
 export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadReference")(function* (
   threads: ThreadManagement.ThreadManagementService["Service"],
   parentThreadId: ThreadId | undefined,
@@ -81,7 +92,138 @@ export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadRefere
     parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
     reference,
   );
-  return task?.childThreadId ?? threadId;
+  if (task !== undefined) return task.childThreadId ?? threadId;
+  const shortId = /^\[?([a-zA-Z0-9:_-]{1,12})\]?$/u.exec(reference)?.[1];
+  // Only a linked caller has a short id to resolve; the hint is in memory.
+  if (shortId === undefined || !(yield* threads.mayHaveThreadLink(parentThreadId))) return threadId;
+  const caller = yield* threads.getThreadShell(parentThreadId).pipe(Effect.mapError(unavailable));
+  return (
+    linksOf(caller)
+      .flatMap((link) => link.memberIds)
+      .find((id) => id !== parentThreadId && shortLinkId(id) === shortId) ?? threadId
+  );
+});
+
+type LinkNode = Pick<OrchestrationV2ThreadShell, "id" | "threadLink" | "threadLinks" | "lineage">;
+
+/**
+ * Only the linked chat itself reads, waits on, lists or sends to its linked chat; its subagents
+ * report to it as always.
+ */
+export const refuseLinkedSubagentPeer = Effect.fn("mcp.refuseLinkedSubagentPeer")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "mayHaveThreadLink"
+  >,
+  caller: LinkNode | undefined,
+  targetId: ThreadId,
+) {
+  if (caller === undefined || linksOf(caller).length > 0 || caller.id === targetId) return;
+  const owner = yield* linkOwner(threads, caller);
+  if ((yield* peerSideOf(threads, owner, targetId)) !== undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: LINK_SUBAGENT_DENIED,
+    });
+});
+
+/**
+ * The linked peer when `targetId` is that peer or anywhere in its subagent tree: across a link
+ * the other side's whole tree counts as the peer. Reads only for a caller in a linked tree.
+ */
+export const peerSideOf = Effect.fn("mcp.peerSideOf")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "mayHaveThreadLink"
+  >,
+  owner: LinkNode | undefined,
+  targetId: ThreadId,
+) {
+  const links = linksOf(owner);
+  if (owner === undefined || links.length === 0 || targetId === owner.id) return undefined;
+  if (links.some((link) => link.memberIds.includes(targetId))) return targetId;
+  const target = yield* threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
+  const side = target === null ? undefined : yield* linkOwner(threads, target);
+  return side !== undefined &&
+    side.id !== owner.id &&
+    links.some((link) => linkById(side, link.id) !== undefined)
+    ? side.id
+    : undefined;
+});
+
+/**
+ * A link grants nothing on the peer's scheduled tasks: neither the linked chat nor its subagents
+ * change, delete or run a task bound to the linked chat or anything in its tree.
+ */
+export const refuseLinkedPeerTask = Effect.fn("mcp.refuseLinkedPeerTask")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "mayHaveThreadLink"
+  >,
+  caller: LinkNode | undefined,
+  taskThreadId: ThreadId | null,
+) {
+  if (caller === undefined || taskThreadId === null || taskThreadId === caller.id) return;
+  const owner = yield* linkOwner(threads, caller);
+  if ((yield* peerSideOf(threads, owner, taskThreadId)) !== undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message: LINK_PEER_WRITE_DENIED,
+    });
+});
+
+/**
+ * The linked chat whose link limits bind `thread`: itself when linked, else the nearest linked
+ * ancestor of a subagent, at any depth. Reads only while some chat may be linked.
+ */
+export const linkOwner = Effect.fn("mcp.linkOwner")(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "mayHaveThreadLink"
+  >,
+  thread: LinkNode | undefined,
+) {
+  if (thread === undefined) return undefined;
+  const cache = yield* LinkOwnerCache;
+  if (cache?.has(thread.id)) return cache.get(thread.id);
+  const owner = yield* walkLinkOwner(threads, thread);
+  cache?.set(thread.id, owner);
+  return owner;
+});
+
+/** One tool call's `linkOwner` answers, so each thread is walked once per call. */
+export const LinkOwnerCache = Context.Reference<Map<ThreadId, LinkNode | undefined> | undefined>(
+  "t3/mcp/threadAccess/LinkOwnerCache",
+  { defaultValue: () => undefined },
+);
+
+const walkLinkOwner = Effect.fnUntraced(function* (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadShell" | "mayHaveThreadLink"
+  >,
+  thread: LinkNode,
+) {
+  let current: LinkNode | undefined = thread;
+  for (let depth = 0; current !== undefined && depth < 64; depth++) {
+    if (linksOf(current).length > 0) return current;
+    const {
+      parentThreadId,
+      parentEnvironmentId,
+      relationshipToParent,
+      rootThreadId,
+    }: LinkNode["lineage"] = current.lineage;
+    if (relationshipToParent !== "subagent" || parentThreadId === null) return undefined;
+    if (parentEnvironmentId !== undefined) return undefined;
+    // A parent that is its own root heads the tree; the in-memory hint settles it.
+    if (parentThreadId === rootThreadId && !(yield* threads.mayHaveThreadLink(parentThreadId)))
+      return undefined;
+    if (!(yield* threads.mayHaveThreadLink())) return undefined;
+    current =
+      (yield* threads.getThreadShell(parentThreadId).pipe(Effect.mapError(unavailable))) ??
+      undefined;
+  }
+  return undefined;
 });
 
 export const readCaller = Effect.fn("mcp.readCaller")(function* () {
@@ -223,6 +365,7 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
     context.caller?.id,
     requestedTargetId,
   );
+  yield* refuseLinkedSubagentPeer(context.threads, context.caller, targetId);
   const shell = yield* context.threads.getThreadShell(targetId).pipe(Effect.mapError(unavailable));
   if (shell === null || shell.deletedAt !== null) {
     return yield* new OrchestratorMcpFailure({

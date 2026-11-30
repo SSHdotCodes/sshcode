@@ -21,11 +21,23 @@ import * as RelayEnvironmentDiscovery from "../relay/discovery.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import { layerRecentEnvironmentDescriptors } from "../environment/descriptor.ts";
 import * as RpcSession from "../rpc/session.ts";
+import { E2eClient } from "../e2e/client.ts";
 
 export const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscoveredCompatibility")(
   function* () {
     const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
     const discovery = yield* RelayEnvironmentDiscovery.RelayEnvironmentDiscovery;
+    const e2e = yield* Effect.serviceOption(E2eClient);
+    // A pinned environment's compatibility comes only from its authenticated handshake; the
+    // relay's status is unauthenticated, so it never blocks or unblocks one (M6). A store that
+    // can't be read counts as pinned.
+    const pinned = (environmentId: string) =>
+      Option.isNone(e2e)
+        ? Effect.succeed(false)
+        : Effect.tryPromise(() => e2e.value.platform.trust.readPin(environmentId)).pipe(
+            Effect.map((pin) => pin !== undefined),
+            Effect.orElseSucceed(() => true),
+          );
     const seenChecks = new Map<string, RelayEnvironmentStatusResponse>();
     yield* Stream.merge(
       SubscriptionRef.changes(discovery.state),
@@ -57,6 +69,7 @@ export const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscovere
               !hasRelayRoute(saved)
             )
               continue;
+            if (yield* pinned(environmentId)) continue;
             const previous = seenChecks.get(environmentId);
             const fresh =
               previous?.checkedAt !== status.checkedAt ||
@@ -84,8 +97,13 @@ export interface ConnectionLayerOptions extends RpcSession.RpcSessionOptions {
 }
 
 export function layerWithOptions(options: ConnectionLayerOptions) {
+  // The resolver reads discovery's relay list for pinned T3 Connect routes. Layers memoize by
+  // reference, so the driver and the services below share one resolver and one discovery.
+  const layerResolver = ConnectionResolver.layer.pipe(
+    Layer.provide(RelayEnvironmentDiscovery.layer),
+  );
   const layerDriver = ConnectionDriver.layer.pipe(
-    Layer.provide(Layer.mergeAll(ConnectionResolver.layer, RpcSession.layer(options))),
+    Layer.provide(Layer.mergeAll(layerResolver, RpcSession.layer(options))),
   );
   const layerRegistry = EnvironmentRegistry.layer.pipe(Layer.provide(layerDriver));
   const layerOnboarding = ConnectionOnboarding.layer.pipe(Layer.provide(layerRegistry));
@@ -94,7 +112,7 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
     RelayEnvironmentDiscovery.layer,
     layerOnboarding,
     // Exposed for updating hosts too old to connect through the driver.
-    ConnectionResolver.layer,
+    layerResolver,
   );
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {

@@ -73,6 +73,20 @@ const StoredEdit = Schema.Struct({
 });
 const OpenPush = Schema.Struct({
   ...PushMetadata.fields,
+  dependencies: Schema.optionalKey(Schema.Array(Schema.Struct({ waiter: NodeId, on: NodeId }))),
+  waits: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        on: NodeId,
+        onThreadId: Schema.optionalKey(ThreadId),
+        waiter: NodeId,
+        target: Schema.Struct({ threadId: ThreadId, runId: RunId }),
+        files: Schema.optionalKey(Schema.Array(Schema.String)),
+        settled: Schema.optionalKey(Schema.Literal(true)),
+      }),
+    ),
+  ),
   namesByThread: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   implicitNotices: Schema.optionalKey(Schema.Record(Schema.String, NonNegativeInt)),
   liveEdits: Schema.optionalKey(
@@ -114,6 +128,8 @@ const ArchivedPush = Schema.Struct({
   posts: Schema.Array(StoredPost),
   files: Schema.Array(TeamBoardFile),
   overlapCount: NonNegativeInt,
+  dependencies: Schema.optionalKey(Schema.Array(Schema.Struct({ waiter: NodeId, on: NodeId }))),
+  memberThreads: Schema.optionalKey(Schema.Record(Schema.String, ThreadId)),
 });
 const Snapshot = Schema.Struct({
   closed: Schema.optionalKey(Closed),
@@ -163,9 +179,20 @@ const Notices = Schema.fromJsonString(
       runId: RunId,
       at: NonNegativeInt,
       text: Schema.String,
+      durable: Schema.optionalKey(Schema.Boolean),
+      wake: Schema.optionalKey(Schema.Literal(true)),
+      dropped: Schema.optionalKey(NonNegativeInt),
       pushId: Schema.optionalKey(Schema.String),
       batchAt: Schema.optionalKey(NonNegativeInt),
       batchCount: Schema.optionalKey(NonNegativeInt),
+      batchParts: Schema.optionalKey(
+        Schema.Array(
+          Schema.Struct({
+            text: Schema.String,
+            postIds: Schema.optionalKey(Schema.Array(Schema.String)),
+          }),
+        ),
+      ),
       attachOnly: Schema.optionalKey(Schema.Boolean),
       postIds: Schema.optionalKey(Schema.Array(Schema.String)),
       from: Schema.optionalKey(ThreadId),

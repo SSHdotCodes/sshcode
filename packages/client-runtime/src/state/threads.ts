@@ -214,6 +214,7 @@ let nextThreadLoadId = 0;
 export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make")(function* (
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  eventBatchMs?: number,
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
@@ -1134,7 +1135,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         resubscribe: foregroundResubscriptions,
       },
     ).pipe(
-      Stream.runForEachArray(applyItems),
+      (stream) =>
+        eventBatchMs === undefined
+          ? Stream.runForEachArray(stream, applyItems)
+          : stream.pipe(Stream.groupedWithin(64, eventBatchMs), Stream.runForEach(applyItems)),
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt
@@ -1167,6 +1171,7 @@ function threadStateChanges(
   environmentId: EnvironmentIdType,
   threadId: ThreadIdType,
   resumeCache?: ThreadResumeCache,
+  eventBatchMs?: number,
 ) {
   return followStreamInEnvironment(
     environmentId,
@@ -1174,7 +1179,7 @@ function threadStateChanges(
       Effect.gen(function* () {
         const cache = yield* Persistence.EnvironmentCacheStore;
         const live = Stream.unwrap(
-          makeEnvironmentThreadState(threadId, resumeCache).pipe(
+          makeEnvironmentThreadState(threadId, resumeCache, eventBatchMs).pipe(
             Effect.map(SubscriptionRef.changes),
           ),
         );
@@ -1209,6 +1214,7 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     | R,
     E
   >,
+  options?: { readonly eventBatchMs?: number },
 ) {
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
@@ -1229,7 +1235,7 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
-          const live = threadStateChanges(environmentId, threadId, resume);
+          const live = threadStateChanges(environmentId, threadId, resume, options?.eventBatchMs);
           // A deletion from a not-found answer is checked again, not replayed.
           return resume.snapshot === undefined || isDeletedByMiss(resume.snapshot)
             ? live

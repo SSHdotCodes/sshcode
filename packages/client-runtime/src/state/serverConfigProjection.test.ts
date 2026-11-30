@@ -13,10 +13,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
-import {
-  applyServerConfigProjection,
-  restoreCachedServerConfig,
-} from "./serverConfigProjection.ts";
+import { applyServerConfigProjection, withoutEnvironmentThemes } from "./serverConfigProjection.ts";
 import {
   hasCompleteProviderWorkspaceSnapshot,
   resolveProviderSkillsForCwd,
@@ -104,7 +101,7 @@ const wireRoundTrip = (event: ServerConfigStreamWireEvent) => decodeWire(encodeW
 
 const initial = () => applyServerConfigProjection(Option.none(), wireRoundTrip(compactSnapshot));
 
-it("restores a cached Google model catalog without last version's quota windows", () => {
+it("restores cached Google readings like any other provider's", () => {
   const google = {
     ...provider,
     driver: ProviderDriverKind.make("antigravity"),
@@ -112,18 +109,20 @@ it("restores a cached Google model catalog without last version's quota windows"
     models: [{ slug: "gemini", name: "Gemini", isCustom: false, capabilities: null }],
     usageLimits: {
       checkedAt: provider.checkedAt,
-      windows: [{ id: "old", label: "Weekly", kind: "weekly", usedPercent: 100 }],
+      windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", kind: "weekly", usedPercent: 25 }],
     },
   } satisfies ServerProvider;
-  const restored = restoreCachedServerConfig({ ...config, providers: [google, provider] });
-  expect(restored.providers[0]).toMatchObject({
-    models: google.models,
+  const pro = {
+    ...google,
+    instanceId: ProviderInstanceId.make("antigravity_pro"),
     usageLimits: {
+      checkedAt: provider.checkedAt,
       windows: [],
       unavailable: { reason: "unsupported", message: "Google doesn't share limits with apps yet" },
     },
-  });
-  expect(restored.providers[1]).toBe(provider);
+  } satisfies ServerProvider;
+  const restored = withoutEnvironmentThemes({ ...config, providers: [google, pro, provider] });
+  expect(restored.providers).toEqual([google, pro, provider]);
 });
 
 describe("server config projection transport expansion", () => {

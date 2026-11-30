@@ -3,7 +3,7 @@ import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageL
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { withLastUsageReading } from "./usageLimitFreshness.ts";
+import { usageReadingWhileRefreshing, withLastUsageReading } from "./usageLimitFreshness.ts";
 
 const HOUR = 3_600_000;
 const BASE = Date.parse("2026-11-20T22:23:25.000Z");
@@ -106,5 +106,31 @@ describe("withLastUsageReading", () => {
     ]);
     expect(served.windows[0]?.recentPercentPerHour).toBe(3);
     expect(served.resetCredits).toEqual({ availableCount: 1 });
+  });
+
+  it("preserves a balance-only reading across startup refresh and transient probe failure", () => {
+    const balanceReading: ServerProviderUsageLimits = {
+      checkedAt: at(0),
+      windows: [],
+      balance: { available: 2999.5, unit: "magicubes", label: "Magicubes" },
+      credentialFingerprint: "modelscope-account",
+    };
+
+    const refreshing = usageReadingWhileRefreshing(balanceReading, NOW);
+    expect(refreshing).toEqual({ ...balanceReading, refreshing: true });
+
+    const served = withLastUsageReading(failed, balanceReading, NOW);
+    expect(served.checkedAt).toBe(balanceReading.checkedAt);
+    expect(served.balance).toEqual(balanceReading.balance);
+    expect(served.unavailable).toEqual(failed.unavailable);
+    expect(served.credentialFingerprint).toBe("modelscope-account");
+
+    const recent = { ...balanceReading, checkedAt: at(1.9) };
+    expect(withLastUsageReading(failed, recent, NOW)).toBe(recent);
+
+    // Balances older than 24 hours expire instead of being republished forever.
+    const expiredNow = Date.parse(at(25));
+    expect(usageReadingWhileRefreshing(balanceReading, expiredNow)).toBeUndefined();
+    expect(withLastUsageReading(failed, balanceReading, expiredNow)).toBe(failed);
   });
 });

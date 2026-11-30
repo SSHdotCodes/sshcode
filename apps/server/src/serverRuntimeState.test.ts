@@ -134,6 +134,7 @@ describe("serverRuntimeState", () => {
         origin: "http://127.0.0.1:4971",
         devUrl: "http://localhost:5733/",
         startedAt: "2026-06-20T00:00:00.000Z",
+        controlSocketPath: "/private/test/control/server.sock",
       };
 
       yield* ServerRuntimeState.persistServerRuntimeState({ path: statePath, state });

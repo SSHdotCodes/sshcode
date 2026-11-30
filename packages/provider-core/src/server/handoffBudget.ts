@@ -1,4 +1,5 @@
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+import { linkedPeerPrompt, requoteLinkedPeerPrompt } from "./linkedPeerText.ts";
 import type {
   ChatAttachment,
   ModelSelection,
@@ -163,16 +164,24 @@ export function handoffBudget(input: {
   );
 }
 
+/** A message that arrived over a link: replayed with its live attribution, never as the user's. */
+export const LINKED_CHAT_MESSAGE_KIND = "linked_chat_message";
+
 export function historicalMessage(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2HistoricalMessage | null {
   let text: string;
+  let kind: string = item.type;
   switch (item.type) {
     case "user_message":
       text = projectComposerContextForProvider({
         text: item.text,
         records: item.context?.records ?? [],
       });
+      if (item.linkedPeer !== undefined) {
+        text = linkedPeerPrompt(item.linkedPeer, text, item.senderThreadId);
+        kind = LINKED_CHAT_MESSAGE_KIND;
+      }
       break;
     case "assistant_message":
       text = item.text;
@@ -207,7 +216,7 @@ export function historicalMessage(
     itemId: item.id,
     providerThreadId: item.providerThreadId,
     status: item.status,
-    kind: item.type,
+    kind,
   };
 }
 
@@ -283,7 +292,9 @@ function renderHistoricalMessage(
       : `[Historical source: ${source}]\n`;
   const status = message.status === "completed" ? "" : `; ${message.status}`;
   const item = message.shortened ? `; item=${message.itemId}` : "";
-  return `${header}[Historical ${message.role}; ${message.kind}${status}${item}]\n${message.text}`;
+  const label =
+    message.kind === LINKED_CHAT_MESSAGE_KIND ? message.kind : `${message.role}; ${message.kind}`;
+  return `${header}[Historical ${label}${status}${item}]\n${message.text}`;
 }
 
 export function historyResponseItems(
@@ -364,6 +375,11 @@ function shortenedText(message: OrchestrationV2HistoricalMessage, detail: Detail
   switch (message.kind) {
     case "user_message":
       return level === 0 ? clip(text, 5_500, 2_500) : clip(text, 1_100, 500);
+    case LINKED_CHAT_MESSAGE_KIND:
+      // A cut can start a line mid-quote; every body line stays quoted.
+      return requoteLinkedPeerPrompt(
+        level === 0 ? clip(text, 5_500, 2_500) : clip(text, 1_100, 500),
+      );
     case "assistant_message":
     case "proposed_plan":
       // Conclusions sit at the end.
@@ -471,7 +487,8 @@ export function selectHistory(input: {
         : { ...original, text, shortened: true as const };
     return { detail, message, cost: standalone(message) };
   };
-  const isUser = (index: number) => messages[index]!.kind === "user_message";
+  const isUser = (index: number) =>
+    messages[index]!.kind === "user_message" || messages[index]!.kind === LINKED_CHAT_MESSAGE_KIND;
   const isNarrative = (index: number) => NARRATIVE_KINDS.has(messages[index]!.kind);
 
   const chosen = new Map<number, Form>();

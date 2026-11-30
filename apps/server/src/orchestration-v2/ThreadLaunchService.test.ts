@@ -61,6 +61,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -406,6 +407,7 @@ it.effect(
             NodeCrypto.layer,
             Scheduler.layer,
             Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
           ),
         ),
       );
@@ -576,17 +578,18 @@ it.effect(
         assert.equal((yield* threads.getThreadProjection(launched.threadId)).messages.length, 3);
       }).pipe(
         Effect.provide(
-          ScheduledTasks.layer
-            .pipe(Layer.provide(ScheduledTaskStateTest.layer))
-            .pipe(
-              Layer.provide(
-                Layer.mergeAll(
-                  NodeCrypto.layer,
-                  Scheduler.layer,
-                  Layer.mock(SecretRequests.SecretRequests)({}),
-                ),
+          ScheduledTasks.layer.pipe(Layer.provide(ScheduledTaskStateTest.layer)).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                NodeCrypto.layer,
+                Scheduler.layer,
+                Layer.mock(SecretRequests.SecretRequests)({}),
+                Layer.mock(E2eDeviceStore.E2eDeviceStore)({
+                  requireState: Effect.succeed("off"),
+                }),
               ),
             ),
+          ),
         ),
       );
     }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerTasks)));
@@ -610,6 +613,7 @@ it.effect.each(
             NodeCrypto.layer,
             Scheduler.layer,
             Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
           ),
         ),
       );
@@ -706,6 +710,7 @@ it.effect.each(
           NodeCrypto.layer,
           Scheduler.layer,
           Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
         ),
       ),
     );
@@ -982,6 +987,7 @@ it.effect.each(["new-chat", "scheduled"] as const)(
           NodeCrypto.layer,
           Scheduler.layer,
           Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
         ),
       ),
     );

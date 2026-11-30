@@ -22,6 +22,7 @@ import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSession
 import {
   antigravityKeepsPromptOpenForBackgroundWork,
   antigravityMcpDiscoveryInstructions,
+  antigravityModelOptions,
   antigravityPermissionMode,
   antigravitySteersWithPrompt,
   antigravitySupportsMcpDiscovery,
@@ -30,6 +31,8 @@ import {
   type AntigravityMediaSpawner,
   type AntigravityAcpRuntimeInput,
 } from "../../provider/acp/AntigravityAcpSupport.ts";
+import { makeAntigravityFramingNote } from "../../provider/acp/AntigravityFramingNote.ts";
+import { AntigravityTurnFramingFilter } from "../../provider/acp/AntigravityTurnFraming.ts";
 import {
   readAntigravityChildImages,
   readAntigravityChildrenAtWork,
@@ -262,6 +265,27 @@ export function makeAntigravityAcpAdapterFlavor(
   return {
     driver: ANTIGRAVITY_PROVIDER,
     runtimeHarness: "Antigravity",
+    assistantTextGuard: {
+      ...makeAntigravityFramingNote({ ...options, stateDir: options.host.paths.stateDir }),
+      createFilter: (instructions) => new AntigravityTurnFramingFilter(instructions),
+      notice: (model, session) => {
+        const setup = session?.sessionSetupResult;
+        const configs = setup?.configOptions ?? [];
+        const nativeModel = configs.find((config) => config.id === "model");
+        const selected =
+          model === ANTIGRAVITY_DEFAULT_MODEL
+            ? nativeModel?.type === "select"
+              ? nativeModel.currentValue
+              : setup?.models?.currentModelId
+            : model;
+        const name =
+          antigravityModelOptions(configs).find((option) => option.value === selected)?.name ??
+          setup?.models?.availableModels.find((option) => option.modelId === selected)?.name ??
+          selected ??
+          "Antigravity";
+        return `${name} started writing a message as if it had arrived from you or a subagent. SSHCode cut the reply there; no such message was received.`;
+      },
+    },
     capabilities: AntigravityProviderCapabilitiesV2,
     mcpDiscoveryInstructions: antigravityMcpDiscoveryInstructions,
     supportsMcpDiscovery: antigravitySupportsMcpDiscovery,

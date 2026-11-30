@@ -134,9 +134,12 @@ export function isNativeMaintenanceCommand(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
+  readonly linkedPeer?: import("@t3tools/contracts").ThreadLinkPeer | undefined;
 }): boolean {
   return (
-    message.attachments.length === 0 && /^\/(?:compact|logout)(?:\s|$)/iu.test(message.text.trim())
+    message.linkedPeer === undefined &&
+    message.attachments.length === 0 &&
+    /^\/(?:compact|logout)(?:\s|$)/iu.test(message.text.trim())
   );
 }
 

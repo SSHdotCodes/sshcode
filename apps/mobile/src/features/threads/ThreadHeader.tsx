@@ -3,6 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { useUiMode } from "../discord/useUiMode";
 import { useNavigation } from "@react-navigation/native";
 import { useMemo } from "react";
+import { Platform } from "react-native";
 import { ScreenHeader } from "../../components/ScreenHeader";
 import { ScreenHeaderButton } from "../../components/ScreenHeaderButton";
 import type { ScreenHeaderAction } from "../../components/ScreenHeader.types";
@@ -12,6 +13,11 @@ import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
 import { useComputerUseStatus } from "../computer-use/useComputerUseStatus";
 import type { ThreadInspectorMode } from "./thread-inspector-content-stack";
 import { useThreadHeaderOptions } from "./useThreadHeaderOptions";
+import { useThreadHeaderLink } from "./useThreadHeaderLink";
+import { LinkedChatHeaderTitle } from "./LinkedChatHeaderTitle";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { useThreadShell } from "../../state/entities";
+import type { ScreenHeaderMenu, ScreenHeaderMenuItem } from "../../components/ScreenHeader.types";
 import { useWorkspaceListNavigation } from "../workspace/useAndroidWorkspaceNavigation";
 
 export function ThreadHeader(
@@ -37,6 +43,31 @@ export function ThreadHeader(
     EnvironmentId.make(props.gitControls.environmentId),
     ThreadId.make(props.gitControls.threadId),
   );
+  const headerThread = useThreadShell(
+    scopeThreadRef(
+      EnvironmentId.make(props.gitControls.environmentId),
+      ThreadId.make(props.gitControls.threadId),
+    ),
+  );
+  const linkState = useThreadHeaderLink(headerThread);
+  const { linkPeer, linkMenu, openThread } = linkState;
+  const linkLine =
+    linkPeer === null ? null : `Linked with “${privateLabel("Chat", linkPeer.id, linkPeer.title)}”`;
+  const openLinked = () => {
+    if (linkPeer !== null) openThread(linkPeer);
+  };
+  // Android's chat menu; iOS puts the same items in its native More menu.
+  const androidMenus = useMemo<ReadonlyArray<ScreenHeaderMenu>>(() => {
+    const items: ScreenHeaderMenuItem[] = [
+      ...linkMenu.items.map((item) => ({
+        id: item.id,
+        title: item.label,
+        icon: item.icon,
+        onPress: () => void linkMenu.handle(item.id),
+      })),
+    ];
+    return items.length === 0 ? [] : [{ title: "More", icon: "ellipsis.circle", items }];
+  }, [linkMenu]);
   const native = useThreadHeaderOptions({
     ...props,
     headerColor: themeVariables["--color-header"],
@@ -153,7 +184,17 @@ export function ThreadHeader(
     <>
       <ScreenHeader
         title={privateLabel("Chat", props.gitControls.threadId, props.title)}
-        subtitle={privacy ? "Details hidden" : props.subtitle}
+        titleContent={
+          linkLine === null ? undefined : (
+            <LinkedChatHeaderTitle
+              title={privateLabel("Chat", props.gitControls.threadId, props.title)}
+              linkedLabel={linkLine}
+              onOpenPeer={openLinked}
+            />
+          )
+        }
+        subtitle={linkPeer !== null ? undefined : privacy ? "Details hidden" : props.subtitle}
+        menus={Platform.OS === "android" ? androidMenus : undefined}
         sidebar={native.sidebar}
         options={{
           ...native.options,

@@ -9,6 +9,7 @@ import {
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderThreadNativeMetadata,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
@@ -43,7 +44,9 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
+  orchestrationInstructionsFor,
   SubagentsEnabled,
+  t3InstructionTextDigest,
   t3OrchestrationSystemPrompt,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
@@ -101,6 +104,41 @@ import {
 import { museFilePatch, museItemStatus, museToolPresentation } from "./itemPresentation.ts";
 
 const MUSE_PROVIDER = ProviderDriverKind.make("muse");
+type MuseInstructionRecord = NonNullable<
+  OrchestrationV2ProviderThreadNativeMetadata["museInstructions"]
+>;
+/** Muse threads created before this build (written 11-29) recorded no instruction delivery. */
+const MUSE_INSTRUCTION_RECORDS_SINCE = DateTime.makeUnsafe("2026-11-29T10:00:00Z");
+// A reading this far below the previous one counts as a compaction Muse did not report.
+const SILENT_COMPACTION_DROP_RATIO = 0.75;
+const SILENT_COMPACTION_MIN_PREVIOUS_TOKENS = 20_000;
+
+/**
+ * For a runtime with no memory of the session: `held` sends nothing, `adopt` sends nothing
+ * and records the current text, `send` sends it all. When in doubt it sends; one extra
+ * copy is better than a conversation without its rules.
+ */
+const museInstructionsBaseline = (input: {
+  readonly record: MuseInstructionRecord | undefined;
+  readonly sessionId: string;
+  readonly digest: string;
+  /** The session ran a turn Muse accepted: one that completed or reported its context. */
+  readonly hasEarlierTurns: boolean;
+  readonly createdAt: DateTime.Utc;
+}): "held" | "adopt" | "send" => {
+  const { record } = input;
+  // No record: a conversation from an older build holds the text already.
+  if (record === undefined)
+    return input.hasEarlierTurns &&
+      DateTime.isLessThan(input.createdAt, MUSE_INSTRUCTION_RECORDS_SINCE)
+      ? "adopt"
+      : "send";
+  return record.sessionId === input.sessionId &&
+    record.compacted !== true &&
+    record.digest === input.digest
+    ? "held"
+    : "send";
+};
 // Setting the standing effort is best effort; a host that never answers must not hold the turn.
 const STANDING_EFFORT_TIMEOUT = "5 seconds";
 const isOpenSessionError = Schema.is(ProviderAdapter.ProviderAdapterOpenSessionError);
@@ -374,8 +412,36 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       const agentTitles = new Map<string, string>();
       // Background work that finished since the last turn, reported to the turn Muse starts for it.
       const finishedBackground: Array<BackgroundWorkReport> = [];
-      // Muse has no developer prompt channel; bootstrap its first accepted user turn.
-      let runtimeInstructionsDelivered = false;
+      // Muse has no developer prompt channel, so T3's instructions ride a user turn.
+      // Whether the session holds them: undefined until a turn reads the thread's record.
+      let instructionsHeld: boolean | undefined;
+      // The record this runtime last wrote; every provider-thread update carries it.
+      let instructionRecord: MuseInstructionRecord | undefined;
+      // Compactions seen, so a delivery that raced one keeps its mark.
+      let compactions = 0;
+      const countedCompactions = new Set<string>();
+      // The delivered text's digest without the bot block, to spot a settings change.
+      let deliveredRulesDigest: string | undefined;
+      // The last live context reading, to spot a compaction Muse did not report.
+      let lastUsedTokens: number | undefined;
+      // Readings count once this runtime started a turn; resume and setup report nothing new.
+      let trustedReadings = false;
+      const withInstructionRecord = (
+        candidate: OrchestrationV2ProviderThread,
+      ): OrchestrationV2ProviderThread =>
+        instructionRecord === undefined
+          ? candidate
+          : {
+              ...candidate,
+              nativeMetadata: { ...candidate.nativeMetadata, museInstructions: instructionRecord },
+            };
+      /** The next prompt resends everything; the caller publishes the thread. */
+      const markInstructionsCompacted = () => {
+        compactions++;
+        instructionsHeld = false;
+        if (nativeSessionId !== undefined)
+          instructionRecord = { sessionId: nativeSessionId, compacted: true };
+      };
       // The session's standing reasoning effort, as last set by this host.
       let standingEffort: string | undefined;
       // A turn Muse started on its own, held until the continuation run T3 opens for it takes it.
@@ -442,12 +508,24 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         sessionScoped = false,
       ) {
         if (!thread) return;
-        thread = { ...thread, ...patch, updatedAt: yield* DateTime.now };
+        thread = withInstructionRecord({ ...thread, ...patch, updatedAt: yield* DateTime.now });
         yield* emit({
           type: "provider_thread.updated",
           driver: MUSE_PROVIDER,
           providerThread: thread,
           ...(sessionScoped ? { sessionScoped: true as const } : {}),
+        });
+      });
+      /** Muse took this turn's prompt: answered `turn/start` or reported on the turn. */
+      const markPromptAccepted = Effect.fnUntraced(function* (turn: ActiveTurn) {
+        if (turn.providerTurn.promptDropped !== true || active !== turn) return;
+        const { promptDropped: _dropped, ...providerTurn } = turn.providerTurn;
+        turn.providerTurn = providerTurn;
+        yield* emit({
+          type: "provider_turn.updated",
+          driver: MUSE_PROVIDER,
+          threadId: turn.input.threadId,
+          providerTurn,
         });
       });
       const itemIdentity = (turn: ActiveTurn, nativeId: string) =>
@@ -1050,7 +1128,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       ) {
         if (active !== turn || seenTerminals.has(turn.nativeId)) return;
         seenTerminals.add(turn.nativeId);
-        if (turn.compact) runtimeInstructionsDelivered = false;
+        // A turn whose host broke may have compacted unseen.
+        if (disposition === "broken") markInstructionsCompacted();
         const completedAt = yield* DateTime.now;
         for (const item of turn.items.values()) {
           // Workflows and subagents outlive a completed turn. A stopped or failed
@@ -1083,6 +1162,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
         });
+        // A broken host fails the event queue next and the run may drop this turn's
+        // updates; the session pump stores the mark while the queue is still open.
+        if (disposition === "broken") yield* updateThread({}, true);
         yield* updateSession(disposition === "broken" ? "error" : "ready", detail ?? null);
         active = undefined;
         if (status === "failed") {
@@ -1359,8 +1441,19 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           return yield* protocolError("Muse delivery gap requires session recovery");
         if (method === "session/contextUsage") {
           const usage = yield* decode(MuseContextUsage, params);
+          // A zero is a placeholder, not a size, and a reading before this runtime's first
+          // turn (during resume or setup) is not live: neither changes anything, here or stored.
+          if (usage.usedTokens <= 0 || !trustedReadings) return;
           const currentTurn = active?.providerTurn ?? lastProviderTurn;
           const updatedAt = DateTime.formatIso(yield* DateTime.now);
+          const previous = lastUsedTokens ?? thread?.contextUsage?.usedTokens;
+          lastUsedTokens = usage.usedTokens;
+          if (
+            previous !== undefined &&
+            previous >= SILENT_COMPACTION_MIN_PREVIOUS_TOKENS &&
+            usage.usedTokens < previous * SILENT_COMPACTION_DROP_RATIO
+          )
+            markInstructionsCompacted();
           const tokenUsage = {
             ...currentTurn?.tokenUsage,
             usedTokens: usage.usedTokens,
@@ -1383,6 +1476,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const itemEvent = ["item/started", "item/updated", "item/completed"].includes(method)
           ? (yield* decode(MuseItemEvent, params)).item
           : undefined;
+        // Muse compacting on its own or for T3 drops the instructions from its context.
+        if (
+          itemEvent?.kind === "compaction" &&
+          itemEvent.status === "completed" &&
+          (!itemEvent.outcome || itemEvent.outcome === "compacted") &&
+          !countedCompactions.has(itemEvent.itemId)
+        ) {
+          countedCompactions.add(itemEvent.itemId);
+          markInstructionsCompacted();
+          // The next reading starts a new baseline instead of firing a second time.
+          lastUsedTokens = 0;
+          // A live turn's run persists it in order with the turn's other updates.
+          yield* updateThread({}, !active);
+        }
         if (itemEvent) {
           const owner = observedChildren.get(itemEvent.itemId);
           if (owner && owner !== active && itemEvent.turnId === owner.nativeId) {
@@ -1439,6 +1546,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         if (!turn) return;
         if (typeof params.turnId === "string" && !owns(turn, params.turnId) && !turn.compact)
           return;
+        // Muse reporting on the turn proves it took the prompt, even before `turn/start` answers.
+        if (params.turnId === turn.nativeId || itemEvent?.turnId === turn.nativeId)
+          yield* markPromptAccepted(turn);
         switch (method) {
           case "item/started":
           case "item/updated":
@@ -1919,6 +2029,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           // A resumed session keeps the model it last ran with; the next turn
           // switches it when the selection differs.
           const createdAt = yield* DateTime.now;
+          if (!requestedId) {
+            // A new conversation holds nothing; the record keeps a later turn from adopting it.
+            instructionRecord = { sessionId: nativeSessionId };
+            instructionsHeld = false;
+          } else if (existing?.nativeMetadata?.museInstructions?.compacted === true)
+            // The stored size predates that compaction; the next reading starts a new baseline.
+            lastUsedTokens = 0;
           thread = existing
             ? {
                 ...existing,
@@ -1948,6 +2065,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
+          thread = withInstructionRecord(thread);
           session = {
             ...session,
             model: result.session.modelId ?? args.modelSelection.model,
@@ -2009,6 +2127,105 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           selected,
         );
       });
+      /**
+       * T3's rules for its own tools (wait with monitors instead of sleeping, how to
+       * delegate, how to ask) go with the tools: a session that has them and never read
+       * the rules polls with `sleep` and holds its turn open. `rulesDigest` leaves out the
+       * bot block, whose memory the bot itself writes in this conversation.
+       */
+      const instructionText = Effect.fnUntraced(function* (
+        turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+      ) {
+        const hasT3Mcp = (yield* mcpSessions.read(turnInput.threadId)) !== undefined;
+        const enabled = yield* SubagentsEnabled;
+        const isSubagent = turnInput.appThread.lineage.relationshipToParent === "subagent";
+        // Muse joins text parts with nothing between them.
+        const wrap = (rules: string | undefined) =>
+          `${
+            rules === undefined
+              ? ""
+              : `<t3_code_orchestration_instructions>${rules.trim()}</t3_code_orchestration_instructions>\n\n`
+          }${buildRuntimeInstructions({ harness: "Muse Code" })}\n\n`;
+        const text = wrap(
+          t3OrchestrationSystemPrompt(hasT3Mcp, turnInput.threadId, enabled, isSubagent),
+        );
+        const rules = wrap(
+          hasT3Mcp
+            ? orchestrationInstructionsFor(turnInput.threadId, enabled, isSubagent, false)
+            : undefined,
+        );
+        return {
+          text,
+          digest: t3InstructionTextDigest(text),
+          rulesDigest: t3InstructionTextDigest(rules),
+        };
+      });
+      type InstructionsToSend = Effect.Success<ReturnType<typeof instructionText>> & {
+        readonly sessionId: string;
+        readonly compactions: number;
+        readonly epoch: number;
+      };
+      /** Under `eventPermit`: what this prompt carries, or undefined when the session holds it. */
+      const decideInstructions = Effect.fnUntraced(function* (
+        turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
+        built: Effect.Success<ReturnType<typeof instructionText>>,
+      ) {
+        const sessionId = nativeSessionId!;
+        if (instructionsHeld === undefined) {
+          // A fresh runtime re-attached to this session: what it holds is on the thread.
+          const record =
+            instructionRecord ?? turnInput.providerThread.nativeMetadata?.museInstructions;
+          const previous = turnInput.providerThread;
+          const baseline = museInstructionsBaseline({
+            record,
+            sessionId,
+            digest: built.digest,
+            // A failed start that Muse never took does not count.
+            hasEarlierTurns:
+              turnInput.nativeThreadHasTurns === true &&
+              (previous.nativeConversationHeadRef !== null ||
+                (previous.contextUsage?.usedTokens ?? 0) > 0),
+            createdAt: previous.createdAt,
+          });
+          instructionsHeld = baseline !== "send";
+          if (baseline !== "send") deliveredRulesDigest = built.rulesDigest;
+          if (baseline === "adopt")
+            instructionRecord = {
+              sessionId,
+              digest: built.digest,
+              rulesDigest: built.rulesDigest,
+              deliveredAt: DateTime.formatIso(yield* DateTime.now),
+            };
+          // Mark the session known, so a later turn never mistakes it for one to adopt.
+          else if (record?.sessionId !== sessionId) instructionRecord = { sessionId };
+        }
+        // Changed settings resend everything; a bot's own memory edit alone does not.
+        const changed =
+          deliveredRulesDigest !== undefined && deliveredRulesDigest !== built.rulesDigest;
+        return instructionsHeld && !changed
+          ? undefined
+          : ({ ...built, sessionId, compactions, epoch: hostEpoch } satisfies InstructionsToSend);
+      });
+      /** After Muse took a prompt that carried the text. */
+      const recordInstructionDelivery = (instructions: InstructionsToSend, turn: ActiveTurn) =>
+        eventPermit.withPermits(1)(
+          Effect.gen(function* () {
+            // A torn-down host's late reply records nothing.
+            if (instructions.epoch !== hostEpoch || broken || closed) return;
+            const compacted = compactions !== instructions.compactions;
+            instructionsHeld = !compacted;
+            deliveredRulesDigest = instructions.rulesDigest;
+            instructionRecord = {
+              sessionId: instructions.sessionId,
+              digest: instructions.digest,
+              rulesDigest: instructions.rulesDigest,
+              deliveredAt: DateTime.formatIso(yield* DateTime.now),
+              ...(compacted ? { compacted: true as const } : {}),
+            };
+            // A live turn's run persists it in order; once the turn ended no run listens.
+            yield* updateThread({}, active !== turn);
+          }),
+        );
       const start = Effect.fnUntraced(function* (
         turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
         compact = false,
@@ -2072,6 +2289,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             : nativeRef(nativeId),
           ordinal: turnInput.providerTurnOrdinal,
           status: "running",
+          // Until Muse takes the prompt it is not in the conversation; a refused start
+          // stays this way even if its later updates never reach the store.
+          ...(compact || continuation ? {} : { promptDropped: true as const }),
           startedAt,
           completedAt: null,
         };
@@ -2092,8 +2312,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           interruptRequested: false,
           compact,
         };
+        const built = compact || continuation ? undefined : yield* instructionText(turnInput);
+        const recordBefore = instructionRecord;
+        let instructions: InstructionsToSend | undefined;
         yield* Effect.gen(function* () {
-          thread = turnInput.providerThread;
+          // Decided under the permit that orders Muse's events, so no compaction slips past.
+          if (built) instructions = yield* decideInstructions(turnInput, built);
+          // Marked before asking: whatever `session/compact` does, the next prompt resends.
+          if (compact) markInstructionsCompacted();
+          trustedReadings = true;
+          thread = withInstructionRecord(turnInput.providerThread);
           active = turn;
           yield* emit({
             type: "provider_turn.updated",
@@ -2131,34 +2359,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 `Muse returned an unsupported compaction status: ${result.status}`,
               );
           } else {
-            // T3's rules for its own tools (wait with monitors instead of sleeping, how to
-            // delegate, how to ask) go with the tools: a session that has them and never
-            // read the rules polls with `sleep` and holds its turn open.
-            const rules = runtimeInstructionsDelivered
-              ? undefined
-              : t3OrchestrationSystemPrompt(
-                  (yield* mcpSessions.read(input.threadId)) !== undefined,
-                  turnInput.threadId,
-                  yield* SubagentsEnabled,
-                  turnInput.appThread.lineage.relationshipToParent === "subagent",
-                );
             const result = yield* request(
               "turn/start",
               {
                 input: [
-                  ...(runtimeInstructionsDelivered
-                    ? []
-                    : [
-                        {
-                          type: "text",
-                          // Muse joins text parts with nothing between them.
-                          text: `${
-                            rules === undefined
-                              ? ""
-                              : `<t3_code_orchestration_instructions>${rules.trim()}</t3_code_orchestration_instructions>\n\n`
-                          }${buildRuntimeInstructions({ harness: "Muse Code" })}\n\n`,
-                        },
-                      ]),
+                  ...(instructions ? [{ type: "text", text: instructions.text }] : []),
                   ...parts,
                 ],
                 displayText: turnInput.message.text || "Image attachment",
@@ -2171,13 +2376,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               true,
               nativeId,
             ).pipe(Effect.flatMap((value) => decode(MuseTurnStartResult, value)));
-            runtimeInstructionsDelivered = true;
             if (result.turnId !== nativeId) {
               yield* eventPermit.withPermits(1)(
                 failHost(new Error("Muse admitted an unowned turn")),
               );
               return yield* protocolError("Muse admitted the turn under an unexpected identity");
             }
+            yield* eventPermit.withPermits(1)(markPromptAccepted(turn));
+            // Admitted: the text is in the conversation. `commands` keeps turn starts in
+            // order, so no older prompt can settle after this one.
+            if (instructions) yield* recordInstructionDelivery(instructions, turn);
           }
         }).pipe(
           Effect.onError((cause) => {
@@ -2187,7 +2395,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               : error instanceof Error
                 ? error.message
                 : "Muse could not start the turn.";
-            return eventPermit.withPermits(1)(finish(turn, "failed", detail));
+            return eventPermit.withPermits(1)(
+              Effect.gen(function* () {
+                yield* finish(turn, "failed", detail);
+                // The run drops this turn's queued updates on a failed start; store a
+                // record that changed meanwhile (a compaction) directly.
+                if (instructionRecord !== recordBefore) yield* updateThread({}, true);
+              }),
+            );
           }),
         );
       });
@@ -2305,12 +2520,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 providerThreadId: args.providerThread.id,
               });
             const parts = yield* prompt(args.message);
+            // A steer is a prompt too: after a compaction or a settings change it carries the text.
+            const built = yield* instructionText(turn.input);
+            const instructions = yield* eventPermit.withPermits(1)(
+              decideInstructions(turn.input, built),
+            );
             const result = yield* request("turn/steer", {
               expectedTurnId: turn.nativeId,
-              input: parts,
+              input: [
+                ...(instructions ? [{ type: "text", text: instructions.text }] : []),
+                ...parts,
+              ],
             }).pipe(Effect.flatMap((value) => decode(MuseTurnStartResult, value)));
             if (result.turnId !== turn.nativeId)
               return yield* protocolError("Muse steering targeted a different turn");
+            if (instructions) yield* recordInstructionDelivery(instructions, turn);
           }).pipe(
             commands.withPermits(1),
             Effect.mapError((cause) =>

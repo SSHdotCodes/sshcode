@@ -35,6 +35,7 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
+  type ServerProviderIncident,
   type ServerProviderRecentFailure,
   type ServerProviderUpdateState,
   type ServerProviderUsageLimits,
@@ -94,6 +95,7 @@ import {
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 import { makeUsageLimitHistory } from "./usageLimitHistory.ts";
 import { makeUsageLimitRecorder } from "./usageLimitRecorder.ts";
+import { startProviderIncidentPolling } from "./ProviderIncidents.ts";
 import {
   isUsageLimitReadingStale,
   usageReadingWhileRefreshing,
@@ -196,6 +198,14 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly setProviderRecentUse: (
       measured: ReadonlyMap<ProviderInstanceId, number>,
+    ) => Effect.Effect<void>;
+
+    /** Open incidents from public provider status feeds. In-memory only. */
+    readonly setProviderIncidents: (
+      incidents: ReadonlyMap<
+        ProviderInstanceId,
+        { readonly driver: ServerProvider["driver"]; readonly incident: ServerProviderIncident }
+      >,
     ) => Effect.Effect<void>;
 
     /**
@@ -728,11 +738,9 @@ export const layer = Layer.effect(
               ) {
                 return Effect.succeed(undefined);
               }
-              // Pre-upgrade Google quota is obsolete even when the cached sign-in is still valid.
               const limits = cachedProvider.usageLimits;
               if (
-                cachedProvider.driver !== "antigravity" &&
-                limits?.windows.length &&
+                (limits?.windows.length || limits?.balance !== undefined) &&
                 cachedProvider.enabled &&
                 fallbackProvider.enabled &&
                 cachedProvider.auth.status !== "unauthenticated"
@@ -819,7 +827,6 @@ export const layer = Layer.effect(
     );
 
     const recentUseRef = yield* Ref.make<ReadonlyMap<ProviderInstanceId, number>>(new Map());
-
     const unavailableModelsPath = path.join(config.providerStatusCacheDir, UNAVAILABLE_MODELS_FILE);
     const modelFailures = makeModelFailureTracker();
     const unavailableModelsJson = Schema.fromJsonString(UnavailableModelsFile);
@@ -936,6 +943,7 @@ export const layer = Layer.effect(
             workspaceSnapshots: _workspaceSnapshots,
             recentFailure: _recentFailure,
             recentUse: _recentUse,
+            incident: _incident,
             ...machineProvider
           } = lastComplete;
           // During the first probe a repeat restart should still find the original reading.
@@ -1038,6 +1046,7 @@ export const layer = Layer.effect(
         updateState: _updateState,
         recentFailure: _recentFailure,
         recentUse: _recentUse,
+        incident: _incident,
         ...probedProvider
       } = provider;
       return {
@@ -1047,6 +1056,20 @@ export const layer = Layer.effect(
         ...(recentUse === undefined ? {} : { recentUse }),
       };
     });
+
+    const withIncident = (
+      provider: ServerProvider,
+      incidents: ReadonlyMap<
+        ProviderInstanceId,
+        { readonly driver: ServerProvider["driver"]; readonly incident: ServerProviderIncident }
+      >,
+    ): ServerProvider => {
+      const { incident: _incident, ...withoutIncident } = provider;
+      const carried = incidents.get(provider.instanceId);
+      return carried === undefined || carried.driver !== provider.driver || !provider.enabled
+        ? withoutIncident
+        : { ...withoutIncident, incident: carried.incident };
+    };
 
     const upsertProviders = Effect.fn("upsertProviders")(function* (
       nextProviders: ReadonlyArray<ServerProvider>,
@@ -1066,6 +1089,18 @@ export const layer = Layer.effect(
       );
       const now = yield* Clock.currentTimeMillis;
       const updatedProviders = yield* Ref.modify(providersRef, (previousProviders) => {
+        const incidents = new Map(
+          previousProviders.flatMap((provider) =>
+            provider.incident === undefined || !provider.enabled
+              ? []
+              : [
+                  [
+                    provider.instanceId,
+                    { driver: provider.driver, incident: provider.incident } as const,
+                  ],
+                ],
+          ),
+        );
         const mergedProviders = new Map(
           previousProviders.map((provider) => [snapshotInstanceKey(provider), provider] as const),
         );
@@ -1080,7 +1115,7 @@ export const layer = Layer.effect(
             // ownership, and an overlay must not revive a superseded snapshot.
             if (options?.replace || previous === nextProviders[index]) {
               updatedKeys.add(key);
-              mergedProviders.set(key, provider);
+              mergedProviders.set(key, withIncident(provider, incidents));
             }
             continue;
           }
@@ -1123,7 +1158,9 @@ export const layer = Layer.effect(
           const limits = probedLimits
             ? withLastUsageReading(
                 probedLimits,
-                previousReading?.windows.length ? previousReading : savedReading,
+                previousReading?.windows.length || previousReading?.balance !== undefined
+                  ? previousReading
+                  : savedReading,
                 now,
               )
             : usageReadingWhileRefreshing(
@@ -1139,7 +1176,10 @@ export const layer = Layer.effect(
               }
             : provider;
           updatedKeys.add(key);
-          mergedProviders.set(key, mergeProviderSnapshot(previous, withPace, keepCachedReadiness));
+          mergedProviders.set(
+            key,
+            withIncident(mergeProviderSnapshot(previous, withPace, keepCachedReadiness), incidents),
+          );
         }
 
         const providers = orderProviderSnapshots(
@@ -1331,6 +1371,39 @@ export const layer = Layer.effect(
         changed.has(provider.instanceId),
       );
       if (matching.length > 0) yield* upsertProviders(matching, { persist: false });
+    });
+
+    const setProviderIncidents = Effect.fn("setProviderIncidents")(function* (
+      incidents: ReadonlyMap<
+        ProviderInstanceId,
+        { readonly driver: ServerProvider["driver"]; readonly incident: ServerProviderIncident }
+      >,
+    ) {
+      const updatedProviders = yield* Ref.modify(providersRef, (previousProviders) => {
+        let changed = false;
+        const nextProviders = previousProviders.map((provider) => {
+          const overlay = provider.enabled ? incidents.get(provider.instanceId) : undefined;
+          const incident =
+            overlay !== undefined && overlay.driver === provider.driver
+              ? overlay.incident
+              : undefined;
+          const same =
+            incident === provider.incident ||
+            (incident !== undefined &&
+              provider.incident !== undefined &&
+              incident.title === provider.incident.title &&
+              incident.since === provider.incident.since &&
+              incident.url === provider.incident.url &&
+              incident.impact === provider.incident.impact);
+          if (same) return provider;
+          changed = true;
+          const { incident: _incident, ...withoutIncident } = provider;
+          return incident === undefined ? withoutIncident : { ...withoutIncident, incident };
+        });
+        return changed ? ([nextProviders, nextProviders] as const) : [undefined, previousProviders];
+      });
+      if (!updatedProviders) return;
+      yield* PubSub.publish(changesPubSub, updatedProviders);
     });
 
     const setModelUnavailable = Effect.fn("setModelUnavailable")(function* (input: {
@@ -1834,6 +1907,11 @@ export const layer = Layer.effect(
       });
     const projectDefaults = (providers: ReadonlyArray<ServerProvider>) =>
       harnessDefaults.get.pipe(Effect.flatMap((defaults) => present(providers, defaults)));
+    yield* startProviderIncidentPolling({
+      getProviders: Ref.get(providersRef),
+      setProviderIncidents,
+    });
+
     return {
       getProviders: Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults)),
       getProvidersForUsageLimits: (instances) =>
@@ -1896,6 +1974,7 @@ export const layer = Layer.effect(
         setProviderMaintenanceActionState(input).pipe(Effect.flatMap(projectDefaults)),
       setProviderRecentFailure,
       setProviderRecentUse,
+      setProviderIncidents,
       setModelUnavailable,
       recordModelHealthEvent: (event) => Effect.sync(() => modelFailures.record(event)),
       getModelFailures: Clock.currentTimeMillis.pipe(

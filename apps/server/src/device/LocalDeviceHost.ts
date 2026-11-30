@@ -27,6 +27,7 @@ import {
 import * as NetService from "@t3tools/shared/Net";
 import { isCommandAvailable } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -34,6 +35,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -59,6 +61,7 @@ import {
 } from "./DeviceToolchain.ts";
 
 const HUB_READY_TIMEOUT_MS = 30_000;
+const HUB_TOKEN_TIMEOUT = Duration.seconds(10);
 const DAEMON_READY_TIMEOUT_MS = 30_000;
 const DAEMON_POLL_MS = 100;
 const HUB_RESTART_STABLE_UPTIME_MS = 60_000;
@@ -104,6 +107,7 @@ interface HubProcess {
   readonly child: ChildProcessSpawner.ChildProcessHandle;
   readonly scope: Scope.Closeable;
   readonly origin: string;
+  readonly token: Redacted.Redacted;
   readonly startedAtMillis: number;
 }
 
@@ -407,6 +411,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
               "127.0.0.1",
               "--hide-sidebar",
               "--hide-boot-device",
+              // Without a token the hub's routes, shell exec included, answer
+              // anything that can reach loopback.
+              "--require-token",
             ],
             {
               detached: false,
@@ -432,8 +439,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           ),
         );
       const startedAtMillis = yield* Clock.currentTimeMillis;
-      const hub: HubProcess = { child, scope, origin, startedAtMillis, nodePath };
-      yield* Effect.forkIn(observeHubOutput(hub), scope);
+      const printedToken = yield* Deferred.make<string, DeviceHost.DeviceHostError>();
+      yield* Effect.forkIn(observeHubOutput(child, printedToken), scope);
       yield* waitForHttpReady({
         baseUrl: origin,
         path: "/readyz",
@@ -444,23 +451,76 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
             step: "waiting for the device hub to answer",
             cause: info.cause,
           }),
-      }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient));
+      }).pipe(
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        // A hub that exits before it answers fails now, not at the readiness timeout.
+        Effect.raceFirst(
+          Effect.result(child.exitCode).pipe(
+            Effect.flatMap((exit) =>
+              Effect.fail(
+                new DeviceHost.DeviceHostError({
+                  hostId,
+                  step: "starting the device hub",
+                  cause: new Error(
+                    `The device hub exited${exit._tag === "Success" ? ` with code ${Number(exit.success)}` : ""} before it answered. A hub version without --require-token exits this way.`,
+                  ),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      // The hub mints the token itself and prints it once it listens.
+      const token = yield* Deferred.await(printedToken).pipe(
+        Effect.timeoutOrElse({
+          duration: HUB_TOKEN_TIMEOUT,
+          orElse: () => Effect.fail(noHubToken),
+        }),
+      );
+      const hub: HubProcess = {
+        child,
+        scope,
+        origin,
+        token: Redacted.make(token, { label: "device hub token" }),
+        startedAtMillis,
+        nodePath,
+      };
       yield* recordHub(hub, hubTool);
       yield* Effect.logInfo("Device hub started", { pid: Number(child.pid), port });
       return hub;
     }).pipe(Effect.onError(() => Scope.close(scope, Exit.void).pipe(Effect.ignore)));
   });
 
-  const observeHubOutput = (hub: HubProcess) =>
-    hub.child.all.pipe(
+  const noHubToken = new DeviceHost.DeviceHostError({
+    hostId,
+    step: "reading the device hub's session token",
+    cause: new Error("The device hub printed no session token."),
+  });
+
+  /** Logs hub output with its token removed, and hands the token to the spawn. */
+  const observeHubOutput = (
+    child: ChildProcessSpawner.ChildProcessHandle,
+    printedToken: Deferred.Deferred<string, DeviceHost.DeviceHostError>,
+  ) =>
+    child.all.pipe(
       Stream.decodeText(),
       Stream.splitLines,
       Stream.map((line) => line.trim()),
       Stream.filter((line) => line.length > 0),
-      Stream.runForEach((line) =>
-        Effect.logDebug("Device hub output", { pid: Number(hub.child.pid), output: line }),
-      ),
+      Stream.runForEach((line) => {
+        const token = DeviceHost.hubTokenFromOutput(line);
+        return (token === undefined ? Effect.void : Deferred.succeed(printedToken, token)).pipe(
+          Effect.andThen(
+            Effect.logDebug("Device hub output", {
+              pid: Number(child.pid),
+              output: DeviceHost.redactHubOutput(line),
+            }),
+          ),
+        );
+      }),
       Effect.ignoreCause,
+      // Output ended (the hub exited) without a token: fail now, not at the timeout.
+      Effect.andThen(Deferred.fail(printedToken, noHubToken)),
     );
 
   /**
@@ -800,7 +860,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       );
 
   const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => ({
-    hub: { origin: running.hub.origin } satisfies DeviceHost.DeviceHubEndpoint,
+    hub: {
+      origin: running.hub.origin,
+      token: running.hub.token,
+    } satisfies DeviceHost.DeviceHubEndpoint,
     nodePath: running.hub.nodePath,
     run,
     helpers: running.helpers,

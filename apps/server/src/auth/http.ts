@@ -34,6 +34,8 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import { sessionCookieOptions } from "../httpSecurity.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as E2eRequestSession from "./E2eRequestSession.ts";
+import * as OwnerSession from "./OwnerSession.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { traceAuthenticatedRelayRequest, traceRelayRequest } from "../cloud/traceRelayRequest.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
@@ -261,11 +263,14 @@ export const layerAuthenticatedAuth = Layer.effect(
           ),
         );
         const endTime = yield* Clock.currentTimeNanos;
+        // Inside an end-to-end session the owner check sees that transport (R1-L3).
+        const transport = (yield* E2eRequestSession.isInside) ? "e2e" : "plaintext";
         const handler = httpEffect.pipe(
           Effect.provideService(EnvironmentAuthenticatedPrincipal, {
             ...session,
             scopes: new Set(session.scopes),
           }),
+          OwnerSession.withAuthenticatedSession(session, transport),
         );
         return yield* session.subject === "cloud-connect"
           ? traceAuthenticatedRelayRequest(handler, { startTime, endTime })
@@ -494,6 +499,10 @@ export const layer = HttpApiBuilder.group(
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("pairing_credential_issuance_failed", error),
           ),
+          // Require mode, no owner session (A-E7a.5): the declared 403, no new error kind.
+          Effect.catchTags({
+            ServerAuthOwnerRequiredError: () => failEnvironmentScopeRequired(AuthAccessWriteScope),
+          }),
         ),
       )
       .handle(

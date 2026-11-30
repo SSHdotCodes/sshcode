@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
+import { SplitChatPaneContext } from "./SplitChatPaneContext";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 
 const canvas = vi.hoisted(() => ({
@@ -96,4 +97,25 @@ it("keeps its space on the canvas while an Activity hides it, and gives it back 
 
   await act(async () => root.render(null));
   expect(canvas.reportDetailsCard).toHaveBeenLastCalledWith(null);
+});
+
+it("uses popover presentation instead of inline cards whenever split view is shown", async () => {
+  const presentations: string[] = [];
+  await act(async () =>
+    root.render(
+      <SplitChatPaneContext value={{ focused: true, splitShown: true, dock: null, controls: null }}>
+        <ThreadDetailsCard
+          threadRef={threadRef}
+          anchor={{ current: null }}
+          handle={PopoverCreateHandle()}
+          onPresentationChange={(mode) => presentations.push(mode)}
+          defaultInlineOpen
+        >
+          {() => <p>Project scripts</p>}
+        </ThreadDetailsCard>
+      </SplitChatPaneContext>,
+    ),
+  );
+  expect(presentations.at(-1)).toBe("popover");
+  expect(container.querySelector("aside")).toBeNull();
 });

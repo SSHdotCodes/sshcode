@@ -59,6 +59,11 @@ import { makeAntigravitySideChat } from "../../orchestration-v2/Adapters/Antigra
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityProvider } from "../AntigravityProvider.ts";
+import {
+  makeAgyUsageProbe,
+  runAgyUsageCommand,
+  type AgyUsageRead,
+} from "../antigravityCliUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import {
@@ -502,11 +507,65 @@ export const AntigravityDriver: ProviderDriver<
         };
       });
 
+      // Google limits come only from the agy CLI's own `/usage`. The bundled runtime is an
+      // ACP server without it, and a launch unpacks about 1 GB, so it is never run for this.
+      const readCliUsage: Effect.Effect<AgyUsageRead> = Effect.gen(function* () {
+        if (authConfigIssue !== null) return { _tag: "Failed" } as const;
+        // The CLI is not a managed release, so it needs no lease.
+        const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
+        if (executable.harnessPath !== null) return { _tag: "Unsupported" } as const;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-antigravity-usage-" });
+        const profile = yield* prepareAntigravityProfile({
+          profileDirectory,
+          baseEnv: processEnvironment,
+          auth,
+          userHome,
+          tempDirectory: directories.runtimeTemp,
+          stateDir: host.paths.stateDir,
+          cwd,
+        });
+        const spawn = buildAntigravityAcpSpawnInput({
+          installation: executable,
+          profile,
+          cwd,
+          baseEnv: processEnvironment,
+          auth,
+        });
+        return yield* runAgyUsageCommand({
+          executablePath: spawn.command,
+          cwd,
+          env: spawn.env ?? {},
+        });
+      }).pipe(
+        Effect.scoped,
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.catch(() => Effect.succeed({ _tag: "Failed" } as const)),
+      );
+      const usageProbe = yield* makeAgyUsageProbe({
+        read: readCliUsage,
+        mayRunInBackground: Effect.all([
+          host.shouldRunBackgroundWork({ type: "provider-status" }),
+          host.shouldRunBackgroundWork({ type: "provider-status", instanceId }),
+        ]).pipe(Effect.map(([generic, instance]) => generic || instance)),
+      });
+
       const provider = yield* makeAntigravityProvider(settings, {
         stampIdentity: classifyModels,
         resolveMaintenance,
         probe,
         auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
+        // The bundled runtime keeps its notice from the first snapshot, so a restart never
+        // restores windows to it. Resolving on disk launches nothing.
+        ...(enabled &&
+        antigravityAuthUsesBrowser(auth.authMethod) &&
+        (yield* installation.resolve(settings.binaryPath, processEnvironment).pipe(
+          Effect.map((executable) => executable.harnessPath !== null),
+          Effect.orElseSucceed(() => false),
+        ))
+          ? {}
+          : { usageLimits: usageProbe }),
         supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),

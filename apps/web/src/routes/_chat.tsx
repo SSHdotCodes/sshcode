@@ -1,3 +1,4 @@
+import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { AuthPreviewOperateScope } from "@t3tools/contracts";
 import { Outlet, createFileRoute, redirect, useNavigate, useParams } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
@@ -48,7 +49,11 @@ function ChatRouteGlobalShortcuts() {
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const projects = useProjects();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const { scratchEnvironmentId, startScratchThread } = useScratchProject();
+  const { newChatScratchEnvironmentId, preferredNewChatEnvironmentId, startScratchThread } =
+    useScratchProject();
+  const preferredProject = projects.find(
+    (project) => project.environmentId === preferredNewChatEnvironmentId && !project.isScratch,
+  );
   const projectGroupCount = useMemo(
     () =>
       buildSidebarProjectSnapshots({
@@ -137,7 +142,7 @@ function ChatRouteGlobalShortcuts() {
         return;
       }
 
-      const scratchTargetEnvironmentId = scratchEnvironmentId(
+      const scratchTargetEnvironmentId = newChatScratchEnvironmentId(
         activeThread?.environmentId ?? activeDraftThread?.environmentId ?? primaryEnvironmentId,
       );
 
@@ -156,6 +161,12 @@ function ChatRouteGlobalShortcuts() {
         // without a scratch folder fall back to the project picker.
         if (scratchTargetEnvironmentId !== null) {
           void startScratchThread(scratchTargetEnvironmentId);
+          return;
+        }
+        if (preferredProject) {
+          void handleNewThread(
+            scopeProjectRef(preferredProject.environmentId, preferredProject.id),
+          );
           return;
         }
         // The default sidebar routes creation through the command palette
@@ -236,7 +247,8 @@ function ChatRouteGlobalShortcuts() {
     primaryEnvironmentId,
     projectGroupCount,
     routeThreadRef,
-    scratchEnvironmentId,
+    newChatScratchEnvironmentId,
+    preferredProject,
     selectedThreadKeysSize,
     startScratchThread,
     legacySidebarEnabled,

@@ -1,8 +1,10 @@
 import { resolveFilesystemReadAccess } from "@t3tools/client-runtime/state/filesystem";
 import { useEnvironmentPresentation } from "../../state/presentation";
-import { environmentSession } from "../../state/session";
+import { environmentSession, readEnvironmentScope } from "../../state/session";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/reactivity";
+import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 import { Alert } from "react-native";
 
 import type {
@@ -15,12 +17,14 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 import {
+  AuthSettingsWriteScope,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   MessageId,
   repositoryGroupingKeyOf,
+  REMEMBER_CHAT_RUNTIME_MODE,
   T3_PROJECT_FILE_NAME,
   ThreadId,
 } from "@t3tools/contracts";
@@ -47,6 +51,7 @@ import type { DraftComposerAttachment } from "../../lib/composerImages";
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
 import {
   modelSelectionForDispatch,
+  matchNewTaskModelOnComputer,
   buildModelOptions,
   groupByProvider,
   resolveDefaultableModelSelection,
@@ -150,6 +155,19 @@ import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
 
 type WorkspaceMode = "local" | "worktree";
 
+type DraftModelSwitch = {
+  readonly draftKey: string;
+  readonly environmentId: EnvironmentId;
+  readonly modelLabel: string;
+} & (
+  | {
+      readonly kind: "pending";
+      readonly selection: ModelSelection;
+      readonly sourceDriver: string | null;
+    }
+  | { readonly kind: "fallback" }
+);
+
 const BRANCH_SEARCH_DEBOUNCE_MS = 150;
 
 function pendingTaskDraftKey(messageId: string): string {
@@ -193,8 +211,12 @@ type NewTaskFlowContextValue = {
   readonly selectedEnvironmentId: EnvironmentId | null;
   /** The machine new chats start on; see `resolveUsualEnvironmentId`. */
   readonly usualEnvironmentId: EnvironmentId | null;
+  readonly preferredEnvironmentId: EnvironmentId | null;
+  readonly newChatPreferenceLoaded: boolean;
+  readonly rememberNewChatEnvironment: (environmentId: EnvironmentId) => void;
   readonly selectedProjectKey: string | null;
   readonly selectedModelKey: string | null;
+  readonly unavailableSwitchedModel: string | null;
   readonly workspaceMode: WorkspaceMode;
   /** False for threads without a project: their folder has no branch or worktree. */
   readonly canChooseWorkspace: boolean;
@@ -233,6 +255,7 @@ type NewTaskFlowContextValue = {
   readonly filteredBranches: ReadonlyArray<VcsRef>;
   readonly reset: () => void;
   readonly setProject: (project: EnvironmentProject) => void;
+  readonly switchDraftProject: (project: EnvironmentProject) => void;
   /**
    * Binds the composer to an existing new-task draft (a row in the thread
    * list). Returns false when the draft is gone, so the caller can fall back
@@ -291,7 +314,7 @@ type NewTaskFlowContextValue = {
   readonly setBranchQuery: (value: string) => void;
   readonly loadBranches: () => void;
   readonly loadMoreBranches: () => void;
-  readonly setRuntimeMode: (value: RuntimeMode) => void;
+  readonly setRuntimeMode: (value: RuntimeMode, options?: { readonly remember?: boolean }) => void;
   readonly setInteractionMode: (value: ProviderInteractionMode) => void;
   readonly setSelectedModelOptions: (
     value: ReadonlyArray<ProviderOptionSelection> | undefined,
@@ -326,6 +349,28 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
 
   const serverConfigs = useServerConfigs();
   const { connectedEnvironments } = useRemoteConnectionStatus();
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomSet(updateMobilePreferencesAtom);
+  const newChatPreferenceLoaded = AsyncResult.isSuccess(preferences);
+  const rememberedEnvironmentId = newChatPreferenceLoaded
+    ? preferences.value.newChatEnvironmentId
+    : undefined;
+  const preferredEnvironmentId =
+    rememberedEnvironmentId &&
+    connectedEnvironments.some(
+      (environment) =>
+        environment.environmentId === rememberedEnvironmentId &&
+        environment.isEnabled &&
+        environment.connectionState === "connected",
+    )
+      ? rememberedEnvironmentId
+      : null;
+  const rememberNewChatEnvironment = useCallback(
+    (environmentId: EnvironmentId) => {
+      savePreferences({ newChatEnvironmentId: environmentId });
+    },
+    [savePreferences],
+  );
   const usualEnvironmentId = useMemo(
     () =>
       resolveUsualEnvironmentId({
@@ -339,16 +384,18 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   );
   const hasProjectsOn = (environmentId: EnvironmentId | null) =>
     environmentId !== null && projects.some((project) => project.environmentId === environmentId);
-  const selectedEnvironmentId = hasProjectsOn(selectedEnvironmentIdOverride)
-    ? selectedEnvironmentIdOverride
-    : hasProjectsOn(usualEnvironmentId)
-      ? usualEnvironmentId
-      : (projects[0]?.environmentId ?? null);
+  const selectedEnvironmentId =
+    [selectedEnvironmentIdOverride, preferredEnvironmentId, usualEnvironmentId].find(
+      hasProjectsOn,
+    ) ??
+    projects[0]?.environmentId ??
+    null;
   const [selectedProjectKey, setSelectedProjectKey] = useState<string | null>(null);
   // The new-task draft the composer is bound to. Null until a project is
   // chosen; each New Task entry mints its own, so a project can hold several.
   const [activeDraftKey, setActiveDraftKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [draftModelSwitch, setDraftModelSwitch] = useState<DraftModelSwitch | null>(null);
   const [branchQuery, setBranchQuery] = useState("");
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null);
   const [editingPendingTask, setEditingPendingTask] = useState<QueuedThreadMessage | null>(null);
@@ -364,6 +411,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     setSelectedEnvironmentId(null);
     setSelectedProjectKey(null);
     setActiveDraftKey(null);
+    setDraftModelSwitch(null);
     setSubmitting(false);
     setBranchQuery("");
     setExpandedProvider(null);
@@ -667,9 +715,11 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const draftStartFromOrigin = selectedProjectDraft.workspaceSelection?.startFromOrigin;
   const startFromOrigin =
     draftStartFromOrigin ?? projectSettings.settings.newWorktreesStartFromOrigin;
+  const projectRuntimeMode = projectSettings.settings.defaultRuntimeMode;
   const defaultRuntimeMode = editingPendingTask
-    ? (editingPendingTask.runtimeMode ?? DEFAULT_RUNTIME_MODE)
-    : projectSettings.settings.defaultRuntimeMode;
+    ? (editingPendingTask.runtimeMode ??
+      (REMEMBER_CHAT_RUNTIME_MODE ? projectRuntimeMode : DEFAULT_RUNTIME_MODE))
+    : projectRuntimeMode;
   const runtimeMode = selectedProjectDraft.runtimeMode ?? defaultRuntimeMode;
 
   const storedDraftModelSelection = selectedProjectDraft.modelSelection ?? null;
@@ -701,6 +751,44 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       }),
     [accountClock, draftProjectId, editingQueued, selectedEnvironmentServerConfig],
   );
+  const modelSwitch =
+    draftModelSwitch?.draftKey === selectedProjectDraftKey &&
+    draftModelSwitch.environmentId === selectedProject?.environmentId
+      ? draftModelSwitch
+      : null;
+  const matchedModel = useMemo(
+    () =>
+      modelSwitch?.kind === "pending" && selectedEnvironmentServerConfig && draftProjectId
+        ? matchNewTaskModelOnComputer(
+            selectedEnvironmentServerConfig,
+            draftProjectId,
+            modelSwitch.selection,
+            modelSwitch.sourceDriver,
+          )
+        : null,
+    [draftProjectId, modelSwitch, selectedEnvironmentServerConfig],
+  );
+  const waitingForTargetCatalog =
+    modelSwitch?.kind === "pending" && !selectedEnvironmentServerConfig;
+  const useTargetDefault =
+    modelSwitch !== null && !waitingForTargetCatalog && matchedModel === null;
+  useEffect(() => {
+    if (modelSwitch?.kind !== "pending" || waitingForTargetCatalog) return;
+    if (matchedModel) {
+      updateComposerDraftSettings(modelSwitch.draftKey, {
+        modelSelection: matchedModel,
+        modelAccountPinned: true,
+      });
+      setDraftModelSwitch(null);
+    } else {
+      setDraftModelSwitch({
+        kind: "fallback",
+        draftKey: modelSwitch.draftKey,
+        environmentId: modelSwitch.environmentId,
+        modelLabel: modelSwitch.modelLabel,
+      });
+    }
+  }, [matchedModel, modelSwitch, waitingForTargetCatalog]);
   const draftModelSelection = useMemo(
     () => resolveDraftSelection(storedDraftModelSelection, accountPinned),
     [accountPinned, resolveDraftSelection, storedDraftModelSelection],
@@ -737,9 +825,9 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       providers: newChatProviders,
       harnessDefaults,
       fallbackSelection: ownDefaultModelSelection ?? borrowedDefaultModelSelection,
-      stickyActiveProvider: storedStickyModelSelection?.instanceId,
-      stickyModelSelectionByProvider,
-      stickyOptionsByModelByProvider,
+      stickyActiveProvider: useTargetDefault ? undefined : storedStickyModelSelection?.instanceId,
+      stickyModelSelectionByProvider: useTargetDefault ? undefined : stickyModelSelectionByProvider,
+      stickyOptionsByModelByProvider: useTargetDefault ? undefined : stickyOptionsByModelByProvider,
       rerouteSticky: stickyModelRerouter({
         memory: readModelRouteMemory,
         preferences: selectedEnvironmentServerConfig?.settings?.providerModelPreferences,
@@ -763,7 +851,10 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     selectedProject?.id ?? null,
   );
   const modelListSelection = useModelListSelection(
-    draftModelSelection ?? projectDefaultModelSelection ?? stickyModelSelection,
+    matchedModel ??
+      draftModelSelection ??
+      projectDefaultModelSelection ??
+      (useTargetDefault ? null : stickyModelSelection),
   );
   const modelOptions = useMemo(
     () =>
@@ -778,12 +869,14 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
 
   // An unsent draft keeps its explicit pick. Fresh drafts resolve the project
   // and harness defaults through the shared device-history resolver.
-  const selectedModel = resolveNewTaskModelSelection({
-    draftSelection: draftModelSelection,
-    projectDefaultSelection: projectDefaultModelSelection,
-    stickySelection: stickyModelSelection,
-    modelOptions,
-  });
+  const selectedModel = waitingForTargetCatalog
+    ? null
+    : resolveNewTaskModelSelection({
+        draftSelection: matchedModel ?? draftModelSelection,
+        projectDefaultSelection: projectDefaultModelSelection,
+        stickySelection: useTargetDefault ? null : stickyModelSelection,
+        modelOptions,
+      });
   const selectedModelKey = selectedModel
     ? `${selectedModel.instanceId}:${selectedModel.model}`
     : null;
@@ -810,6 +903,9 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   const applyDraftModelSelection = useCallback(
     (selection: ModelSelection, pinAccount = false) => {
       if (!selectedProjectDraftKey) return;
+      if (selectedModelKey !== `${selection.instanceId}:${selection.model}`) {
+        setDraftModelSwitch(null);
+      }
       const provider = selectedEnvironmentServerConfig?.providers.find(
         (candidate) => candidate.instanceId === selection.instanceId,
       );
@@ -821,7 +917,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
           : {}),
       });
     },
-    [selectedEnvironmentServerConfig, selectedProjectDraftKey],
+    [selectedEnvironmentServerConfig, selectedModelKey, selectedProjectDraftKey],
   );
   const setSelectedModelKey = useCallback(
     // Options ride along in the same write: a follow-up setSelectedModelOptions
@@ -958,25 +1054,53 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
   // The composer's draft follows the project it will be sent to: switching
   // mid-compose keeps the same draft and moves it, so typed text follows the
   // user. A pending-task edit owns its own key and is untouched here.
-  const carryDraftContentTo = useCallback(
+  const setProject = useCallback(
     (project: EnvironmentProject) => {
       const target = { environmentId: project.environmentId, projectId: project.id };
+      let draftKey: string | null = null;
       if (activeDraftKey !== null && isNewTaskDraftKey(activeDraftKey)) {
         retargetNewTaskDraft(activeDraftKey, target);
+        draftKey = activeDraftKey;
       } else if (!editingPendingTaskRef.current) {
-        setActiveDraftKey(createNewTaskDraft(target));
+        draftKey = createNewTaskDraft(target);
+        setActiveDraftKey(draftKey);
       }
+      setSelectedEnvironmentId(project.environmentId);
+      setSelectedProjectKey(scopedProjectKey(project.environmentId, project.id));
+      return draftKey;
     },
     [activeDraftKey],
   );
-
-  const setProject = useCallback(
+  const switchDraftProject = useCallback(
     (project: EnvironmentProject) => {
-      carryDraftContentTo(project);
-      setSelectedEnvironmentId(project.environmentId);
-      setSelectedProjectKey(scopedProjectKey(project.environmentId, project.id));
+      const draftKey = setProject(project);
+      if (!draftKey || project.environmentId === selectedProjectEnvironmentId) return;
+      updateComposerDraftSettings(draftKey, {
+        modelSelection: undefined,
+        modelAccountPinned: false,
+      });
+      setDraftModelSwitch(
+        selectedModel
+          ? {
+              kind: "pending",
+              draftKey,
+              environmentId: project.environmentId,
+              selection: modelSelectionForDispatch(selectedEnvironmentServerConfig, selectedModel),
+              sourceDriver:
+                selectedModelOption?.providerDriver ?? selectedProviderStatus?.driver ?? null,
+              modelLabel: selectedModelOption?.label ?? selectedModel.model,
+            }
+          : null,
+      );
     },
-    [carryDraftContentTo],
+    [
+      selectedEnvironmentServerConfig,
+      selectedModel,
+      selectedModelOption,
+      selectedProjectEnvironmentId,
+      selectedProviderStatus?.driver,
+      setProject,
+    ],
   );
 
   const openDraft = useCallback(
@@ -1028,12 +1152,13 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         selectedProject,
       );
       if (match) {
-        carryDraftContentTo(match);
+        switchDraftProject(match);
+      } else {
+        setSelectedEnvironmentId(environmentId);
+        setSelectedProjectKey(null);
       }
-      setSelectedEnvironmentId(environmentId);
-      setSelectedProjectKey(match ? scopedProjectKey(match.environmentId, match.id) : null);
     },
-    [projects, selectedProject, carryDraftContentTo],
+    [projects, selectedProject, switchDraftProject],
   );
 
   const openScratch = useAtomCommand(projectEnvironment.openScratch, { reportFailure: false });
@@ -1047,6 +1172,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       if (environmentId === selectedEnvironmentId) {
         latestSwitchRef.current = null;
         setSwitchingToEnvironmentId(null);
+        rememberNewChatEnvironment(environmentId);
         return true;
       }
       const withoutProject = environments.some(
@@ -1056,7 +1182,10 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
           environment.withoutProject === true,
       );
       if (!isScratchDraft && !withoutProject) {
+        latestSwitchRef.current = null;
+        setSwitchingToEnvironmentId(null);
         selectEnvironment(environmentId);
+        rememberNewChatEnvironment(environmentId);
         return true;
       }
       const request = {};
@@ -1066,7 +1195,8 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
         const result = await openScratch({ environmentId, input: {} });
         if (latestSwitchRef.current !== request) return false;
         if (result._tag === "Success") {
-          setProject(result.value);
+          switchDraftProject(result.value);
+          rememberNewChatEnvironment(environmentId);
           return true;
         }
         if (!isAtomCommandInterrupted(result)) {
@@ -1090,9 +1220,10 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       environments,
       isScratchDraft,
       openScratch,
+      rememberNewChatEnvironment,
       selectEnvironment,
       selectedEnvironmentId,
-      setProject,
+      switchDraftProject,
     ],
   );
 
@@ -1250,13 +1381,25 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     workspaceMode,
   ]);
 
+  const rememberChatRuntimeMode = useAtomCommand(serverEnvironment.updateSettings);
   const setRuntimeMode = useCallback(
-    (value: RuntimeMode) => {
-      if (selectedProjectDraftKey) {
-        updateComposerDraftSettings(selectedProjectDraftKey, { runtimeMode: value });
+    (value: RuntimeMode, options?: { readonly remember?: boolean }) => {
+      if (!selectedProjectDraftKey) return;
+      updateComposerDraftSettings(selectedProjectDraftKey, { runtimeMode: value });
+      if (
+        REMEMBER_CHAT_RUNTIME_MODE &&
+        selectedProject &&
+        options?.remember !== false &&
+        readEnvironmentScope(selectedProject.environmentId, AuthSettingsWriteScope)
+      ) {
+        const { environmentId, id: projectId } = selectedProject;
+        void rememberChatRuntimeMode({
+          environmentId,
+          input: { patch: { rememberChatRuntimeMode: { mode: value, projectId } } },
+        });
       }
     },
-    [selectedProjectDraftKey],
+    [rememberChatRuntimeMode, selectedProject, selectedProjectDraftKey],
   );
   const setInteractionMode = useCallback(
     (value: ProviderInteractionMode) => {
@@ -1516,13 +1659,18 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
     [],
   );
 
+  const unavailableSwitchedModel = useTargetDefault ? (modelSwitch?.modelLabel ?? null) : null;
   const value = useMemo<NewTaskFlowContextValue>(
     () => ({
       projectScopes,
       selectedEnvironmentId,
       usualEnvironmentId,
+      preferredEnvironmentId,
+      newChatPreferenceLoaded,
+      rememberNewChatEnvironment,
       selectedProjectKey,
       selectedModelKey,
+      unavailableSwitchedModel,
       workspaceMode,
       canChooseWorkspace,
       selectedBranchName,
@@ -1556,6 +1704,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       filteredBranches,
       reset,
       setProject,
+      switchDraftProject,
       openDraft,
       openDraftOnProject,
       selectEnvironment,
@@ -1621,8 +1770,12 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       hasMoreBranches,
       selectedEnvironmentId,
       usualEnvironmentId,
+      preferredEnvironmentId,
+      newChatPreferenceLoaded,
+      rememberNewChatEnvironment,
       selectedModel,
       selectedModelKey,
+      unavailableSwitchedModel,
       selectedModelOption,
       selectedProjectDraftKey,
       selectedProviderStatus,
@@ -1632,6 +1785,7 @@ export function NewTaskFlowProvider(props: React.PropsWithChildren) {
       selectedProjectKey,
       selectedWorktreePath,
       setProject,
+      switchDraftProject,
       openDraft,
       openDraftOnProject,
       selectBranch,

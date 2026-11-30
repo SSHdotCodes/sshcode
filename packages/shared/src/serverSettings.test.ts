@@ -1,4 +1,5 @@
 import {
+  DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
   ProjectId,
   ProviderDriverKind,
@@ -26,6 +27,51 @@ import {
 
 /** Settings after the server has folded legacy per-project fields into `projectSettingsOverrides`. */
 const FOLDED_SERVER_SETTINGS = { ...DEFAULT_SERVER_SETTINGS, projectSettingsFolded: true };
+
+it.skipIf(DEFAULT_RUNTIME_MODE === "full-access")(
+  "remembers new-chat permissions while preserving unrelated project settings",
+  () => {
+    const projectId = ProjectId.make("project");
+    const otherProjectId = ProjectId.make("other-project");
+    const initial = applyServerSettingsPatch(FOLDED_SERVER_SETTINGS, {
+      defaultRuntimeMode: "auto",
+      projectSettingsOverrides: {
+        [projectId]: { defaultRuntimeMode: "auto", defaultAutoPull: true },
+        [otherProjectId]: { defaultRuntimeMode: "approval-required" },
+      },
+    });
+    const fullAccess = applyServerSettingsPatch(initial, {
+      rememberChatRuntimeMode: { mode: "full-access", projectId },
+    });
+    expect(fullAccess.defaultRuntimeMode).toBe("full-access");
+    expect(fullAccess.projectSettingsOverrides).toEqual({
+      [projectId]: { defaultRuntimeMode: "full-access", defaultAutoPull: true },
+      [otherProjectId]: { defaultRuntimeMode: "approval-required" },
+    });
+    expect(fullAccess).not.toHaveProperty("rememberChatRuntimeMode");
+    const backToAuto = applyServerSettingsPatch(fullAccess, {
+      rememberChatRuntimeMode: { mode: "auto", projectId },
+    });
+    expect(backToAuto.defaultRuntimeMode).toBe("auto");
+    expect(backToAuto.projectSettingsOverrides[projectId]?.defaultRuntimeMode).toBe("auto");
+  },
+);
+
+it.skipIf(DEFAULT_RUNTIME_MODE !== "full-access")(
+  "ignores permission picks sent by clients on the Full access build",
+  () => {
+    const projectId = ProjectId.make("project");
+    const initial = applyServerSettingsPatch(FOLDED_SERVER_SETTINGS, {
+      defaultRuntimeMode: "auto-accept-edits",
+      projectSettingsOverrides: { [projectId]: { defaultRuntimeMode: "auto" } },
+    });
+    const picked = applyServerSettingsPatch(initial, {
+      rememberChatRuntimeMode: { mode: "approval-required", projectId },
+    });
+    expect(picked.defaultRuntimeMode).toBe("auto-accept-edits");
+    expect(picked.projectSettingsOverrides[projectId]?.defaultRuntimeMode).toBe("auto");
+  },
+);
 
 describe("account tip dismissal commands", () => {
   it("appends each device's chat against the latest remembered list", () => {

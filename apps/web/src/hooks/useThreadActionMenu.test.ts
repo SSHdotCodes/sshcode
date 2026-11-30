@@ -36,6 +36,9 @@ function recordEffect(action: string) {
 
 vi.mock("../components/CustomSnoozeDialog", () => ({ requestCustomSnooze: vi.fn() }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: { get: () => false } }));
+vi.mock("../state/server", () => ({
+  serverEnvironment: { threadLinksCommand: { permissionAtom: () => ({}) } },
+}));
 vi.mock("react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react")>()),
   useCallback: (callback: unknown) => callback,
@@ -66,6 +69,10 @@ vi.mock("../state/entities", () => ({
     worktreePath: null,
     runtime: null,
     latestRun: null,
+    lineage: { rootThreadId: "thread", parentThreadId: null, relationshipToParent: null },
+    archivedAt: null,
+    deletedAt: null,
+    source: {},
   }),
   useProjects: () => [{ id: "project", environmentId: "secondary" }],
   useServerConfigs: () => new Map(),
@@ -140,6 +147,7 @@ vi.mock("./useSettings", () => ({
       confirmThreadArchive: true,
       timestampFormat: "12-hour",
     }),
+  useClientSettingsHydrated: () => true,
 }));
 vi.mock("./useThreadActions", () => ({
   useThreadActions: () =>

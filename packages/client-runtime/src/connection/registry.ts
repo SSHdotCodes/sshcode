@@ -38,6 +38,7 @@ import type {
 import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
+import { E2eClient } from "../e2e/client.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { ConnectionTimings } from "./timings.ts";
@@ -229,6 +230,7 @@ export const make = Effect.gen(function* () {
   // Supervisors are made later, in whichever fiber adds the environment.
   const timings = yield* ConnectionTimings;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
+  const e2e = yield* Effect.serviceOption(E2eClient);
   const persistedTargets = yield* storage.list;
   const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
   const loadRoute = Effect.fn("EnvironmentRegistry.loadRoute")(function* (
@@ -896,6 +898,8 @@ export const make = Effect.gen(function* () {
       return next;
     });
     yield* closeServiceScope(environmentId);
+    // Frees its pseudo-origin label and fails requests still waiting for its session.
+    if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
     yield* SubscriptionRef.update(entries, (current) => {
       const next = new Map(current);
       next.delete(environmentId);

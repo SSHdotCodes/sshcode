@@ -340,3 +340,33 @@ export class UsageReadError extends Schema.TaggedError<UsageReadError>()("UsageR
     return `Usage read failed (${this.reason}): ${this.detail}`;
   }
 }
+
+/** One Token use level for one harness: SSHCode's own text in front of the model per request. */
+const AgentTokenCostLevel = Schema.Struct({
+  /** Rules plus the tool list or discovery index the model reads up front, in UTF-8 bytes. */
+  fixedTextBytes: NonNegativeInt,
+  /** Tool schemas are not in that text: the agent loads one when it looks the tool up. */
+  toolsLoadOnLookup: Schema.Boolean,
+});
+
+/** Settings > Agents cost line for one harness this server runs, at the current Subagents level. */
+export const AgentTokenCostHarness = Schema.Struct({
+  /** `AgentTokenHarness` key; a string so an older client skips a harness it does not know. */
+  harness: TrimmedNonEmptyString,
+  low: AgentTokenCostLevel,
+  default: AgentTokenCostLevel,
+  high: AgentTokenCostLevel,
+  /** Provider turns on this harness in the last 7 days. */
+  turns: NonNegativeInt,
+  /** Median context size of those turns' last model request; absent without reported sizes. */
+  typicalRequestTokens: Schema.optional(NonNegativeInt),
+  /** What the measurement means when a harness's version or boundary changes it. */
+  detail: Schema.optional(TrimmedNonEmptyString),
+});
+export type AgentTokenCostHarness = typeof AgentTokenCostHarness.Type;
+
+export const AgentTokenCost = Schema.Struct({
+  readAt: Schema.String,
+  harnesses: Schema.Array(AgentTokenCostHarness),
+});
+export type AgentTokenCost = typeof AgentTokenCost.Type;

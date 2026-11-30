@@ -12,6 +12,8 @@ import {
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_SUBAGENTS_OFF_ENV,
   T3_PI_SUBAGENT_ENV,
+  T3_PI_INSTRUCTIONS_ENV,
+  T3_PI_TOKENS_LOW_ENV,
 } from "./mcpExtensionSource.ts";
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
@@ -261,6 +263,10 @@ export function buildPiRpcLaunch(input: {
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
   /** Shortens the baked orchestration rules for this chat. */
   readonly subagentsOff?: boolean;
+  /** The rules at the current Settings > Agents levels, replacing the baked ones. */
+  readonly instructions?: string;
+  /** Token use Low: no tool index beside `t3_tool`'s own. */
+  readonly lowTokens?: boolean;
   readonly isSubagent?: boolean;
 }): {
   readonly args: ReadonlyArray<string>;
@@ -300,6 +306,8 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
   delete environment[T3_SUBAGENTS_OFF_ENV];
   delete environment[T3_PI_SUBAGENT_ENV];
+  delete environment[T3_PI_INSTRUCTIONS_ENV];
+  delete environment[T3_PI_TOKENS_LOW_ENV];
 
   return {
     args,
@@ -324,6 +332,8 @@ export function buildPiRpcLaunch(input: {
         : {}),
       ...(hasT3Mcp && input.isSubagent ? { [T3_PI_SUBAGENT_ENV]: "1" } : {}),
       ...(input.subagentsOff === true ? { [T3_SUBAGENTS_OFF_ENV]: "1" } : {}),
+      ...(hasT3Mcp && input.instructions ? { [T3_PI_INSTRUCTIONS_ENV]: input.instructions } : {}),
+      ...(hasT3Mcp && input.lowTokens === true ? { [T3_PI_TOKENS_LOW_ENV]: "1" } : {}),
     },
     hasT3Mcp,
   };

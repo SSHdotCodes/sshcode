@@ -12,6 +12,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { toCustomModelSetting } from "@t3tools/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
@@ -22,6 +23,8 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -1036,6 +1039,50 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `;
 
+const mistralInspection = {
+  agentId: "mistral-vibe",
+  version: "3.1.0",
+  distribution: "uvx",
+} as const;
+
+function mistralBillingFetch(
+  onRequest: (url: string, authorization: string | null) => void,
+  failSubscription = () => false,
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const url = String(input);
+    expect(init?.method).toBe("GET");
+    expect(init?.redirect).toBe("error");
+    onRequest(url, new Headers(init?.headers).get("authorization"));
+    switch (url) {
+      case "https://api.mistral.ai/v1/billing/budget":
+        return Response.json({
+          vibe_budget: {
+            usage_percentage: 100,
+            initial_budget: 275,
+            currency: "USD",
+            reset_at: "2026-12-01T00:00:00Z",
+            payg_enabled: false,
+          },
+          api_budget: {
+            usage_percentage: "0.01446856",
+            initial_budget: "32.50",
+            currency: "EUR",
+            reset_at: "2026-12-01T00:00:00Z",
+            payg_enabled: false,
+          },
+          usage_percentage: 91,
+        });
+      case "https://api.mistral.ai/v1/billing/subscription":
+        return failSubscription()
+          ? Response.json({}, { status: 503 })
+          : Response.json({ payg_enabled: true, vibe_payg_enabled: false });
+      default:
+        throw new Error("Unexpected URL");
+    }
+  };
+}
+
 const driverLayer = TestProviderHost.layer({ runBackgroundWork: false }).pipe(
   Layer.provideMerge(AcpRegistryRuntimeCoordinator.layer),
   Layer.provideMerge(IdAllocator.layer),
@@ -1481,38 +1528,13 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
   it.effect("reads both Mistral allowances on refresh and reports a failed read", () => {
     const calls: string[] = [];
     let failSubscription = false;
-    const fetch: typeof globalThis.fetch = async (input, init) => {
-      const url = String(input);
-      calls.push(url);
-      expect(init?.method).toBe("GET");
-      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fake-key");
-      switch (url) {
-        case "https://api.mistral.ai/v1/billing/budget":
-          return Response.json({
-            vibe_budget: {
-              usage_percentage: 100,
-              initial_budget: 275,
-              currency: "USD",
-              reset_at: "2026-12-01T00:00:00Z",
-              payg_enabled: false,
-            },
-            api_budget: {
-              usage_percentage: "0.01446856",
-              initial_budget: "32.50",
-              currency: "EUR",
-              reset_at: "2026-12-01T00:00:00Z",
-              payg_enabled: false,
-            },
-            usage_percentage: 91,
-          });
-        case "https://api.mistral.ai/v1/billing/subscription":
-          return failSubscription
-            ? Response.json({}, { status: 503 })
-            : Response.json({ payg_enabled: true, vibe_payg_enabled: false });
-        default:
-          throw new Error("Unexpected URL");
-      }
-    };
+    const fetch = mistralBillingFetch(
+      (url, authorization) => {
+        calls.push(url);
+        expect(authorization).toBe("Bearer fake-key");
+      },
+      () => failSubscription,
+    );
     return Effect.gen(function* () {
       const instance = yield* AcpRegistryDriver.create({
         instanceId: ProviderInstanceId.make("acpRegistry_mistral-vibe"),
@@ -1570,13 +1592,17 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
       expect(calls).toHaveLength(4);
     }).pipe(
       Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provide(
+        TestProviderHost.layer({
+          runBackgroundWork: false,
+          savedApiKey: () => Effect.sync(() => Redacted.make("fake-saved-key")),
+        }),
+      ),
       Effect.provideService(
         AcpRegistrySupport.AcpRegistryCatalog,
         catalogWithInspection({
+          ...mistralInspection,
           status: "missing_runner",
-          agentId: "mistral-vibe",
-          version: "3.1.0",
-          distribution: "uvx",
           runner: "uvx",
         }),
       ),
@@ -1604,7 +1630,10 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
       expect(snapshot.usageLimits).toMatchObject({
         requiredApiKey: "MISTRAL_API_KEY",
         windows: [],
-        unavailable: { reason: "unsupported" },
+        unavailable: {
+          reason: "unsupported",
+          message: "A Mistral API key is needed to report limits.",
+        },
         externalUsage: { url: "https://admin.mistral.ai/subscription" },
       });
     }).pipe(
@@ -1614,13 +1643,141 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
       Effect.provideService(
         AcpRegistrySupport.AcpRegistryCatalog,
         catalogWithInspection({
+          ...mistralInspection,
           status: "missing_runner",
-          agentId: "mistral-vibe",
-          version: "3.1.0",
-          distribution: "uvx",
           runner: "uvx",
         }),
       ),
     ),
+  );
+
+  it.effect("re-reads the saved Mistral key without exposing it to the ACP child", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "acp-mistral-" });
+      const agent = `${directory}/agent.mjs`;
+      const models = `${directory}/models.json`;
+      const environmentCheck = `${directory}/environment-check`;
+      yield* fileSystem.writeFileString(
+        agent,
+        `${fakeAgentSource}
+appendFileSync(${JSON.stringify(environmentCheck)}, String(Object.hasOwn(process.env, "MISTRAL_API_KEY")) + "\\n");
+`,
+      );
+      yield* fileSystem.writeFileString(models, JSON.stringify(["mistral-model"]));
+
+      const savedKey = yield* Ref.make<Redacted.Redacted<string> | undefined>(undefined);
+      const missingRunner = {
+        ...mistralInspection,
+        status: "missing_runner",
+        runner: "uvx",
+      } as const;
+      const calls: Array<string | null> = [];
+      const fetch = mistralBillingFetch((_, authorization) => calls.push(authorization));
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: ProviderInstanceId.make("acpRegistry_mistral-vibe"),
+        displayName: "Mistral Vibe",
+        enabled: true,
+        environment: [],
+        config: decodeSettings({ agentId: "mistral-vibe" }),
+      }).pipe(
+        Effect.provide(
+          TestProviderHost.layer({
+            runBackgroundWork: false,
+            savedApiKey: (name: string) =>
+              name === "MISTRAL_API_KEY" ? Ref.get(savedKey) : Effect.undefined,
+          }),
+        ),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalogWithInspection(missingRunner),
+          inspect: () =>
+            Ref.get(savedKey).pipe(
+              Effect.map((key) =>
+                key === undefined
+                  ? missingRunner
+                  : { ...mistralInspection, status: "ready" as const },
+              ),
+            ),
+          resolve: (_, _cwd, env) =>
+            Effect.succeed({
+              distribution: "uvx" as const,
+              spawn: {
+                command: process.execPath,
+                args: [agent, models],
+                env: env ?? {},
+                extendEnv: false,
+              },
+            }),
+          maintenance: () =>
+            Effect.succeed({
+              provider: ProviderDriverKind.make("acpRegistry"),
+              packageName: null,
+              update: null,
+              latestVersion: null,
+            }),
+        }),
+      );
+      const refresh = instance.snapshot.refresh.pipe(
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+      );
+      const nextSnapshot = (matches: (snapshot: ServerProvider) => boolean) =>
+        instance.snapshot.streamChanges.pipe(
+          Stream.filter(matches),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+
+      const pending = yield* nextSnapshot(
+        (snapshot) => snapshot.usageLimits?.requiredApiKey !== undefined,
+      );
+      const initial = yield* instance.snapshot.getSnapshot;
+      if (initial.usageLimits?.requiredApiKey === undefined) yield* Fiber.join(pending);
+      expect(calls).toEqual([]);
+
+      const discovered = yield* nextSnapshot((snapshot) =>
+        snapshot.models.some(({ slug }) => slug === "mistral-model"),
+      );
+      const firstReading = yield* nextSnapshot(
+        ({ usageLimits }) =>
+          usageLimits?.windows.length === 2 || usageLimits?.unavailable?.reason === "probeFailed",
+      );
+      yield* Ref.set(savedKey, Redacted.make("fake-saved-key"));
+      yield* refresh;
+      const first = yield* Fiber.join(firstReading);
+      expect(first.usageLimits?.windows).toHaveLength(2);
+      yield* Fiber.join(discovered);
+      expect(JSON.stringify(first)).not.toContain("fake-saved-key");
+      expect(calls).toEqual(["Bearer fake-saved-key", "Bearer fake-saved-key"]);
+      const fingerprint = first.usageLimits?.credentialFingerprint;
+      expect(fingerprint).toMatch(/^[a-f\d]{64}$/u);
+
+      const rotation = yield* nextSnapshot((snapshot) => {
+        const nextFingerprint = snapshot.usageLimits?.credentialFingerprint;
+        return nextFingerprint !== undefined && nextFingerprint !== fingerprint;
+      });
+      yield* Ref.set(savedKey, Redacted.make("fake-rotated-key"));
+      yield* refresh;
+      yield* Fiber.join(rotation);
+      expect(calls.slice(2)).toEqual(["Bearer fake-rotated-key", "Bearer fake-rotated-key"]);
+
+      const expired = yield* nextSnapshot(
+        (snapshot) => snapshot.usageLimits?.requiredApiKey !== undefined,
+      );
+      yield* Ref.set(savedKey, undefined);
+      yield* refresh;
+      expect((yield* Fiber.join(expired)).usageLimits).toMatchObject({
+        requiredApiKey: "MISTRAL_API_KEY",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      });
+      expect(calls).toHaveLength(4);
+      const childEnvironments = (yield* fileSystem.readFileString(environmentCheck))
+        .trim()
+        .split("\n");
+      expect(new Set(childEnvironments)).toEqual(new Set(["false"]));
+    }),
   );
 });

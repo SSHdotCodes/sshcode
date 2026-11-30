@@ -1,0 +1,698 @@
+import {
+  CHAT_ONLY_WAKE_STREAK_LIMIT,
+  isHelperThreadId,
+  isProviderNativeSubagentThread,
+  type CommandId,
+  type EnvironmentId,
+  type NeedsYouItem,
+  type OrchestrationV2ProviderFailureClass,
+  type OutsideAgentSignIn,
+  type ProviderApprovalDecision,
+  type ProviderInstanceId,
+  type ScheduledTask,
+  type ServerProvider,
+  type ThreadId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+
+import type { EnvironmentThreadShell } from "./state/models.ts";
+import { failureNeedsYou, UNOPENED_FAILURE_ATTENTION_MS } from "./state/threadInbox.ts";
+import { threadLinksOf } from "./threadLinks.ts";
+
+/**
+ * Overview's "Needs you" list: one row per thing that waits on the person,
+ * across every connected environment, most urgent kind first and oldest first
+ * within a kind. Web and mobile render these rows and run their actions with
+ * the RPCs the chat screen already uses.
+ */
+export const NEEDS_YOU_KINDS = [
+  "approval",
+  "question",
+  "secret",
+  "plan",
+  "failed",
+  "restart-stopped",
+  "link-paused",
+  "sign-in",
+  "scheduled-task",
+  "monitor-died",
+  "outside-agent",
+] as const;
+export type NeedsYouKind = (typeof NEEDS_YOU_KINDS)[number];
+
+export type NeedsYouAction =
+  | {
+      readonly type: "approval";
+      readonly decision: ProviderApprovalDecision;
+      readonly label: string;
+    }
+  | {
+      readonly type: "answer";
+      readonly questionId: string;
+      readonly label: string;
+      /** The text sent as the answer; the label without its "(Recommended)" mark is shown. */
+      readonly answer: string;
+      readonly recommended: boolean;
+    }
+  | { readonly type: "retry"; readonly label: "Retry" }
+  | { readonly type: "continue"; readonly label: "Continue" }
+  | { readonly type: "continue-link"; readonly label: "Continue"; readonly linkId: CommandId }
+  | { readonly type: "unlink"; readonly label: "Unlink"; readonly linkId: CommandId }
+  | { readonly type: "sign-in"; readonly label: "Sign in" }
+  | { readonly type: "run-now"; readonly label: "Run now" }
+  | { readonly type: "outside-agent"; readonly label: "Review" }
+  | { readonly type: "open"; readonly label: "Open" };
+
+export interface NeedsYouRow {
+  /** Unique across environments; stable while the thing still waits. */
+  readonly key: string;
+  readonly kind: NeedsYouKind;
+  readonly environmentId: EnvironmentId;
+  /** The chat this row is about, and the one Open goes to. */
+  readonly threadId: ThreadId | null;
+  readonly openThreadId: ThreadId | null;
+  /** Chat or subagent title, task name, provider or agent name. */
+  readonly title: string;
+  /** For a subagent: its lead chat's title, shown muted. */
+  readonly leadTitle: string | null;
+  /** Instance whose mark the row shows; null for rows that are not about a chat or provider. */
+  readonly providerInstanceId: ProviderInstanceId | null;
+  /** What exactly is asked, one or two lines. */
+  readonly text: string;
+  /** Epoch ms it started waiting. */
+  readonly since: number;
+  /** Epoch ms a usage limit resets, for limit rows. */
+  readonly resetsAt: number | null;
+  /** The first action is the primary one. */
+  readonly actions: ReadonlyArray<NeedsYouAction>;
+  /** What the actions need. */
+  readonly item: NeedsYouItem | null;
+  readonly shell: EnvironmentThreadShell | null;
+  readonly scheduledTask: ScheduledTask | null;
+  readonly signIn: OutsideAgentSignIn | null;
+}
+
+export interface NeedsYouEnvironment {
+  readonly environmentId: EnvironmentId;
+  readonly includePausedLinks?: boolean;
+  readonly shells: ReadonlyArray<EnvironmentThreadShell>;
+  /** The server's list; null while it loads or when the server predates it. */
+  readonly items: ReadonlyArray<NeedsYouItem> | null;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly scheduledTasks: ReadonlyArray<ScheduledTask>;
+  readonly outsideAgentSignIns: ReadonlyArray<OutsideAgentSignIn>;
+}
+
+const KIND_RANK = new Map<string, number>(NEEDS_YOU_KINDS.map((kind, index) => [kind, index]));
+
+const RECOMMENDED = /\s*\(recommended\)\s*$/iu;
+
+/** Threads whose shell shows a plan ready, for the server to read only those plans. */
+export function needsYouPlanThreadIds(
+  shells: ReadonlyArray<EnvironmentThreadShell>,
+): ReadonlyArray<ThreadId> {
+  const ids: ThreadId[] = [];
+  for (const shell of shells) {
+    if (shell.hasActionableProposedPlan && shell.archivedAt === null && shell.deletedAt === null)
+      ids.push(shell.id);
+    if (ids.length === 100) break;
+  }
+  return ids;
+}
+
+/**
+ * Changes only when something the server list reads may have changed, so a
+ * busy chat streaming progress does not re-ask the server.
+ */
+export function needsYouRefreshKey(shells: ReadonlyArray<EnvironmentThreadShell>): string {
+  const parts: string[] = [];
+  for (const shell of shells) {
+    const request = shell.source.pendingRuntimeRequest;
+    if (
+      request == null &&
+      !shell.hasActionableProposedPlan &&
+      shell.pendingSubagentRequest == null &&
+      shell.runtime?.status !== "running"
+    )
+      continue;
+    parts.push(
+      `${shell.id}:${request?.id ?? ""}:${shell.pendingSubagentRequest ?? ""}:${shell.hasActionableProposedPlan ? 1 : 0}:${shell.latestRun?.runId ?? ""}:${shell.lastVisitedAt ?? ""}`,
+    );
+  }
+  return parts.join("|");
+}
+
+const FAILURE_WORDS: Record<string, string> = {
+  usage_limit: "Hit its usage limit",
+  billing_error: "Stopped: the account is out of credit",
+  subscription_error: "Stopped: the subscription does not include this model",
+  authentication_error: "Stopped: the account is signed out",
+  provider_error: "The provider returned an error",
+  transport_error: "Lost the connection to the provider",
+  permission_error: "Stopped: a permission was refused",
+  validation_error: "The provider rejected the request",
+};
+
+/** The error class in plain words; the raw message only when there is no class. */
+export function failureText(shell: Pick<EnvironmentThreadShell, "runtime">): string {
+  return failureWords(shell.runtime?.lastErrorClass, shell.runtime?.lastError);
+}
+
+export function failureWords(
+  errorClass: OrchestrationV2ProviderFailureClass | null | undefined,
+  lastError: string | null | undefined,
+): string {
+  const words = errorClass ? FAILURE_WORDS[errorClass] : undefined;
+  if (words) return words;
+  const message = lastError?.trim();
+  return message ? firstLine(message) : "Failed";
+}
+
+function firstLine(text: string): string {
+  const line = text.split("\n").find((part) => part.trim().length > 0) ?? text;
+  return line.length > 240 ? `${line.slice(0, 239)}…` : line;
+}
+
+function epochMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function isSubagent(shell: EnvironmentThreadShell): boolean {
+  return shell.lineage.relationshipToParent === "subagent";
+}
+
+/** A `delegate_task` child's question is its lead agent's to answer first. */
+function questionIsForLead(shell: EnvironmentThreadShell): boolean {
+  return (
+    isSubagent(shell) &&
+    shell.forkedFrom?.type === "node" &&
+    !isProviderNativeSubagentThread(shell.source)
+  );
+}
+
+/** The lead chat above a subagent: the nearest ancestor that is not a subagent. */
+function leadShell(
+  shell: EnvironmentThreadShell,
+  byId: ReadonlyMap<string, EnvironmentThreadShell>,
+): EnvironmentThreadShell | null {
+  let current: EnvironmentThreadShell | undefined = shell;
+  for (let depth = 0; current && isSubagent(current) && depth < 16; depth++) {
+    const parentId: ThreadId | null = current.lineage.parentThreadId;
+    current = parentId === null ? undefined : byId.get(parentId);
+  }
+  return current && current !== shell ? current : null;
+}
+
+function isLive(shell: EnvironmentThreadShell | undefined): shell is EnvironmentThreadShell {
+  return (
+    shell !== undefined &&
+    shell.archivedAt === null &&
+    shell.deletedAt === null &&
+    !isHelperThreadId(shell.id)
+  );
+}
+
+/** Pending answers: options as buttons only for one single-select question with at most four. */
+export function answerActions(item: NeedsYouItem): ReadonlyArray<NeedsYouAction> {
+  const questions = item.questions ?? [];
+  const question = questions[0];
+  if (questions.length !== 1 || !question || question.multiSelect === true) return [];
+  if (question.options.length === 0 || question.options.length > 4) return [];
+  if (item.responseCapability === "not_resumable") return [];
+  const actions = question.options.map((option) => ({
+    type: "answer" as const,
+    questionId: question.id,
+    label: option.label.replace(RECOMMENDED, ""),
+    answer: option.value ?? option.label,
+    recommended: RECOMMENDED.test(option.label),
+  }));
+  // Recommended first; a stable sort keeps the rest in the agent's order.
+  return [...actions.filter((a) => a.recommended), ...actions.filter((a) => !a.recommended)];
+}
+
+/** Approve and Deny, limited to the decisions the provider advertised. */
+export function approvalActions(item: NeedsYouItem): ReadonlyArray<NeedsYouAction> {
+  if (item.responseCapability !== "live") return [];
+  const offered = item.approvalOptions;
+  const allows = (decision: string) =>
+    offered === undefined || offered.some((option) => option.decision === decision);
+  return [
+    ...(allows("accept")
+      ? [{ type: "approval" as const, decision: "accept" as const, label: "Approve" }]
+      : []),
+    ...(allows("decline")
+      ? [{ type: "approval" as const, decision: "decline" as const, label: "Deny" }]
+      : []),
+  ];
+}
+
+function approvalText(item: NeedsYouItem): string {
+  if (item.text?.trim()) return firstLine(item.text.trim());
+  switch (item.requestKind) {
+    case "command":
+      return "Wants to run a command";
+    case "file-read":
+      return "Wants to read a file";
+    case "file-change":
+      return "Wants to change files";
+    case "mcp-elicitation":
+      return item.detail ? `${item.detail} wants access` : "An app wants access";
+    default:
+      return "Wants permission";
+  }
+}
+
+const OPEN = { type: "open", label: "Open" } as const;
+
+/**
+ * Retry exists where the chat's Resume does: the server resumes only a run a
+ * usage limit stopped (an interrupted run is the restart row's Continue).
+ * Before the reset it would only fail again, so it waits for the reset.
+ */
+function retryable(shell: EnvironmentThreadShell, now: number): boolean {
+  if (shell.latestRun === null || isSubagent(shell)) return false;
+  if (shell.latestRun.status !== "failed" || shell.runtime?.lastErrorClass !== "usage_limit")
+    return false;
+  const resetsAt = epochMs(shell.runtime.usageLimitResetAt);
+  return resetsAt === null || resetsAt <= now;
+}
+
+/**
+ * A failed subagent asks for the person when it failed in the last day, it was
+ * not opened since, and its lead chat is not working: a working lead is
+ * already handling its subagent's failure.
+ */
+function subagentFailureNeedsYou(
+  shell: EnvironmentThreadShell,
+  lead: EnvironmentThreadShell | null,
+  now: number,
+): boolean {
+  if (shell.runtime?.status !== "failed") return false;
+  const failedAt = epochMs(shell.latestRun?.completedAt ?? shell.updatedAt);
+  if (failedAt === null || now - failedAt >= UNOPENED_FAILURE_ATTENTION_MS) return false;
+  const visitedAt = epochMs(shell.lastVisitedAt);
+  if (visitedAt !== null && visitedAt >= failedAt) return false;
+  const leadStatus = lead?.runtime?.status;
+  return !(
+    leadStatus === "running" ||
+    leadStatus === "starting" ||
+    leadStatus === "waiting" ||
+    leadStatus === "queued" ||
+    leadStatus === "preparing"
+  );
+}
+
+function providerTitle(providers: ReadonlyArray<ServerProvider>, instanceId: ProviderInstanceId) {
+  const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+  return provider?.displayName ?? String(instanceId);
+}
+
+/** Every row for one environment, unordered. */
+export function needsYouEnvironmentRows(
+  environment: NeedsYouEnvironment,
+  now: number,
+): ReadonlyArray<NeedsYouRow> {
+  const { environmentId } = environment;
+  const byId = new Map(environment.shells.map((shell) => [String(shell.id), shell]));
+  const rows: NeedsYouRow[] = [];
+  const base = {
+    environmentId,
+    leadTitle: null,
+    resetsAt: null,
+    item: null,
+    shell: null,
+    scheduledTask: null,
+    signIn: null,
+  };
+  const chatRow = (
+    shell: EnvironmentThreadShell,
+    row: Pick<NeedsYouRow, "key" | "kind" | "text" | "since" | "actions"> &
+      Partial<Pick<NeedsYouRow, "item" | "resetsAt" | "openThreadId">>,
+  ): NeedsYouRow => {
+    const lead = isSubagent(shell) ? leadShell(shell, byId) : null;
+    return {
+      ...base,
+      openThreadId: shell.id,
+      ...row,
+      threadId: shell.id,
+      title: shell.title,
+      leadTitle: lead?.title ?? null,
+      providerInstanceId: shell.providerInstanceId,
+      shell,
+    };
+  };
+
+  if (environment.includePausedLinks) {
+    for (const shell of environment.shells) {
+      if (!isLive(shell)) continue;
+      for (const link of threadLinksOf(shell)) {
+        if (link.pausedAt === undefined || link.anchorThreadId !== shell.id) continue;
+        const peer = link.memberIds
+          .map((id) => byId.get(id))
+          .find(
+            (candidate) =>
+              isLive(candidate) &&
+              candidate.id !== shell.id &&
+              threadLinksOf(candidate).some((entry) => entry.id === link.id),
+          );
+        if (peer === undefined) continue;
+        rows.push({
+          ...base,
+          key: `${environmentId}:link:${link.id}:${link.pausedAt}`,
+          kind: "link-paused",
+          threadId: shell.id,
+          openThreadId: null,
+          title: `“${shell.title}” and “${peer.title}” are only talking`,
+          providerInstanceId: null,
+          text: `Paused after ${CHAT_ONLY_WAKE_STREAK_LIMIT} messages with no work in between.`,
+          since: epochMs(link.pausedAt) ?? now,
+          actions: [
+            { type: "continue-link", label: "Continue", linkId: link.id },
+            { type: "unlink", label: "Unlink", linkId: link.id },
+          ],
+          shell,
+        });
+      }
+    }
+  }
+
+  for (const item of environment.items ?? []) {
+    if (!KIND_RANK.has(item.kind) && item.kind !== "board-question") continue;
+    const shell = byId.get(String(item.threadId));
+    if (!isLive(shell)) continue;
+    const since = DateTime.toEpochMillis(item.at);
+    const key = `${environmentId}:${item.id}`;
+    switch (item.kind) {
+      case "approval":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "approval",
+            text: approvalText(item),
+            since,
+            item,
+            actions: [...approvalActions(item), OPEN],
+          }),
+        );
+        break;
+      case "question": {
+        const forLead = questionIsForLead(shell);
+        const lead = forLead ? leadShell(shell, byId) : null;
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "question",
+            text: firstLine(item.text?.trim() || "Has a question"),
+            since,
+            item,
+            actions: forLead ? [OPEN] : [...answerActions(item), OPEN],
+            ...(lead ? { openThreadId: lead.id } : {}),
+          }),
+        );
+        break;
+      }
+      case "board-question":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "question",
+            text: firstLine(item.text?.trim() || "Has a question"),
+            since,
+            item,
+            actions: [OPEN],
+          }),
+        );
+        break;
+      case "secret":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "secret",
+            text: item.text?.trim() || (item.detail === "API key" ? "An API key" : "A secret"),
+            since,
+            item,
+            actions: [OPEN],
+          }),
+        );
+        break;
+      case "plan":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "plan",
+            text: item.text?.trim() || "Ready to review",
+            since,
+            item,
+            actions: [OPEN],
+          }),
+        );
+        break;
+      case "restart-stopped":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "restart-stopped",
+            text: "Stopped by a restart",
+            since,
+            item,
+            actions:
+              isSubagent(shell) || item.runId === undefined
+                ? [OPEN]
+                : [{ type: "continue", label: "Continue" }, OPEN],
+          }),
+        );
+        break;
+      case "monitor-died":
+        rows.push(
+          chatRow(shell, {
+            key,
+            kind: "monitor-died",
+            text: item.text ? `Stopped: ${item.text}` : "Stopped",
+            since,
+            item,
+            actions: [OPEN],
+          }),
+        );
+        break;
+    }
+  }
+
+  // Older servers do not list plans; the shell still says one is ready.
+  const listedPlans =
+    environment.items === null
+      ? null
+      : new Set(environment.items.filter((item) => item.kind === "plan").map((i) => i.threadId));
+  for (const shell of environment.shells) {
+    if (!isLive(shell)) continue;
+    if (
+      failureNeedsYou(shell, now) ||
+      (isSubagent(shell) && subagentFailureNeedsYou(shell, leadShell(shell, byId), now))
+    ) {
+      const limited = shell.runtime?.lastErrorClass === "usage_limit";
+      rows.push(
+        chatRow(shell, {
+          key: `${environmentId}:failed:${shell.id}:${shell.latestRun?.runId ?? ""}`,
+          kind: "failed",
+          text: failureText(shell),
+          since: epochMs(shell.latestRun?.completedAt ?? shell.updatedAt) ?? now,
+          resetsAt: limited ? epochMs(shell.runtime?.usageLimitResetAt) : null,
+          actions: retryable(shell, now) ? [{ type: "retry", label: "Retry" }, OPEN] : [OPEN],
+        }),
+      );
+    }
+    if (shell.hasActionableProposedPlan && listedPlans !== null && !listedPlans.has(shell.id)) {
+      // The server's list is behind the shell for a moment; show the plan anyway.
+      rows.push(
+        chatRow(shell, {
+          key: `${environmentId}:plan-shell:${shell.id}`,
+          kind: "plan",
+          text: "Ready to review",
+          since: epochMs(shell.latestRun?.completedAt ?? shell.updatedAt) ?? now,
+          actions: [OPEN],
+        }),
+      );
+    }
+  }
+
+  for (const provider of environment.providers) {
+    if (!provider.enabled || !provider.installed || provider.auth.status !== "unauthenticated")
+      continue;
+    // Only when it blocks work: a chat on it still waits to go on.
+    const blocked = environment.shells.some(
+      (shell) =>
+        isLive(shell) &&
+        !isSubagent(shell) &&
+        shell.providerInstanceId === provider.instanceId &&
+        shell.settledOverride !== "settled" &&
+        shell.settledAt === null,
+    );
+    if (!blocked) continue;
+    rows.push({
+      ...base,
+      key: `${environmentId}:sign-in:${provider.instanceId}`,
+      kind: "sign-in",
+      threadId: null,
+      openThreadId: null,
+      title: providerTitle(environment.providers, provider.instanceId),
+      providerInstanceId: provider.instanceId,
+      text: "Needs you to sign in",
+      since: epochMs(provider.checkedAt) ?? now,
+      actions: [{ type: "sign-in", label: "Sign in" }],
+    });
+  }
+
+  for (const task of environment.scheduledTasks) {
+    if (!task.enabled || task.lastRunStatus !== "failed") continue;
+    const shell = task.threadId === null ? undefined : byId.get(String(task.threadId));
+    rows.push({
+      ...base,
+      key: `${environmentId}:task:${task.id}:${task.lastRunAt ?? ""}`,
+      kind: "scheduled-task",
+      threadId: task.threadId,
+      openThreadId: task.threadId,
+      title: task.title,
+      providerInstanceId: null,
+      text: task.lastRunError ? firstLine(task.lastRunError) : "Its last run failed",
+      since: epochMs(task.lastRunAt) ?? now,
+      actions: [{ type: "run-now", label: "Run now" }, OPEN],
+      shell: shell ?? null,
+      scheduledTask: task,
+    });
+  }
+
+  for (const signIn of environment.outsideAgentSignIns) {
+    if (signIn.expiresAt <= now) continue;
+    rows.push({
+      ...base,
+      key: `${environmentId}:outside-agent:${signIn.id}`,
+      kind: "outside-agent",
+      threadId: null,
+      openThreadId: null,
+      title: signIn.clientName,
+      providerInstanceId: null,
+      text: "Asks to sign in to SSHCode",
+      since: signIn.requestedAt,
+      actions: [{ type: "outside-agent", label: "Review" }],
+      signIn,
+    });
+  }
+  return rows;
+}
+
+/** Most urgent kind first, oldest first within a kind. */
+const KIND_WORDS: Record<NeedsYouKind, string> = {
+  approval: "Approval",
+  question: "Question",
+  secret: "Secret",
+  plan: "Plan",
+  failed: "Failed",
+  "restart-stopped": "Interrupted",
+  "link-paused": "Link paused",
+  "sign-in": "Sign-in",
+  "scheduled-task": "Scheduled task",
+  "monitor-died": "Monitor",
+  "outside-agent": "Outside agent",
+};
+
+/** One or two plain words for what waits, shown muted before the row's text. */
+export function needsYouKindLabel(row: Pick<NeedsYouRow, "kind" | "item">): string {
+  if (row.kind === "secret" && row.item?.detail === "API key") return "API key";
+  return KIND_WORDS[row.kind];
+}
+
+/** The row's muted detail line: its kind, then its text. A Link pause's text says it all. */
+export function needsYouDetailText(row: Pick<NeedsYouRow, "kind" | "item" | "text">): string {
+  return row.kind === "link-paused" ? row.text : `${needsYouKindLabel(row)} · ${row.text}`;
+}
+
+/** The Link command a pause row's Continue or Unlink sends, or null for any other action. */
+export function needsYouLinkCommand(
+  row: Pick<NeedsYouRow, "threadId">,
+  action: NeedsYouAction,
+  commandId: CommandId,
+) {
+  if ((action.type !== "continue-link" && action.type !== "unlink") || row.threadId === null)
+    return null;
+  return {
+    action: action.type === "continue-link" ? ("continue" as const) : ("unlink" as const),
+    commandId,
+    threadId: row.threadId,
+    linkId: action.linkId,
+  };
+}
+
+/** Tapping the row itself opens what it is about; Open is never one of its buttons. */
+export function needsYouOpensFromRow(row: Pick<NeedsYouRow, "actions">): boolean {
+  return row.actions.some((action) => action.type === "open");
+}
+
+/** The answers a row can give in place; a row without any shows no button row. */
+export function needsYouButtons(row: Pick<NeedsYouRow, "actions">): ReadonlyArray<NeedsYouAction> {
+  return row.actions.filter((action) => action.type !== "open");
+}
+
+export function compareNeedsYouRows(left: NeedsYouRow, right: NeedsYouRow): number {
+  return (
+    (KIND_RANK.get(left.kind) ?? NEEDS_YOU_KINDS.length) -
+      (KIND_RANK.get(right.kind) ?? NEEDS_YOU_KINDS.length) ||
+    left.since - right.since ||
+    left.key.localeCompare(right.key)
+  );
+}
+
+export function buildNeedsYouRows(
+  environments: ReadonlyArray<NeedsYouEnvironment>,
+  now: number,
+): ReadonlyArray<NeedsYouRow> {
+  const rows = environments.flatMap((environment) => needsYouEnvironmentRows(environment, now));
+  // Copy before sorting: phones run engines without Array.prototype.toSorted.
+  return [...rows].sort(compareNeedsYouRows);
+}
+
+/**
+ * Rows the person just acted on stay hidden until the next list no longer has
+ * them, so a row leaves at once instead of waiting for the server round trip.
+ */
+export function withoutResolved(
+  rows: ReadonlyArray<NeedsYouRow>,
+  resolved: ReadonlySet<string>,
+): ReadonlyArray<NeedsYouRow> {
+  return resolved.size === 0 ? rows : rows.filter((row) => !resolved.has(row.key));
+}
+
+/** "4 min", "2 h", "3 d": how long a row has waited. */
+export function waitedLabel(since: number, now: number): string {
+  const minutes = Math.max(0, Math.floor((now - since) / 60_000));
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `${hours} h`;
+  return `${Math.floor(hours / 24)} d`;
+}
+
+/** The answers an option button sends, as the question card would. */
+export function needsYouAnswers(
+  action: Extract<NeedsYouAction, { readonly type: "answer" }>,
+): Record<string, string> {
+  return { [action.questionId]: action.answer };
+}
+
+/** Continue or Retry from the list sends what the chat's Resume sends. */
+export const NEEDS_YOU_CONTINUE_TEXT = "Continue where you left off.";
+
+/**
+ * The run Continue or Retry resumes, as the chat's Resume would: the server
+ * resumes only the chat's latest run, and only one that was interrupted or
+ * stopped by a usage limit. `null` means Continue sends a plain message.
+ */
+export function needsYouResumeRunId(row: NeedsYouRow) {
+  const latest = row.shell?.latestRun ?? null;
+  if (latest === null) return null;
+  if (row.kind === "restart-stopped")
+    return latest.runId === row.item?.runId && latest.status === "interrupted"
+      ? latest.runId
+      : null;
+  return row.kind === "failed" && latest.status === "failed" ? latest.runId : null;
+}

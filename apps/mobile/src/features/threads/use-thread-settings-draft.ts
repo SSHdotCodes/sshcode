@@ -20,7 +20,10 @@ export function useThreadSettingsDraft(props: {
   /** `accountPinned`: the account was picked by name, so a new chat stays on it. */
   readonly onSelectModel: (option: ModelOption, accountPinned: boolean) => void;
   readonly onUpdateOptionSelections: (options: ReadonlyArray<ProviderOptionSelection>) => void;
-  readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly onUpdateRuntimeMode: (
+    mode: RuntimeMode,
+    options?: { readonly remember?: boolean },
+  ) => void;
   readonly prompt?: string | undefined;
   readonly onPromptChange?: ((prompt: string) => void) | undefined;
 }) {
@@ -104,8 +107,11 @@ export function useThreadSettingsDraft(props: {
   const save = (compatibleRuntimeMode: RuntimeMode, accountPinned = false) => {
     if (pendingModel) props.onSelectModel(pendingModel, accountPinned);
     else if (pendingOptions) props.onUpdateOptionSelections(pendingOptions);
-    if (compatibleRuntimeMode !== props.runtimeMode)
-      props.onUpdateRuntimeMode(compatibleRuntimeMode);
+    if (compatibleRuntimeMode !== props.runtimeMode) {
+      props.onUpdateRuntimeMode(compatibleRuntimeMode, {
+        remember: compatibleRuntimeMode === pendingRuntimeMode,
+      });
+    }
     if (displayedPrompt !== prompt) props.onPromptChange?.(displayedPrompt);
   };
   return {

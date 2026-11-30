@@ -247,6 +247,46 @@ it.effect("retains a marked-stale snapshot when a background refresh times out",
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect("leaves Git alone for a checkout that is no longer on disk", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "team-board-gone-" });
+    const cwd = path.join(parent, "removed-worktree");
+    const head = "b".repeat(40);
+    let calls = 0;
+    const board = yield* Layer.build(
+      TeamBoardGit.layer.pipe(
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            execute: () => {
+              calls += 1;
+              return Effect.succeed({
+                exitCode: ChildProcessSpawner.ExitCode(0),
+                stdout: `${head}\n`,
+                stderr: "",
+                stdoutTruncated: false,
+                stderrTruncated: false,
+              });
+            },
+          }),
+        ),
+      ),
+    );
+    const service = yield* TeamBoardGit.TeamBoardGit.pipe(Effect.provide(board));
+    expect(yield* service.head(cwd)).toBeUndefined();
+    expect(yield* service.head(cwd)).toBeUndefined();
+    expect(calls).toBe(0);
+    // A worktree created at that path later is picked up once the recheck time has passed.
+    yield* fs.makeDirectory(cwd);
+    expect(yield* service.head(cwd)).toBeUndefined();
+    expect(calls).toBe(0);
+    yield* TestClock.adjust("15 seconds");
+    expect(yield* service.head(cwd)).toBe(head);
+    expect(calls).toBe(1);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it("skips completed read, search and MCP tools but refreshes on completed writes", () => {
   for (const toolName of [
     "Read",
@@ -391,5 +431,70 @@ it.live("a hard reset to another branch's tip lists nothing from that branch", (
     const sol = yield* worktree("sol");
     yield* cmd(sol, "reset", "-q", "--hard", "other");
     expect(paths((yield* board.inspect(sol, base))!)).toEqual([]);
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live(
+  "merge rule: a file/directory clash conflicts, and each step merges onto the steps before it",
+  () =>
+    Effect.gen(function* () {
+      const { fs, path, cmd, board, base, worktree } = yield* setup;
+      // The review's case: one member commits a file `slot`, another `slot/entry`.
+      const leaf = yield* worktree("leaf");
+      const directory = yield* worktree("directory");
+      yield* fs.writeFileString(path.join(leaf, "slot"), "leaf\n");
+      yield* cmd(leaf, "add", "slot");
+      yield* cmd(leaf, "commit", "-qm", "Leaf");
+      yield* fs.makeDirectory(path.join(directory, "slot"));
+      yield* fs.writeFileString(path.join(directory, "slot", "entry"), "entry\n");
+      yield* cmd(directory, "add", "slot/entry");
+      yield* cmd(directory, "commit", "-qm", "Directory");
+      const a = (yield* board.inspect(leaf, base))!;
+      const b = (yield* board.inspect(directory, base))!;
+      expect((yield* board.conflicts(leaf, a.head, b.head))?.size).toBeGreaterThan(0);
+      const steps = (yield* board.mergeSteps(leaf, [a.head.slice(0, 12), b.head]))!;
+      expect(steps[0]!.size).toBe(0);
+      expect(steps[1]!.size).toBeGreaterThan(0);
+      // Three members: the third is checked against what the first two produce together.
+      const one = yield* worktree("one");
+      const two = yield* worktree("two");
+      const three = yield* worktree("three");
+      yield* fs.writeFileString(path.join(one, "small.ts"), lines(64, { 10: "one" }));
+      yield* fs.writeFileString(path.join(two, "added.ts"), "two\n");
+      yield* fs.writeFileString(path.join(three, "added.ts"), "three\n");
+      yield* cmd(one, "commit", "-qam", "One");
+      yield* cmd(two, "add", "added.ts");
+      yield* cmd(two, "commit", "-qm", "Two");
+      yield* cmd(three, "add", "added.ts");
+      yield* cmd(three, "commit", "-qm", "Three");
+      const heads = [
+        (yield* board.inspect(one, base))!.head,
+        (yield* board.inspect(two, base))!.head,
+        (yield* board.inspect(three, base))!.head,
+      ];
+      const chain = (yield* board.mergeSteps(one, heads))!;
+      expect(chain.map((step) => [...step])).toEqual([[], [], ["added.ts"]]);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.live("checks a single handoff against the lead target and stops after its conflict", () =>
+  Effect.gen(function* () {
+    const { fs, path, cmd, board, lead, worktree } = yield* setup;
+    const sol = yield* worktree("sol");
+    const later = yield* worktree("later");
+    yield* fs.writeFileString(path.join(lead, "small.ts"), lines(64, { 10: "Lead" }));
+    yield* cmd(lead, "commit", "-qam", "Lead");
+    yield* fs.writeFileString(path.join(sol, "small.ts"), lines(64, { 10: "Sol" }));
+    yield* cmd(sol, "commit", "-qam", "Sol");
+    const first = (yield* board.head(sol))!;
+    const laterHead = (yield* board.head(later))!;
+    const target = (yield* board.head(lead))!;
+    expect(yield* board.mergeSteps(lead, [first], target)).toEqual([new Set(["small.ts"])]);
+    expect(yield* board.mergeSteps(lead, [first, laterHead], target)).toEqual([
+      new Set(["small.ts"]),
+    ]);
+    yield* fs.writeFileString(path.join(sol, "small.ts"), lines(64, { 10: "Sol revised" }));
+    yield* cmd(sol, "commit", "-qam", "Sol revised", "--amend");
+    expect(yield* board.head(lead, "sol")).not.toBe(first);
   }).pipe(Effect.provide(layer)),
 );

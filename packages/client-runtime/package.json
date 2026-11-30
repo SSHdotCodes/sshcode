@@ -3,6 +3,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./e2e/client": {
+      "types": "./src/e2e/client.ts",
+      "default": "./src/e2e/client.ts"
+    },
+    "./e2e/browserStore": {
+      "types": "./src/e2e/browserStore.ts",
+      "default": "./src/e2e/browserStore.ts"
+    },
     "./stop-helpers": {
       "types": "./src/stopHelpers.ts",
       "default": "./src/stopHelpers.ts"
@@ -86,6 +94,14 @@
     "./overview": {
       "types": "./src/overview.ts",
       "default": "./src/overview.ts"
+    },
+    "./thread-links": {
+      "types": "./src/threadLinks.ts",
+      "default": "./src/threadLinks.ts"
+    },
+    "./needsYou": {
+      "types": "./src/needsYou.ts",
+      "default": "./src/needsYou.ts"
     },
     "./workflow-run": {
       "types": "./src/workflowRun.ts",
@@ -583,6 +599,10 @@
       "types": "./src/modelMakers.ts",
       "default": "./src/modelMakers.ts"
     },
+    "./model-favorites": {
+      "types": "./src/modelFavorites.ts",
+      "default": "./src/modelFavorites.ts"
+    },
     "./model-picker-catalog": {
       "types": "./src/modelPickerCatalog.ts",
       "default": "./src/modelPickerCatalog.ts"
@@ -602,6 +622,10 @@
     "./day-activity": {
       "types": "./src/dayActivity.ts",
       "default": "./src/dayActivity.ts"
+    },
+    "./new-chat-model": {
+      "types": "./src/newChatModel.ts",
+      "default": "./src/newChatModel.ts"
     },
     "./new-chat-dashboard": {
       "types": "./src/newChatDashboard.ts",

@@ -1,3 +1,4 @@
+import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
   threadMediaOriginalResource,
@@ -60,13 +61,14 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
     visible && target.type === "asset" ? props.environmentId : null,
     visible && target.type === "asset" ? target.resource : null,
   );
-  const src = !visible
+  const source = !visible
     ? null
     : target.type === "url"
       ? target.url
       : asset._tag === "Success"
         ? asset.url + (target.srcFragment ?? "")
         : null;
+  const { url: src, error: loadError } = useEnvironmentObjectUrl(source);
   return (
     <button
       ref={ref}
@@ -125,7 +127,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
       ) : null}
       {!src || props.item.unavailable || failed ? (
         <span className="absolute inset-0 grid place-items-center p-2 text-xs text-muted-foreground">
-          {failed || props.item.unavailable ? "Media unavailable" : props.item.name}
+          {failed || loadError || props.item.unavailable ? "Media unavailable" : props.item.name}
         </span>
       ) : null}
     </button>

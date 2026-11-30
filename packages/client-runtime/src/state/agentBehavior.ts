@@ -7,13 +7,12 @@ import {
   agentBehaviorLevels,
   DEFAULT_AGENT_BEHAVIOR,
   type AgentBehaviorLevels,
+  type AgentTokenCost,
   type ServerSettings,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import {
-  AGENT_TOKEN_ESTIMATES,
-  AGENT_TOKEN_ESTIMATES_SHOWN,
-  type AgentTokenEstimate,
+  agentTokenHarness,
   type AgentTokenHarness,
   type AgentTokenLevel,
 } from "@t3tools/shared/agentTokenEstimates";
@@ -56,7 +55,11 @@ export const AGENT_BEHAVIOR_SLIDERS: ReadonlyArray<AgentBehaviorSlider> = [
         label: "Low",
         copy: "Closest to the native app. SSHCode's extra tools load only when an agent needs them, and its instructions are trimmed. Chats, subagents, cards, the phone and limits all still work.",
       },
-      { level: "default", label: "Default", copy: "SSHCode as it is today." },
+      {
+        level: "default",
+        label: "Default",
+        copy: "SSHCode's full tools and instructions in every chat.",
+      },
       {
         level: "high",
         label: "High",
@@ -78,7 +81,11 @@ export const AGENT_BEHAVIOR_SLIDERS: ReadonlyArray<AgentBehaviorSlider> = [
         label: "Low",
         copy: "Only when you ask, when an agent lacks a needed capability, or when its quota runs out.",
       },
-      { level: "default", label: "Default", copy: "Agents decide, as today." },
+      {
+        level: "default",
+        label: "Default",
+        copy: "Agents decide: they hand off work when that clearly beats doing it themselves.",
+      },
       {
         level: "high",
         label: "High",
@@ -96,7 +103,11 @@ export const AGENT_BEHAVIOR_SLIDERS: ReadonlyArray<AgentBehaviorSlider> = [
         label: "Fewer",
         copy: "Agents decide on their own and ask only before spending money, deleting work or changing direction.",
       },
-      { level: "default", label: "Default", copy: "As today." },
+      {
+        level: "default",
+        label: "Default",
+        copy: "Agents ask when your request leaves a real choice open, and otherwise decide and tell you.",
+      },
       {
         level: "more",
         label: "More",
@@ -113,7 +124,11 @@ export const AGENT_BEHAVIOR_SLIDERS: ReadonlyArray<AgentBehaviorSlider> = [
         label: "Light",
         copy: "Quick checks: typecheck and the tests that changed.",
       },
-      { level: "default", label: "Default", copy: "As today." },
+      {
+        level: "default",
+        label: "Default",
+        copy: "Agents run the checks that fit the change and look at the real result when it matters.",
+      },
       {
         level: "thorough",
         label: "Thorough",
@@ -131,7 +146,11 @@ export const AGENT_BEHAVIOR_SLIDERS: ReadonlyArray<AgentBehaviorSlider> = [
         label: "Short",
         copy: "A few lines: what changed and anything you need to do.",
       },
-      { level: "default", label: "Default", copy: "As today." },
+      {
+        level: "default",
+        label: "Default",
+        copy: "Agents pick the length that fits the question.",
+      },
       {
         level: "detailed",
         label: "Detailed",
@@ -257,6 +276,8 @@ export function subagentsOffInSettings(
   return agentBehaviorLevels(settings?.agentBehavior).subagents === "none";
 }
 
+export { agentTokenHarness };
+
 export const AGENT_TOKEN_HARNESS_LABELS: { readonly [H in AgentTokenHarness]: string } = {
   claudeCode: "Claude Code",
   codex: "Codex",
@@ -264,142 +285,95 @@ export const AGENT_TOKEN_HARNESS_LABELS: { readonly [H in AgentTokenHarness]: st
   grok: "Grok",
   devin: "Devin",
   opencode: "OpenCode",
+  muse: "Muse",
+  pi: "Pi",
+  cursor: "Cursor",
 };
 
 const HARNESS_ORDER = Object.keys(AGENT_TOKEN_HARNESS_LABELS) as ReadonlyArray<AgentTokenHarness>;
 
-/** The harness a provider instance runs, as the estimates name it; null for others. */
-export function agentTokenHarness(
-  driver: string | null | undefined,
-  agentId?: string | null,
-): AgentTokenHarness | null {
-  switch (driver) {
-    case "claudeAgent":
-      return "claudeCode";
-    case "codex":
-    case "antigravity":
-    case "grok":
-    case "opencode":
-      return driver;
-    case "acpRegistry":
-      return agentId?.trim() === "devin" ? "devin" : null;
-    default:
-      return null;
-  }
+const groupThousands = (value: number) => String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+
+/** Tokens as bytes / 4, rounded to two significant digits: 6,537 bytes -> "1,600". */
+export function aboutTokens(bytes: number): string {
+  const tokens = bytes / 4;
+  if (!(tokens >= 1)) return "0";
+  const step = 10 ** Math.max(0, Math.floor(Math.log10(tokens)) - 1);
+  return groupThousands(Math.round(tokens / step) * step);
 }
 
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-
-/** Chats active in the last seven days, per harness: the cost line names the busiest one. */
-export function weeklyChatsByHarness(
-  chats: Iterable<{ readonly harness: AgentTokenHarness | null; readonly activeAt: string | null }>,
-  nowMs: number,
-): Partial<Record<AgentTokenHarness, number>> {
-  const counts: Partial<Record<AgentTokenHarness, number>> = {};
-  for (const chat of chats) {
-    if (chat.harness === null || chat.activeAt === null) continue;
-    const at = Date.parse(chat.activeAt);
-    if (!Number.isFinite(at) || nowMs - at > WEEK_MS) continue;
-    counts[chat.harness] = (counts[chat.harness] ?? 0) + 1;
-  }
-  return counts;
+/** One decimal under 10%, none above: 0.0128 -> "1.3%", 0.214 -> "21%". */
+export function shareText(share: number): string {
+  const tenths = Math.round(share * 1000) / 10;
+  return tenths < 10 ? `${tenths.toFixed(1)}%` : `${Math.round(share * 100)}%`;
 }
 
-const SAME_THRESHOLD_PCT = 10;
+export const AGENT_TOKEN_COST_DEFERRED_NOTE = "Tool details load when an agent looks them up.";
 
 export interface AgentTokenCostRow {
   readonly harness: AgentTokenHarness;
-  readonly label: string;
-  /** Compact table display for tokens: "+38%", "22% less", or "about the same". */
-  readonly tokens: string;
-  /** Compact table display for plan usage: "+25%", "22% less", or "about the same". */
-  readonly usage: string;
-  /** Sentence prefix before the interactive harness name. */
-  readonly lineBeforeHarness: string;
-  /** Sentence suffix after the interactive harness name. */
-  readonly lineAfterHarness: string;
-  /** Full plain-text cost line. */
-  readonly summary: string;
-  /** Sample count and measured date for the hover/table. */
-  readonly measuredLabel: string;
-  readonly runs: number;
-  readonly measuredAt: string;
+  /** "Claude Code · about 1,600 tokens · 0.8%"; no percent without request sizes. */
+  readonly text: string;
 }
 
-function isAboutSame(value: number): boolean {
-  return Math.abs(Math.round(value)) <= SAME_THRESHOLD_PCT;
-}
-
-function formatCellPercent(value: number): string {
-  const rounded = Math.round(value);
-  if (Math.abs(rounded) <= SAME_THRESHOLD_PCT) return "about the same";
-  return rounded < 0 ? `${Math.abs(rounded)}% less` : `+${rounded}%`;
-}
-
-function formatTokensLead(value: number): string {
-  const rounded = Math.round(value);
-  if (Math.abs(rounded) <= SAME_THRESHOLD_PCT) return "About the same tokens vs ";
-  return rounded < 0
-    ? `About ${Math.abs(rounded)}% less tokens vs `
-    : `About +${rounded}% tokens vs `;
-}
-
-function formatUsageClause(value: number): string {
-  const rounded = Math.round(value);
-  if (Math.abs(rounded) <= SAME_THRESHOLD_PCT) return "about the same plan usage";
-  return rounded < 0
-    ? `about ${Math.abs(rounded)}% less plan usage`
-    : `about +${rounded}% of plan usage`;
-}
-
-function costRow(harness: AgentTokenHarness, estimate: AgentTokenEstimate): AgentTokenCostRow {
-  const label = AGENT_TOKEN_HARNESS_LABELS[harness];
-  const bothSame = isAboutSame(estimate.tokensPct) && isAboutSame(estimate.usagePct);
-  const lineBeforeHarness = bothSame ? "About the same as " : formatTokensLead(estimate.tokensPct);
-  const lineAfterHarness = bothSame ? " alone" : ` alone · ${formatUsageClause(estimate.usagePct)}`;
-  const runsText = estimate.runs === 1 ? "1 run" : `${estimate.runs} runs`;
-  return {
-    harness,
-    label,
-    tokens: formatCellPercent(estimate.tokensPct),
-    usage: formatCellPercent(estimate.usagePct),
-    lineBeforeHarness,
-    lineAfterHarness,
-    summary: `${lineBeforeHarness}${label}${lineAfterHarness}`,
-    measuredLabel: `${runsText} · ${estimate.measuredAt}`,
-    runs: estimate.runs,
-    measuredAt: estimate.measuredAt,
-  };
-}
-
-export interface AgentTokenCostLine {
-  /** The harness named in the line: the one with the most chats this week that has a number. */
-  readonly shown: AgentTokenCostRow;
-  /** Every measured harness, for the table behind "vs <harness>". */
+export interface AgentTokenCostView {
+  readonly line: string;
+  /** One row per harness used in the last 7 days, for the hover (Mac) or tap (phone) detail. */
   readonly rows: ReadonlyArray<AgentTokenCostRow>;
+  /** Shown once under the rows when a listed harness loads tool details on lookup. */
+  readonly footer: string | null;
 }
 
 /**
- * Token use's cost line for one level, rounding anything within ±10% to "about the same"
- * so small-sample noise never displays as a precise claim. Null when nothing was measured
- * for the level, so no line and no placeholder.
+ * Token use's cost line at one level, from the server's measured fixed text and this user's
+ * last 7 days: weighted by turns per harness (every harness alike before there are any).
+ * Harnesses the server could not measure never appear. Null with nothing measured.
  */
 export function agentTokenCostLine(
   level: AgentTokenLevel,
-  chatsByHarness: Partial<Record<AgentTokenHarness, number>>,
-  estimates: typeof AGENT_TOKEN_ESTIMATES = AGENT_TOKEN_ESTIMATES_SHOWN
-    ? AGENT_TOKEN_ESTIMATES
-    : {},
-): AgentTokenCostLine | null {
-  const measured = estimates[level];
-  const rows = HARNESS_ORDER.flatMap((harness) => {
-    const estimate = measured?.[harness];
-    return estimate ? [costRow(harness, estimate)] : [];
+  report: AgentTokenCost | null | undefined,
+): AgentTokenCostView | null {
+  const harnesses = HARNESS_ORDER.flatMap((harness) => {
+    const entry = report?.harnesses.find((candidate) => candidate.harness === harness);
+    return entry === undefined ? [] : [{ ...entry, harness }];
   });
-  let shown = rows[0];
-  if (shown === undefined) return null;
-  for (const row of rows) {
-    if ((chatsByHarness[row.harness] ?? 0) > (chatsByHarness[shown.harness] ?? 0)) shown = row;
-  }
-  return { shown, rows };
+  const anyTurns = harnesses.some((entry) => entry.turns > 0);
+  const weighted = harnesses.flatMap((entry) => {
+    const weight = anyTurns ? entry.turns : 1;
+    return weight > 0 ? [{ entry, weight, bytes: entry[level].fixedTextBytes }] : [];
+  });
+  if (weighted.length === 0) return null;
+  const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
+  const fixedBytes =
+    weighted.reduce((sum, item) => sum + item.weight * item.bytes, 0) / totalWeight;
+  const share = (item: (typeof weighted)[number]) =>
+    item.entry.typicalRequestTokens === undefined || item.entry.typicalRequestTokens <= 0
+      ? null
+      : item.bytes / 4 / item.entry.typicalRequestTokens;
+  const sized = weighted.flatMap((item) => {
+    const value = share(item);
+    return value === null ? [] : [{ weight: item.weight, value }];
+  });
+  const sizedWeight = sized.reduce((sum, item) => sum + item.weight, 0);
+  const typicalShare =
+    sizedWeight > 0
+      ? sized.reduce((sum, item) => sum + item.weight * item.value, 0) / sizedWeight
+      : null;
+  const tokens = `Adds about ${aboutTokens(fixedBytes)} tokens to each request`;
+  const line =
+    typicalShare === null
+      ? `${tokens}.`
+      : `${tokens}: about ${shareText(typicalShare)} of a typical one in your chats.`;
+  const used = weighted.filter((item) => item.entry.turns > 0);
+  const rows = used.map((item): AgentTokenCostRow => {
+    const value = share(item);
+    return {
+      harness: item.entry.harness,
+      text: `${AGENT_TOKEN_HARNESS_LABELS[item.entry.harness]} · about ${aboutTokens(item.bytes)} tokens${value === null ? "" : ` · ${shareText(value)}`}${item.entry.detail === undefined ? "" : ` · ${item.entry.detail}`}`,
+    };
+  });
+  const footer = used.some((item) => item.entry[level].toolsLoadOnLookup)
+    ? AGENT_TOKEN_COST_DEFERRED_NOTE
+    : null;
+  return { line, rows, footer };
 }

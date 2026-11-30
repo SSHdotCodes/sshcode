@@ -38,7 +38,20 @@ export interface MuseAccountUsage {
   readonly usageLimits: ServerProviderUsageLimits;
   /** Muse put no numbers on this reading: the window has not been used yet. Not one to keep. */
   readonly unused?: true;
+  readonly signedOut?: true;
 }
+
+export const isMuseSignedOut = ({
+  code,
+  stdout,
+  stderr,
+}: {
+  code: number;
+  stdout: string;
+  stderr: string;
+}) =>
+  code === 1 &&
+  /not logged in:\s*run [\x60'"]?muse login[\x60'"]? first/i.test(`${stdout}\n${stderr}`);
 
 /**
  * Muse sends no numbers before the first request of a five-hour window ("this can happen
@@ -227,6 +240,11 @@ export const readMuseAccountUsage = Effect.fn("readMuseAccountUsage")(function* 
   ) {
     return {
       usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
+      ...(Result.isSuccess(result) &&
+      Option.isSome(result.success) &&
+      isMuseSignedOut(result.success.value)
+        ? { signedOut: true as const }
+        : {}),
     } satisfies MuseAccountUsage;
   }
   return museUsageJsonToAccount(result.success.value.stdout, checkedAt, lastReading);

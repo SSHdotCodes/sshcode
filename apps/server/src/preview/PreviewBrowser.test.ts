@@ -82,6 +82,7 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
     readonly body?: Stream.Stream<Uint8Array>;
     readonly wait?: Duration.Input;
     readonly unsupported?: boolean;
+    readonly systemChrome?: boolean;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -94,6 +95,7 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
   const requests: Array<string> = [];
   const browser = yield* PreviewBrowser.makePreviewBrowser({
     baseDir,
+    ...(options.systemChrome ? { systemChromePath: path.join(baseDir, "google-chrome") } : {}),
     release: options.unsupported
       ? null
       : {
@@ -125,6 +127,23 @@ const makeHarness = Effect.fn("test.makePreviewBrowser")(function* (
 });
 
 it.layer(NodeServices.layer)("PreviewBrowser", (it) => {
+  it.effect.skipIf(hostPlatform === "win32")(
+    "finds a runnable system Chrome and reports when it is missing without downloading",
+    () =>
+      Effect.gen(function* () {
+        const { browser, fs, path, baseDir, requests } = yield* makeHarness({ systemChrome: true });
+        const chrome = path.join(baseDir, "google-chrome");
+        expect(yield* browser.installed).toEqual(Option.none());
+        expect((yield* Effect.flip(browser.executable)).message).toContain(
+          PreviewBrowser.MISSING_SYSTEM_CHROME,
+        );
+        yield* fs.writeFileString(chrome, "#!/bin/sh\n", { mode: 0o644 });
+        expect(yield* browser.installed).toEqual(Option.none());
+        yield* fs.chmod(chrome, 0o755);
+        expect(yield* browser.executable).toBe(chrome);
+        expect(requests).toEqual([]);
+      }),
+  );
   it.effect("installs a verified download with its file modes and then reuses it", () =>
     Effect.gen(function* () {
       const { browser, fs, path, installRoot, requests } = yield* makeHarness();

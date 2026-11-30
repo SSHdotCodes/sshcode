@@ -1,6 +1,9 @@
+import { serverEnvironment } from "../state/server";
+import { threadLinkMenuItems } from "@t3tools/client-runtime/thread-links";
+import { useUiMode } from "./useTheme";
 import { useTerminalHandoff } from "../state/terminalHandoff";
 import { appAtomRegistry } from "../rpc/atomRegistry";
-import { teamBoardHasHistory } from "@t3tools/client-runtime/state/team-board";
+import { teamBoardHasHistory, teamBoardPill } from "@t3tools/client-runtime/state/team-board";
 import { openTeamBoardHistory, teamBoardEnvironment } from "../state/teamBoard";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
@@ -84,8 +87,13 @@ export function useThreadActionMenu(input: {
   /** Fallback for "Copy path" when the thread has no worktree. */
   readonly projectCwd: string | null;
   readonly onStartRename: () => void;
+  readonly onLinkChat?: () => void;
+  readonly onOpenLinkedChat?: () => void;
+  readonly onUnlinkChat?: () => void;
 }) {
-  const { threadRef, projectCwd, onStartRename } = input;
+  const { threadRef, projectCwd, onStartRename, onLinkChat, onOpenLinkedChat, onUnlinkChat } =
+    input;
+  const [uiMode] = useUiMode();
   const terminalHandoff = useTerminalHandoff(threadRef);
   const router = useRouter();
   const projects = useProjects();
@@ -204,12 +212,31 @@ export function useThreadActionMenu(input: {
             terminalHandoff.unavailableReason !== null ||
             terminalHandoff.status?.phase !== "here",
         };
+        const handlers = {
+          "link-chat": onLinkChat,
+          "open-linked-chat": onOpenLinkedChat,
+          "unlink-chat": onUnlinkChat,
+        };
+        const supportsLink =
+          serverConfigs.get(threadRef.environmentId)?.environment.capabilities.threadLinks === true;
+        const linkItems = threadLinkMenuItems({
+          thread,
+          supported: supportsLink,
+          // Read the grant only where the server has Link.
+          permitted:
+            supportsLink &&
+            appAtomRegistry.get(
+              serverEnvironment.threadLinksCommand.permissionAtom(threadRef.environmentId),
+            ),
+        }).filter((item) => handlers[item.id] !== undefined);
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
+              ...linkItems,
               ...(terminalHandoff.showAction ? [terminalItem] : []),
-              // Past pushes, read-only, even while a new push runs.
-              ...(teamBoardHasHistory(
+              // The live board while one is open, otherwise past pushes, read-only.
+              ...(((summary) =>
+                teamBoardPill(summary, null) !== null || teamBoardHasHistory(summary))(
                 appAtomRegistry.get(teamBoardEnvironment.summaryAtom(threadRef)),
               )
                 ? [{ id: "team-board", label: "Team board", icon: "messages-square" }]
@@ -226,6 +253,16 @@ export function useThreadActionMenu(input: {
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
+        if (clicked.value === "open-linked-chat") return onOpenLinkedChat?.();
+        if (clicked.value === "link-chat" || clicked.value === "unlink-chat") {
+          if (
+            !appAtomRegistry.get(
+              serverEnvironment.threadLinksCommand.permissionAtom(threadRef.environmentId),
+            )
+          )
+            return;
+          return clicked.value === "link-chat" ? onLinkChat?.() : onUnlinkChat?.();
+        }
         if (clicked.value === "team-board") {
           openTeamBoardHistory(threadRef);
           return;
@@ -432,6 +469,9 @@ export function useThreadActionMenu(input: {
       logicalProjectKeyByPhysicalKey,
       markThreadUnread,
       onStartRename,
+      onLinkChat,
+      onOpenLinkedChat,
+      onUnlinkChat,
       pinThread,
       projectCwd,
       projectGroupingSettings,

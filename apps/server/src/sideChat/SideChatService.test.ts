@@ -62,6 +62,7 @@ const makeHarness = Effect.fnUntraced(function* (
   let closes = 0;
   let current: ProviderAdapter.ProviderAdapterV2SideChatInput["current"];
   let transcript: ProviderAdapter.ProviderAdapterV2SideChatInput["transcript"];
+  let isSubagent: boolean | undefined;
   const turnItems: Array<OrchestrationV2TurnItem> = [];
   let model = "test";
   let interactionMode: "default" | "plan" = "default";
@@ -72,6 +73,7 @@ const makeHarness = Effect.fnUntraced(function* (
       Effect.gen(function* () {
         current = input.current;
         transcript = input.transcript;
+        isSubagent = input.isSubagent;
         opens++;
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
@@ -121,6 +123,7 @@ const makeHarness = Effect.fnUntraced(function* (
             modelSelection: { instanceId: ProviderInstanceId.make(driver), model },
             runtimeMode: "full-access",
             interactionMode,
+            lineage: { relationshipToParent: "subagent" },
           },
           providerThreads: [
             {
@@ -145,6 +148,7 @@ const makeHarness = Effect.fnUntraced(function* (
     closes: () => closes,
     current: () => current!,
     transcript: () => transcript!,
+    isSubagent: () => isSubagent,
     addTurnItem: (item: Partial<OrchestrationV2TurnItem>) => {
       turnItems.push({
         threadId,
@@ -328,6 +332,7 @@ describe.each(drivers)("SideChatService (%s)", (driver) => {
       ]);
       expect(new Set(complete?.messages.map((message) => message.id)).size).toBe(4);
       expect(harness.opens()).toBe(1);
+      expect(harness.isSubagent()).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

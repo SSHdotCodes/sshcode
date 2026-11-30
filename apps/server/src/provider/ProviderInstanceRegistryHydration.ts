@@ -25,16 +25,23 @@
  */
 import {
   defaultInstanceIdForDriver,
+  MODELSCOPE_API_KEY_ENV,
+  MODELSCOPE_QWEN_DISPLAY_NAME,
+  MODELSCOPE_QWEN_HOME_DIR_NAME,
+  MODELSCOPE_QWEN_INSTANCE_ID,
+  MODELSCOPE_SHARED_KEY_ID,
+  ProviderDriverKind,
   providerInstanceConfigEnabledFlag,
   resolveProviderInstanceEnabled,
+  SharedKeyId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
   type ProviderInstanceId,
   ServerSettings,
 } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as Settings from "../serverSettings.ts";
@@ -61,21 +68,87 @@ type ProviderInstanceRegistryHydrationEnv =
   | ServerConfig.ServerConfig;
 
 /**
+ * Built-in `Qwen Code · ModelScope` instance backed by its own isolated
+ * `QWEN_HOME` and linked to the `modelscope` shared key. Stays not set up
+ * until the user pastes the `modelscope` key in Settings.
+ */
+export function modelScopeBuiltInInstances(
+  qwenHome: string,
+): Readonly<Record<string, ProviderInstanceConfig>> {
+  return {
+    [MODELSCOPE_QWEN_INSTANCE_ID]: {
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: MODELSCOPE_QWEN_DISPLAY_NAME,
+      enabled: true,
+      trainsOnContent: true,
+      hideLimitRing: true,
+      config: {
+        source: "registry",
+        agentId: "qwen-code",
+      },
+      environment: [
+        { name: "QWEN_HOME", value: qwenHome, sensitive: false },
+        {
+          name: MODELSCOPE_API_KEY_ENV,
+          value: "",
+          sensitive: true,
+          sharedKey: SharedKeyId.make(MODELSCOPE_SHARED_KEY_ID),
+        },
+      ],
+    },
+  };
+}
+
+function resolveBuiltInEnvironment(
+  environment: ProviderInstanceConfig["environment"],
+  sharedKeys: ServerSettings["sharedKeys"],
+): ProviderInstanceConfig["environment"] {
+  if (environment === undefined) return undefined;
+  let changed = false;
+  const resolved = environment.map((variable) => {
+    if (variable.sharedKey === undefined) return variable;
+    const nextValue = sharedKeys[variable.sharedKey]?.value ?? "";
+    if (nextValue === variable.value) return variable;
+    changed = true;
+    return { ...variable, value: nextValue };
+  });
+  return changed ? resolved : environment;
+}
+
+/**
  * Explicit `providerInstances` entries plus an implicit default instance for
  * each built-in driver whose default slot is empty. Pure so the hydration
  * rule can be tested without layers.
  */
 export const deriveProviderInstanceConfigMap = (
   settings: ServerSettings,
-  includeDefaults = true,
+  builtInInstances: Readonly<Record<string, ProviderInstanceConfig>> = {},
 ): ProviderInstanceConfigMap => {
   const merged: Record<string, ProviderInstanceConfig> = { ...settings.providerInstances };
 
-  for (const driver of includeDefaults ? BUILT_IN_DRIVERS : []) {
+  for (const driver of BUILT_IN_DRIVERS) {
     if (driver.metadata.hasDefaultInstance === false) continue;
     const instanceId = defaultInstanceIdForDriver(driver.driverKind);
     if (instanceId in merged) continue;
     merged[instanceId] = { driver: driver.driverKind };
+  }
+
+  // Explicit settings take precedence over the built-in ModelScope instance.
+  // Built-in ModelScope stays unregistered until the `modelscope` shared key exists so agents,
+  // pickers, and account balancing see nothing for users who do not use it.
+  for (const [instanceId, instance] of Object.entries(builtInInstances)) {
+    if (instanceId in merged) continue;
+    if (
+      instanceId === MODELSCOPE_QWEN_INSTANCE_ID &&
+      !(settings.sharedKeys[MODELSCOPE_SHARED_KEY_ID]?.value.trim() ?? "")
+    ) {
+      continue;
+    }
+    const environment = resolveBuiltInEnvironment(instance.environment, settings.sharedKeys);
+    merged[instanceId] =
+      environment === undefined || environment === instance.environment
+        ? instance
+        : { ...instance, environment };
   }
 
   // A project that turns an instance on needs it alive and probed even when
@@ -115,7 +188,7 @@ export const deriveProviderInstanceConfigMap = (
  * configs, so the only way the watcher could fail is a settings stream
  * tear-down, which logs and exits cleanly.
  */
-const layerSettingsWatcher = (includeDefaults: boolean) =>
+const layerSettingsWatcher = (builtInInstances: Readonly<Record<string, ProviderInstanceConfig>>) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const mutator = yield* ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator;
@@ -125,7 +198,7 @@ const layerSettingsWatcher = (includeDefaults: boolean) =>
       const reconcile = (_notification: ServerSettings) =>
         serverSettings
           .withSettingsSnapshot((current) =>
-            mutator.reconcile(deriveProviderInstanceConfigMap(current, includeDefaults)),
+            mutator.reconcile(deriveProviderInstanceConfigMap(current, builtInInstances)),
           )
           .pipe(
             Effect.catchCause((cause) =>
@@ -161,15 +234,18 @@ export const layer: Layer.Layer<
 > = Layer.unwrap(
   Effect.gen(function* () {
     const serverSettings = yield* Settings.ServerSettingsService;
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
     const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
       Effect.orElseSucceed(() => undefined),
     );
-    const env = yield* HostProcess.Environment;
-    const includeDefaults = !env.T3CODE_CLOUD_MACHINE_ID;
+    const builtInInstances = modelScopeBuiltInInstances(
+      path.join(config.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME),
+    );
     const initialConfigMap =
       initialSettings === undefined
         ? ({} as ProviderInstanceConfigMap)
-        : deriveProviderInstanceConfigMap(initialSettings, includeDefaults);
+        : deriveProviderInstanceConfigMap(initialSettings, builtInInstances);
 
     const layerMutable = ProviderInstanceRegistry.layer({
       drivers: BUILT_IN_DRIVERS,
@@ -180,7 +256,7 @@ export const layer: Layer.Layer<
       Layer.provide(ProviderHostLive.layer),
     );
 
-    return layerSettingsWatcher(includeDefaults).pipe(Layer.provideMerge(layerMutable));
+    return layerSettingsWatcher(builtInInstances).pipe(Layer.provideMerge(layerMutable));
   }),
 ) as Layer.Layer<
   | ProviderInstanceRegistry.ProviderInstanceRegistry

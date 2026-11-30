@@ -9,6 +9,7 @@ import { ProviderCredentialError } from "@t3tools/provider-core/server/errors";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as ChatTemp from "./ChatTemp.ts";
 
@@ -16,6 +17,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
+import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 
@@ -26,6 +28,7 @@ export const layer = Layer.effect(
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
+    const apiKeys = Option.getOrUndefined(yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore));
     const crypto = yield* Crypto.Crypto;
     const chatTemp = yield* ChatTemp.ChatTemp;
     return ProviderHost.ProviderHost.of({
@@ -44,6 +47,8 @@ export const layer = Layer.effect(
         subscribe: serverSettings.subscribeChanges,
       },
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
+      savedApiKey: (name) =>
+        apiKeys?.shared(name).pipe(Effect.orElseSucceed(() => undefined)) ?? Effect.undefined,
       resolveAttachmentPath: (attachment) =>
         resolveAttachmentPath({ attachmentsDir: config.attachmentsDir, attachment }),
       credentials: (namespace, bindingId) =>

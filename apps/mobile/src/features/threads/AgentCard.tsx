@@ -60,7 +60,7 @@ import { assetImageSource } from "../../lib/assetImageSource";
 import { cn } from "../../lib/cn";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { uuidv4 } from "../../lib/uuid";
-import { useAssetUrlState } from "../../state/assets";
+import { useMediaAssetUrlState } from "../../state/useMediaAssetUrl";
 import { useThreadShell } from "../../state/entities";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 
@@ -688,7 +688,7 @@ function CardImageBlock(props: {
       }),
     [props.image.path, props.threadId, props.workspaceRoot],
   );
-  const assetState = useAssetUrlState(props.environmentId, viewed?.resource ?? null);
+  const assetState = useMediaAssetUrlState(props.environmentId, viewed?.resource ?? null);
   const uri = assetState._tag === "Success" ? assetState.url : null;
 
   if (!uri || !viewed) {

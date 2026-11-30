@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as FileSystem from "effect/FileSystem";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -33,11 +34,18 @@ const processOutput = (code: number, stdout = "", stderr = "", timedOut = false)
   stderrInvalidUtf8: false,
 });
 
-const agentFixture = Effect.fn("agentFixture")(function* (
+// Obviously fake, padded to the hub's 43-character token length.
+const HUB_TOKEN = "test-hub-token-0001".padEnd(43, "0");
+
+const hostFixture = Effect.fn("hostFixture")(function* (
   startup: (
     stateDir: string,
   ) => Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
+  hubOutput = `Device hub ready: http://localhost:1/?token=${HUB_TOKEN}\n`,
+  hubExit: Effect.Effect<ChildProcessSpawner.ExitCode> = Effect.never,
+  hubAnswers = true,
 ) {
+  const spawned: Array<ReadonlyArray<string>> = [];
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-agent-start-" });
@@ -59,14 +67,18 @@ const agentFixture = Effect.fn("agentFixture")(function* (
     Effect.provideService(HostProcess.Platform, "darwin"),
     Effect.provideService(
       ChildProcessSpawner.ChildProcessSpawner,
-      ChildProcessSpawner.make(() =>
-        Effect.succeed(
+      ChildProcessSpawner.make((command) => {
+        if (command._tag === "StandardCommand") spawned.push(command.args);
+        return Effect.succeed(
           ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(123),
             stdout: Stream.empty,
             stderr: Stream.empty,
-            all: Stream.empty,
+            all: Stream.make(new TextEncoder().encode(hubOutput)),
             exitCode: Effect.never,
+            ...(command._tag === "StandardCommand" && command.args.includes("--require-token")
+              ? { exitCode: hubExit }
+              : {}),
             isRunning: Effect.succeed(true),
             kill: () => Effect.void,
             stdin: Sink.drain,
@@ -74,8 +86,8 @@ const agentFixture = Effect.fn("agentFixture")(function* (
             getOutputFd: () => Stream.empty,
             unref: Effect.succeed(Effect.void),
           }),
-        ),
-      ),
+        );
+      }),
     ),
     Effect.provideService(ProcessRunner.ProcessRunner, {
       run: (input) =>
@@ -84,12 +96,69 @@ const agentFixture = Effect.fn("agentFixture")(function* (
     Effect.provideService(
       HttpClient.HttpClient,
       HttpClient.make((request) =>
-        Effect.succeed(HttpClientResponse.fromWeb(request, new Response("ok"))),
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response("ok", {
+              status: request.url.endsWith("/readyz") && !hubAnswers ? 503 : 200,
+            }),
+          ),
+        ),
       ),
     ),
   );
-  yield* host.ensureReady(() => Effect.void);
-  return { host, fs, stateDir };
+  return { host, fs, stateDir, spawned };
+});
+
+const agentFixture = Effect.fn("agentFixture")(function* (
+  startup: Parameters<typeof hostFixture>[0],
+) {
+  const fixture = yield* hostFixture(startup);
+  yield* fixture.host.ensureReady(() => Effect.void);
+  return fixture;
+});
+
+describe("device hub session token", () => {
+  it.effect("starts the hub with --require-token and keeps the printed token server-side", () =>
+    Effect.gen(function* () {
+      const { host, spawned } = yield* hostFixture(() => Effect.succeed(processOutput(0)));
+      const ready = yield* host.ensureReady(() => Effect.void);
+      expect(spawned.some((args) => args.includes("--require-token"))).toBe(true);
+      expect(Redacted.value(ready.hub.token)).toBe(HUB_TOKEN);
+      expect(String(ready.hub.token)).not.toContain(HUB_TOKEN);
+      expect(JSON.stringify(ready.hub)).not.toContain(HUB_TOKEN);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("fails at once, naming the token flag, when the hub exits before answering", () =>
+    Effect.gen(function* () {
+      const { host } = yield* hostFixture(
+        () => Effect.succeed(processOutput(0)),
+        "Unknown option '--require-token'\n",
+        Effect.succeed(ChildProcessSpawner.ExitCode(1)),
+        false,
+      );
+      const error = yield* host.ensureReady(() => Effect.void).pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "DeviceHostError", step: "starting the device hub" });
+      expect(String((error as { cause?: unknown }).cause)).toContain("--require-token");
+      expect(yield* host.current).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("fails cleanly, without the hub's output, when the hub prints no token", () =>
+    Effect.gen(function* () {
+      const { host } = yield* hostFixture(
+        () => Effect.succeed(processOutput(0)),
+        "Device hub listening on http://127.0.0.1:1\n",
+      );
+      const error = yield* host.ensureReady(() => Effect.void).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "DeviceHostError",
+        step: "reading the device hub's session token",
+      });
+      expect(yield* host.current).toBeNull();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
 
 describe("AgentDevice startup", () => {

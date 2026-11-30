@@ -1,3 +1,4 @@
+import { requireNativePresentationUri } from "../lib/nativePresentationUri";
 import { requireNativeModule } from "expo";
 import { useEffect, useEffectEvent, useId } from "react";
 import { Alert, Platform } from "react-native";
@@ -35,7 +36,7 @@ function NativeFilePreview(props: {
   readonly onRequestClose: () => void;
   readonly onOpenError?: (error: unknown) => void;
 }) {
-  const { uri, name, sourceIdentifier, gallery } = props.source;
+  const { uri, name, sourceIdentifier, gallery, encrypted } = props.source;
   const identifier = useId();
   const onRequestClose = useEffectEvent(props.onRequestClose);
   const onOpenError = useEffectEvent((error: unknown) => {
@@ -46,10 +47,11 @@ function NativeFilePreview(props: {
   useEffect(() => {
     let canceled = false;
     const pages = gallery?.filter((item) => item.uri !== "") ?? [];
-    const presentation =
-      pages.length > 1
+    const presentation = Promise.resolve().then(() => {
+      if (canceled) return;
+      return pages.length > 1
         ? NativeControls.presentFiles(
-            pages.map((item) => item.uri),
+            pages.map((item) => requireNativePresentationUri(item.uri, item.encrypted ?? false)),
             pages.map((item) => item.name ?? "Preview"),
             Math.max(
               0,
@@ -57,7 +59,13 @@ function NativeFilePreview(props: {
             ),
             identifier,
           )
-        : NativeControls.presentFile(uri, name ?? "Preview", sourceIdentifier ?? "", identifier);
+        : NativeControls.presentFile(
+            requireNativePresentationUri(uri, encrypted ?? false),
+            name ?? "Preview",
+            sourceIdentifier ?? "",
+            identifier,
+          );
+    });
     void presentation
       .catch((error: unknown) => {
         if (!canceled) onOpenError(error);
@@ -69,7 +77,7 @@ function NativeFilePreview(props: {
       canceled = true;
       void NativeControls.dismissFile(identifier).catch(() => undefined);
     };
-  }, [uri, name, sourceIdentifier, identifier, gallery]);
+  }, [uri, name, sourceIdentifier, identifier, gallery, encrypted]);
 
   return null;
 }

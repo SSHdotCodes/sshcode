@@ -60,6 +60,8 @@ const PREPARED_INSTALL_CHECK_WAIT = Duration.seconds(90);
 const IDLE_INSTALL_POLL = Duration.seconds(5);
 const IDLE_INSTALL_CONFIRM = Duration.seconds(2);
 const IDLE_INSTALL_CAP = Duration.minutes(30);
+/** Unanswered polls in a row, with no count ever seen, before installing anyway. */
+const IDLE_INSTALL_UNKNOWN_POLLS = 3;
 
 type UpdateAction = "check" | "download" | "install" | "install-recovery" | "channel";
 
@@ -861,21 +863,32 @@ export const make = Effect.gen(function* () {
 
   // Asks again until no chat is working (a zero confirmed once more, since a
   // finished turn can hand straight over to a queued one) or the cap passes.
-  const waitForIdleThenInstall = (startedAt: number) =>
+  // No answer is unknown, never idle: it installs early only when no count was
+  // ever seen and the backends stayed silent for IDLE_INSTALL_UNKNOWN_POLLS polls.
+  const waitForIdleThenInstall = (startedAt: number, counted: boolean) =>
     Effect.gen(function* () {
+      let unknown = counted ? 0 : 1;
       while (true) {
         yield* Effect.sleep(IDLE_INSTALL_POLL);
         let working = yield* localActivity.workingChats;
         if (Option.isSome(working) && working.value === 0) {
+          counted = true;
           yield* Effect.sleep(IDLE_INSTALL_CONFIRM);
           working = yield* localActivity.workingChats;
+          if (Option.isSome(working) && working.value === 0) break;
         }
-        if (Option.isNone(working) || working.value === 0) break;
-        yield* showIdleWait(working.value);
+        if (Option.isSome(working)) {
+          counted = true;
+          unknown = 0;
+          yield* showIdleWait(working.value);
+        } else if (!counted && ++unknown >= IDLE_INSTALL_UNKNOWN_POLLS) {
+          yield* logUpdaterInfo("installing the update: no backend said how many chats work", {});
+          break;
+        }
         const waited = (yield* Clock.currentTimeMillis) - startedAt;
         if (waited >= Duration.toMillis(IDLE_INSTALL_CAP)) {
           yield* logUpdaterInfo("installing the update while chats still work", {
-            working: working.value,
+            working: Option.getOrElse(working, () => "unknown"),
           });
           break;
         }
@@ -904,14 +917,15 @@ export const make = Effect.gen(function* () {
       return { accepted: false, completed: false, state };
     }
     const working = yield* localActivity.workingChats;
-    // None: no backend could say (stopped, or remote only), so nothing here is cut.
-    if (Option.isNone(working) || working.value === 0) {
+    // Some(0) includes no running backend (remote only): nothing here is cut.
+    if (Option.isSome(working) && working.value === 0) {
       const { accepted, completed, state: next } = yield* installWithExpectedVersion();
       return { accepted, completed, state: next };
     }
-    yield* showIdleWait(working.value);
+    // None is unknown: wait as for working chats until a count or a few silent polls.
+    if (Option.isSome(working)) yield* showIdleWait(working.value);
     const startedAt = yield* Clock.currentTimeMillis;
-    yield* FiberHandle.run(idleInstall, waitForIdleThenInstall(startedAt), {
+    yield* FiberHandle.run(idleInstall, waitForIdleThenInstall(startedAt, Option.isSome(working)), {
       onlyIfMissing: true,
     });
     return { accepted: true, completed: false, state: yield* Ref.get(updateStateRef) };

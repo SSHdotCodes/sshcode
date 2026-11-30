@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -11,7 +12,11 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ApiKeyVault from "./ApiKeyVault.ts";
 
 const thread = ThreadId.make("chat-one");
@@ -45,7 +50,8 @@ const withStore = <A, E, R>(
     }).pipe(
       Effect.provide(
         ApiKeyStore.layer.pipe(
-          Layer.provide(Layer.mergeAll(vault, ServerConfig.layerTest(directory, directory))),
+          Layer.provide(vault),
+          Layer.provideMerge(ServerConfig.layerTest(directory, directory)),
         ),
       ),
     );
@@ -102,6 +108,42 @@ it.effect("expiry is checked at read even before a periodic sweep", () =>
       assert.equal((yield* store.redeem(ticket).pipe(Effect.flip)).reason, "unavailable");
       assert.lengthOf(yield* store.list(), 0);
     }),
+  ),
+);
+
+it.effect("the provider host sees saved shared keys and expiry through the same store", () =>
+  withStore((store) =>
+    Effect.gen(function* () {
+      const host = yield* ProviderHost.ProviderHost;
+      const read = () => host.savedApiKey?.("FAKE_API_KEY") ?? Effect.undefined;
+      assert.isUndefined(yield* read());
+      yield* save(store, "chat");
+      assert.isUndefined(yield* read());
+
+      const saved = yield* save(store, "all", 1_000);
+      const key = yield* read();
+      assert.strictEqual(key === undefined ? undefined : Redacted.value(key), fake);
+      yield* TestClock.adjust(1_000);
+      assert.isUndefined(yield* read());
+      assert.isFalse((yield* store.list()).some((entry) => entry.id === saved.id));
+
+      const replacement = yield* save(store, "all");
+      assert.isDefined(yield* read());
+      yield* store.remove(replacement.id);
+      assert.isUndefined(yield* read());
+    }).pipe(
+      Effect.provide(
+        ProviderHostLive.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
+              Layer.mock(ServerSecretStore.ServerSecretStore)({}),
+              ServerSettings.layerTest(),
+            ),
+          ),
+        ),
+      ),
+    ),
   ),
 );
 

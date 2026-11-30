@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthStandardClientScopes, EnvironmentId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -389,11 +390,33 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
     ),
   );
 
+  it.effect("reserves the desktop subject for verified grants", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const error = yield* sessions
+        .issue(
+          { subject: "desktop-bootstrap" },
+          {
+            method: "desktop-bootstrap",
+            subject: "desktop-bootstrap",
+            scopes: AuthStandardClientScopes,
+            expiresAt: yield* DateTime.now,
+          },
+        )
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "SessionCredentialIssueError",
+        cause: { _tag: "ReservedDesktopBootstrapSubjectError" },
+      });
+      expect(yield* sessions.listActive()).toEqual([]);
+    }).pipe(Effect.provide(layerSessionStore())),
+  );
+
   it.effect("issues and verifies signed browser session tokens", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const issued = yield* sessions.issue({
-        subject: "desktop-bootstrap",
+        subject: "admin-test-subject",
         scopes: ["orchestration:read", "access:write"],
         client: {
           label: "Desktop app",
@@ -406,7 +429,7 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       const verified = yield* sessions.verify(issued.token);
 
       expect(verified.method).toBe("browser-session-cookie");
-      expect(verified.subject).toBe("desktop-bootstrap");
+      expect(verified.subject).toBe("admin-test-subject");
       expect(verified.scopes).toEqual(["orchestration:read", "access:write"]);
       expect(verified.client.label).toBe("Desktop app");
       expect(verified.client.browser).toBe("Electron");
@@ -519,18 +542,18 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const browser = yield* sessions.issue({
-        subject: "desktop-bootstrap",
+        subject: "admin-test-subject",
         method: "browser-session-cookie",
       });
       const [firstBearer, secondBearer] = yield* Effect.all(
         [
           sessions.issue({
-            subject: "desktop-bootstrap",
+            subject: "admin-test-subject",
             method: "bearer-access-token",
             replaceActiveForSubjectAndMethod: true,
           }),
           sessions.issue({
-            subject: "desktop-bootstrap",
+            subject: "admin-test-subject",
             method: "bearer-access-token",
             replaceActiveForSubjectAndMethod: true,
           }),
@@ -549,19 +572,19 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
       expect(
         active.filter(
           (entry) =>
-            entry.subject === "desktop-bootstrap" && entry.method === "bearer-access-token",
+            entry.subject === "admin-test-subject" && entry.method === "bearer-access-token",
         ),
       ).toHaveLength(1);
       expect(bearerVerification.filter(Option.isSome)).toHaveLength(1);
     }).pipe(Effect.provide(layerSessionStore())),
   );
 
-  it.effect("keeps the previous desktop session valid when replacement fails", () =>
+  it.effect("keeps the previous session valid when replacement fails", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const sql = yield* SqlClient.SqlClient;
       const previous = yield* sessions.issue({
-        subject: "desktop-bootstrap",
+        subject: "admin-test-subject",
         method: "bearer-access-token",
       });
       yield* sql`
@@ -573,7 +596,7 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
 
       const error = yield* sessions
         .issue({
-          subject: "desktop-bootstrap",
+          subject: "admin-test-subject",
           method: "bearer-access-token",
           replaceActiveForSubjectAndMethod: true,
         })
@@ -694,7 +717,7 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const administrative = yield* sessions.issue({
-        subject: "desktop-bootstrap",
+        subject: "admin-test-subject",
         scopes: ["orchestration:read", "access:write"],
         client: {
           label: "Desktop app",
@@ -879,7 +902,7 @@ it.layer(NodeServices.layer)("SessionStore.layer", (it) => {
     (operation) =>
       Effect.gen(function* () {
         const sessions = yield* SessionStore.SessionStore;
-        const administrative = yield* sessions.issue({ subject: "desktop-bootstrap" });
+        const administrative = yield* sessions.issue({ subject: "admin-test-subject" });
         const client = yield* sessions.issue(relaySessionInput);
         yield* sessions.markConnected(client.sessionId);
         yield* TestClock.adjust(Duration.minutes(61));

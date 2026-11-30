@@ -10,7 +10,7 @@ import type { FilePreviewItem, FilePreviewSource } from "../../components/FilePr
 import { MediaActionFeedbackBadge, MediaActionsMenu } from "../../components/MediaActionsMenu";
 import { assetImageSource } from "../../lib/assetImageSource";
 import type { MediaActionsSource } from "../../lib/mediaActionsSource";
-import { useAssetUrlState } from "../../state/assets";
+import { useMediaAssetUrlState } from "../../state/useMediaAssetUrl";
 import { useMediaActions } from "../../state/mediaActions";
 
 /** Thumbnail heights. Fixed so a strip never changes its row's height as images load. */
@@ -75,7 +75,7 @@ function ThreadImageThumbnail(props: {
   const sourceIdentifier = useId();
   const media = useMediaActions(item.actionsSource);
   const hosted = "resource" in item.preview ? item.preview : null;
-  const assetUrl = useAssetUrlState(hosted?.environmentId ?? null, hosted?.resource ?? null);
+  const assetUrl = useMediaAssetUrlState(hosted?.environmentId ?? null, hosted?.resource ?? null);
   const uri =
     "uri" in item.preview
       ? item.preview.uri
@@ -87,9 +87,8 @@ function ThreadImageThumbnail(props: {
   const unavailable =
     (uri !== null && failedUri === uri) || (hosted && assetUrl._tag === "Failure");
   const width = stripTileWidth(props.height);
-  if (unavailable) {
-    return <ThumbnailPlaceholder height={props.height} label="Image unavailable" />;
-  }
+  // An image that cannot load is not shown: an "unavailable" tile is only clutter.
+  if (unavailable) return null;
   return (
     <MediaActionsMenu media={media}>
       <Pressable
@@ -165,6 +164,12 @@ export function ThreadImageStrip(props: {
     [props.items],
   );
   const tileWidth = stripTileWidth(props.height);
+  // Images already known to be gone take no tile at all.
+  const items = useMemo(
+    () => props.items.filter((item) => !("unavailable" in item)),
+    [props.items],
+  );
+  if (items.length === 0) return null;
   const strip = (
     <FlatList
       horizontal
@@ -173,7 +178,7 @@ export function ThreadImageStrip(props: {
       className={props.className}
       style={{ flexGrow: 0 }}
       contentContainerStyle={{ gap: THUMBNAIL_GAP, height: props.height }}
-      data={props.items}
+      data={items}
       keyExtractor={(item) => item.key}
       getItemLayout={(_data, index) => ({
         length: tileWidth,
@@ -190,10 +195,7 @@ export function ThreadImageStrip(props: {
             onPressPreview={props.onPressPreview}
           />
         ) : (
-          <ThumbnailPlaceholder
-            height={props.height}
-            {...("unavailable" in item ? { label: "Image unavailable" } : {})}
-          />
+          <ThumbnailPlaceholder height={props.height} />
         )
       }
     />

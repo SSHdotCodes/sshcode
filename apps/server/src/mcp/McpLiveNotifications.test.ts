@@ -14,6 +14,7 @@ import { expect, it } from "@effect/vitest";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -58,6 +59,7 @@ import * as SourceControlRepositoryService from "../sourceControl/SourceControlR
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as MergeTaskMcpServiceTestkit from "./MergeTaskMcpService.testkit.ts";
 import * as McpLiveNotifications from "./McpLiveNotifications.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
@@ -558,6 +560,7 @@ const layerStubServices = Layer.mergeAll(
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(GitVcsDriver.GitVcsDriver)({}),
   Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+  MergeTaskMcpServiceTestkit.layerStub,
   Layer.mock(PreviewManager.PreviewManager)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
@@ -775,6 +778,7 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
           Layer.provide(NodeServices.layer),
         ),
         NodeServices.layer,
+        Layer.succeed(HostProcess.Platform, "darwin"),
       ),
     ),
   ),

@@ -1,7 +1,19 @@
 import {
+  CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
+  EventId,
+  OrchestrationV2TurnItemJson,
+  OrchestrationV2ConversationMessageJson,
+  type ThreadLinkPeer,
   isTerminalRunStatus,
+  isHelperThreadId,
   type OrchestrationV2Run,
+  type OrchestrationV2AppThread,
+  type MessageId,
+  type ThreadLink,
+  type ThreadLinkCommand,
+  ThreadLinkError,
+  THREAD_LINKS_LIMIT,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   OrchestrationV2StoredEvent,
@@ -14,6 +26,8 @@ import {
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Link ids only; the sink layer has no Crypto service and adding one changes every layer that builds it.
+import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,6 +48,24 @@ import {
 } from "./WireProjection.ts";
 import { retrySqliteTransaction } from "../persistence/retrySqliteFull.ts";
 
+import {
+  activeLinkAfterOwnerInput,
+  deniesLinkedThreadMutation,
+  quietLinkTarget,
+  isLinkWorkTool,
+  linkById,
+  linksOf,
+  ThreadLinkDeliveryBlocked,
+  ThreadLinkMutationDenied,
+  type ThreadLinkAwarenessReceipt,
+  threadLinkEvent,
+  threadLinkNotice,
+  withGuard,
+  withLink,
+  withLinkStateOf,
+  withThreadLinks,
+} from "./ThreadLinks.ts";
+import { exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { threadSendCompletionEffects } from "./ThreadSendCompletion.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -41,6 +73,8 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+const isThreadLinkError = Schema.is(ThreadLinkError);
 
 /**
  * ERRORS
@@ -76,10 +110,35 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
+const statusWrites = new WeakSet<OrchestrationV2ProviderThread>();
+
+/**
+ * Tags a provider-thread payload that a writer copied to change its status. Every EventSink
+ * write applies it inside its transaction: when the stored row belongs to the same native
+ * session, the stored `nativeMetadata` and `contextUsage` are kept whole. Only the adapter's
+ * own updates change them. A replaced native session, or a row not stored yet, writes the
+ * payload as it is. Returns the payload; pass that same object in the event.
+ */
+export const providerThreadStatusWrite = <Thread extends OrchestrationV2ProviderThread>(
+  payload: Thread,
+): Thread => {
+  statusWrites.add(payload);
+  return payload;
+};
+
+const decodeQuietPeerMessage = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestrationV2ConversationMessageJson),
+);
+const decodeLinkActivityItem = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestrationV2TurnItemJson),
+);
+
 /**
  * SERVICE DEFINITION
  */
 export interface EventSinkV2Shape {
+  /** Whether the thread may be linked; without an id, whether any thread may be. */
+  readonly mayHaveThreadLink: (threadId?: ThreadId) => Effect.Effect<boolean>;
   readonly write: (input: {
     readonly unlessMovedRunId?: RunId;
     readonly guardPendingUserInputCancellations?: boolean;
@@ -145,11 +204,26 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  /** Held messages from any of the chat's links, oldest first. */
+  readonly readQuietPeerMessages: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    ReadonlyArray<{ runId: RunId; peer: ThreadLinkPeer; text: string; senderThreadId: ThreadId }>,
+    EventSinkV2Error
+  >;
+  readonly acknowledgeThreadLink: (
+    input: ThreadLinkAwarenessReceipt & {
+      readonly messageId: MessageId;
+      readonly quietRunIds?: ReadonlyArray<RunId>;
+    },
+  ) => Effect.Effect<void, EventSinkV2Error>;
+  readonly commandThreadLink: (input: ThreadLinkCommand) => Effect.Effect<void, ThreadLinkError>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
+    readonly linkActor?: ThreadId;
     readonly steerGuard?: {
       readonly runId: RunId;
       readonly attemptId: RunAttemptId;
@@ -243,6 +317,15 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    // A positive is only a hint: unlink and rollback may leave an ID here. Mark
+    // candidates before committing so a concurrent transaction cannot miss a link.
+    const possibleLinks = new Set(
+      (yield* sql<{ thread_id: ThreadId }>`
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE json_type(payload_json, '$.threadLink') = 'object'
+          OR json_type(payload_json, '$.threadLinks') = 'array'
+      `.pipe(Effect.orDie)).map(({ thread_id }) => thread_id),
+    );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -356,7 +439,62 @@ const layerBase: Layer.Layer<
         });
       });
 
-    const normalizeEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+    /** Applies `providerThreadStatusWrite` tags against the rows stored now. */
+    const keepStoredNativeState = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+      // One read per row: nothing in this write is stored until its events are normalized.
+      const storedRows = new Map<string, OrchestrationV2ProviderThread | undefined>();
+      const readStored = Effect.fnUntraced(function* (id: ProviderThreadId) {
+        if (storedRows.has(id)) return storedRows.get(id);
+        const rows = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${id}
+          LIMIT 1
+        `;
+        const stored =
+          rows[0] === undefined
+            ? undefined
+            : yield* ProjectionStore.decodeProviderThreadPayload(rows[0].payload_json);
+        storedRows.set(id, stored);
+        return stored;
+      });
+      return Effect.forEach(
+        events,
+        (event) =>
+          Effect.gen(function* () {
+            if (event.type !== "provider-thread.updated") return event;
+            if (!statusWrites.has(event.payload)) return event;
+            const stored = yield* readStored(event.payload.id);
+            if (stored === undefined) return event;
+            const sessionOf = (thread: OrchestrationV2ProviderThread) =>
+              thread.nativeThreadRef === null
+                ? null
+                : `${thread.nativeThreadRef.driver}:${thread.nativeThreadRef.nativeId}`;
+            if (sessionOf(stored) !== sessionOf(event.payload)) return event;
+            // Whole values, never merged: the adapter may have removed a key on purpose.
+            const { nativeMetadata: _metadata, contextUsage: _usage, ...payload } = event.payload;
+            return {
+              ...event,
+              payload: {
+                ...payload,
+                ...(stored.nativeMetadata === undefined
+                  ? {}
+                  : { nativeMetadata: stored.nativeMetadata }),
+                ...(stored.contextUsage === undefined ? {} : { contextUsage: stored.contextUsage }),
+              },
+            };
+          }),
+        { concurrency: 1 },
+      );
+    };
+
+    const normalizeEvents = Effect.fnUntraced(function* (
+      input: ReadonlyArray<OrchestrationV2DomainEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> = [],
+      admittingMessage = false,
+    ) {
+      const activity = yield* linkEventsForActivity(yield* keepStoredNativeState(input));
+      const events = yield* linkEventsForDelivery(activity, effects, admittingMessage);
       const runOrdinals = new Map(
         events.flatMap((event) =>
           event.type === "run.created" || event.type === "run.updated"
@@ -364,21 +502,28 @@ const layerBase: Layer.Layer<
             : [],
         ),
       );
-      return Effect.forEach(
+      return yield* Effect.forEach(
         events,
-        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> =>
-          event.type === "turn-item.updated"
-            ? turnItemPositions
-                .normalize(
-                  // Every writer's long outputs are bounded here, for the event and its projection alike.
-                  boundToolOutputForStorage(boundCommandOutputForStorage(event.payload)),
-                  event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
+        (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          if (event.type !== "turn-item.updated") return Effect.succeed(event);
+          const item = boundToolOutputForStorage(boundCommandOutputForStorage(event.payload));
+          const position =
+            item.type === "system_notice" && item.id.startsWith("link:")
+              ? sql<{ ordinal: number }>`
+                  SELECT ordinal FROM orchestration_v2_projection_runs
+                  WHERE thread_id = ${item.threadId} ORDER BY ordinal DESC LIMIT 1
+                `.pipe(
+                  Effect.flatMap((rows) => turnItemPositions.normalize(item, rows[0]?.ordinal)),
                 )
-                .pipe(Effect.map((payload) => ({ ...event, payload })))
-            : Effect.succeed(event),
+              : turnItemPositions.normalize(
+                  item,
+                  item.runId === null ? undefined : runOrdinals.get(item.runId),
+                );
+          return position.pipe(Effect.map((payload) => ({ ...event, payload })));
+        },
         { concurrency: 1 },
       );
-    };
+    });
 
     const applyStoredEvents = (
       storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -461,6 +606,7 @@ const layerBase: Layer.Layer<
             input.guardPendingUserInputCancellations === true
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
+            input.effects,
           );
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
@@ -662,8 +808,589 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    const readLinkThread = (threadId: ThreadId) =>
+      projectionStore.getThread(threadId).pipe(
+        Effect.catchTags({
+          ProjectionStoreThreadNotFoundError: () => Effect.succeed(undefined),
+        }),
+      );
+
+    const cancelFormerPeerRuns = Effect.fnUntraced(function* (
+      key: string,
+      member: OrchestrationV2AppThread,
+      now: DateTime.Utc,
+      selection:
+        | { readonly linkIds: ReadonlyArray<CommandId> }
+        | { readonly consumed: ReadonlyArray<RunId> },
+    ) {
+      if (linksOf(member).length === 0 || member.archivedAt !== null || member.deletedAt !== null)
+        return [];
+      const consumed = "consumed" in selection ? selection.consumed : undefined;
+      const linkIds = "linkIds" in selection ? selection.linkIds : undefined;
+      const rows = yield* sql<{ run_id: RunId; link_id: string | null }>`
+        SELECT r.run_id, json_extract(m.payload_json, '$.linkedPeer.linkId') AS link_id
+        FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_messages m
+          ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+        WHERE r.thread_id = ${member.id} AND r.status = 'queued'
+          AND json_type(m.payload_json, '$.linkedPeer') = 'object'
+      `;
+      const runIds = rows
+        .filter(({ run_id, link_id }) =>
+          consumed !== undefined
+            ? consumed.includes(run_id)
+            : link_id !== null && (linkIds?.includes(CommandId.make(link_id)) ?? false),
+        )
+        .map(({ run_id }) => run_id);
+      if (runIds.length === 0) return [];
+      const { runs, attempts, nodes, turnItems } = yield* projectionStore.getThreadRecords(
+        member.id,
+        ["runs", "attempts", "nodes", "turnItems"],
+        { runIds, turnItemRunIds: runIds, turnItemTypes: ["user_message"] },
+      );
+      const eventBase = (id: string) => ({
+        id: EventId.make(`link-unlink:${key}:${id}`),
+        threadId: member.id,
+        occurredAt: now,
+      });
+      return [
+        ...runs
+          .filter((run) => run.status === "queued" && runIds.includes(run.id))
+          .map((run) => ({
+            ...eventBase(run.id),
+            type: "run.updated" as const,
+            payload: {
+              ...run,
+              status: "cancelled" as const,
+              completedAt: now,
+              queuePosition: null,
+              retainQueuedMessage: true as const,
+            },
+          })),
+        ...attempts
+          .filter((attempt) => runIds.includes(attempt.runId) && attempt.status === "pending")
+          .map((attempt) => ({
+            ...eventBase(attempt.id),
+            type: "run-attempt.updated" as const,
+            payload: { ...attempt, status: "cancelled" as const, completedAt: now },
+          })),
+        ...nodes
+          .filter(
+            (node) =>
+              node.runId !== null && runIds.includes(node.runId) && node.status === "pending",
+          )
+          .map((node) => ({
+            ...eventBase(node.id),
+            type: "node.updated" as const,
+            payload: { ...node, status: "cancelled" as const, completedAt: now },
+          })),
+        ...turnItems
+          .filter(
+            (item) =>
+              item.type === "user_message" &&
+              item.runId !== null &&
+              runIds.includes(item.runId) &&
+              item.linkedPeer !== undefined,
+          )
+          .map((item) => ({
+            ...eventBase(item.id),
+            type: "turn-item.updated" as const,
+            payload: {
+              ...item,
+              status: consumed === undefined ? ("cancelled" as const) : ("completed" as const),
+              completedAt: now,
+              updatedAt: now,
+            },
+          })),
+      ] satisfies ReadonlyArray<OrchestrationV2DomainEvent>;
+    });
+
+    /** Ends `link` on both of its chats; `self` may be a fresher copy of one of them. */
+    const endLink = Effect.fnUntraced(function* (
+      key: string,
+      link: ThreadLink,
+      now: DateTime.Utc,
+      updated: Map<ThreadId, OrchestrationV2AppThread>,
+      self?: OrchestrationV2AppThread,
+    ) {
+      const members: OrchestrationV2AppThread[] = [];
+      for (const memberId of link.memberIds) {
+        const member =
+          updated.get(memberId) ?? (self?.id === memberId ? self : yield* readLinkThread(memberId));
+        if (member !== undefined && linkById(member, link.id) !== undefined) members.push(member);
+      }
+      const events: OrchestrationV2DomainEvent[] = [];
+      for (const member of members) {
+        const peer = members.find((candidate) => candidate.id !== member.id);
+        updated.set(
+          member.id,
+          withThreadLinks(
+            member,
+            linksOf(member).filter((entry) => entry.id !== link.id),
+          ),
+        );
+        if (peer === undefined) continue;
+        events.push(
+          ...(yield* cancelFormerPeerRuns(`${key}:${link.id}`, member, now, {
+            linkIds: [link.id],
+          })),
+          threadLinkNotice(`${key}:${link.id}`, member, peer, false, now),
+        );
+      }
+      return events;
+    });
+
+    /**
+     * Resumes `seeds` on both of their chats with fresh counters, and with them every link of
+     * those chats paused at the same moment: a chat's limit pauses all its links at once, and
+     * any one Continue or owner message resumes them together. Returns the chats it resumed.
+     */
+    const resumeLinks = Effect.fnUntraced(function* (
+      seeds: ReadonlyArray<ThreadLink>,
+      load: (threadId: ThreadId) => Effect.Effect<OrchestrationV2AppThread | undefined, unknown>,
+      updated: Map<ThreadId, OrchestrationV2AppThread>,
+    ) {
+      const queue = [...seeds];
+      const done = new Set<CommandId>();
+      const resumed = new Set<ThreadId>();
+      while (queue.length > 0) {
+        const link = queue.pop()!;
+        if (done.has(link.id)) continue;
+        done.add(link.id);
+        for (const memberId of link.memberIds) {
+          const member = yield* load(memberId);
+          const copy = linkById(member, link.id);
+          if (member === undefined || copy === undefined) continue;
+          updated.set(member.id, withLink(member, activeLinkAfterOwnerInput(copy)));
+          if (copy.pausedAt === undefined) continue;
+          resumed.add(member.id);
+          for (const sibling of linksOf(member))
+            if (sibling.pausedAt === copy.pausedAt && !done.has(sibling.id)) queue.push(sibling);
+        }
+      }
+      return resumed;
+    });
+
+    const linkStateEvents = (
+      key: string,
+      updated: ReadonlyMap<ThreadId, OrchestrationV2AppThread>,
+      now: DateTime.Utc,
+      resumed: ReadonlySet<ThreadId> = new Set(),
+    ) =>
+      Array.from(updated.values(), (thread) =>
+        threadLinkEvent(key, thread, now, resumed.has(thread.id)),
+      );
+
+    const planLinkCommand = Effect.fnUntraced(function* (
+      input: ThreadLinkCommand,
+      now: DateTime.Utc,
+    ) {
+      const thread = yield* readLinkThread(input.threadId);
+      if (thread === undefined || thread.deletedAt !== null || thread.archivedAt !== null)
+        return yield* new ThreadLinkError({ message: "This chat is unavailable." });
+
+      if (input.action === "link") {
+        const peer = yield* readLinkThread(input.peerThreadId);
+        if (
+          peer === undefined ||
+          peer.id === thread.id ||
+          [thread, peer].some(
+            (member) =>
+              member.deletedAt !== null ||
+              member.archivedAt !== null ||
+              isHelperThreadId(member.id) ||
+              member.lineage.relationshipToParent === "subagent",
+          )
+        )
+          return yield* new ThreadLinkError({ message: "Select two available chats." });
+        if (linksOf(thread).some((link) => link.memberIds.includes(peer.id)))
+          return yield* new ThreadLinkError({ message: "These chats are already linked." });
+        if ([thread, peer].some((member) => linksOf(member).length >= THREAD_LINKS_LIMIT))
+          return yield* new ThreadLinkError({
+            message: `A chat can have up to ${THREAD_LINKS_LIMIT} links.`,
+          });
+        const shells = yield* Effect.forEach([thread, peer], (member) =>
+          projectionStore.getThreadShell(member.id),
+        );
+        if (shells.some((shell) => shell?.comparison != null))
+          return yield* new ThreadLinkError({ message: "Comparison chats cannot be linked." });
+        const workspaceOwner = [thread, peer].find(
+          (member) => member.id === input.workspaceThreadId,
+        );
+        if (input.workspaceThreadId !== null && workspaceOwner === undefined)
+          return yield* new ThreadLinkError({ message: "Select one of the two chat folders." });
+        const directory =
+          workspaceOwner === undefined
+            ? null
+            : (workspaceOwner.worktreePath ??
+              Option.getOrUndefined(yield* projectStore.get(workspaceOwner.projectId))
+                ?.workspaceRoot ??
+              null);
+        const link: ThreadLink = {
+          // The command id stays the idempotency key; the link gets its own random id.
+          id: CommandId.make(NodeCrypto.randomUUID()),
+          anchorThreadId: thread.id,
+          memberIds: [thread.id, peer.id],
+          workspace: { ownerThreadId: workspaceOwner?.id ?? null, directory },
+          waking: "unlimited",
+        };
+        possibleLinks.add(thread.id);
+        possibleLinks.add(peer.id);
+        return [thread, peer].flatMap((member) => [
+          threadLinkEvent(
+            input.commandId,
+            withThreadLinks(member, [...linksOf(member), link]),
+            now,
+          ),
+          threadLinkNotice(
+            input.commandId,
+            member,
+            member.id === thread.id ? peer : thread,
+            true,
+            now,
+          ),
+        ]);
+      }
+
+      const link = linkById(thread, input.linkId);
+      if (link === undefined)
+        return yield* new ThreadLinkError({ message: "This link has changed." });
+      const updated = new Map<ThreadId, OrchestrationV2AppThread>();
+      if (input.action === "unlink") {
+        const retained = yield* endLink(input.commandId, link, now, updated, thread);
+        return [...linkStateEvents(input.commandId, updated, now), ...retained];
+      }
+      // Continue resumes this link, every link paused with it, and both chats' counters.
+      const load = (threadId: ThreadId) =>
+        updated.has(threadId)
+          ? Effect.succeed(updated.get(threadId))
+          : threadId === thread.id
+            ? Effect.succeed(thread)
+            : readLinkThread(threadId);
+      yield* resumeLinks([link], load, updated);
+      for (const memberId of link.memberIds) {
+        const member = updated.get(memberId);
+        if (member !== undefined) updated.set(memberId, withGuard(member, undefined));
+      }
+      return linkStateEvents(input.commandId, updated, now, new Set(updated.keys()));
+    });
+
+    const closeArchivedLinks = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      const closed = new Set<CommandId>();
+      const changes: OrchestrationV2DomainEvent[] = [];
+      for (const event of events) {
+        if (event.type !== "thread.archived" && event.type !== "thread.deleted") continue;
+        if (!possibleLinks.has(event.threadId)) continue;
+        const stored = yield* readLinkThread(event.threadId);
+        const updated = new Map<ThreadId, OrchestrationV2AppThread>();
+        const retained: OrchestrationV2DomainEvent[] = [];
+        // Archive or delete ends every link the chat holds.
+        for (const link of linksOf(stored)) {
+          if (closed.has(link.id)) continue;
+          closed.add(link.id);
+          retained.push(
+            ...(yield* endLink(
+              event.id,
+              link,
+              event.occurredAt,
+              updated,
+              withLinkStateOf(event.payload, stored),
+            )),
+          );
+        }
+        changes.push(...linkStateEvents(event.id, updated, event.occurredAt), ...retained);
+      }
+      return changes.length === 0 ? events : [...events, ...changes];
+    });
+
+    const linkEventsForDelivery = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+      admittingMessage: boolean,
+    ) {
+      const delivering = effects.some(
+        ({ request }) =>
+          request.type === "provider-turn.start" ||
+          request.type === "provider-turn.steer" ||
+          request.type === "provider-turn.restart",
+      );
+      if (!admittingMessage && !delivering) return events;
+      const incoming = events.find((event) =>
+        event.type === "message.updated"
+          ? admittingMessage && event.payload.linkedPeer !== undefined
+          : delivering &&
+            event.type === "turn-item.updated" &&
+            event.payload.type === "user_message" &&
+            event.payload.linkedPeer !== undefined &&
+            event.payload.status === "completed",
+      );
+      const message =
+        incoming?.type === "message.updated"
+          ? incoming.payload
+          : incoming?.type === "turn-item.updated" && incoming.payload.type === "user_message"
+            ? incoming.payload
+            : undefined;
+      if (incoming === undefined || message?.linkedPeer === undefined) return events;
+      const peer = message.linkedPeer;
+      const senderId = message.senderThreadId;
+      const target = yield* readLinkThread(incoming.threadId);
+      const sender = senderId === undefined ? undefined : yield* readLinkThread(senderId);
+      const link = linkById(target, peer.linkId);
+      if (
+        target === undefined ||
+        sender === undefined ||
+        link === undefined ||
+        !link.memberIds.includes(sender.id) ||
+        linkById(sender, peer.linkId) === undefined ||
+        sender.archivedAt !== null ||
+        sender.deletedAt !== null ||
+        exceededDispatchModeLimit(sender, target) !== undefined
+      )
+        return yield* new ThreadLinkDeliveryBlocked({});
+      if (!delivering) return events;
+      if (peer.quiet === true || quietLinkTarget(target, incoming.occurredAt, link.id))
+        return yield* new ThreadLinkDeliveryBlocked({});
+
+      const pending = yield* sql<{ pending: number }>`
+        SELECT 1 AS pending FROM orchestration_v2_projection_runtime_requests
+        WHERE thread_id = ${target.id} AND status = 'pending' LIMIT 1
+      `;
+      if (pending.length > 0) return yield* new ThreadLinkDeliveryBlocked({});
+      const messageId = "messageId" in message ? message.messageId : message.id;
+      if (
+        !effects.some(({ request }) =>
+          request.type === "provider-turn.steer"
+            ? request.messageId === messageId
+            : (request.type === "provider-turn.start" ||
+                request.type === "provider-turn.restart") &&
+              request.runId === message.runId,
+        )
+      )
+        return events;
+
+      const anchorId = link.anchorThreadId === target.id ? target.id : sender.id;
+      // A declined steer can requeue the same message. Charge the logical
+      // delivery once, using the same event identity across outbox recovery.
+      const wakeKey = `wake:${link.id}:${messageId}`;
+      const charged = yield* sql<{ seen: number }>`
+        SELECT 1 AS seen FROM orchestration_events WHERE event_id = ${`link:${wakeKey}:${anchorId}`}
+      `;
+      if (charged.length > 0) return events;
+      const at = DateTime.formatIso(incoming.occurredAt);
+      const updated = new Map<ThreadId, OrchestrationV2AppThread>();
+      const current = (thread: OrchestrationV2AppThread) =>
+        updated.get(thread.id) ?? threadAfterEvents(thread, events);
+      const pause = (thread: OrchestrationV2AppThread, linkId: CommandId) => {
+        const latest = current(thread);
+        const copy = linkById(latest, linkId);
+        if (copy !== undefined && copy.pausedAt === undefined)
+          updated.set(thread.id, withLink(latest, { ...copy, pausedAt: at }));
+      };
+
+      // Per link: the anchor's copy counts wakes across this link, both directions.
+      const anchor = current(anchorId === target.id ? target : sender);
+      const anchorLink = linkById(anchor, link.id)!;
+      const wakes = (anchorLink.chatOnlyWakes ?? 0) + 1;
+      updated.set(
+        anchor.id,
+        withLink(anchor, {
+          ...anchorLink,
+          chatOnlyWakes: wakes,
+          chatOnlySince: anchorLink.chatOnlySince ?? at,
+        }),
+      );
+      if (wakes >= CHAT_ONLY_WAKE_STREAK_LIMIT) {
+        pause(target, link.id);
+        pause(sender, link.id);
+      }
+
+      // Per chat: wakes into the target from all its links. The chat has no pause of its own:
+      // at the limit every link delivering into it pauses with the same time, so each shows its
+      // own Needs You row and Continue on any of them resumes the group, and the count restarts.
+      const latestTarget = current(target);
+      const guard = latestTarget.threadLinkGuard;
+      const chatWakes = (guard?.chatOnlyWakes ?? 0) + 1;
+      const streakSince = guard?.chatOnlySince ?? at;
+      if (chatWakes < CHAT_ONLY_WAKE_STREAK_LIMIT) {
+        updated.set(
+          target.id,
+          withGuard(latestTarget, { chatOnlyWakes: chatWakes, chatOnlySince: streakSince }),
+        );
+      } else {
+        updated.set(target.id, withGuard(latestTarget, undefined));
+        for (const entry of linksOf(current(target))) {
+          for (const memberId of entry.memberIds) {
+            const member =
+              memberId === target.id
+                ? target
+                : memberId === sender.id
+                  ? sender
+                  : yield* readLinkThread(memberId);
+            if (member === undefined) continue;
+            pause(member, entry.id);
+            // A link with no wakes of its own starts its streak where the chat's began, so work
+            // from before that streak cannot resume it.
+            const latest = current(member);
+            const copy = linkById(latest, entry.id);
+            if (
+              copy !== undefined &&
+              entry.anchorThreadId === member.id &&
+              copy.chatOnlySince === undefined
+            )
+              updated.set(member.id, withLink(latest, { ...copy, chatOnlySince: streakSince }));
+          }
+        }
+      }
+      return [...events, ...linkStateEvents(wakeKey, updated, incoming.occurredAt)];
+    });
+
+    /**
+     * `previous` after the batch's thread events, with link state kept the way the projection
+     * keeps it: a routine event's payload can predate a link change, so only a
+     * `threadLinkChanged` event sets links or the guard.
+     */
+    function threadAfterEvents(
+      previous: OrchestrationV2AppThread,
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ): OrchestrationV2AppThread {
+      let thread = previous;
+      for (const event of events) {
+        const payload = event.payload;
+        if (event.threadId !== previous.id || !("lineage" in payload && "runtimeMode" in payload))
+          continue;
+        thread =
+          event.type === "thread.created"
+            ? withLinkStateOf(payload, undefined)
+            : "threadLinkChanged" in event && event.threadLinkChanged === true
+              ? payload
+              : withLinkStateOf(payload, thread);
+      }
+      return thread;
+    }
+
+    const linkEventsForActivity = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) {
+      const updated = new Map<ThreadId, OrchestrationV2AppThread>();
+      const keys = new Map<ThreadId, { key: string; occurredAt: DateTime.Utc }>();
+      const resumed = new Set<ThreadId>();
+      const reset = new Set<ThreadId>();
+      for (const event of events) {
+        if (!possibleLinks.has(event.threadId) || reset.has(event.threadId)) continue;
+        const user =
+          event.type === "message.updated" &&
+          event.payload.createdBy === "user" &&
+          (event.payload.creationSource === "web" || event.payload.creationSource === "mobile") &&
+          event.payload.role === "user" &&
+          event.payload.scheduledTaskId === undefined;
+        // Work is tool use in one of this chat's own runs; a runId-null item never counts.
+        const tool =
+          event.type === "turn-item.updated" &&
+          event.payload.runId !== null &&
+          isLinkWorkTool(event.payload);
+        if (!user && !tool) continue;
+
+        const stored = updated.get(event.threadId) ?? (yield* readLinkThread(event.threadId));
+        if (stored === undefined) continue;
+        const thread = updated.get(stored.id) ?? threadAfterEvents(stored, events);
+        const links = linksOf(thread);
+        const guard = thread.threadLinkGuard;
+        if (links.length === 0) continue;
+        // Nothing to reset: no counted wake on any link the chat anchors, no pause, no guard.
+        const counted = (yield* Effect.forEach(links, (link) =>
+          Effect.gen(function* () {
+            const anchor =
+              link.anchorThreadId === thread.id
+                ? thread
+                : (updated.get(link.anchorThreadId) ??
+                  (yield* readLinkThread(link.anchorThreadId)));
+            const copy = linkById(anchor, link.id);
+            return anchor === undefined || copy === undefined ? undefined : { link, anchor, copy };
+          }),
+        )).filter(
+          (entry): entry is NonNullable<typeof entry> =>
+            entry !== undefined &&
+            (entry.copy.chatOnlyWakes !== undefined || entry.copy.pausedAt !== undefined),
+        );
+        if (counted.length === 0 && guard === undefined) continue;
+
+        let startedIso: string | null = null;
+        if (tool && event.type === "turn-item.updated") {
+          // A run this chat's own provider session started: not a queued run nothing started.
+          const ownRun = yield* sql<{ own: number }>`
+            SELECT 1 AS own FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_provider_threads p
+              ON p.provider_thread_id = r.provider_thread_id
+            WHERE r.run_id = ${event.payload.runId} AND r.thread_id = ${thread.id}
+              AND p.thread_id = ${thread.id} AND r.status <> 'queued'
+              AND json_extract(r.payload_json, '$.startedAt') IS NOT NULL
+          `;
+          if (ownRun.length === 0) continue;
+          const startedAt = event.payload.startedAt;
+          startedIso = startedAt === null ? null : DateTime.formatIso(startedAt);
+          if (startedIso === null) continue;
+          const existing = yield* sql<{ payload_json: string }>`
+            SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${event.payload.id}
+          `;
+          const previous =
+            existing[0] === undefined
+              ? undefined
+              : Option.getOrUndefined(decodeLinkActivityItem(existing[0].payload_json));
+          if (previous !== undefined && previous.runId !== null && isLinkWorkTool(previous))
+            continue;
+        }
+        if (user && event.type === "message.updated") {
+          const existing = yield* sql<{ seen: number }>`
+            SELECT 1 AS seen FROM orchestration_v2_projection_messages WHERE message_id = ${event.payload.id}
+          `;
+          if (existing.length > 0) continue;
+        }
+        // Ingestion can commit a tool start after the wake that observed the streak, so a tool
+        // resets only a streak it started within. A paused link with no streak start of its own
+        // takes its pause as the start.
+        const within = (since: string | undefined, pausedAt: string | undefined) =>
+          startedIso === null ||
+          (startedIso >= (since ?? pausedAt ?? "") &&
+            (pausedAt === undefined || startedIso <= pausedAt));
+        const load = (threadId: ThreadId) =>
+          updated.has(threadId)
+            ? Effect.succeed(updated.get(threadId))
+            : Effect.map(
+                threadId === thread.id
+                  ? Effect.succeed<OrchestrationV2AppThread | undefined>(thread)
+                  : readLinkThread(threadId),
+                (loaded) => (loaded === undefined ? undefined : threadAfterEvents(loaded, events)),
+              );
+        let changed = false;
+        for (const { link, copy } of counted) {
+          if (!within(copy.chatOnlySince, copy.pausedAt)) continue;
+          changed = true;
+          for (const id of yield* resumeLinks([link], load, updated)) resumed.add(id);
+        }
+        if (guard !== undefined && within(guard.chatOnlySince, undefined)) {
+          updated.set(thread.id, withGuard(updated.get(thread.id) ?? thread, undefined));
+          changed = true;
+        }
+        for (const id of updated.keys())
+          if (!keys.has(id)) keys.set(id, { key: event.id, occurredAt: event.occurredAt });
+        if (changed) reset.add(thread.id);
+      }
+      if (updated.size === 0) return events;
+      return [
+        ...events,
+        ...Array.from(updated.values(), (thread) => {
+          const { key, occurredAt } = keys.get(thread.id)!;
+          return threadLinkEvent(key, thread, occurredAt, resumed.has(thread.id));
+        }),
+      ];
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
-      input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
+      input: Parameters<EventSinkV2Shape["commitCommand"]>[0] & {
+        readonly linkCommand?: ThreadLinkCommand;
+      },
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
@@ -713,7 +1440,24 @@ const layerBase: Layer.Layer<
             return { ...existing, committed: false as const, cancelledEffectIds: [] };
           }
 
-          const normalized = yield* normalizeEvents(input.events);
+          if (input.linkActor !== undefined && possibleLinks.has(input.threadId)) {
+            const target = yield* readLinkThread(input.threadId);
+            if (
+              target !== undefined &&
+              deniesLinkedThreadMutation(target, input.linkActor, input.commandType)
+            )
+              return yield* new ThreadLinkMutationDenied({});
+          }
+
+          const events =
+            input.linkCommand === undefined
+              ? yield* closeArchivedLinks(input.events)
+              : yield* planLinkCommand(input.linkCommand, input.acceptedAt);
+          const normalized = yield* normalizeEvents(
+            events,
+            input.effects,
+            input.commandType === "message.dispatch",
+          );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
             events: normalized,
@@ -931,6 +1675,10 @@ const layerBase: Layer.Layer<
     };
 
     return EventSinkV2.of({
+      mayHaveThreadLink: (threadId) =>
+        Effect.sync(() =>
+          threadId === undefined ? possibleLinks.size > 0 : possibleLinks.has(threadId),
+        ),
       write: (input) =>
         writeEffect({ ...input, effects: [] }).pipe(
           Effect.mapError(
@@ -979,6 +1727,104 @@ const layerBase: Layer.Layer<
         writeIfProviderThreadUnchangedEffect(input).pipe(
           Effect.mapError(
             (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
+          ),
+        ),
+      readQuietPeerMessages: (threadId) =>
+        Effect.gen(function* () {
+          const target = yield* readLinkThread(threadId);
+          if (target === undefined || linksOf(target).length === 0) return [];
+          const rows = yield* sql<{ run_id: RunId; payload_json: string }>`
+            SELECT r.run_id, m.payload_json
+            FROM orchestration_v2_projection_runs r
+            JOIN orchestration_v2_projection_messages m
+              ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+            WHERE r.thread_id = ${threadId} AND r.status = 'queued'
+              AND json_extract(m.payload_json, '$.linkedPeer.quiet') = 1
+            ORDER BY r.ordinal
+            LIMIT 8
+          `;
+          const entries: Array<{
+            runId: RunId;
+            peer: ThreadLinkPeer;
+            text: string;
+            senderThreadId: ThreadId;
+          }> = [];
+          const senders = new Map<ThreadId, OrchestrationV2AppThread | undefined>();
+          for (const row of rows) {
+            const message = Option.getOrUndefined(decodeQuietPeerMessage(row.payload_json));
+            if (message?.linkedPeer === undefined || message.senderThreadId === undefined) continue;
+            const link = linkById(target, message.linkedPeer.linkId);
+            if (link === undefined || !link.memberIds.includes(message.senderThreadId)) continue;
+            if (!senders.has(message.senderThreadId))
+              senders.set(message.senderThreadId, yield* readLinkThread(message.senderThreadId));
+            const sender = senders.get(message.senderThreadId);
+            if (
+              linkById(sender, link.id) === undefined ||
+              sender === undefined ||
+              exceededDispatchModeLimit(sender, target) !== undefined
+            )
+              continue;
+            entries.push({
+              runId: row.run_id,
+              peer: message.linkedPeer,
+              text: message.text,
+              senderThreadId: message.senderThreadId,
+            });
+          }
+          return entries;
+        }).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      acknowledgeThreadLink: (input) =>
+        commitThenPublish(
+          Effect.gen(function* () {
+            const thread = yield* readLinkThread(input.threadId);
+            if (thread === undefined || linksOf(thread).length === 0) return [];
+            const occurredAt = yield* DateTime.now;
+            const key = `link-prompt:${input.messageId}`;
+            let next = thread;
+            for (const receipt of input.receipts ?? []) {
+              const link = linkById(next, receipt.linkId);
+              if (link === undefined || link.awarenessReceipt === receipt.key) continue;
+              next = withLink(next, { ...link, awarenessReceipt: receipt.key });
+            }
+            const events: OrchestrationV2DomainEvent[] =
+              next === thread ? [] : [threadLinkEvent(key, next, occurredAt)];
+            if (input.quietRunIds?.length)
+              events.push(
+                ...(yield* cancelFormerPeerRuns(key, thread, occurredAt, {
+                  consumed: input.quietRunIds,
+                })),
+              );
+            if (events.length === 0) return [];
+            const stored = yield* eventStore.append({ events });
+            yield* applyStoredEvents(stored);
+            return stored;
+          }),
+          publishStoredEvents,
+        ).pipe(
+          Effect.asVoid,
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
+        ),
+      commandThreadLink: (input) =>
+        Effect.gen(function* () {
+          const commandType = `thread-link.${input.action}`;
+          const { receipt } = yield* commitCommandEffect({
+            commandId: input.commandId,
+            threadId: input.threadId,
+            commandType,
+            acceptedAt: yield* DateTime.now,
+            events: [],
+            effects: [],
+            linkCommand: input,
+          });
+          if (receipt.commandType !== commandType || receipt.threadId !== input.threadId)
+            return yield* new ThreadLinkError({
+              message: "This command ID belongs to another operation.",
+            });
+        }).pipe(
+          Effect.mapError((cause) =>
+            isThreadLinkError(cause)
+              ? cause
+              : new ThreadLinkError({ message: "Could not update the link." }),
           ),
         ),
       commitCommand: (input) =>

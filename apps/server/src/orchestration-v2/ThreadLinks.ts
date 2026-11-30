@@ -1,0 +1,426 @@
+import {
+  resolveT3McpDispatch,
+  resolveT3McpToolId,
+  T3_MCP_DISPATCH_TOOL,
+} from "@t3tools/shared/t3McpToolPresentation";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type * as ProjectionStore from "./ProjectionStore.ts";
+import {
+  EventId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
+  type ThreadLink,
+  type ThreadLinkGuard,
+  type ThreadLinkPeer,
+  type ThreadLinkShell,
+  type ThreadId,
+  type ProviderThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import {
+  graphemes,
+  linkedPeerPrompt,
+  linkPeerTitle,
+  linkText,
+  plainLinkText,
+  shortLinkId,
+} from "@t3tools/provider-core/server/linkedPeerText";
+import { exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
+
+export { linkedPeerPrompt, linkPeerTitle };
+
+export const LINK_PEER_WRITE_DENIED =
+  "Linked chats can only message each other; the user changes anything else.";
+export const LINK_PEER_REPLY_NOTICE = "Replies come through explicit peer sends.";
+export const LINK_PEER_TEXT_ONLY = "Linked chats can send text only.";
+export const LINK_SUBAGENT_DENIED = "Only the linked chat itself reaches its linked chat.";
+export const LINK_PEER_RESTART_DENIED = "Linked chats send with mode auto, queue or steer.";
+
+type LinkHolder<L> = {
+  readonly threadLink?: L | undefined;
+  readonly threadLinks?: ReadonlyArray<L> | undefined;
+};
+
+/**
+ * Every link a chat holds, in link order. `threadLinks` is authoritative; a record written
+ * before several links has only `threadLink`.
+ */
+export function linksOf<L>(thread: LinkHolder<L> | null | undefined): ReadonlyArray<L> {
+  if (thread == null) return [];
+  if (thread.threadLinks !== undefined) return thread.threadLinks;
+  return thread.threadLink === undefined ? [] : [thread.threadLink];
+}
+
+export function linkById<L extends { readonly id: string }>(
+  thread: LinkHolder<L> | null | undefined,
+  linkId: string,
+): L | undefined {
+  return linksOf(thread).find((link) => link.id === linkId);
+}
+
+/** The link that joins `left` and `right`, as `left` holds it, when both still hold it. */
+export function sharedLink(
+  left: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
+  right: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
+): ThreadLink | undefined {
+  if (left.id === right.id) return undefined;
+  return linksOf(left).find(
+    (link) => link.memberIds.includes(right.id) && linkById(right, link.id) !== undefined,
+  );
+}
+
+export function linkedPeers(
+  left: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
+  right: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
+) {
+  return sharedLink(left, right) !== undefined;
+}
+
+/** Whether `actor` is any of `target`'s linked peers. */
+export function isLinkedMember(
+  target: LinkHolder<{ readonly memberIds: ReadonlyArray<ThreadId> }> & { readonly id: ThreadId },
+  actor: ThreadId,
+) {
+  return actor !== target.id && linksOf(target).some((link) => link.memberIds.includes(actor));
+}
+
+export function deniesLinkedThreadMutation(
+  target: Pick<OrchestrationV2ThreadShell, "id" | "threadLink" | "threadLinks">,
+  actor: ThreadId,
+  commandType: string,
+) {
+  return actor === target.id
+    ? linksOf(target).length > 0 &&
+        (commandType === "thread.archive" || commandType === "thread.delete")
+    : isLinkedMember(target, actor);
+}
+
+function linkShell(link: ThreadLink): ThreadLinkShell {
+  return {
+    id: link.id,
+    anchorThreadId: link.anchorThreadId,
+    memberIds: link.memberIds,
+    ...(link.pausedAt === undefined ? {} : { pausedAt: link.pausedAt }),
+  };
+}
+
+/** The shell's link fields; nothing at all for a chat with no link. */
+export function threadLinkShell(
+  thread: Pick<OrchestrationV2AppThread, "threadLink" | "threadLinks">,
+): { threadLink?: ThreadLinkShell; threadLinks?: ReadonlyArray<ThreadLinkShell> } {
+  const links = linksOf(thread);
+  if (links.length === 0) return {};
+  const shells = links.map(linkShell);
+  return { threadLink: shells[0]!, threadLinks: shells };
+}
+
+/**
+ * `thread` holding exactly `links`, with the single field mirroring the first. A chat left with
+ * no link also drops its guard, so it reads as never linked.
+ */
+export function withThreadLinks(
+  thread: OrchestrationV2AppThread,
+  links: ReadonlyArray<ThreadLink>,
+): OrchestrationV2AppThread {
+  const { threadLink: _link, threadLinks: _links, threadLinkGuard: guard, ...unlinked } = thread;
+  if (links.length === 0) return unlinked;
+  return {
+    ...unlinked,
+    threadLink: links[0]!,
+    threadLinks: links,
+    ...(guard === undefined ? {} : { threadLinkGuard: guard }),
+  };
+}
+
+/** `thread` with the copy of `link` it holds replaced. */
+export function withLink(thread: OrchestrationV2AppThread, link: ThreadLink) {
+  return withThreadLinks(
+    thread,
+    linksOf(thread).map((entry) => (entry.id === link.id ? link : entry)),
+  );
+}
+
+export function withGuard(
+  thread: OrchestrationV2AppThread,
+  guard: ThreadLinkGuard | undefined,
+): OrchestrationV2AppThread {
+  const { threadLinkGuard: _guard, ...rest } = thread;
+  return guard === undefined || Object.keys(guard).length === 0
+    ? rest
+    : { ...rest, threadLinkGuard: guard };
+}
+
+/**
+ * `payload` carrying the link state `previous` holds. Routine thread updates are built from
+ * copies that can predate a link change, so only a `threadLinkChanged` event sets link state.
+ */
+export function withLinkStateOf(
+  payload: OrchestrationV2AppThread,
+  previous:
+    | Pick<OrchestrationV2AppThread, "threadLink" | "threadLinks" | "threadLinkGuard">
+    | undefined,
+): OrchestrationV2AppThread {
+  if (
+    payload.threadLink === previous?.threadLink &&
+    payload.threadLinks === previous?.threadLinks &&
+    payload.threadLinkGuard === previous?.threadLinkGuard
+  )
+    return payload;
+  const { threadLink: _link, threadLinks: _links, threadLinkGuard: _guard, ...rest } = payload;
+  return {
+    ...rest,
+    ...(previous?.threadLink === undefined ? {} : { threadLink: previous.threadLink }),
+    ...(previous?.threadLinks === undefined ? {} : { threadLinks: previous.threadLinks }),
+    ...(previous?.threadLinkGuard === undefined
+      ? {}
+      : { threadLinkGuard: previous.threadLinkGuard }),
+  };
+}
+
+/** A committed change to `thread`'s link state; `thread` is the new payload. */
+export function threadLinkEvent(
+  key: string,
+  thread: OrchestrationV2AppThread,
+  now: DateTime.Utc,
+  resumed = false,
+): OrchestrationV2DomainEvent {
+  return {
+    id: EventId.make(`link:${key}:${thread.id}`),
+    threadId: thread.id,
+    type: "thread.metadata-updated",
+    threadLinkChanged: true,
+    ...(resumed ? { threadLinkResumed: true as const } : {}),
+    occurredAt: now,
+    payload: thread,
+  };
+}
+
+export function threadLinkNotice(
+  key: string,
+  thread: OrchestrationV2AppThread,
+  peer: OrchestrationV2AppThread,
+  linked: boolean,
+  now: DateTime.Utc,
+): OrchestrationV2DomainEvent {
+  const id = TurnItemId.make(`link:${key}:${thread.id}`);
+  return {
+    id: EventId.make(`notice:${id}`),
+    threadId: thread.id,
+    type: "turn-item.updated",
+    occurredAt: now,
+    payload: {
+      id,
+      threadId: thread.id,
+      type: "system_notice",
+      message: `${linked ? "Linked with" : "Unlinked from"} “${linkPeerTitle(peer.title)}”`,
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 0,
+      status: "completed",
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+    },
+  };
+}
+
+function clipUtf8(text: string, limit: number) {
+  if (Buffer.byteLength(text) <= limit) return text;
+  // Whole characters only, so a cut never leaves half an emoji.
+  let clipped = "";
+  let bytes = 0;
+  for (const letter of graphemes(text)) {
+    bytes += Buffer.byteLength(letter);
+    if (bytes > limit - 3) break;
+    clipped += letter;
+  }
+  return `${clipped}…`;
+}
+
+export function threadLinkAwareness(input: {
+  peer: Pick<OrchestrationV2AppThread, "id" | "title" | "modelSelection">;
+  directory: string | null;
+  canSend?: boolean;
+}): string {
+  const { peer, directory } = input;
+  const target = /^[a-zA-Z0-9:_-]{1,64}$/u.test(peer.id)
+    ? `to ${peer.id}`
+    : "after finding its ID with t3_thread_list";
+  const tail =
+    input.canSend === false
+      ? "Your mode blocks sends. Read or wait for this chat."
+      : `t3_thread_send ${target} when needed or when its request is done. Skip acknowledgements.`;
+  const title = clipUtf8(linkPeerTitle(peer.title), 40);
+  const model = clipUtf8(plainLinkText(peer.modelSelection.model), 36);
+  const prefix = `SSHCode note: Linked chat “${title}” [${shortLinkId(peer.id)}] (${model})`;
+  const shared =
+    directory === null
+      ? ", separate folders."
+      : `, folder ${clipUtf8(linkText(directory), 300 - Buffer.byteLength(`${prefix}, folder . ${tail}\n\n`))}.`;
+  return `${prefix}${shared} ${tail}\n\n`;
+}
+
+export function inactiveLinkTarget(thread: OrchestrationV2AppThread, now: DateTime.Utc) {
+  return (
+    thread.settledOverride === "settled" ||
+    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+  );
+}
+
+/** Whether a message across `linkId` waits instead of waking `thread`. */
+export function quietLinkTarget(
+  thread: OrchestrationV2AppThread,
+  now: DateTime.Utc,
+  linkId: string,
+) {
+  return (
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null ||
+    inactiveLinkTarget(thread, now) ||
+    linkById(thread, linkId)?.pausedAt !== undefined
+  );
+}
+
+export function quietPeerPrompt(
+  entries: ReadonlyArray<{ peer: ThreadLinkPeer; text: string; senderThreadId: ThreadId }>,
+) {
+  let room = 4_096;
+  const prompts: string[] = [];
+  for (const { peer, text, senderThreadId } of entries) {
+    if (room < 4) break;
+    let prompt = clipUtf8(linkedPeerPrompt(peer, text, senderThreadId), room - 1);
+    // A byte cut at the line boundary must not put the ellipsis outside the quote.
+    const lastLine = prompt.lastIndexOf("\n");
+    if (!prompt.startsWith("> ", lastLine + 1)) {
+      if (!prompt.includes("\n> ")) break;
+      prompt = `${prompt.slice(0, lastLine)}…`;
+    }
+    prompts.push(prompt);
+    room -= Buffer.byteLength(prompt) + 1;
+  }
+  return { text: prompts.join("\n"), count: prompts.length };
+}
+
+/** Puts held linked-chat messages ahead of the owner's next message. */
+export function quietHistoryFrame(history: string) {
+  return `Earlier linked chat messages:\n${history}\n\nUser message:\n`;
+}
+
+export class ThreadLinkDeliveryBlocked extends Schema.TaggedError<ThreadLinkDeliveryBlocked>()(
+  "ThreadLinkDeliveryBlocked",
+  {},
+) {}
+
+const isDeliveryBlocked = Schema.is(ThreadLinkDeliveryBlocked);
+
+export class ThreadLinkMutationDenied extends Schema.TaggedError<ThreadLinkMutationDenied>()(
+  "ThreadLinkMutationDenied",
+  {},
+) {
+  override get message() {
+    return LINK_PEER_WRITE_DENIED;
+  }
+}
+
+const isMutationDenied = Schema.is(ThreadLinkMutationDenied);
+
+function hasLinkError(error: unknown, check: (value: unknown) => boolean): boolean {
+  return (
+    check(error) ||
+    (typeof error === "object" &&
+      error !== null &&
+      "cause" in error &&
+      error.cause !== error &&
+      hasLinkError(error.cause, check))
+  );
+}
+
+export function isThreadLinkDeliveryBlocked(error: unknown): boolean {
+  return hasLinkError(error, isDeliveryBlocked);
+}
+
+export function isThreadLinkMutationDenied(error: unknown): boolean {
+  return hasLinkError(error, isMutationDenied);
+}
+
+export function activeLinkAfterOwnerInput(link: ThreadLink) {
+  const { chatOnlyWakes: _wakes, chatOnlySince: _since, pausedAt: _pausedAt, ...active } = link;
+  return active;
+}
+
+// Link traffic, by prefix: every t3_thread_* and t3_pending_request_* tool and (later) the folder
+// tool, whether the call succeeded or was refused.
+const chatTransport =
+  /(?:^|[^a-z0-9])(?:t3_thread_[a-z0-9_]*|t3_pending_request_[a-z0-9_]*|t3_link_files)$/iu;
+
+export function isLinkWorkTool(item: OrchestrationV2TurnItem) {
+  if (item.startedAt === null) return false;
+  switch (item.type) {
+    // A shell call counts as work, even if the command itself is a no-op.
+    case "command_execution":
+    case "file_change":
+    case "file_search":
+    case "web_search":
+      return true;
+    case "dynamic_tool": {
+      const name = item.toolName ?? undefined;
+      const dispatch = resolveT3McpDispatch(name, item.input);
+      const tool = dispatch?.tool ?? resolveT3McpToolId(name) ?? name;
+      const args = dispatch?.input ?? item.input;
+      if (
+        tool === undefined ||
+        tool === T3_MCP_DISPATCH_TOOL ||
+        chatTransport.test(tool) ||
+        (tool === "team_board" &&
+          !(typeof args === "object" && args !== null && "post" in args && args.post != null))
+      )
+        return false;
+      // Looking up tools is never work, whatever the harness calls it or searches for.
+      return !/(?:^|[^a-z0-9])(?:tool_?search|search_?tools)(?:$|[^a-z0-9])/iu.test(tool);
+    }
+    default:
+      return false;
+  }
+}
+
+/**
+ * The Link notes a turn on `providerThreadId` still needs, one per peer. Each receipt names that
+ * provider thread and the note's text, so a fresh native session (model or provider switch)
+ * gets the notes once, and a note comes again only when its own text changes.
+ */
+export const prepareThreadLinkAwareness = Effect.fnUntraced(function* (
+  thread: OrchestrationV2AppThread,
+  projections: Pick<ProjectionStore.ProjectionStoreV2Shape, "getThread">,
+  providerThreadId: ProviderThreadId,
+) {
+  const notes: Array<{ linkId: ThreadLink["id"]; key: string; text: string }> = [];
+  for (const link of linksOf(thread)) {
+    const peerId = link.memberIds.find((id) => id !== thread.id);
+    if (peerId === undefined) continue;
+    const peer = yield* projections.getThread(peerId).pipe(Effect.orElseSucceed(() => undefined));
+    if (peer === undefined || linkById(peer, link.id) === undefined) continue;
+    const text = threadLinkAwareness({
+      peer,
+      directory: link.workspace.directory,
+      canSend: exceededDispatchModeLimit(thread, peer) === undefined,
+    });
+    const key = `${providerThreadId}\n${text}`;
+    if (link.awarenessReceipt !== key) notes.push({ linkId: link.id, key, text });
+  }
+  return notes;
+});
+
+export interface ThreadLinkAwarenessReceipt {
+  readonly threadId: ThreadId;
+  /** One receipt per link whose note this turn carried. */
+  readonly receipts?: ReadonlyArray<{ readonly linkId: ThreadLink["id"]; readonly key: string }>;
+}

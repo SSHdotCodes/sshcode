@@ -8,6 +8,7 @@ import {
   type ServerProviderSlashCommand,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import { unavailableGoogleLimits } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -34,6 +35,7 @@ import {
 } from "@t3tools/provider-core/server/snapshotProbe";
 
 import { antigravityThinkingConfig } from "./acp/AntigravityAcpSupport.ts";
+import { agyUsageToLimits, type AgyUsageRead } from "./antigravityCliUsageLimits.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -201,6 +203,11 @@ interface AntigravityProviderOptions {
   }) => Effect.Effect<ProviderMaintenanceCapabilities>;
   /** Auth type and label published once a session authenticates. */
   readonly auth?: { readonly type: string; readonly label: string };
+  /** Reads Google subscription limits; without it a Google sign-in shows they are not shared. */
+  readonly usageLimits?: {
+    readonly probe: Effect.Effect<{ readonly read: AgyUsageRead; readonly checkedAt: string }>;
+    readonly clear: Effect.Effect<void>;
+  };
 }
 
 /**
@@ -220,6 +227,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     ? `Antigravity is installed. Connect with ${options.auth.label} to load models.`
     : AUTH_UNCHECKED_MESSAGE;
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const usageProbe = settings.enabled && !usesCredentials ? options.usageLimits : undefined;
+  const signedOutLimits = (at: string) =>
+    makeUnavailableUsageLimits({ checkedAt: at, reason: "unsupported", message: signInMessage });
   const initialDraft = {
     ...buildServerProvider({
       presentation: {
@@ -243,7 +253,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           : "Antigravity is disabled in SSHCode settings.",
       },
     }),
-    ...(settings.enabled && !usesCredentials
+    // A probed instance publishes its first reading instead.
+    ...(settings.enabled && !usesCredentials && usageProbe === undefined
       ? { usageLimits: unavailableGoogleLimits(checkedAt) }
       : {}),
     setup: { canAuthenticate: true, canInstall: true },
@@ -368,6 +379,39 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     haveSettingsChanged: () => false,
     initialSnapshot: () => getSnapshot,
     checkProvider: checkProvider(),
+    ...(usageProbe === undefined
+      ? {}
+      : {
+          checkUsageLimits: Effect.gen(function* () {
+            const { draft } = yield* SubscriptionRef.get(metadata);
+            const read =
+              draft.auth.status === "unauthenticated"
+                ? undefined
+                : yield* usageProbe.probe.pipe(
+                    Effect.map(({ read, checkedAt }) =>
+                      agyUsageToLimits(
+                        read,
+                        checkedAt,
+                        draft.models.map((model) => model.slug),
+                      ),
+                    ),
+                  );
+            const signedOut = signedOutLimits(DateTime.formatIso(yield* DateTime.now));
+            // Snapshots come from the draft, so the reading lives there too. A sign-out
+            // during the read wins over it.
+            const state = yield* SubscriptionRef.updateAndGet(metadata, (current) => ({
+              ...current,
+              draft: {
+                ...current.draft,
+                usageLimits:
+                  read === undefined || current.draft.auth.status === "unauthenticated"
+                    ? (current.draft.usageLimits ?? signedOut)
+                    : read,
+              },
+            }));
+            return state.draft.usageLimits ?? signedOut;
+          }),
+        }),
     enrichSnapshot: ({ publishSnapshot }) =>
       SubscriptionRef.changes(metadata).pipe(
         Stream.runForEach((state) =>
@@ -518,9 +562,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             skills: [],
             workspaceSnapshots: [],
             supportsTextGeneration: false,
+            // The last reading belonged to the account that signed out.
+            ...(usageProbe === undefined ? {} : { usageLimits: signedOutLimits(updatedAt) }),
           },
         }) satisfies AntigravityProviderState,
     );
+    if (usageProbe !== undefined) yield* usageProbe.clear;
     discoveredSkills.clear();
     workspaceCommands.clear();
     thinkingLevels.clear();

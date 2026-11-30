@@ -1523,13 +1523,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
 
   const content = (
     <View className="flex-1">
-      {props.selectedThread.source.comparison ? (
-        <ComparisonMembers
-          comparison={props.selectedThread.source.comparison}
-          environmentId={props.environmentId}
-          threadId={props.selectedThread.id}
-        />
-      ) : null}
       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
       {showContent ? (
         <View
@@ -1684,6 +1677,20 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       ) : (
         <View className="flex-1" />
       )}
+
+      {/* The comparison bar sits below the navigation header. */}
+      <View
+        pointerEvents="box-none"
+        style={{ position: "absolute", top: navigationHeaderHeight, left: 0, right: 0 }}
+      >
+        {props.selectedThread.source.comparison ? (
+          <ComparisonMembers
+            comparison={props.selectedThread.source.comparison}
+            environmentId={props.environmentId}
+            threadId={props.selectedThread.id}
+          />
+        ) : null}
+      </View>
 
       {showContent ? (
         <ThreadBrowserFloat

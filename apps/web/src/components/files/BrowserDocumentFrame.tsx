@@ -24,7 +24,11 @@ import {
 } from "@t3tools/shared/keybindings";
 import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 
+import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import { useOpenLink } from "~/browser/useOpenLink";
+import { Button } from "~/components/ui/button";
+import { toastManager } from "~/components/ui/toast";
+import { downloadEnvironmentFile } from "~/lib/environmentDownload";
 import { ExpandedImageDialog } from "~/components/chat/ExpandedImageDialog";
 import type { ExpandedImagePreview } from "~/components/chat/ExpandedImagePreview";
 import { useHtmlRenderTheme } from "~/hooks/useHtmlRenderTheme";
@@ -32,15 +36,11 @@ import { shortcutConflictKey } from "~/keybindings";
 import { useOpenChangeRequestLink } from "~/lib/openPullRequestLink";
 import { readLocalApi } from "~/localApi";
 import { cn } from "~/lib/utils";
+import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server";
 
-/**
- * Chromium's viewer opens with its own toolbar, a thumbnail rail and a small
- * zoom. The panel header is the only chrome we want, so ask for the page
- * alone, fitted to the panel width. Pinch and keyboard zoom, scrolling, text
- * selection and find still work inside the frame.
- */
-const PDF_VIEWER_FRAGMENT = "#toolbar=0&view=FitH";
+import { documentFrameProps } from "./documentFrameProps";
+import { FileSurfaceFailure, FileSurfaceLoading } from "./fileSurfaceChrome";
 
 /**
  * Shortcuts that still work while a focused HTML render holds the keyboard.
@@ -86,34 +86,53 @@ export function BrowserDocumentFrame(props: {
   /** The thread an HTML render's links open beside. */
   readonly threadRef?: ScopedThreadRef | undefined;
 }) {
-  const className = "min-h-0 flex-1 border-0 bg-white";
-  return props.pdf ? (
-    // oxlint-disable-next-line react/iframe-missing-sandbox -- the built-in PDF viewer needs an unsandboxed frame.
+  const themed = !props.pdf && props.htmlRender;
+  const encryptedPdf = props.pdf && isEncryptedEnvironmentUrl(props.src);
+  const display = useEnvironmentObjectUrl(themed || encryptedPdf ? null : props.src, "text/html");
+  if (encryptedPdf) {
+    return (
+      <div className="flex min-h-0 flex-1 items-center justify-center">
+        <Button
+          variant="secondary"
+          onClick={() => {
+            void downloadEnvironmentFile(props.src, props.title).catch((error: unknown) => {
+              toastManager.add({
+                type: "error",
+                title: "Could not download PDF",
+                description: error instanceof Error ? error.message : undefined,
+              });
+            });
+          }}
+        >
+          Download PDF
+        </Button>
+      </div>
+    );
+  }
+  if (themed) {
+    return (
+      <HtmlRenderDocument
+        key={props.src}
+        src={props.src}
+        title={props.title}
+        threadRef={props.threadRef}
+        className="min-h-0 flex-1"
+      />
+    );
+  }
+  if (display.error) return <FileSurfaceFailure message={display.error.message} />;
+  if (display.url === null) return <FileSurfaceLoading />;
+  const frame = documentFrameProps(display.url, props.pdf ? "pdf" : "html", {
+    scriptsAllowed: props.scriptsAllowed,
+    encrypted: display.encrypted,
+  });
+  return (
     <iframe
-      key={props.src}
-      src={`${props.src}${PDF_VIEWER_FRAGMENT}`}
+      key={frame.src}
+      src={frame.src}
       title={props.title}
-      className={className}
-    />
-  ) : props.htmlRender ? (
-    <HtmlRenderDocument
-      key={props.src}
-      src={props.src}
-      title={props.title}
-      threadRef={props.threadRef}
-      className="min-h-0 flex-1"
-    />
-  ) : (
-    <iframe
-      key={props.src}
-      src={props.src}
-      title={props.title}
-      className={className}
-      sandbox={
-        props.scriptsAllowed === false
-          ? "allow-forms allow-popups allow-downloads"
-          : "allow-scripts allow-forms allow-popups allow-downloads"
-      }
+      className="min-h-0 flex-1 border-0 bg-white"
+      sandbox={frame.sandbox}
     />
   );
 }
@@ -137,7 +156,8 @@ export function HtmlRenderDocument(props: {
 }) {
   const theme = useHtmlRenderTheme();
   const frameRef = useRef<HTMLIFrameElement>(null);
-  const [src] = useState(() => `${props.src.split("#", 1)[0]}${htmlRenderThemeFragment(theme)}`);
+  const [source] = useState(() => `${props.src.split("#", 1)[0]}${htmlRenderThemeFragment(theme)}`);
+  const display = useEnvironmentObjectUrl(source, "text/html");
   const [loaded, setLoaded] = useState(false);
   const [expandedImage, setExpandedImage] = useState<ExpandedImagePreview | null>(null);
   const postTheme = () => {
@@ -207,6 +227,7 @@ export function HtmlRenderDocument(props: {
   // other link follows "Open links in", and Cmd/Ctrl-click goes to the system
   // browser. Without a thread there is no panel, so it goes to the browser.
   const open = useEffectEvent((url: string, modifiers: { metaKey: boolean; ctrlKey: boolean }) => {
+    if (isEncryptedEnvironmentUrl(url)) return;
     // The modifier's destination needs no saved setting, so it never waits on one.
     if (modifiers.metaKey || modifiers.ctrlKey) {
       void readLocalApi()
@@ -315,14 +336,17 @@ export function HtmlRenderDocument(props: {
     window.addEventListener("message", resize);
     return () => window.removeEventListener("message", resize);
   }, [onContentHeight]);
+  if (display.error) return <FileSurfaceFailure message={display.error.message} />;
+  if (display.url === null) return <FileSurfaceLoading />;
+  const frame = documentFrameProps(display.url, "html-render");
   return (
     <>
       <iframe
         ref={frameRef}
-        src={src}
+        src={frame.src}
         title={props.title}
         // Never allow-same-origin: the opaque origin keeps the page out of the app's session.
-        sandbox="allow-scripts allow-forms"
+        sandbox={frame.sandbox}
         loading="lazy"
         onLoad={() => {
           setLoaded(true);

@@ -1,3 +1,4 @@
+import { environmentFetch } from "../../lib/environmentFetch";
 import {
   DESKTOP_MEDIA_MAX_BYTES,
   AuthFilesystemReadScope,
@@ -21,7 +22,7 @@ export async function readBoundedDesktopMedia(
   url: string,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
-  const response = await fetch(url, { signal });
+  const response = await environmentFetch(url, { signal });
   if (!response.ok || response.headers.get("content-type")?.toLowerCase().startsWith("text/html"))
     throw new Error("Media could not be loaded.");
   const length = Number(response.headers.get("content-length"));

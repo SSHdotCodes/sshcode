@@ -1268,6 +1268,7 @@ it.effect("acknowledges a board steer only after the existing provider turn acce
       const worker = yield* EffectWorker.OrchestrationEffectExecutorV2;
       const request = worker.execute({
         ...restartEffect(now, { type: "detach" }),
+        commandId: CommandId.make(`team-board:${notice.id}`),
         request: {
           type: "provider-turn.steer",
           providerSessionId: oldSessionId,

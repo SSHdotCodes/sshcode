@@ -533,6 +533,179 @@ describe("family inventories and late metadata", () => {
   });
   const model = (slug: string) => ({ slug, name: slug, isCustom: false, capabilities: null });
 
+  it("files registry and Claude-compatible models by maker and retires older releases", async () => {
+    const {
+      modelRankingFamily,
+      modelFamilySupersessions,
+      modelRankingCatalog,
+      modelRankingRows,
+      modelRankingSelectionKey,
+    } = await import("./modelRankings.ts");
+    const registry = ProviderDriverKind.make("acpRegistry");
+    const devin = {
+      ...snapshot("devin-fixture", [model("swe-1-7-medium"), model("swe-2-high")]),
+      driver: registry,
+    };
+    const vibe = {
+      ...snapshot("vibe-fixture", [model("devstral-1-small"), model("devstral-2-large")]),
+      driver: registry,
+    };
+    const hermes = {
+      ...snapshot("hermes-fixture", [
+        model("inkling"),
+        model("inkling-2-small"),
+        model("custom:tencent:hy4-flash-dev"),
+        model("opaque"),
+      ]),
+      driver: registry,
+    };
+    const compatible = {
+      ...snapshot("compatible-fixture", [model("hy4-flash-dev"), model("opaque")]),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Claude-compatible endpoint",
+    };
+    const unrelated = { ...snapshot("other-fixture", [model("opaque")]), driver: registry };
+    const providers = [devin, vibe, hermes, compatible, unrelated];
+    expect(
+      providers.map((provider) =>
+        provider.models.map((item) => modelRankingFamily(item, provider)),
+      ),
+    ).toEqual([
+      ["swe", "swe"],
+      ["mistral", "mistral"],
+      ["inkling", "inkling", "hy", "instance:hermes-fixture"],
+      ["hy", "instance:compatible-fixture"],
+      ["instance:other-fixture"],
+    ]);
+    expect(
+      ["codestral-2", "ministral-3"].map((slug) => modelRankingFamily({ slug }, vibe)),
+    ).toEqual(["mistral", "mistral"]);
+    expect(modelRankingFamily({ slug: "opus[1m]" }, compatible)).toBe("claude:opus");
+    expect(modelRankingFamily({ slug: "opaque", subProvider: "Anthropic" }, compatible)).toBe(
+      "instance:compatible-fixture",
+    );
+    const superseded = modelFamilySupersessions(providers);
+    for (const [provider, older, newer] of [
+      [devin, "swe-1-7-medium", "swe-2-high"],
+      [vibe, "devstral-1-small", "devstral-2-large"],
+      [hermes, "inkling", "inkling-2-small"],
+    ] as const) {
+      expect(
+        superseded.get(modelRankingSelectionKey({ instanceId: provider.instanceId, model: older })),
+      ).toEqual({
+        instanceId: provider.instanceId,
+        model: newer,
+      });
+    }
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: Object.fromEntries(
+        providers.map((provider) => [
+          provider.instanceId,
+          { driver: provider.driver, enabled: true },
+        ]),
+      ),
+    };
+    const rows = modelRankingRows(
+      emptyModelRankingCategory("review", "Review"),
+      modelRankingCatalog(settings, providers),
+      providers,
+    );
+    expect(rows.map((row) => row.entry)).toEqual(
+      expect.arrayContaining(
+        ["swe", "mistral", "inkling", "hy"].map((family) => expect.objectContaining({ family })),
+      ),
+    );
+  });
+
+  it("recovers misfiled family selections while preserving archived and family-only rankings", async () => {
+    const {
+      migrateModelRankings,
+      modelRankingTierLookup,
+      modelRankingCatalog,
+      currentModelRankingCandidate,
+    } = await import("./modelRankings.ts");
+    const registry = ProviderDriverKind.make("acpRegistry");
+    const devin = { ...snapshot("devin-fixture", [model("swe-2-high")]), driver: registry };
+    const vibe = { ...snapshot("vibe-fixture", [model("devstral-2")]), driver: registry };
+    const compatible = {
+      ...snapshot("compatible-fixture", [model("hy4-flash-dev")]),
+      driver: ProviderDriverKind.make("claudeAgent"),
+    };
+    const providers = [devin, vibe, compatible];
+    const instances = Object.fromEntries(
+      providers.map((provider) => [
+        provider.instanceId,
+        { driver: provider.driver, enabled: true },
+      ]),
+    );
+    const source = (id: string, provider: ServerProvider, tier: "S" | "A" | "B") => ({
+      id,
+      label: id,
+      tier,
+      note: `saved ${id}`,
+      selection: { instanceId: provider.instanceId, model: provider.models[0]!.slug },
+    });
+    const oldDevin = source("devin", devin, "A");
+    const archived = [
+      { ...oldDevin, selection: { ...oldDevin.selection, model: "swe-1-7-medium" } },
+      source("vibe", vibe, "B"),
+      source("hy", compatible, "S"),
+    ];
+    const comparisons = [{ left: "devin", right: "vibe", result: "left" as const }];
+    const previous: ModelRankingCategory = {
+      ...emptyModelRankingCategory("review", "Review"),
+      entries: [
+        {
+          id: "devin",
+          family: "provider:acpRegistry",
+          label: "Registry",
+          tier: "S",
+          note: "edited Devin",
+        },
+        { id: "hy", family: "claude", label: "Claude", tier: "A", note: "edited Hy" },
+      ],
+      order: ["devin", "hy"],
+      legacy: { entries: archived, order: ["devin", "vibe", "hy"], comparisons },
+    };
+    const { legacy: _legacy, ...withoutArchive } = { ...previous, id: "family-only" };
+    const migrated = migrateModelRankings([previous, withoutArchive], instances, providers);
+    expect(
+      migrated[0]?.entries.map((entry) => [
+        entry.id,
+        "family" in entry && entry.family,
+        entry.tier,
+        entry.note,
+      ]),
+    ).toEqual([
+      ["devin", "swe", "S", "edited Devin"],
+      ["vibe", "mistral", "B", "saved vibe"],
+      ["hy", "hy", "A", "edited Hy"],
+    ]);
+    expect(migrated[0]?.order).toEqual(["devin", "hy", "vibe"]);
+    expect(migrated[0]?.comparisons).toEqual(comparisons);
+    expect(migrated[0]?.legacy?.entries).toEqual(archived);
+    expect(migrated[0]?.legacy?.families).toEqual(previous.entries);
+    expect(migrateModelRankings([previous], instances)).toEqual([previous]);
+    expect(migrated[1]).toBe(withoutArchive);
+    const catalog = modelRankingCatalog(
+      { ...DEFAULT_SERVER_SETTINGS, providerInstances: instances },
+      providers,
+    );
+    expect(currentModelRankingCandidate(withoutArchive.entries[1]!, catalog)).toMatchObject({
+      family: "hy",
+      selection: { instanceId: compatible.instanceId, model: "hy4-flash-dev" },
+    });
+    const tierOf = modelRankingTierLookup(migrated, instances, providers, withoutArchive.id);
+    expect(tierOf(devin.instanceId, "swe-2-high")).toBe("S");
+    expect(tierOf(vibe.instanceId, "devstral-2")).toBe("S");
+    expect(tierOf(compatible.instanceId, "hy4-flash-dev")).toBe("A");
+    const readBack = decodeSettings(
+      encodeSettings({ ...DEFAULT_SERVER_SETTINGS, modelRankings: migrated }),
+    );
+    expect(migrateModelRankings(readBack.modelRankings, instances, providers)).toEqual(migrated);
+  });
+
   it.each(["another instance", "another route"])(
     "chooses the newest family release on %s before defaults or lexical ordering",
     async (location) => {

@@ -1,7 +1,9 @@
+import type { AssetResource } from "@t3tools/contracts";
 import type { ChatFileAttachment } from "@t3tools/contracts";
 import type { Directory } from "expo-file-system";
 import type { SharingOptions } from "expo-sharing";
 
+import { downloadEnvironmentFile, environmentFileIdentity } from "./environmentFileCache";
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { uuidv4 } from "./uuid";
 
@@ -200,6 +202,7 @@ export function nativeViewerErrorMessage(cause: unknown): string {
 export async function openAttachmentInViewer(input: {
   readonly uri: string;
   readonly attachment: AttachmentFileMetadata;
+  readonly resource?: AssetResource | null | undefined;
   readonly signal: AbortSignal;
 }): Promise<void> {
   const { File } = await import("expo-file-system");
@@ -210,7 +213,12 @@ export async function openAttachmentInViewer(input: {
     if (/^(file|content):/.test(input.uri)) {
       await new File(input.uri).copy(cached.file);
     } else {
-      await File.downloadFileAsync(input.uri, cached.file, { signal: input.signal });
+      await downloadEnvironmentFile(
+        input.uri,
+        cached.file,
+        environmentFileIdentity(input.resource),
+        { signal: input.signal },
+      );
     }
     if (input.signal.aborted) return;
     const endHandoff = beginForegroundHandoff();
@@ -234,17 +242,19 @@ export async function openAttachmentInViewer(input: {
 export async function downloadAttachmentForPreview(input: {
   readonly url: string;
   readonly attachment: AttachmentFileMetadata;
+  readonly resource?: AssetResource | null | undefined;
   readonly signal: AbortSignal;
 }): Promise<AttachmentPreviewFile | null> {
   if (input.signal.aborted) return null;
-  const { File } = await import("expo-file-system");
   const cached = await createCachedAttachmentFile(input.attachment);
   try {
     if (input.signal.aborted) {
       cached.preview.dispose();
       return null;
     }
-    await File.downloadFileAsync(input.url, cached.file, { signal: input.signal });
+    await downloadEnvironmentFile(input.url, cached.file, environmentFileIdentity(input.resource), {
+      signal: input.signal,
+    });
     if (input.signal.aborted) {
       cached.preview.dispose();
       return null;
@@ -264,6 +274,7 @@ export async function downloadAttachmentForPreview(input: {
 export async function downloadAndShareAttachment(input: {
   readonly url: string;
   readonly attachment: AttachmentFileMetadata;
+  readonly resource?: AssetResource | null | undefined;
   readonly signal: AbortSignal;
   readonly sourceIdentifier?: string;
 }): Promise<void> {
@@ -295,6 +306,7 @@ export async function withLocalMediaFile<T>(
   input: {
     readonly uri: string;
     readonly attachment: AttachmentFileMetadata;
+    readonly resource?: AssetResource | null | undefined;
     readonly signal: AbortSignal;
     /** Download progress from 0 to 1, when the server sends a length. */
     readonly onProgress?: (fraction: number) => void;
@@ -311,17 +323,15 @@ export async function withLocalMediaFile<T>(
       } else if (/^data:/i.test(input.uri)) {
         cached.file.write(dataUriBytes(input.uri));
       } else {
-        const report = input.onProgress;
-        await File.downloadFileAsync(input.uri, cached.file, {
-          signal: input.signal,
-          ...(report
-            ? {
-                onProgress: ({ bytesWritten, totalBytes }) => {
-                  if (totalBytes > 0) report(Math.min(1, bytesWritten / totalBytes));
-                },
-              }
-            : {}),
-        });
+        await downloadEnvironmentFile(
+          input.uri,
+          cached.file,
+          environmentFileIdentity(input.resource),
+          {
+            signal: input.signal,
+            onProgress: input.onProgress,
+          },
+        );
       }
     } catch (cause) {
       if (input.signal.aborted) return null;
@@ -339,6 +349,7 @@ export async function withLocalMediaFile<T>(
 export async function shareLocalAttachment(input: {
   readonly uri: string;
   readonly attachment: AttachmentFileMetadata;
+  readonly resource?: AssetResource | null | undefined;
   readonly signal: AbortSignal;
   readonly sourceIdentifier?: string;
 }): Promise<void> {
@@ -368,6 +379,7 @@ export async function shareLocalAttachment(input: {
 export async function shareGeneratedAttachment(input: {
   readonly bytes: Uint8Array;
   readonly attachment: AttachmentFileMetadata;
+  readonly resource?: AssetResource | null | undefined;
   readonly signal: AbortSignal;
 }): Promise<boolean> {
   // An unavailable share sheet is a refusal for the caller, not a failure.

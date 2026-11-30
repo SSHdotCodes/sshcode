@@ -1,0 +1,208 @@
+import { assert, it } from "@effect/vitest";
+import {
+  CommandId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ThreadId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderThread,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+
+const layerStores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
+const layerTest = Layer.mergeAll(
+  EventSink.layer.pipe(Layer.provide(layerStores)),
+  layerStores,
+  IdAllocator.layer,
+);
+const providerInstanceId = ProviderInstanceId.make("antigravity");
+const threadId = ThreadId.make("thread:native-metadata-status");
+
+// ACP's record, written through the same run and session-pump paths as Muse's.
+const delivered = { sessionId: "acp-1", blocks: { mode: "a".repeat(32) } };
+
+/** A thread with one provider thread holding ACP's delivered record. */
+const seedProviderThread = Effect.gen(function* () {
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const eventSink = yield* EventSink.EventSinkV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const modelSelection = { instanceId: providerInstanceId, model: "gemini" };
+  const appThread: OrchestrationV2AppThread = {
+    createdBy: "user",
+    creationSource: "web",
+    id: threadId,
+    projectId: yield* idAllocator.allocate.project({ fixtureName: "native-metadata-status" }),
+    title: "Native metadata",
+    providerInstanceId,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+  };
+  const thread: OrchestrationV2ProviderThread = {
+    id: ProviderThreadId.make("provider-thread:native-metadata-status"),
+    driver: ProviderDriverKind.make("antigravity"),
+    providerInstanceId,
+    providerSessionId: ProviderSessionId.make("session:native-metadata-status"),
+    appThreadId: threadId,
+    ownerNodeId: null,
+    nativeThreadRef: null,
+    nativeConversationHeadRef: null,
+    status: "active",
+    firstRunOrdinal: 1,
+    lastRunOrdinal: 1,
+    handoffIds: [],
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    nativeMetadata: { acpInstructions: delivered },
+  };
+  const threadUpdate = Effect.fnUntraced(function* (payload: OrchestrationV2ProviderThread) {
+    return {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-thread.updated",
+      threadId,
+      providerInstanceId,
+      occurredAt: now,
+      payload,
+    } satisfies OrchestrationV2DomainEvent;
+  });
+  const stored = projections
+    .getThreadRecords(threadId, ["providerThreads"])
+    .pipe(Effect.map((records) => records.providerThreads[0]));
+  yield* eventSink.write({
+    events: [
+      {
+        id: yield* idAllocator.allocate.event({ threadId }),
+        type: "thread.created",
+        threadId,
+        providerInstanceId,
+        occurredAt: now,
+        payload: appThread,
+      },
+      yield* threadUpdate(thread),
+    ],
+  });
+
+  return { eventSink, now, thread, threadUpdate, stored };
+});
+
+it.effect("a status write keeps the stored native metadata and reading of its native session", () =>
+  Effect.gen(function* () {
+    const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
+    // The session pump stores a compaction mark and a smaller reading; the run still holds `thread`.
+    const compacted = {
+      ...thread,
+      nativeMetadata: { acpInstructions: { ...delivered, compacted: true as const } },
+      contextUsage: { usedTokens: 31_382 },
+    };
+    yield* eventSink.write({ events: [yield* threadUpdate(compacted)] });
+
+    // The run's final write carries its older copy; the mark and reading stay, the status lands.
+    yield* eventSink.writeWithEffects({
+      events: [
+        yield* threadUpdate(EventSink.providerThreadStatusWrite({ ...thread, status: "idle" })),
+      ],
+      effects: [],
+    });
+    const afterFinal = yield* stored;
+    assert.strictEqual(afterFinal?.status, "idle");
+    assert.deepStrictEqual(afterFinal?.nativeMetadata, compacted.nativeMetadata);
+    assert.strictEqual(afterFinal?.contextUsage?.usedTokens, 31_382);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("an adapter update after a session-scoped one is written as sent", () =>
+  Effect.gen(function* () {
+    const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
+    yield* eventSink.write({
+      events: [yield* threadUpdate({ ...thread, contextUsage: { usedTokens: 500_000 } })],
+    });
+    // The run's in-turn update starts from its older copy and removes a key on purpose.
+    const inTurn = { ...thread, nativeMetadata: {}, contextUsage: { usedTokens: 30_000 } };
+    yield* eventSink.writeWithEffects({ events: [yield* threadUpdate(inTurn)], effects: [] });
+    const after = yield* stored;
+    assert.deepStrictEqual(after?.nativeMetadata, {});
+    assert.strictEqual(after?.contextUsage?.usedTokens, 30_000);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a status write for a replaced native session writes its own metadata", () =>
+  Effect.gen(function* () {
+    const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
+    const nativeThreadRef = {
+      driver: ProviderDriverKind.make("antigravity"),
+      nativeId: "acp-2",
+      strength: "strong" as const,
+    };
+    const replaced = {
+      ...thread,
+      nativeThreadRef,
+      nativeMetadata: { acpInstructions: { sessionId: "acp-2" } },
+      contextUsage: null,
+    };
+    yield* eventSink.write({
+      events: [yield* threadUpdate(EventSink.providerThreadStatusWrite(replaced))],
+    });
+    const after = yield* stored;
+    assert.deepStrictEqual(after?.nativeThreadRef, nativeThreadRef);
+    assert.deepStrictEqual(after?.nativeMetadata, replaced.nativeMetadata);
+    assert.isUndefined(after?.contextUsage ?? undefined);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("Stop's settle keeps a mark and reading stored after it read the row", () =>
+  Effect.gen(function* () {
+    const { eventSink, now, thread, threadUpdate, stored } = yield* seedProviderThread;
+    // Stop racing a compaction: the settle copies the row it read, a mark and a smaller
+    // reading land before it commits, and the command keeps them.
+    const read = { ...thread, status: "active" as const };
+    const marked = {
+      ...read,
+      nativeMetadata: { acpInstructions: { sessionId: "acp-1", compacted: true as const } },
+      contextUsage: { usedTokens: 31_382 },
+    };
+    yield* eventSink.write({ events: [yield* threadUpdate(marked)] });
+    yield* eventSink.commitCommand({
+      commandId: CommandId.make("command:native-metadata-status:stop"),
+      threadId,
+      commandType: "thread.background-work.settle",
+      acceptedAt: now,
+      events: [
+        yield* threadUpdate(
+          EventSink.providerThreadStatusWrite({ ...read, status: "idle" as const }),
+        ),
+      ],
+      effects: [],
+    });
+    const afterStop = yield* stored;
+    assert.strictEqual(afterStop?.status, "idle");
+    assert.deepStrictEqual(afterStop?.nativeMetadata, marked.nativeMetadata);
+    assert.strictEqual(afterStop?.contextUsage?.usedTokens, 31_382);
+  }).pipe(Effect.provide(layerTest)),
+);

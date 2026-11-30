@@ -1,3 +1,4 @@
+import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveViewedImageAsset } from "@t3tools/client-runtime/work-log/presentation";
 import { type EnvironmentId, type OrchestrationMessageContext, ThreadId } from "@t3tools/contracts";
@@ -588,7 +589,8 @@ function CardImageBlock({
     [image.path, threadId, workspaceRoot],
   );
   const assetState = useAssetUrlState(environmentId, viewed?.resource ?? null);
-  const src = assetState._tag === "Success" ? assetState.url : null;
+  const signedUrl = assetState._tag === "Success" ? assetState.url : null;
+  const { url: src } = useEnvironmentObjectUrl(signedUrl);
 
   if (!src) {
     return (
@@ -607,7 +609,7 @@ function CardImageBlock({
           index: 0,
           images: [
             {
-              src,
+              src: signedUrl,
               name: image.alt,
               ...(viewed
                 ? {

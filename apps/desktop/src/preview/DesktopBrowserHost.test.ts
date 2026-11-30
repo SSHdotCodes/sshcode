@@ -6,6 +6,7 @@ import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeEvents from "node:events";
 
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
@@ -15,6 +16,17 @@ const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeCdpReply = Schema.decodeUnknownSync(
   Schema.fromJsonString(Schema.Struct({ id: Schema.Number })),
 );
+const decodeCdpOutcome = (message: string) => {
+  const reply = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Struct({
+        id: Schema.Number,
+        error: Schema.optional(Schema.Struct({ message: Schema.String })),
+      }),
+    ),
+  )(message);
+  return reply.error ? { id: reply.id, error: reply.error.message } : { id: reply.id };
+};
 const key = { threadId: "thread-1", tabId: "tab-1" };
 /** Sends a page command whose id the fake debugger records as it receives it. */
 const command = (
@@ -220,6 +232,64 @@ describe("DesktopBrowserHost", () => {
       debuggee.releaseFirst();
       expect(yield* Queue.take(replies)).toBe(2);
       expect(debuggee.sent).toEqual([1, 2, 3]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("marks a tab capturing while its screenshot is in flight", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const marks = yield* Queue.unbounded<boolean>();
+      yield* host.captures.pipe(
+        Stream.runForEach((capture) => Queue.offer(marks, capture.capturing)),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const replies = yield* watchReplies(host);
+
+      yield* command(host, 1, "Page.captureScreenshot");
+      expect(yield* Queue.take(marks)).toBe(true);
+      debuggee.releaseFirst();
+      expect(yield* Queue.take(replies)).toBe(1);
+      expect(yield* Queue.take(marks)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("fails a screenshot the page never answers without sending another beside it", () =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.make;
+      const debuggee = makeDebuggee();
+      host.attach(key, debuggee.tab);
+      const replies = yield* Queue.unbounded<{ id: number; error?: string }>();
+      yield* host.events.pipe(
+        Stream.map((line) => decodeEvent(new TextDecoder().decode(line))),
+        Stream.runForEach((event) =>
+          event.type === "cdp"
+            ? Queue.offer(replies, decodeCdpOutcome(event.message))
+            : Effect.void,
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+
+      yield* command(host, 1, "Page.captureScreenshot");
+      yield* command(host, 2, "Page.captureScreenshot");
+      yield* TestClock.adjust(DesktopBrowserHost.SCREENSHOT_TIMEOUT);
+      const timedOut = [yield* Queue.take(replies), yield* Queue.take(replies)];
+      expect(timedOut.map((reply) => reply.id).toSorted()).toEqual([1, 2]);
+      for (const reply of timedOut) {
+        expect(reply.error).toBe(DesktopBrowserHost.SCREENSHOT_TIMEOUT_MESSAGE);
+      }
+      // The first is still pending in Chromium, so the second was never sent.
+      expect(debuggee.sent).toEqual([1]);
+
+      // Once Chromium answers, the next screenshot goes out.
+      const sent = debuggee.nextSend();
+      debuggee.releaseFirst();
+      yield* command(host, 3, "Page.captureScreenshot");
+      yield* Effect.promise(() => sent);
+      expect(debuggee.sent).toEqual([1, 3]);
     }).pipe(Effect.scoped),
   );
 

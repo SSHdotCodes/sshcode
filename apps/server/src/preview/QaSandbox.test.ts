@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Deferred from "effect/Deferred";
 import { make } from "./QaSandbox.ts";
 import * as Host from "./QaSandboxHost.ts";
+import * as PreviewBrowser from "./PreviewBrowser.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import { ProjectService } from "../project/ProjectService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
@@ -44,10 +45,10 @@ const fixture = Effect.gen(function* () {
         const file = {
           id,
           repositoryPath,
-          directory: `/private/tmp/t3-qa-${id}`,
+          directory: Host.sandboxDirectory(id),
           serverPort: 31001,
           webPort: 31002,
-          logPath: `/private/tmp/t3-qa-${id}.log`,
+          logPath: `${Host.sandboxDirectory(id)}.log`,
         };
         files.push(file);
         calls.push("prepare");
@@ -235,7 +236,7 @@ it.effect("reports a one-line failure and a log path, retaining no running sandb
     const result = yield* qa.run(scope, { action: "start", repositoryPath: "/checkout" });
     expect(result).toMatchObject({
       error: "QA sandbox readiness failed.",
-      logPath: expect.stringMatching(/^\/private\/tmp\/t3-qa-.*\.log$/),
+      logPath: expect.stringContaining(Host.sandboxDirectory("")),
     });
     expect(JSON.stringify(result)).not.toContain("raw multi");
     expect(calls).toContain("dispose-keep-log");
@@ -243,6 +244,22 @@ it.effect("reports a one-line failure and a log path, retaining no running sandb
     if ("logPath" in result && typeof result.logPath === "string")
       yield* (yield* FileSystem.FileSystem).remove(result.logPath);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reports missing Chrome before starting any QA processes", () =>
+  Effect.gen(function* () {
+    const { qa, calls } = yield* fixture.pipe(
+      Effect.provideService(PreviewBrowser.PreviewBrowser, {
+        systemChrome: Effect.succeedNone,
+        installed: Effect.succeedNone,
+        executable: Effect.die("QA must check availability before opening Chrome"),
+      }),
+    );
+    expect(yield* qa.run(scope, { action: "start", repositoryPath: "/checkout" })).toEqual({
+      error: PreviewBrowser.MISSING_SYSTEM_CHROME,
+    });
+    expect(calls).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it("matches exact environment markers, including orphaned children", () => {

@@ -4,6 +4,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as HttpClient from "effect/http/HttpClient";
@@ -18,6 +19,14 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
 import * as DesktopLocalEnvironmentAuth from "./DesktopLocalEnvironmentAuth.ts";
+
+const runningSnapshot = Effect.succeed({
+  activePid: Option.some(1001),
+  desiredRunning: true,
+  ready: true,
+  restartAttempt: 0,
+  restartScheduled: false,
+});
 
 const config = {
   executablePath: "/electron",
@@ -70,6 +79,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
             id: PRIMARY_LOCAL_ENVIRONMENT_ID,
             label: Effect.succeed("Windows"),
             currentConfig: Effect.succeedSome(config),
+            snapshot: runningSnapshot,
           },
         ]),
       } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
@@ -122,6 +132,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
             {
               id: PRIMARY_LOCAL_ENVIRONMENT_ID,
               label: Effect.succeed("Windows"),
+              snapshot: runningSnapshot,
               currentConfig: Effect.succeedSome({
                 ...config,
                 bootstrap: { ...config.bootstrap, desktopBootstrapSecret: "desktop-secret" },
@@ -170,6 +181,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
         id: PRIMARY_LOCAL_ENVIRONMENT_ID,
         label: Effect.succeed("Windows"),
         currentConfig: Effect.succeedSome(config),
+        snapshot: runningSnapshot,
       },
     ]),
   } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
@@ -266,5 +278,75 @@ describe("DesktopLocalEnvironmentAuth", () => {
       assert.isTrue(Result.isSuccess(result));
       assert.strictEqual(yield* Ref.get(requestCount), 4);
     }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  // Review: OwnerSession is held in the backend process's memory (E0o). After a backend-only
+  // restart (crash recovery or failed update install recovery), reusing the pre-restart bearer
+  // succeeds for ordinary routes but carries no OwnerSession, breaking POST /api/connect/link-proof
+  // until the entire Electron app restarts. Re-exchanging when activePid changes restores it.
+  it.effect(
+    "re-exchanges the desktop bootstrap credential after the primary backend restarts with a new pid",
+    () =>
+      Effect.gen(function* () {
+        const activePidRef = yield* Ref.make(Option.some(1001));
+        const requestCount = yield* Ref.make(0);
+        const layerHttpClient = Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Ref.updateAndGet(requestCount, (count) => count + 1).pipe(
+              Effect.map((count) =>
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response(
+                    JSON.stringify({
+                      access_token: `desktop-bearer-token-${count}`,
+                      issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+                      token_type: "Bearer",
+                      expires_in: 3600,
+                      scope: "orchestration:read relay:write",
+                    }),
+                    { status: 200, headers: { "content-type": "application/json" } },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        const poolLayer = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+          list: Effect.succeed([
+            {
+              id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+              label: Effect.succeed("Primary"),
+              currentConfig: Effect.succeedSome({
+                ...config,
+                bootstrap: { ...config.bootstrap, desktopBootstrapSecret: "desktop-secret" },
+              }),
+              snapshot: Ref.get(activePidRef).pipe(
+                Effect.map((activePid) => ({
+                  activePid,
+                  desiredRunning: true,
+                  ready: true,
+                  restartAttempt: 0,
+                  restartScheduled: false,
+                })),
+              ),
+            },
+          ]),
+        } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+        const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth.pipe(
+          Effect.provide(
+            DesktopLocalEnvironmentAuth.layer.pipe(
+              Layer.provide(Layer.mergeAll(poolLayer, layerHttpClient)),
+            ),
+          ),
+        );
+
+        const first = yield* auth.getBearerToken;
+        assert.strictEqual(first, "desktop-bearer-token-1");
+        yield* Ref.set(activePidRef, Option.some(1002));
+        const second = yield* auth.getBearerToken;
+        assert.strictEqual(second, "desktop-bearer-token-2");
+        assert.strictEqual(yield* Ref.get(requestCount), 2);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 });

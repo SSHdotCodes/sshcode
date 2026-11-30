@@ -1,6 +1,6 @@
 "use client";
 
-import { PlusIcon, XIcon } from "lucide-react";
+import { PaletteIcon, XIcon } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { hexToHsv, hsvToHex, type HsvColor } from "../../lib/color";
@@ -8,6 +8,7 @@ import { ColorHueSlider, ColorSaturationValuePlane } from "../ui/color-picker";
 import { Input } from "../ui/input";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 
 const FALLBACK_ACCENT_COLOR = "#2563eb";
@@ -74,23 +75,32 @@ function ProviderCustomColorPicker(props: {
 
   return (
     <Popover>
-      <PopoverTrigger
-        render={
-          <Button
-            type="button"
-            size="icon-sm"
-            variant={normalized ? "ghost-muted" : "outline"}
-            style={normalized ? { backgroundColor: normalized } : undefined}
-            aria-label={`${normalized ? "Change" : "Add"} accent color for ${props.displayName}`}
-          >
-            {normalized ? (
-              <span className="sr-only">Change accent color</span>
-            ) : (
-              <PlusIcon aria-hidden />
-            )}
-          </Button>
-        }
-      />
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <PopoverTrigger
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant={normalized ? "ghost-muted" : "outline"}
+                  style={normalized ? { backgroundColor: normalized } : undefined}
+                  aria-label={`${normalized ? "Change" : "Add"} accent color for ${props.displayName}`}
+                >
+                  {normalized ? (
+                    <span className="sr-only">Change accent color</span>
+                  ) : (
+                    <span className="flex size-5 items-center justify-center rounded-sm bg-primary/12 text-primary ring-1 ring-inset ring-primary/25">
+                      <PaletteIcon className="size-3.5" aria-hidden />
+                    </span>
+                  )}
+                </Button>
+              }
+            />
+          }
+        />
+        <TooltipPopup>{normalized ? "Change accent color" : "Add accent color"}</TooltipPopup>
+      </Tooltip>
       <PopoverPopup side="bottom" align="start" sideOffset={6} padding="none">
         <ProviderCustomColorPanel
           value={normalized ?? FALLBACK_ACCENT_COLOR}

@@ -4,7 +4,13 @@ import {
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskResult,
 } from "@t3tools/contracts";
-import { OrchestratorToolkit } from "./tools.ts";
+import {
+  LINK_PEER_REPLY_NOTICE,
+  LINK_PEER_RESTART_DENIED,
+  LINK_PEER_TEXT_ONLY,
+} from "../../../orchestration-v2/ThreadLinks.ts";
+import * as ProjectService from "../../../project/ProjectService.ts";
+import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { requireThreadScope } from "../../McpInvocationContext.ts";
 import { HttpServer } from "effect/http";
@@ -13,10 +19,11 @@ import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
-import { readCaller } from "../../threadAccess.ts";
+import { assertFullAccess, readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+import * as MergeTaskMcpService from "../../MergeTaskMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 import * as TeamBoard from "../../../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../../../teamBoard/model.ts";
@@ -51,7 +58,7 @@ const handlers = {
           message: "Team board is unavailable.",
         });
       return yield* board.value
-        .access(caller.thread.threadId, input)
+        .access(caller.thread.threadId, input, caller.acknowledgeBoardRead)
         .pipe(
           Effect.mapError(
             (cause) =>
@@ -375,6 +382,7 @@ const handlers = {
         const result = yield* service.sendToThread(scope, input);
         return feedback.skipped.length ? { ...result, grades: feedback } : result;
       }),
+    { linkedPeerSend: true },
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
@@ -395,3 +403,23 @@ const handlers = {
 } satisfies McpToolAccess.Handlers<typeof OrchestratorToolkit.tools>;
 
 export const layer = McpToolAccess.toLayer(OrchestratorToolkit, handlers);
+
+const mergeHandlers = {
+  merge_task: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const caller = yield* readCaller();
+      yield* assertFullAccess(
+        caller,
+        "merge_task needs a live full-access/default calling thread.",
+      );
+      const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const merge = yield* MergeTaskMcpService.MergeTaskMcpService;
+      // taskStatus uses the same task ownership resolution as task_cancel.
+      const task = yield* orchestrator.taskStatus(scope, input.taskId);
+      return yield* merge.merge(scope, input, task);
+    }),
+  ),
+} satisfies McpToolAccess.Handlers<typeof MergeTaskToolkit.tools>;
+
+export const layerMergeTask = McpToolAccess.toLayer(MergeTaskToolkit, mergeHandlers);

@@ -1,3 +1,4 @@
+import { environmentFetch } from "../../lib/environmentFetch";
 import { canWaitForComposerConnection } from "./composerConnection";
 import { AutoModelSuggestion } from "../../autoModel/AutoModelSuggestion";
 import { composerImageDedupKey, readComposerImageBytes } from "../../lib/composerImageFingerprint";
@@ -89,7 +90,13 @@ import {
 } from "@t3tools/client-runtime/text-paste";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
-import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
+import {
+  createModelSelection,
+  getProviderOptionCurrentValue,
+  getProviderOptionDescriptors,
+  isReasoningSelectDescriptor,
+  normalizeModelSlug,
+} from "@t3tools/shared/model";
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import {
   memo,
@@ -235,6 +242,8 @@ import {
   toKindScopedComposerContextId,
 } from "@t3tools/shared/composerContextReferences";
 import {
+  type ComposerControlBlockSpec,
+  type RestingComposerControlsLayout,
   getRestingComposerImagePreviewCounts,
   resolveRestingComposerControlsLayout,
   shouldAnimateComposerRestingTransition,
@@ -242,6 +251,7 @@ import {
   shouldUseCompactComposerFooter,
   shouldUseRestingComposerLayout,
 } from "../composerFooterLayout";
+import { getTraitsSpeedDisplay, speedToggleChoice } from "./TraitsSpeed";
 import { measureRestingComposerControls } from "./restingComposerControlsMeasurement";
 import {
   type ComposerCitationCommentRequest,
@@ -335,6 +345,7 @@ import {
   ComposerControlSeparator,
   ComposerSelectControl,
 } from "./ComposerControl";
+import { useHorizontalScrollEdges } from "../ui/horizontalScroll";
 import { resolveComposerMenuActiveItemId } from "./composerMenuHighlight";
 import { buildPullRequestReferenceContext } from "../pullRequest/pullRequestDetail.logic";
 import {
@@ -1258,7 +1269,23 @@ const extendReplacementRangeForTrailingSpace = (
   return text[rangeEnd] === " " ? rangeEnd + 1 : rangeEnd;
 };
 
-function useRestingComposerControlsLayout(host: HTMLDivElement | null, useControlsAsHost = false) {
+function stringArraysEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function useRestingComposerControlsLayout(
+  host: HTMLDivElement | null,
+  useControlsAsHost = false,
+  blockSpecsById?: Readonly<Record<string, ComposerControlBlockSpec>>,
+) {
   const [controls, setControls] = useState<HTMLDivElement | null>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const attachControls = useCallback((element: HTMLDivElement | null) => {
@@ -1267,11 +1294,14 @@ function useRestingComposerControlsLayout(host: HTMLDivElement | null, useContro
   }, []);
   const hostRef = useRef(host);
   hostRef.current = host;
-  const [layout, setLayout] = useState<{
-    hiddenCount: number;
-    iconOnlyCount?: number;
-    visible: boolean;
-  }>({ hiddenCount: 0, visible: true });
+  const [layout, setLayout] = useState<RestingComposerControlsLayout>({
+    hiddenCount: 0,
+    visible: true,
+    hiddenBlockIds: [],
+    iconOnlyBlockIds: [],
+    showOverflow: false,
+    step: 0,
+  });
 
   const measure = useCallback(() => {
     const currentHost = useControlsAsHost ? controls : hostRef.current;
@@ -1284,20 +1314,29 @@ function useRestingComposerControlsLayout(host: HTMLDivElement | null, useContro
       currentHost.clientWidth -
       (Number.parseFloat(style.paddingInlineStart) || 0) -
       (Number.parseFloat(style.paddingInlineEnd) || 0);
+    const blockSpecs =
+      blockSpecsById && measurement.blockIds.every((id) => id in blockSpecsById)
+        ? measurement.blockIds.map((id) => blockSpecsById[id]!)
+        : undefined;
 
     setLayout((current) => {
       const next = resolveRestingComposerControlsLayout({
         ...measurement,
+        ...(blockSpecs ? { blockSpecs } : {}),
         hostWidth,
         previous: current,
       });
       return next.hiddenCount === current.hiddenCount &&
         next.iconOnlyCount === current.iconOnlyCount &&
-        next.visible === current.visible
+        next.visible === current.visible &&
+        next.showOverflow === current.showOverflow &&
+        next.step === current.step &&
+        stringArraysEqual(next.hiddenBlockIds, current.hiddenBlockIds) &&
+        stringArraysEqual(next.iconOnlyBlockIds, current.iconOnlyBlockIds)
         ? current
         : next;
     });
-  }, [controls, useControlsAsHost]);
+  }, [controls, useControlsAsHost, blockSpecsById]);
 
   useLayoutEffect(measure, [measure, host]);
   useEffect(() => {
@@ -1334,6 +1373,9 @@ function useRestingComposerControlsLayout(host: HTMLDivElement | null, useContro
     attachControls,
     hiddenBlockCount: layout.hiddenCount,
     iconOnlyBlockCount: layout.iconOnlyCount ?? 0,
+    hiddenBlockIds: layout.hiddenBlockIds ?? [],
+    iconOnlyBlockIds: layout.iconOnlyBlockIds ?? [],
+    showOverflow: layout.showOverflow ?? layout.hiddenCount > 0,
     controlsVisible: layout.visible,
   };
 }
@@ -1344,10 +1386,12 @@ const supervisedRuntimeModeOption = {
   mode: "approval-required" as const,
   ...runtimeModeConfig["approval-required"],
 };
-const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
+export const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
   showInteractionModeToggle: boolean;
   interactionMode: ProviderInteractionMode;
   runtimeMode: RuntimeMode;
+  /** The mode new chats start in. A chat in any other mode shows the mode's name. */
+  defaultRuntimeMode?: RuntimeMode | undefined;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   size?: "sm" | "xs";
   hidden?: boolean;
@@ -1361,53 +1405,50 @@ const ComposerFooterModeControls = memo(function ComposerFooterModeControls(prop
     props.runtimeModeOptions.find((option) => option.mode === props.runtimeMode) ??
     supervisedRuntimeModeOption;
   const RuntimeModeIcon = runtimeModeOption.icon;
+  const differsFromDefault =
+    props.defaultRuntimeMode !== undefined && runtimeModeOption.mode !== props.defaultRuntimeMode;
   const interactionModeTooltip =
     props.interactionMode === "plan"
       ? "Plan mode — click to return to normal build mode"
       : "Default mode — click to enter plan mode";
 
   const interactionModeToggle = props.showInteractionModeToggle ? (
-    <>
-      <ComposerControlSeparator size={size} />
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <ComposerControl
-              size={size}
-              className="shrink-0 whitespace-nowrap"
-              aria-pressed={props.interactionMode === "plan"}
-              type="button"
-              onClick={props.onToggleInteractionMode}
-              aria-label={interactionModeTooltip}
-            />
-          }
-        >
-          {props.interactionMode === "plan" ? (
-            <ComposerControlIcon
-              icon={PencilRulerIcon}
-              size={size}
-              className="text-current opacity-100"
-            />
-          ) : (
-            <ComposerControlIcon
-              icon={BotIcon}
-              size={size}
-              opticalSize={size === "xs" ? "default" : "large"}
-            />
-          )}
-          <span data-composer-control-label className="sr-only sm:not-sr-only">
-            {props.interactionMode === "plan" ? "Plan" : "Build"}
-          </span>
-        </TooltipTrigger>
-        <TooltipPopup side="top">{interactionModeTooltip}</TooltipPopup>
-      </Tooltip>
-    </>
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <ComposerControl
+            size={size}
+            className="shrink-0 whitespace-nowrap"
+            aria-pressed={props.interactionMode === "plan"}
+            type="button"
+            onClick={props.onToggleInteractionMode}
+            aria-label={interactionModeTooltip}
+          />
+        }
+      >
+        {props.interactionMode === "plan" ? (
+          <ComposerControlIcon
+            icon={PencilRulerIcon}
+            size={size}
+            className="text-current opacity-100"
+          />
+        ) : (
+          <ComposerControlIcon
+            icon={BotIcon}
+            size={size}
+            opticalSize={size === "xs" ? "default" : "large"}
+          />
+        )}
+        <span data-composer-control-label className="sr-only sm:not-sr-only">
+          {props.interactionMode === "plan" ? "Plan" : "Build"}
+        </span>
+      </TooltipTrigger>
+      <TooltipPopup side="top">{interactionModeTooltip}</TooltipPopup>
+    </Tooltip>
   ) : null;
 
   return (
     <>
-      <ComposerControlSeparator size={size} />
-
       <Tooltip>
         <Select
           open={open}
@@ -1420,13 +1461,18 @@ const ComposerFooterModeControls = memo(function ComposerFooterModeControls(prop
               <ComposerSelectControl
                 data-composer-shortcut="composer.mode"
                 size={size}
-                iconOnly
                 aria-label={`Runtime mode: ${runtimeModeOption.label}`}
               />
             }
           >
-            {/* The lock says which mode; its name and meaning are in the tooltip and menu. */}
+            {/* Default mode shows icon + chevron so it reads as a menu; any non-default
+                mode spells its name out alongside the icon and chevron. */}
             <ComposerControlIcon icon={RuntimeModeIcon} size={size} />
+            {differsFromDefault ? (
+              <span data-composer-control-label aria-hidden>
+                {runtimeModeOption.label}
+              </span>
+            ) : null}
             <SelectValue className="sr-only">{runtimeModeOption.label}</SelectValue>
           </TooltipTrigger>
           <SelectPopup alignItemWithTrigger={false} {...composerFloatingLayerProps}>
@@ -1733,6 +1779,7 @@ export interface ChatComposerProps {
 
   // Mode
   runtimeMode: RuntimeMode;
+  defaultRuntimeMode?: RuntimeMode | undefined;
   interactionMode: ProviderInteractionMode;
 
   // Provider / model
@@ -1922,6 +1969,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     showPlanFollowUpPrompt,
     activeProposedPlan,
     runtimeMode,
+    defaultRuntimeMode,
     interactionMode: requestedInteractionMode,
     lockedProvider,
     providerStatuses,
@@ -3476,17 +3524,114 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const modelEffort = reasoningColumnShown
     ? providerEffortDisplay(providerTraitsPickerInput)
     : null;
+  const activeOptionDescriptors = useMemo(
+    () =>
+      getProviderOptionDescriptors({
+        caps: getProviderModelCapabilities(
+          selectedProviderModels,
+          selectedModel,
+          selectedProvider,
+          settings.planModeEnabled,
+        ),
+        selections: composerModelOptions?.[selectedInstanceId],
+      }),
+    [
+      selectedProviderModels,
+      selectedModel,
+      selectedProvider,
+      settings.planModeEnabled,
+      composerModelOptions,
+      selectedInstanceId,
+    ],
+  );
+  const acpSpeedDescriptor = activeOptionDescriptors.find(
+    (descriptor) => acpSpeedChoices(descriptor) !== null,
+  );
+  const isAcpSpeedOn = acpSpeedDescriptor
+    ? (speedToggleChoice(selectedProvider, acpSpeedDescriptor)?.on ??
+      getTraitsSpeedDisplay(selectedProvider, acpSpeedDescriptor)?.speedIcon !== null)
+    : false;
+  const visibleTraitsDescriptors = activeOptionDescriptors.filter((descriptor) => {
+    if (reasoningColumnShown && isReasoningSelectDescriptor(descriptor)) return false;
+    if (hasAcpSpeed && acpSpeedChoices(descriptor) !== null) return false;
+    if (approvalModes && descriptor.id === approvalModes.descriptor.id) {
+      return approvalModes.workModes.length > 1;
+    }
+    return true;
+  });
+  const loneTraitsSpeedToggle =
+    !hasAcpSpeed && visibleTraitsDescriptors.length === 1
+      ? speedToggleChoice(selectedProvider, visibleTraitsDescriptors[0]!)
+      : null;
+  const isTraitsLoneSpeedBolt = loneTraitsSpeedToggle !== null;
+  const isTraitsLoneSpeedOn = loneTraitsSpeedToggle?.on ?? false;
+  const hasNonDefaultTraitsOption = activeOptionDescriptors.some((descriptor) => {
+    if (reasoningColumnShown && isReasoningSelectDescriptor(descriptor)) return false;
+    const speedChoice = speedToggleChoice(selectedProvider, descriptor);
+    if (speedChoice) return speedChoice.on;
+    const speedDisplay = getTraitsSpeedDisplay(selectedProvider, descriptor);
+    if (speedDisplay) return speedDisplay.speedIcon !== null;
+    if (approvalModes && descriptor.id === approvalModes.descriptor.id) {
+      return interactionMode === "plan";
+    }
+    if (descriptor.type === "select") {
+      const defaultOption =
+        descriptor.options.find((option) => option.isDefault) ?? descriptor.options[0];
+      const currentValue = getProviderOptionCurrentValue(descriptor);
+      return (
+        defaultOption !== undefined &&
+        currentValue !== undefined &&
+        currentValue !== defaultOption.id
+      );
+    }
+    return descriptor.currentValue === true;
+  });
+  const runtimeModeDiffersFromDefault =
+    defaultRuntimeMode !== undefined && compatibleRuntimeMode !== defaultRuntimeMode;
+  const composerBlockSpecsById = useMemo<Readonly<Record<string, ComposerControlBlockSpec>>>(
+    () => ({
+      traits: isTraitsLoneSpeedBolt
+        ? { id: "traits", hidePriority: isTraitsLoneSpeedOn ? 3 : 1 }
+        : { id: "traits", iconOnlyPriority: 2, hidePriority: 4 },
+      speed: isAcpSpeedOn
+        ? { id: "speed", hidePriority: 3 }
+        : { id: "speed", hidePriority: 1, absorbedByBlockId: "traits" },
+      mode: runtimeModeDiffersFromDefault
+        ? { id: "mode", iconOnlyPriority: 6, neverOverflow: true }
+        : { id: "mode", iconOnlyPriority: 5, hidePriority: 6 },
+    }),
+    [isAcpSpeedOn, isTraitsLoneSpeedBolt, isTraitsLoneSpeedOn, runtimeModeDiffersFromDefault],
+  );
   const [inlineRestingControlsHost, setInlineRestingControlsHost] = useState<HTMLDivElement | null>(
     null,
   );
   const {
     controlsRef: restingComposerControlsRef,
     attachControls: attachRestingComposerControls,
-    hiddenBlockCount: restingControlsHiddenBlockCount,
-    iconOnlyBlockCount: restingControlsIconOnlyBlockCount,
+    hiddenBlockIds: restingControlsHiddenBlockIds,
+    iconOnlyBlockIds: restingControlsIconOnlyBlockIds,
+    showOverflow: restingControlsShowOverflow,
     controlsVisible: restingControlsVisible,
-  } = useRestingComposerControlsLayout(restingControlsHost ?? inlineRestingControlsHost);
-  const expandedControlsLayout = useRestingComposerControlsLayout(null, true);
+  } = useRestingComposerControlsLayout(
+    restingControlsHost ?? inlineRestingControlsHost,
+    false,
+    composerBlockSpecsById,
+  );
+  const expandedControlsLayout = useRestingComposerControlsLayout(
+    null,
+    true,
+    composerBlockSpecsById,
+  );
+  const expandedControlsScroll = useHorizontalScrollEdges();
+  const { attachControls: attachExpandedControlsLayout } = expandedControlsLayout;
+  const { attachScroller: attachExpandedControlsScroller } = expandedControlsScroll;
+  const attachExpandedControls = useCallback(
+    (element: HTMLDivElement | null) => {
+      attachExpandedControlsLayout(element);
+      attachExpandedControlsScroller(element);
+    },
+    [attachExpandedControlsLayout, attachExpandedControlsScroller],
+  );
   const pendingPrimaryAction = useMemo(
     () =>
       activePendingProgress
@@ -3700,7 +3845,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       let blob: Blob;
       try {
-        const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+        const response = await environmentFetch(url, { signal: AbortSignal.timeout(60_000) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         blob = await response.blob();
       } catch {
@@ -6055,37 +6200,47 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setIsComposerScrollCollapsed,
   ]);
 
-  const restingHiddenBlockCount = composerControlsCollapsed
-    ? restingControlsHiddenBlockCount
-    : expandedControlsLayout.hiddenBlockCount;
-  const iconOnlyBlockCount = composerControlsCollapsed
-    ? restingControlsIconOnlyBlockCount
-    : expandedControlsLayout.iconOnlyBlockCount;
+  const hiddenRestingBlockIds = composerControlsCollapsed
+    ? restingControlsHiddenBlockIds
+    : expandedControlsLayout.hiddenBlockIds;
+  const iconOnlyRestingBlockIds = composerControlsCollapsed
+    ? restingControlsIconOnlyBlockIds
+    : expandedControlsLayout.iconOnlyBlockIds;
+  const showRestingControlsOverflow = composerControlsCollapsed
+    ? restingControlsShowOverflow
+    : expandedControlsLayout.showOverflow;
+  const isTraitsHidden = hiddenRestingBlockIds.includes("traits");
+  const isSpeedHidden = hiddenRestingBlockIds.includes("speed");
+  const isModeHidden = hiddenRestingBlockIds.includes("mode");
+  const speedAbsorbedIntoTraits = hasAcpSpeed && isSpeedHidden && !isTraitsHidden && !isAcpSpeedOn;
   const restingProviderTraitsPicker = renderProviderTraitsPicker({
     ...providerTraitsPickerInput,
+    ...(speedAbsorbedIntoTraits ? { acpSection: "all" as const } : {}),
     size: composerControlsCollapsed ? "xs" : "sm",
-    hidden: composerControlsHidden || restingHiddenBlockCount > 1,
+    hidden: composerControlsHidden || isTraitsHidden,
   });
   const restingAcpSpeedPicker = hasAcpSpeed
     ? renderProviderTraitsPicker({
         ...providerTraitsPickerInput,
         acpSection: "speed",
         size: composerControlsCollapsed ? "xs" : "sm",
-        hidden: composerControlsHidden || restingHiddenBlockCount > 1,
+        hidden: composerControlsHidden || isSpeedHidden,
       })
     : null;
   const restingBlockDefs = [
-    ...(restingProviderTraitsPicker || restingAcpSpeedPicker
+    ...(restingProviderTraitsPicker
       ? [
           {
             id: "traits",
-            content: (
-              <>
-                <ComposerControlSeparator size={composerControlsCollapsed ? "xs" : "sm"} />
-                {restingProviderTraitsPicker}
-                {restingAcpSpeedPicker}
-              </>
-            ),
+            content: restingProviderTraitsPicker,
+          },
+        ]
+      : []),
+    ...(restingAcpSpeedPicker
+      ? [
+          {
+            id: "speed",
+            content: restingAcpSpeedPicker,
           },
         ]
       : []),
@@ -6096,18 +6251,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           showInteractionModeToggle={planModeUiEnabled && !approvalModes?.plan}
           interactionMode={interactionMode}
           runtimeMode={compatibleRuntimeMode}
+          defaultRuntimeMode={defaultRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           size={composerControlsCollapsed ? "xs" : "sm"}
-          hidden={composerControlsHidden || restingHiddenBlockCount > 0}
+          hidden={composerControlsHidden || isModeHidden}
           onToggleInteractionMode={toggleInteractionMode}
           onRuntimeModeChange={handleRuntimeModeChange}
         />
       ),
     },
   ];
-  const hiddenRestingBlockIds = restingBlockDefs
-    .slice(restingBlockDefs.length - restingHiddenBlockCount)
-    .map((def) => def.id);
+  const overflowTraitsMenuContent = isTraitsHidden
+    ? providerTraitsMenuContent
+    : isSpeedHidden && !speedAbsorbedIntoTraits && hasAcpSpeed
+      ? renderProviderTraitsMenuContent({
+          ...providerTraitsPickerInput,
+          acpSection: "speed",
+        })
+      : undefined;
+  const overflowHasNonDefaultState =
+    (isTraitsHidden && hasNonDefaultTraitsOption) ||
+    (isSpeedHidden && !speedAbsorbedIntoTraits && isAcpSpeedOn) ||
+    (isModeHidden &&
+      ((planModeUiEnabled && !approvalModes?.plan && interactionMode === "plan") ||
+        runtimeModeDiffersFromDefault));
   const openModelPicker = () => {
     if (composerControlsHidden) {
       if (composerBlurFrameRef.current !== null) {
@@ -6272,7 +6439,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 !showInlineRestingControls &&
                   "@max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:w-0 @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-label]]:flex-none @max-[640px]/composer-surface:[&_[data-chat-provider-model-picker-effort]]:hidden",
               )
-            : "-ms-2.5 min-w-13"
+            : "min-w-13"
         }
         terminalOpen={terminalOpen}
         open={isComposerModelPickerOpen}
@@ -6333,21 +6500,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       />
 
       <>
-        {restingBlockDefs.map((def, index) => {
-          const hidden = index >= restingBlockDefs.length - restingHiddenBlockCount;
+        {restingBlockDefs.map((def) => {
+          const hidden = hiddenRestingBlockIds.includes(def.id);
+          const iconOnly = iconOnlyRestingBlockIds.includes(def.id);
           return (
             <div
               key={def.id}
               data-resting-block={def.id}
-              data-composer-block-icon-only={
-                index >= restingBlockDefs.length - iconOnlyBlockCount ? "true" : "false"
-              }
+              data-composer-block-icon-only={iconOnly ? "true" : "false"}
               aria-hidden={hidden || undefined}
               inert={hidden || undefined}
               className={cn(
                 "flex w-max min-w-max shrink-0 items-center gap-1",
                 hidden && "pointer-events-none invisible absolute",
-                index >= restingBlockDefs.length - iconOnlyBlockCount &&
+                iconOnly &&
                   "[&_[data-composer-control-label]]:pointer-events-none [&_[data-composer-control-label]]:invisible [&_[data-composer-control-label]]:absolute [&_[data-composer-control-label]]:w-max [&_[data-composer-control-label]]:max-w-none [&_[data-composer-control-compact-icon]]:[visibility:inherit] [&_[data-composer-control-compact-icon]]:relative",
               )}
             >
@@ -6357,11 +6523,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         })}
         <div
           data-resting-controls-overflow
-          aria-hidden={hiddenRestingBlockIds.length === 0 || undefined}
-          inert={hiddenRestingBlockIds.length === 0 || undefined}
+          aria-hidden={!showRestingControlsOverflow || undefined}
+          inert={!showRestingControlsOverflow || undefined}
           className={cn(
             "min-w-0 shrink-0",
-            hiddenRestingBlockIds.length === 0 && "pointer-events-none invisible absolute",
+            !showRestingControlsOverflow && "pointer-events-none invisible absolute",
           )}
         >
           <CompactComposerControlsMenu
@@ -6369,13 +6535,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             runtimeMode={compatibleRuntimeMode}
             runtimeModeOptions={compatibleRuntimeModeOptions}
             size={composerControlsCollapsed ? "xs" : "sm"}
-            hidden={composerControlsHidden || hiddenRestingBlockIds.length === 0}
-            showInteractionModeToggle={
-              planModeUiEnabled && !approvalModes?.plan && hiddenRestingBlockIds.includes("mode")
-            }
-            traitsMenuContent={
-              hiddenRestingBlockIds.includes("traits") ? providerTraitsMenuContent : undefined
-            }
+            hidden={composerControlsHidden || !showRestingControlsOverflow}
+            showInteractionModeToggle={planModeUiEnabled && !approvalModes?.plan && isModeHidden}
+            showRuntimeMode={isModeHidden}
+            hasNonDefaultState={overflowHasNonDefaultState}
+            traitsMenuContent={overflowTraitsMenuContent}
             onToggleInteractionMode={toggleInteractionMode}
             onRuntimeModeChange={handleRuntimeModeChange}
           />
@@ -8740,9 +8904,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 data-chat-composer-footer="true"
                 data-chat-composer-footer-compact={isComposerFooterCompact ? "true" : "false"}
                 className={cn(
-                  "flex min-w-0 flex-nowrap items-center justify-between gap-2 overflow-visible px-3 pb-3 sm:px-4 sm:pb-4",
+                  "flex min-w-0 flex-nowrap items-center justify-between gap-1 overflow-visible px-3 pb-3 sm:px-4 sm:pb-4",
                   pendingUserInputs.length > 0 && "pt-2",
-                  isComposerFooterCompact ? "gap-1.5" : "gap-2 sm:gap-1",
                   showMobilePendingAnswerActions && "hidden sm:flex",
                   isComposerResting &&
                     "pointer-events-none absolute inset-x-px z-10 h-12 gap-0 py-0 sm:gap-0 sm:py-0",
@@ -8790,11 +8953,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   }
                 </div>
                 <div
-                  ref={expandedControlsLayout.attachControls}
+                  ref={attachExpandedControls}
                   data-chat-composer-controls="left"
                   data-chat-composer-footer-controls="true"
+                  onScroll={expandedControlsScroll.measure}
+                  onWheel={expandedControlsScroll.onWheel}
                   className={cn(
                     "relative -m-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+                    expandedControlsScroll.fadeClassName,
                     isComposerResting && "hidden",
                   )}
                 >

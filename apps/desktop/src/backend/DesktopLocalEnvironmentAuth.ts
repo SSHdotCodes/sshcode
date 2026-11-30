@@ -80,19 +80,27 @@ export class DesktopLocalEnvironmentAuth extends Context.Service<
 export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const httpClient = yield* HttpClient.HttpClient;
-  const tokenRef = yield* Ref.make(Option.none<string>());
+  // Keyed by the primary backend's pid: the owner session (E0o) lives in that
+  // process's memory, so a restarted backend needs a fresh exchange.
+  const tokenRef = yield* Ref.make(
+    Option.none<{ readonly pid: number | undefined; readonly token: string }>(),
+  );
   const mutex = yield* Semaphore.make(1);
 
   const getBearerToken = mutex
     .withPermits(1)(
       Effect.gen(function* () {
-        const cached = yield* Ref.get(tokenRef);
-        if (Option.isSome(cached)) {
-          return cached.value;
-        }
-
         const instances = yield* pool.list;
         const primary = instances.find((instance) => instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
+        const pid =
+          primary === undefined
+            ? undefined
+            : Option.getOrUndefined((yield* primary.snapshot).activePid);
+        const cached = yield* Ref.get(tokenRef);
+        if (Option.isSome(cached) && cached.value.pid === pid) {
+          return cached.value.token;
+        }
+
         const configOption = primary === undefined ? Option.none() : yield* primary.currentConfig;
         if (Option.isNone(configOption)) {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
@@ -131,7 +139,7 @@ export const make = Effect.gen(function* () {
               }),
           ),
         );
-        yield* Ref.set(tokenRef, Option.some(session.access_token));
+        yield* Ref.set(tokenRef, Option.some({ pid, token: session.access_token }));
         return session.access_token;
       }),
     )

@@ -1,3 +1,4 @@
+import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import {
   AuthPreviewOperateScope,
   type EditorId,
@@ -36,12 +37,17 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { mediaFileReference } from "@t3tools/client-runtime/media-reference";
-import { FolderTree, Globe2, WrapTextIcon } from "lucide-react";
+import { DownloadIcon, FolderTree, Globe2, WrapTextIcon } from "lucide-react";
 import { Check, Code2, Copy, Eye, Table2 } from "lucide";
 import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPreview";
+import {
+  isBrowserPreviewFile,
+  openFileInPreview,
+  opensAsEncryptedDownload,
+} from "~/browser/openFileInPreview";
+import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
@@ -96,6 +102,7 @@ import {
   FileSurfaceAction,
   FileSurfaceFailure,
   FileSurfaceLoading,
+  FileSurfaceNotice,
 } from "./fileSurfaceChrome";
 import SourceFilePreview from "./ReadOnlySourcePreview";
 import { resolveCenteredFileLineScrollTop } from "./fileLineReveal";
@@ -174,7 +181,8 @@ function WorkspaceImagePreview(props: {
     props.workspaceMutationId === null
       ? ""
       : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(props.workspaceMutationId)}`;
-  const imageUrl = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
+  const source = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
+  const { url: imageUrl, error: loadError } = useEnvironmentObjectUrl(source);
   const actionsSource: MediaActionSource = {
     kind: "image",
     name: props.alt,
@@ -183,7 +191,7 @@ function WorkspaceImagePreview(props: {
     asset: { environmentId: props.environmentId, resource },
   };
 
-  if (assetUrl._tag === "Failure" || (imageUrl !== null && failedUrl === imageUrl)) {
+  if (loadError || assetUrl._tag === "Failure" || (imageUrl !== null && failedUrl === imageUrl)) {
     return (
       <MediaActions source={actionsSource}>
         <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
@@ -274,6 +282,11 @@ function WorkspaceBrowserPreview(props: {
     <>
       {isWorkspaceHtml ? (
         <WorkspaceHtmlScriptsBar allowed={scriptsAllowed} onChange={setScriptsAllowed} />
+      ) : null}
+      {isWorkspaceHtml && isEncryptedEnvironmentUrl(assetUrl.url) ? (
+        <FileSurfaceNotice>
+          Some files can’t load over an encrypted remote connection.
+        </FileSurfaceNotice>
       ) : null}
       <BrowserDocumentFrame
         src={`${assetUrl.url}${revisionSuffix}`}
@@ -1209,13 +1222,15 @@ export default function FilePreviewPanel({
       ? setRenderTablePreferred
       : setRenderBrowserFilePreferred;
   const copyableContents = copyableFilePreviewContents(file.data, !isMedia && !isPdf);
+  const encrypted =
+    environmentHttpBaseUrl !== null && isEncryptedEnvironmentUrl(environmentHttpBaseUrl);
+  const openAsDownload = encrypted && previewPath !== null && opensAsEncryptedDownload(previewPath);
   const canOpenInBrowser =
-    canOperatePreview &&
     previewPath !== null &&
     attachment === undefined &&
     !isVideo &&
-    previewAvailable &&
-    isBrowserPreviewFile(previewPath);
+    (openAsDownload ||
+      (!encrypted && canOperatePreview && previewAvailable && isBrowserPreviewFile(previewPath)));
   const absolutePath =
     relativePath && attachment === undefined ? resolvePathLinkTarget(relativePath, cwd) : null;
   const onFilePostRender = useFileLineReveal(relativePath, revealLine, revealRequestId);
@@ -1253,7 +1268,13 @@ export default function FilePreviewPanel({
   };
 
   const handleOpenInBrowser = useCallback(() => {
-    if (!canReadFiles || !canOperatePreview || !absolutePath || !environmentHttpBaseUrl) return;
+    if (
+      !canReadFiles ||
+      (!canOperatePreview && !openAsDownload) ||
+      !absolutePath ||
+      !environmentHttpBaseUrl
+    )
+      return;
     void (async () => {
       const result = await openFileInPreview({
         threadRef,
@@ -1282,6 +1303,7 @@ export default function FilePreviewPanel({
     createAssetUrl,
     cwd,
     environmentHttpBaseUrl,
+    openAsDownload,
     openPreview,
     threadRef,
   ]);
@@ -1369,8 +1391,15 @@ export default function FilePreviewPanel({
             />
           ) : null}
           {canOpenInBrowser ? (
-            <FileSurfaceAction label="Open file in preview browser" onPress={handleOpenInBrowser}>
-              <Globe2 className="size-3.5" />
+            <FileSurfaceAction
+              label={openAsDownload ? "Download file" : "Open file in preview browser"}
+              onPress={handleOpenInBrowser}
+            >
+              {openAsDownload ? (
+                <DownloadIcon className="size-3.5" />
+              ) : (
+                <Globe2 className="size-3.5" />
+              )}
             </FileSurfaceAction>
           ) : null}
           {!isHostFile && previewPath !== null ? (

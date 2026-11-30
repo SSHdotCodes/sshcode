@@ -676,6 +676,12 @@ export interface DesktopPreviewTabState {
   audible: boolean;
   controller: "human" | "agent" | "none";
   favicon?: DesktopPreviewFavicon;
+  /**
+   * The desktop's own server is taking a screenshot of this tab. A guest
+   * parked outside the window sends no frame while the window is hidden or
+   * covered, so the web app keeps it composited behind the app until this clears.
+   */
+  capturing?: boolean;
   updatedAt: string;
 }
 

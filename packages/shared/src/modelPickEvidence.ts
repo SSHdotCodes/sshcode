@@ -1080,7 +1080,9 @@ export function describePick(pick: ModelPick, picks: ModelPicks): PickDescriptio
       } else if (grade) {
         headline = fixed(grade.average.toFixed(1), "/ 10 across rated tasks");
         lines.push(
-          `${formatCount(grade.rated)} rated ${grade.rated === 1 ? "task" : "tasks"}, no public benchmark yet`,
+          grade.rated < 5
+            ? `${formatCount(grade.rated)} rated ${grade.rated === 1 ? "task" : "tasks"} (few ratings), no public benchmark yet`
+            : `${formatCount(grade.rated)} rated ${grade.rated === 1 ? "task" : "tasks"}, no public benchmark yet`,
         );
       } else {
         headline = fixed("Top", "of your models");

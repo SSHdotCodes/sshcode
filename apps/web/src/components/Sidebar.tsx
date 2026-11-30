@@ -1,4 +1,13 @@
+import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
+import { LinkChatDialogFor, useUnlinkChat } from "./chat/LinkChatDialog";
+import {
+  linkedPeerIds,
+  threadLinkMenuItems,
+  threadLinkWith,
+  type LinkMenuItemId,
+} from "@t3tools/client-runtime/thread-links";
 import { useOpenChatBeside, isSplittableChat } from "../hooks/useOpenChatBeside";
+import { useSplitChatStore } from "../splitChatStore";
 import { useShallow } from "zustand/react/shallow";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { TerminalSessionList } from "./sidebar/TerminalSessionList";
@@ -1575,6 +1584,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // the user visits the thread.
   wokeAt: string | null;
   isActive: boolean;
+  isSplitSecondary?: boolean;
   // Read at click time; a prop would re-render every row on entering or leaving a thread route.
   readOpensPullRequestsInRightPanel: () => boolean;
   jumpLabel: string | null;
@@ -2096,11 +2106,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-lg text-left outline-none select-none transition-[background-color,color,scale] duration-100 ease-out motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     props.isActive
       ? "bg-sidebar-row-active text-sidebar-foreground ring-1 ring-inset ring-sidebar-border/45"
-      : isSelected || props.sweepAction !== null
-        ? "bg-sidebar-row-selected text-sidebar-foreground"
-        : hasUnsentDraft
-          ? cn(draftSurfaceClassName, "text-sidebar-foreground")
-          : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover active:bg-sidebar-row-active",
+      : props.isSplitSecondary
+        ? "bg-sidebar-row-active/55 text-sidebar-foreground ring-1 ring-inset ring-sidebar-border/30 hover:bg-sidebar-row-active/80"
+        : isSelected || props.sweepAction !== null
+          ? "bg-sidebar-row-selected text-sidebar-foreground"
+          : hasUnsentDraft
+            ? cn(draftSurfaceClassName, "text-sidebar-foreground")
+            : "bg-transparent text-sidebar-foreground hover:bg-sidebar-row-hover active:bg-sidebar-row-active",
     !props.sortable?.isDragging && "active:scale-[0.99] motion-reduce:active:scale-100",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
@@ -2183,7 +2195,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     !currentLinkedPr;
   const settleFitsStatusSlot =
     topStatus !== null && !props.isPinned && !hasUnsentDraft && !showSnoozeButton;
-  const title =
+  const titleContent =
     isRenaming && canOperateThread && !privacy ? (
       <input
         autoFocus
@@ -2222,6 +2234,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         )}
       >
         {privateLabel("Chat", thread.id, thread.title)}
+      </span>
+    );
+  const title =
+    linkedPeerIds(thread).length === 0 ? (
+      titleContent
+    ) : (
+      <span className="flex min-w-0 flex-1 items-center gap-1">
+        <LinkedChatGlyph thread={thread} />
+        {titleContent}
       </span>
     );
   const comparisonBadge = thread.source.comparison ? (
@@ -2798,6 +2819,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                         )}
                       >
                         <StatusCrossfade
+                          // A timestamp and a live status share a slot. Swap between
+                          // them immediately so neither is painted over the other.
+                          key={topStatus === null ? "timestamp" : "status"}
                           scopeKey={thread.id}
                           statusKey={
                             topStatus
@@ -3377,6 +3401,8 @@ export default memo(function Sidebar() {
   );
   const router = useRouter();
   const openBeside = useOpenChatBeside();
+  const unlinkChat = useUnlinkChat();
+  const [linkDialogFor, setLinkDialogFor] = useState<ScopedThreadRef | null>(null);
   const { isMobile, setOpenMobile, open, openMobile } = useSidebar();
   const sidebarVisible = isMobile ? openMobile : open;
   useEffect(() => {
@@ -3475,7 +3501,12 @@ export default memo(function Sidebar() {
     },
   });
   const newThreadContext = useHandleNewThread();
-  const { scratchEnvironmentId, startScratchThread } = useScratchProject();
+  const {
+    scratchEnvironmentId,
+    newChatScratchEnvironmentId,
+    preferredNewChatEnvironmentId,
+    startScratchThread,
+  } = useScratchProject();
   const environments = useEnvironmentIdentities();
   const serverConfigs = useAtomValue(environmentServerConfigsAtom);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
@@ -3497,6 +3528,14 @@ export default memo(function Sidebar() {
     [routeDraftThread, routeTarget],
   );
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
+  const splitChat = useSplitChatStore((state) => state.split);
+  const splitSecondaryThreadKey = useMemo(() => {
+    if (!splitChat || !routeThreadKey) return null;
+    const keys = splitChat.panes.map(scopedThreadKey);
+    if (keys[0] === routeThreadKey) return keys[1] ?? null;
+    if (keys[1] === routeThreadKey) return keys[0] ?? null;
+    return null;
+  }, [splitChat, routeThreadKey]);
   const routeTargetRef = useRef(routeTarget);
   routeTargetRef.current = routeTarget;
   // Post-settle navigation validates against the CURRENT route, not the one
@@ -6396,8 +6435,20 @@ export default memo(function Sidebar() {
             : renameAt === -1
               ? [...actionItems, tabItem]
               : [...actionItems.slice(0, renameAt), tabItem, ...actionItems.slice(renameAt)];
+        const archiveAt = menuItems.findIndex((item) => item.id === "archive");
+        const supportsLink =
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLinks === true;
+        const linkItems = threadLinkMenuItems({
+          thread,
+          supported: supportsLink,
+          permitted:
+            supportsLink &&
+            appAtomRegistry.get(
+              serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
+            ),
+        });
         const clicked = await settlePromise(() =>
-          api.contextMenu.show<ThreadActionMenuId | ChatTabMenuId | "open-beside">(
+          api.contextMenu.show<ThreadActionMenuId | ChatTabMenuId | LinkMenuItemId | "open-beside">(
             [
               ...(routeThreadRef &&
               isSplittableChat(routeThreadRef) &&
@@ -6413,6 +6464,32 @@ export default memo(function Sidebar() {
         if (clicked._tag === "Failure" || clicked.value === null) return;
         if (clicked.value === "open-beside") {
           await openBeside(threadRef);
+          return;
+        }
+        if (clicked.value === "open-linked-chat") {
+          const peerId = linkedPeerIds(thread)[0];
+          if (peerId === undefined) return;
+          const peerRef = { environmentId: thread.environmentId, threadId: peerId };
+          // Side by side with this chat when both can split, otherwise just go to it.
+          if (isSplittableChat(threadRef) && isSplittableChat(peerRef))
+            await openBeside(peerRef, threadRef);
+          else await navigateToThread(peerRef);
+          return;
+        }
+        if (clicked.value === "link-chat" || clicked.value === "unlink-chat") {
+          // The grant can change while the native menu is open.
+          if (
+            !appAtomRegistry.get(
+              serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
+            )
+          )
+            return;
+          if (clicked.value === "link-chat") setLinkDialogFor(threadRef);
+          else {
+            const peerId = linkedPeerIds(thread)[0];
+            const link = peerId === undefined ? undefined : threadLinkWith(thread, peerId);
+            if (link !== undefined) unlinkChat(threadRef, link.id);
+          }
           return;
         }
         if (isChatTabMenuId(clicked.value)) {
@@ -6758,6 +6835,10 @@ export default memo(function Sidebar() {
     updateThreadJumpHintsVisibility(shouldShowJumpHintsNow);
   }, [shouldShowJumpHintsNow, updateThreadJumpHintsVisibility]);
 
+  const preferredNewChatProject = projects.find(
+    (project) => project.environmentId === preferredNewChatEnvironmentId && !project.isScratch,
+  );
+
   // New chat starts without a project, like Claude Code and Codex. Shift+click
   // starts in the current thread's project instead, and environments without
   // a scratch folder fall back to the project picker.
@@ -6767,7 +6848,7 @@ export default memo(function Sidebar() {
       const inCurrentProject = event?.shiftKey ?? false;
       const scratchTargetEnvironmentId = inCurrentProject
         ? null
-        : scratchEnvironmentId(
+        : newChatScratchEnvironmentId(
             selectedMachine?.id ??
               newThreadContext.activeThread?.environmentId ??
               newThreadContext.activeDraftThread?.environmentId ??
@@ -6775,6 +6856,12 @@ export default memo(function Sidebar() {
           );
       if (scratchTargetEnvironmentId !== null) {
         void startScratchThread(scratchTargetEnvironmentId);
+        return;
+      }
+      if (!inCurrentProject && preferredNewChatProject) {
+        void newThreadContext.handleNewThread(
+          scopeProjectRef(preferredNewChatProject.environmentId, preferredNewChatProject.id),
+        );
         return;
       }
       if (shouldCreateNewThreadInCurrentProject(inCurrentProject, projectGroups.length)) {
@@ -6793,7 +6880,8 @@ export default memo(function Sidebar() {
       newThreadContext,
       primaryEnvironmentId,
       projectGroups.length,
-      scratchEnvironmentId,
+      newChatScratchEnvironmentId,
+      preferredNewChatProject,
       selectedMachine,
       setOpenMobile,
       startScratchThread,
@@ -6880,6 +6968,9 @@ export default memo(function Sidebar() {
       ) : null}
       <div className={discordMode ? "dc-channel-column" : "contents"}>
         <ThreadContextDragGhost />
+        {linkDialogFor ? (
+          <LinkChatDialogFor threadRef={linkDialogFor} onClose={() => setLinkDialogFor(null)} />
+        ) : null}
         {discordMode ? (
           <DiscordMachineHeader
             server={selectedDiscordServer}
@@ -7367,6 +7458,7 @@ export default memo(function Sidebar() {
                               // rows resolve to null on their own.
                               wokeAt={threadWokeAt(thread, { now: snoozeNow })}
                               isActive={routeThreadKey === threadKey}
+                              isSplitSecondary={splitSecondaryThreadKey === threadKey}
                               readOpensPullRequestsInRightPanel={readOpensPullRequestsInRightPanel}
                               jumpLabel={
                                 showJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
@@ -7483,9 +7575,11 @@ export default memo(function Sidebar() {
                                     const environmentId = scratchEnvironmentId(
                                       EnvironmentId.make(category),
                                     );
-                                    if (environmentId !== null)
-                                      void startScratchThread(environmentId);
-                                    else openCommandPalette({ open: "new-thread-in" });
+                                    if (environmentId !== null) {
+                                      void startScratchThread(environmentId, {
+                                        rememberComputer: true,
+                                      });
+                                    } else openCommandPalette({ open: "new-thread-in" });
                                   }}
                                 >
                                   <PlusIcon size={15} />

@@ -10,7 +10,11 @@ vi.mock("react-native", () => ({
 }));
 vi.mock("expo-image", () => ({ Image: "img" }));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
-vi.mock("../../state/assets", () => ({ useAssetUrl: () => null }));
+vi.mock("../../state/assets", () => ({
+  useAssetUrl: () => null,
+  useAssetUrlState: () => ({ _tag: "Loading" }),
+  useRefreshAssetUrl: () => async () => null,
+}));
 
 import { QuestionAnswerHistory } from "./QuestionAnswerHistory";
 

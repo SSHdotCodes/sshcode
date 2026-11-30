@@ -34,7 +34,9 @@ describe("buildT3ProjectFileJsonSchema", () => {
     expect(Object.keys(schema.properties).sort()).toEqual([
       "$schema",
       "defaultThreadEnvMode",
+      "heavy",
       "iconPath",
+      "mergeChecks",
       "scripts",
       "worktreeSetupCache",
       "worktreeSubmodules",

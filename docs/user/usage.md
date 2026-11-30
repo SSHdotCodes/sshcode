@@ -150,8 +150,11 @@ including usage from other machines. In web or desktop **Settings → Providers*
 shows when Mistral has enabled pay-as-you-go for either allowance. Manage those settings in
 [Mistral Subscription](https://admin.mistral.ai/subscription).
 
-Google doesn't share limits with apps yet. Google plans appear without bars. When Antigravity
-reports a limit in a chat, the chat shows any reset time it provides.
+Antigravity on the agy CLI (1.5.18 or later) shows Google's weekly and five-hour Gemini limits,
+read from agy's own `/usage` command. Claude and GPT models share a separate allowance, shown once
+you have used it. The bundled Antigravity runtime and older agy releases do not report limits, so
+those plans appear without bars. When Antigravity reports a limit in a chat, the chat shows any
+reset time it provides.
 
 API-key accounts may not report subscription limits. This also applies to Claude connections
 using a proxy through `ANTHROPIC_AUTH_TOKEN`.

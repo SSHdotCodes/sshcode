@@ -49,6 +49,8 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as OwnerSession from "../auth/OwnerSession.ts";
+import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -65,8 +67,14 @@ import {
   renderWebhookPrompt,
   previewWebhookPrompt,
   type WebhookRequest,
+  type WebhookUnsignedPartsMode,
 } from "./webhookTemplate.ts";
-import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
+import {
+  constantTimeEquals,
+  verifyWebhookSignature,
+  verifyWebhookSignatureMac,
+  webhookSignatureDedupeKey,
+} from "./webhookVerification.ts";
 
 /** Path prefix of the environment route that receives webhook requests. */
 import { withLocalTracing } from "@t3tools/shared/relayTracing";
@@ -84,6 +92,10 @@ const WEBHOOK_DELIVERY_LOG_PROMPT_LIMIT = 64 * 1024;
 const WEBHOOK_MAX_QUEUED_PER_TASK = 20;
 /** Accepted deliveries per task per minute, enforced here as well as on the relay because the tunnel hostname is public too. */
 const WEBHOOK_RATE_LIMIT_PER_MINUTE = 60;
+/** Maximum `sig:` dedupe claim rows retained per task (A-E7b.2). */
+const WEBHOOK_MAX_SIG_CLAIMS_PER_TASK = 50_000;
+/** Minimum interval between periodic claim-table cleanup sweeps (A-E7b.2). */
+const WEBHOOK_CLAIM_PRUNE_INTERVAL_MS = 60_000;
 
 /**
  * Where a webhook task's public URL points: `${relayHookBaseUrl}/${taskId}/${token}`.
@@ -153,6 +165,7 @@ export type WebhookDeliveryOutcome =
   | "rate_limited"
   | "disabled"
   | "rejected_signature"
+  | "signature_required"
   | "expired"
   | "not_found"
   | "error";
@@ -166,6 +179,7 @@ export type WebhookTriggerResult =
     }
   | { readonly _tag: "not_found" }
   | { readonly _tag: "rejected_signature" }
+  | { readonly _tag: "signature_required" }
   | { readonly _tag: "disabled" }
   | {
       readonly _tag: "rate_limited";
@@ -443,6 +457,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const crypto = yield* Crypto.Crypto;
+    const devices = yield* E2eDeviceStore.E2eDeviceStore;
     const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const secretRequests = yield* SecretRequests.SecretRequests;
@@ -450,6 +465,7 @@ export const layer = Layer.effect(
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const durableState = yield* ScheduledTaskState.ScheduledTaskState;
     const acceptanceLock = yield* Semaphore.make(1);
+    const lastClaimPruneAtMs = yield* Ref.make<number | null>(null);
     // A folder that is not a Git repository, No project included, cannot hold a worktree.
     const runnableWorkspaceStrategy = (
       projectId: ProjectId,
@@ -721,6 +737,9 @@ export const layer = Layer.effect(
       sql
         .withTransaction(
           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
+            Effect.andThen(
+              sql`DELETE FROM scheduled_task_webhook_relay_deliveries WHERE task_id = ${id}`,
+            ),
             Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
           ),
         )
@@ -1355,24 +1374,47 @@ export const layer = Layer.effect(
         if (existingTask !== null && input.id === undefined && input.commandId !== undefined) {
           return { task: existingTask };
         }
+        const owner = yield* OwnerSession.current;
+        const requireEncryption = (yield* devices.requireState) !== "off";
         // Keep the existing next_run_at when the schedule itself is untouched:
         // editing a title or prompt must not postpone (or resurrect) a due
         // run — only schedule/enabled changes restart the clock.
-        const schedule: ScheduledTask["schedule"] =
-          input.schedule.type === "webhook"
-            ? {
-                type: "webhook",
-                signature:
-                  input.schedule.signature == null
-                    ? null
-                    : {
-                        header: input.schedule.signature.header.toLowerCase(),
-                        encoding: input.schedule.signature.encoding,
-                        prefix: input.schedule.signature.prefix,
-                      },
-                maxDeliveryAgeMinutes: input.schedule.maxDeliveryAgeMinutes ?? null,
-              }
-            : input.schedule;
+        let schedule: ScheduledTask["schedule"];
+        if (input.schedule.type === "webhook") {
+          const existingShowUnsigned =
+            existingTask?.schedule.type === "webhook"
+              ? (existingTask.schedule.showUnsignedRequestParts ?? false)
+              : false;
+          const nextShowUnsigned =
+            input.schedule.showUnsignedRequestParts === undefined
+              ? existingShowUnsigned
+              : input.schedule.showUnsignedRequestParts;
+          if (
+            requireEncryption &&
+            Option.isNone(owner) &&
+            nextShowUnsigned !== existingShowUnsigned
+          ) {
+            return yield* taskError(
+              "Changing unsigned webhook request details requires the SSHCode desktop app on this Mac.",
+              { taskId: id },
+            );
+          }
+          schedule = {
+            type: "webhook",
+            signature:
+              input.schedule.signature == null
+                ? null
+                : {
+                    header: input.schedule.signature.header.toLowerCase(),
+                    encoding: input.schedule.signature.encoding,
+                    prefix: input.schedule.signature.prefix,
+                  },
+            maxDeliveryAgeMinutes: input.schedule.maxDeliveryAgeMinutes ?? null,
+            ...(nextShowUnsigned ? { showUnsignedRequestParts: true } : {}),
+          };
+        } else {
+          schedule = input.schedule;
+        }
         if (
           schedule.type === "once" &&
           (existingTask === null || !isSameSchedule(existingTask.schedule, schedule)) &&
@@ -1769,6 +1811,94 @@ export const layer = Layer.effect(
         }
       });
 
+    const pruneExpiredClaims = (now: DateTime.DateTime, force = false) =>
+      Effect.gen(function* () {
+        const nowMs = DateTime.toEpochMillis(now);
+        const shouldRun = yield* Ref.modify(lastClaimPruneAtMs, (last) => {
+          if (
+            !force &&
+            last !== null &&
+            nowMs >= last &&
+            nowMs - last < WEBHOOK_CLAIM_PRUNE_INTERVAL_MS
+          ) {
+            return [false, last] as const;
+          }
+          return [true, nowMs] as const;
+        });
+        if (!shouldRun) return;
+        const cutoff48h = iso(DateTime.subtract(now, { hours: 48 }));
+        const cutoff30d = iso(DateTime.subtract(now, { days: 30 }));
+        // Two indexed statements on seen_at (idx_scheduled_task_webhook_relay_deliveries_seen):
+        // relay ids keep 48 hours; verified sig: claims keep 30 days (A-E7b.2).
+        yield* sql`
+          DELETE FROM scheduled_task_webhook_relay_deliveries
+          WHERE seen_at < ${cutoff48h} AND relay_delivery_id NOT LIKE 'sig:%'
+        `.pipe(Effect.ignore);
+        yield* sql`
+          DELETE FROM scheduled_task_webhook_relay_deliveries
+          WHERE seen_at < ${cutoff30d}
+        `.pipe(Effect.ignore);
+      });
+
+    const insertSigClaim = (taskId: ScheduledTaskId, sigKey: string, seenAt: string) =>
+      sql
+        .withTransaction(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO scheduled_task_webhook_relay_deliveries (relay_delivery_id, task_id, seen_at)
+              VALUES (${sigKey}, ${taskId}, ${seenAt})
+              ON CONFLICT (relay_delivery_id) DO NOTHING
+            `;
+            const [row] = yield* sql<{ count: number }>`
+              SELECT COUNT(*) AS count
+              FROM scheduled_task_webhook_relay_deliveries
+              WHERE task_id = ${taskId} AND relay_delivery_id LIKE 'sig:%'
+            `;
+            const excess = (row?.count ?? 0) - WEBHOOK_MAX_SIG_CLAIMS_PER_TASK;
+            if (excess > 0) {
+              yield* sql`
+                DELETE FROM scheduled_task_webhook_relay_deliveries
+                WHERE rowid IN (
+                  SELECT rowid FROM scheduled_task_webhook_relay_deliveries
+                  WHERE task_id = ${taskId} AND relay_delivery_id LIKE 'sig:%'
+                  ORDER BY seen_at ASC, rowid ASC
+                  LIMIT ${excess}
+                )
+              `;
+              yield* Effect.logWarning(
+                "This hook got more than 50,000 requests in 30 days; the oldest can now be repeated.",
+                { taskId },
+              );
+            }
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not record webhook delivery.", { taskId, cause }),
+          ),
+        );
+
+    const releaseSigClaim = (taskId: ScheduledTaskId, sigKey: string) =>
+      sql`
+        DELETE FROM scheduled_task_webhook_relay_deliveries
+        WHERE relay_delivery_id = ${sigKey} AND task_id = ${taskId}
+      `.pipe(Effect.ignore);
+
+    const releaseSigDelivery = (delivery: ScheduledTaskState.PendingWebhookDelivery) =>
+      Effect.gen(function* () {
+        if (delivery.relayDeliveryId !== null && delivery.relayDeliveryId.startsWith("sig:")) {
+          yield* releaseSigClaim(delivery.taskId, delivery.relayDeliveryId);
+        }
+        yield* durableState
+          .update((state) => ({
+            ...state,
+            deliveries: state.deliveries.filter(
+              (entry) => entry.deliveryId !== delivery.deliveryId,
+            ),
+          }))
+          .pipe(Effect.ignore);
+      }).pipe(acceptanceLock.withPermits(1), Effect.uninterruptible);
+
     const claimDelivery = (
       delivery: Pick<
         ScheduledTaskState.PendingWebhookDelivery,
@@ -1778,6 +1908,10 @@ export const layer = Layer.effect(
       Effect.gen(function* () {
         if (delivery.relayDeliveryId === null) return;
         const now = yield* localNow;
+        if (delivery.relayDeliveryId.startsWith("sig:")) {
+          yield* insertSigClaim(delivery.taskId, delivery.relayDeliveryId, iso(now));
+          return;
+        }
         yield* sql`INSERT INTO scheduled_task_webhook_relay_deliveries (relay_delivery_id, task_id, seen_at)
         VALUES (${delivery.relayDeliveryId}, ${delivery.taskId}, ${iso(now)})
         ON CONFLICT (relay_delivery_id) DO NOTHING`.pipe(
@@ -1788,6 +1922,7 @@ export const layer = Layer.effect(
       });
 
     const enqueueDelivery = (delivery: ScheduledTaskState.PendingWebhookDelivery) => {
+      const isSigDelivery = delivery.relayDeliveryId?.startsWith("sig:") === true;
       const settle = claimDelivery(delivery).pipe(
         Effect.andThen(
           durableState.update((state) => ({
@@ -1798,11 +1933,12 @@ export const layer = Layer.effect(
           })),
         ),
       );
+      let turnStarted = false;
       const dispatch = Effect.gen(function* () {
         const task = yield* findTask(delivery.taskId);
         if (task === null || task.createdAt !== delivery.taskCreatedAt) {
           yield* markDeliveryFailed(delivery.deliveryId, "The task was deleted or replaced.");
-          yield* settle;
+          yield* isSigDelivery ? releaseSigDelivery(delivery) : settle;
           return;
         }
         const completed = yield* runTask(task, "webhook", {
@@ -1813,11 +1949,15 @@ export const layer = Layer.effect(
         if (completed.lastRunStatus === "failed") {
           yield* markDeliveryFailed(
             delivery.deliveryId,
-            "The message failed to dispatch. It will retry.",
+            isSigDelivery
+              ? "The message failed to dispatch."
+              : "The message failed to dispatch. It will retry.",
           );
           yield* Metrics.increment(Metrics.webhookRunsTotal, { outcome: "failed" });
+          if (isSigDelivery) yield* releaseSigDelivery(delivery);
           return;
         }
+        turnStarted = true;
         yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL
             WHERE delivery_id = ${delivery.deliveryId}`.pipe(
           Effect.mapError((cause) =>
@@ -1830,7 +1970,7 @@ export const layer = Layer.effect(
         Effect.catchTags({
           WebhookDeliverySkipped: (skipped) =>
             markDeliveryFailed(delivery.deliveryId, skipped.reason).pipe(
-              Effect.andThen(settle),
+              Effect.andThen(isSigDelivery ? releaseSigDelivery(delivery) : settle),
               Effect.asVoid,
             ),
         }),
@@ -1840,7 +1980,16 @@ export const layer = Layer.effect(
             : Effect.logWarning("Webhook dispatch remains pending", {
                 taskId: delivery.taskId,
                 cause,
-              }),
+              }).pipe(
+                Effect.andThen(
+                  isSigDelivery && !turnStarted
+                    ? markDeliveryFailed(
+                        delivery.deliveryId,
+                        "The message failed to dispatch.",
+                      ).pipe(Effect.andThen(releaseSigDelivery(delivery)))
+                    : Effect.void,
+                ),
+              ),
         ),
         Effect.withSpan("ScheduledTaskService.runWebhookDelivery", {
           root: true,
@@ -1922,12 +2071,14 @@ export const layer = Layer.effect(
         const schedule = task.schedule;
         if (schedule.type !== "webhook") return yield* notFound;
 
+        const requireEncryption = (yield* devices.requireState) !== "off";
         const now = yield* localNow;
-        // Anyone can reach the tunnel directly and set the relay's header, so
-        // a receive time is never later than now: a future one would pin the
-        // delivery in the log and slip past the task's max age.
-        const receivedAt =
-          request.receivedAt === undefined
+        // While require is on, relay-supplied fields decide nothing; time is the Mac's clock (A-E7b.3).
+        // While require is off, a receive time is never later than now so a direct caller cannot
+        // pin the delivery in the log or slip past maxDeliveryAgeMinutes.
+        const receivedAt = requireEncryption
+          ? now
+          : request.receivedAt === undefined
             ? now
             : DateTime.min(
                 Option.getOrElse(DateTime.make(request.receivedAt), () => now),
@@ -1935,21 +2086,181 @@ export const layer = Layer.effect(
               );
         const observe = (outcome: WebhookDeliveryOutcome) =>
           observeDelivery(request, outcome, receivedAt, now);
-        const deliveryId = ScheduledTaskWebhookDeliveryId.make(
+        const randomDeliveryId = () =>
+          crypto.randomUUIDv4().pipe(
+            Effect.map((uuid) => ScheduledTaskWebhookDeliveryId.make(`delivery:${uuid}`)),
+            Effect.mapError((cause) => taskError("Could not generate delivery id.", { cause })),
+          );
+        const logWithId = (
+          id: ScheduledTaskWebhookDeliveryId,
+          outcome: ScheduledTaskWebhookDeliveryOutcome,
+          details: {
+            readonly signatureVerified?: boolean;
+            readonly missing?: ReadonlyArray<string>;
+            readonly renderedPrompt?: string;
+            readonly error?: string;
+          } = {},
+        ) =>
+          recordDelivery({
+            id,
+            taskId: task.id,
+            receivedAt: iso(receivedAt),
+            request,
+            outcome,
+            signatureVerified: details.signatureVerified ?? false,
+            missing: details.missing ?? [],
+            renderedPrompt: details.renderedPrompt ?? null,
+            ...(details.error === undefined ? {} : { error: details.error }),
+          });
+
+        if (requireEncryption) {
+          // A-E7b.1: token -> rate limit -> disabled (no claim) -> signature verify (no claim) ->
+          // canonical sig: key -> under acceptanceLock: dedupe, insert claim, append pending, fork.
+          return yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* pruneExpiredClaims(now);
+              const slot = yield* takeRateSlot(task.id, DateTime.toEpochMillis(now));
+              if (slot !== "allowed") {
+                if (slot === "first_rejected") {
+                  yield* logWithId(yield* randomDeliveryId(), "rate_limited");
+                }
+                yield* observe("rate_limited");
+                return { _tag: "rate_limited" as const, outcome: "rate_limited" as const };
+              }
+              if (!task.enabled) {
+                yield* logWithId(yield* randomDeliveryId(), "disabled");
+                yield* observe("disabled");
+                return { _tag: "disabled" as const };
+              }
+              const signature = schedule.signature;
+              if (signature === null) {
+                yield* logWithId(yield* randomDeliveryId(), "rejected_signature", {
+                  signatureVerified: false,
+                  error: "Unsigned webhooks are off while this Mac requires end-to-end encryption.",
+                });
+                yield* observe("signature_required");
+                return { _tag: "signature_required" as const };
+              }
+              const mac =
+                row.webhook_secret === null
+                  ? null
+                  : verifyWebhookSignatureMac({
+                      signature,
+                      secret: row.webhook_secret,
+                      headers: request.headers,
+                      body: request.body,
+                    });
+              if (mac === null) {
+                yield* logWithId(yield* randomDeliveryId(), "rejected_signature", {
+                  signatureVerified: false,
+                });
+                yield* observe("rejected_signature");
+                return { _tag: "rejected_signature" as const };
+              }
+              const sigKey = webhookSignatureDedupeKey({
+                taskId: task.id,
+                mac,
+                body: request.body,
+              });
+              const sigDeliveryId = ScheduledTaskWebhookDeliveryId.make(`delivery:${sigKey}`);
+              const state = yield* durableState.read;
+              const pending = state.deliveries.find(
+                (entry) => entry.deliveryId === sigDeliveryId && entry.taskId === task.id,
+              );
+              if (pending !== undefined) {
+                yield* enqueueDelivery(pending);
+                yield* observe("duplicate");
+                return {
+                  _tag: "accepted" as const,
+                  deliveryId: sigDeliveryId,
+                  outcome: "duplicate" as const,
+                };
+              }
+              const claimed = yield* sql<{ relay_delivery_id: string }>`
+                SELECT relay_delivery_id FROM scheduled_task_webhook_relay_deliveries
+                WHERE relay_delivery_id = ${sigKey} AND task_id = ${task.id}
+              `.pipe(
+                Effect.mapError((cause) =>
+                  taskError("Could not load webhook delivery.", { taskId: task.id, cause }),
+                ),
+              );
+              if (claimed.length > 0) {
+                yield* observe("duplicate");
+                return {
+                  _tag: "accepted" as const,
+                  deliveryId: sigDeliveryId,
+                  outcome: "duplicate" as const,
+                };
+              }
+              const unsignedMode: WebhookUnsignedPartsMode = schedule.showUnsignedRequestParts
+                ? "mark"
+                : "strip";
+              const rendered = renderWebhookPrompt(task.prompt, request, unsignedMode);
+              if (rendered.prompt.trim().length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) {
+                yield* logWithId(sigDeliveryId, "dispatch_failed", {
+                  signatureVerified: true,
+                  missing: rendered.missing,
+                  renderedPrompt: rendered.prompt,
+                  error: "The filled-in prompt is too long.",
+                });
+                yield* insertSigClaim(task.id, sigKey, iso(now));
+                yield* observe("prompt_too_long");
+                return {
+                  _tag: "accepted" as const,
+                  deliveryId: sigDeliveryId,
+                  outcome: "prompt_too_long" as const,
+                };
+              }
+              if (
+                state.deliveries.filter(
+                  (entry) => entry.taskId === task.id && entry.taskCreatedAt === task.createdAt,
+                ).length >= WEBHOOK_MAX_QUEUED_PER_TASK
+              ) {
+                yield* observe("queue_full");
+                return { _tag: "rate_limited" as const, outcome: "queue_full" as const };
+              }
+              const delivery: ScheduledTaskState.PendingWebhookDelivery = {
+                deliveryId: sigDeliveryId,
+                taskId: task.id,
+                taskCreatedAt: task.createdAt,
+                receivedAt: iso(now),
+                relayDeliveryId: sigKey,
+                prompt: rendered.prompt,
+              };
+              // Insert the claim row before appending pending & forking dispatch (A-E7b.1.5).
+              // If saving durable pending state fails, release the claim so retries still run.
+              yield* insertSigClaim(task.id, sigKey, iso(now));
+              yield* durableState
+                .update((current) => ({
+                  ...current,
+                  deliveries: [...current.deliveries, delivery],
+                }))
+                .pipe(Effect.onError(() => releaseSigClaim(task.id, sigKey)));
+              yield* logWithId(sigDeliveryId, "accepted", {
+                signatureVerified: true,
+                missing: rendered.missing,
+                renderedPrompt: rendered.prompt,
+              });
+              yield* observe("accepted");
+              yield* enqueueDelivery(delivery);
+              return {
+                _tag: "accepted" as const,
+                deliveryId: sigDeliveryId,
+                outcome: "accepted" as const,
+              };
+            }).pipe(acceptanceLock.withPermits(1)),
+          );
+        }
+
+        const deliveryId =
           request.relayDeliveryId === undefined
-            ? `delivery:${yield* crypto
-                .randomUUIDv4()
-                .pipe(
-                  Effect.mapError((cause) =>
-                    taskError("Could not generate delivery id.", { cause }),
-                  ),
-                )}`
-            : `delivery:relay:${request.relayDeliveryId}`,
-        );
+            ? yield* randomDeliveryId()
+            : ScheduledTaskWebhookDeliveryId.make(`delivery:relay:${request.relayDeliveryId}`);
         // Serialize admission with durable ownership; cancellation cannot leave a
         // saved delivery without its recovery owner.
         return yield* Effect.uninterruptible(
           Effect.gen(function* () {
+            yield* pruneExpiredClaims(now);
             if (request.relayDeliveryId !== undefined) {
               const pending = (yield* durableState.read).deliveries.find(
                 (entry) => entry.deliveryId === deliveryId,
@@ -1972,11 +2283,6 @@ export const layer = Layer.effect(
                 yield* observe("duplicate");
                 return { _tag: "accepted" as const, deliveryId, outcome: "duplicate" as const };
               }
-              // Older claims can no longer be replayed by the relay.
-              yield* sql`
-                DELETE FROM scheduled_task_webhook_relay_deliveries
-                WHERE seen_at < ${iso(DateTime.subtract(now, { hours: 48 }))}
-              `.pipe(Effect.ignore);
             }
             const log = (
               outcome: ScheduledTaskWebhookDeliveryOutcome,
@@ -1986,18 +2292,7 @@ export const layer = Layer.effect(
                 readonly renderedPrompt?: string;
                 readonly error?: string;
               } = {},
-            ) =>
-              recordDelivery({
-                id: deliveryId,
-                taskId: task.id,
-                receivedAt: iso(receivedAt),
-                request,
-                outcome,
-                signatureVerified: details.signatureVerified ?? false,
-                missing: details.missing ?? [],
-                renderedPrompt: details.renderedPrompt ?? null,
-                ...(details.error === undefined ? {} : { error: details.error }),
-              });
+            ) => logWithId(deliveryId, outcome, details);
 
             // Only the first rejected request in a window is logged, so a flood
             // cannot write rows or push the real deliveries out of the log.
@@ -2174,6 +2469,13 @@ export const layer = Layer.effect(
         const task = yield* findTask(input.id);
         if (task?.schedule.type !== "webhook")
           return yield* taskError("Webhook task not found.", { taskId: input.id });
+        const requireEncryption = (yield* devices.requireState) !== "off";
+        const unsignedMode: WebhookUnsignedPartsMode =
+          requireEncryption && task.schedule.signature !== null
+            ? task.schedule.showUnsignedRequestParts
+              ? "mark"
+              : "strip"
+            : "allow";
         const rendered = previewWebhookPrompt(
           input.template ?? task.prompt,
           {
@@ -2183,6 +2485,7 @@ export const layer = Layer.effect(
             ),
           },
           WEBHOOK_DELIVERY_LOG_PROMPT_LIMIT,
+          unsignedMode,
         );
         return {
           prompt: rendered.prompt,
@@ -2193,6 +2496,7 @@ export const layer = Layer.effect(
         };
       });
 
+    yield* localNow.pipe(Effect.flatMap((now) => pruneExpiredClaims(now, true)));
     yield* durableState.update((state) =>
       state.runs.some((run) => run.dispatchStatus === "dispatching")
         ? {

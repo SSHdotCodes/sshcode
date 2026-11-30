@@ -1,7 +1,7 @@
-import { PanelBottomIcon, PanelRightIcon, SquareMenuIcon } from "lucide-react";
+import { InfoIcon, PanelBottomIcon, PanelRightIcon } from "lucide-react";
 import { Maximize2, Minimize2 } from "lucide";
 import { MorphIcon } from "~/components/MorphIcon";
-import { memo, type ReactElement, type ReactNode } from "react";
+import { memo, type ReactElement, type ReactNode, type Ref } from "react";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
@@ -11,6 +11,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 export interface PanelLayoutControlsProps {
   /** Leads the cluster: the thread's side chat, when its harness has one. */
   sideChatControl?: ReactNode;
+  /** Split view menu button, when two chats are open. */
+  splitViewControl?: ReactNode;
   showThreadPanelControl?: boolean;
   showTerminalControl?: boolean;
   showRightPanelControl?: boolean;
@@ -20,6 +22,7 @@ export interface PanelLayoutControlsProps {
   threadPanelOpen: boolean;
   threadPanelPresentation: ThreadPanelPresentation;
   threadPanelPopoverHandle?: ReturnType<typeof PopoverCreateHandle>;
+  threadPanelTriggerRef?: Ref<HTMLButtonElement>;
   threadPanelShortcutLabel: string | null;
   rightPanelAvailable: boolean;
   rightPanelOpen: boolean;
@@ -32,6 +35,7 @@ export interface PanelLayoutControlsProps {
 
 export const PanelLayoutControls = memo(function PanelLayoutControls({
   sideChatControl = null,
+  splitViewControl = null,
   showThreadPanelControl = true,
   showTerminalControl = true,
   showRightPanelControl = true,
@@ -41,6 +45,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   threadPanelOpen,
   threadPanelPresentation,
   threadPanelPopoverHandle,
+  threadPanelTriggerRef,
   threadPanelShortcutLabel,
   rightPanelAvailable,
   rightPanelOpen,
@@ -52,13 +57,14 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
 }: PanelLayoutControlsProps) {
   const threadPanelToggle = (
     <Toggle
+      ref={threadPanelTriggerRef}
       className="relative shrink-0 [-webkit-app-region:no-drag]"
       pressed={threadPanelOpen}
       aria-label="Toggle chat details panel"
       variant="ghost"
       size="sm"
     >
-      <SquareMenuIcon className="size-4" />
+      <InfoIcon className="size-4" />
     </Toggle>
   );
   const threadPanelTooltip = (trigger: ReactElement) => (
@@ -80,6 +86,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       data-panel-layout-controls
     >
       {sideChatControl}
+      {splitViewControl}
       {showThreadPanelControl
         ? threadPanelPresentation === "popover"
           ? threadPanelTooltip(

@@ -6,6 +6,7 @@ import type {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { linkedPeerPrompt } from "@t3tools/provider-core/server/linkedPeerText";
 import * as Effect from "effect/Effect";
 
 import type * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -82,7 +83,10 @@ export const unreadMidTurnMessages = Effect.fn("MidTurnMessageReplay.unreadMidTu
 export function withUnreadMessages(
   prompt: string,
   unread: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "text" | "context" | "attachments">
+    Pick<
+      OrchestrationV2ConversationMessage,
+      "text" | "context" | "attachments" | "linkedPeer" | "senderThreadId"
+    >
   >,
 ): {
   readonly text: string;
@@ -99,9 +103,13 @@ export function withUnreadMessages(
     if (!records.some((existing) => existing.contextId === record.contextId)) records.push(record);
   }
   return {
-    text: [...unread.map((message) => `${UNREAD_MESSAGE_LABEL}\n${message.text}`), prompt].join(
-      "\n\n",
-    ),
+    text: [
+      ...unread.map(
+        (message) =>
+          `${UNREAD_MESSAGE_LABEL}\n${linkedPeerPrompt(message.linkedPeer, message.text, message.senderThreadId)}`,
+      ),
+      prompt,
+    ].join("\n\n"),
     attachments,
     ...(records.length === 0 ? {} : { context: { version: 1, records } }),
   };

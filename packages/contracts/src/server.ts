@@ -276,6 +276,15 @@ export const ServerProviderRecentFailure = Schema.Struct({
 });
 export type ServerProviderRecentFailure = typeof ServerProviderRecentFailure.Type;
 
+export const ServerProviderIncident = Schema.Struct({
+  title: TrimmedNonEmptyString.check(Schema.isMaxLength(240)),
+  since: IsoDateTime,
+  url: TrimmedNonEmptyString.check(Schema.isMaxLength(2_048)),
+  /** Normalized Statuspage impact; unknown or absent feed values become open. */
+  impact: Schema.Literals(["minor", "major", "critical", "open"]),
+});
+export type ServerProviderIncident = typeof ServerProviderIncident.Type;
+
 export const ServerProvider = Schema.Struct({
   // Fork defaults are projected onto native snapshots, never persisted in the provider cache.
   nativeModelDefaults: Schema.optional(HarnessModelDefaults),
@@ -359,6 +368,8 @@ export const ServerProvider = Schema.Struct({
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
   recentFailure: Schema.optionalKey(ServerProviderRecentFailure),
+  /** Open incident on the provider's public status feed; absent while none is open or feed checking is off. */
+  incident: Schema.optionalKey(ServerProviderIncident),
   /**
    * Hours this instance's chats and subagents ran over the past week, each run
    * counting half as much a day on. Clients order plans by it.

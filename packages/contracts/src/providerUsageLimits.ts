@@ -74,6 +74,17 @@ export const ServerProviderResetCredits = Schema.Struct({
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
 /**
+ * Remaining unit balance for providers that report a spendable balance instead
+ * of percentage quota windows (for example ModelScope magicubes).
+ */
+export const ServerProviderUsageBalance = Schema.Struct({
+  available: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  unit: TrimmedNonEmptyString,
+  label: Schema.optional(TrimmedNonEmptyString),
+});
+export type ServerProviderUsageBalance = typeof ServerProviderUsageBalance.Type;
+
+/**
  * Subscription usage the provider knows about the signed-in account.
  *
  * `unavailable` distinguishes an account that can never report windows (API
@@ -83,6 +94,8 @@ export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
   windows: ForwardCompatibleArray(ServerProviderUsageWindow),
+  /** Remaining unit balance when the provider reports a balance instead of percentage windows. */
+  balance: Schema.optional(ServerProviderUsageBalance),
   /** Saved windows served while the provider verifies its current limits. */
   refreshing: Schema.optionalKey(Schema.Boolean),
   /** Opaque credential identity when the provider does not report an account. */

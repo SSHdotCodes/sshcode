@@ -4246,6 +4246,32 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.isTrue(
         agentWindow.projection.visibleTurnItems.some((row) => row.sourceItemId === agentPromptId),
       );
+
+      // The bounded timeline hides exactly what the canonical snapshot hides: rolled-back,
+      // unretained cancelled queued and superseded interrupt rows.
+      const expectTimelineParity = Effect.gen(function* () {
+        const canonical = yield* projectionStore.getThreadSnapshotWindow(threadId, {
+          rowLimit: 10_000,
+        });
+        const timeline = yield* projectionStore.getTimelinePage(threadId, {
+          view: "activity",
+          fromEnd: true,
+          limit: 10_000,
+        });
+        assert.deepEqual(
+          timeline.items.map((row) => row.sourceItemId),
+          canonical.projection.visibleTurnItems.map((row) => row.sourceItemId),
+        );
+        return timeline.items.map((row) => row.sourceItemId);
+      });
+      const withRequest = yield* expectTimelineParity;
+      assert.include(withRequest, interruptResultId);
+      assert.isFalse(withRequest.some((id) => String(id).includes(":cancelled:")));
+      yield* sql`
+        DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${interruptRequestId}
+      `;
+      const withoutRequest = yield* expectTimelineParity;
+      assert.notInclude(withoutRequest, interruptResultId);
     }),
   );
 

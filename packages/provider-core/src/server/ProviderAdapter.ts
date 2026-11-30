@@ -543,6 +543,10 @@ export interface ProviderAdapterV2ThreadSnapshot {
   readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
   /** Ids in `messages` that hold the agent's reasoning, not its reply. */
   readonly reasoningMessageIds?: ReadonlyArray<OrchestrationV2ConversationMessage["id"]>;
+  readonly assistantFramingCuts?: ReadonlyMap<
+    OrchestrationV2ConversationMessage["id"],
+    { readonly cutText: string; readonly notice: string }
+  >;
   readonly runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>;
   readonly providerPayload?: unknown;
 }
@@ -657,6 +661,8 @@ export interface ProviderAdapterV2SideChat {
 
 export interface ProviderAdapterV2SideChatInput {
   readonly threadId: ThreadId;
+  /** The thread is a subagent, so the side chat gets subagent instructions. */
+  readonly isSubagent?: boolean;
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
@@ -863,6 +869,11 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
+    /**
+     * True for a harness that never reads the interaction mode. A Plan subagent's
+     * brief then opens with the plan-mode text, since nothing else tells it.
+     */
+    readonly ignoresInteractionMode?: true;
     readonly openSession: (
       input: ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<ProviderAdapterV2SessionRuntime, ProviderAdapterV2Error, Scope.Scope>;

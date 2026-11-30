@@ -89,8 +89,13 @@ it("keeps option-only and runtime edits local until Save", () => {
   expect(onUpdateRuntimeMode).not.toHaveBeenCalled();
   act(() => draft.save(draft.runtimeMode));
   expect(onUpdateOptionSelections).toHaveBeenCalledWith([{ id: "fastMode", value: true }]);
-  expect(onUpdateRuntimeMode).toHaveBeenCalledWith("approval-required");
+  expect(onUpdateRuntimeMode).toHaveBeenCalledWith("approval-required", { remember: true });
   expect(onSelectModel).not.toHaveBeenCalled();
+});
+
+it("applies a model compatibility fallback to this chat without remembering it", () => {
+  act(() => draft.save("approval-required"));
+  expect(onUpdateRuntimeMode).toHaveBeenCalledWith("approval-required", { remember: false });
 });
 
 it("discards all edits on Cancel and applies a model with its options on Save", () => {

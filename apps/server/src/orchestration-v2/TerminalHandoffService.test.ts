@@ -505,9 +505,10 @@ describe("local Terminal launch authorization", () => {
     origin: "t3code://app",
     surface: "desktop",
     connectionMethod: "direct",
+    subject: "desktop-bootstrap",
     proxied: false,
   };
-  it("supports the packaged Mac origin and a local web browser", () => {
+  it("supports the packaged Mac origin and a desktop window on the dev server URL", () => {
     expect(
       Terminal.isLocalTerminalClient({
         ...local,
@@ -535,6 +536,16 @@ describe("local Terminal launch authorization", () => {
     { surface: "mobile" },
     // A tunnel such as the T3 Connect relay connects from loopback with the public Host.
     { proxied: true },
+    // Attack (§9.2 row 3, §18 E0b): the relay repoints the tunnel at the main port with
+    // `Host: 127.0.0.1`, no forwarding headers and the app's Origin. Everything above looks
+    // local; only the desktop's own session subject is a credential.
+    { subject: "cloud-connect" },
+    { subject: "owner" },
+    { subject: "e2e-device:abc" },
+    { subject: undefined },
+    // A plain browser on the Mac (`npx t3`) has no desktop session.
+    { surface: "web", origin: "http://localhost:5733", subject: "startup-admin" },
+    { surface: "web", origin: "http://localhost:5733", subject: "reusable-dev-token" },
   ])("refuses remote or mobile callers %j", (patch) => {
     const input = { ...local, ...patch };
     expect(

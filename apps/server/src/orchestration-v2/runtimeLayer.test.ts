@@ -1,6 +1,7 @@
 import * as MonitorService from "../monitors/MonitorService.ts";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { isThreadLinkMutationDenied } from "./ThreadLinks.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -341,7 +342,7 @@ const layerProjectDeletionTest = Layer.mergeAll(
 );
 
 it.layer(layerProjectDeletionTest)("project deletion during thread commands", (it) => {
-  it.effect("waits for an in-flight thread update before planning deletion", () =>
+  it.effect("waits for an in-flight thread update and unlinks the deleted chat", () =>
     Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -350,6 +351,8 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
       const projectId = ProjectId.make("runtime-project-delete-concurrent");
       const threadId = ThreadId.make("runtime-thread-delete-concurrent");
       const updateCommandId = CommandId.make("runtime-thread-delete-concurrent-update");
+      const peerProjectId = ProjectId.make("runtime-project-delete-peer");
+      const peerThreadId = ThreadId.make("runtime-thread-delete-peer");
       yield* projects.create({
         commandId: CommandId.make("runtime-project-delete-concurrent-create"),
         projectId,
@@ -370,6 +373,48 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         branch: null,
         worktreePath: null,
       });
+
+      yield* projects.create({
+        commandId: CommandId.make("runtime-project-delete-peer-create"),
+        projectId: peerProjectId,
+        title: "Surviving project",
+        workspaceRoot: "/work/surviving-project",
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("runtime-thread-delete-peer-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: peerThreadId,
+        projectId: peerProjectId,
+        title: "Surviving peer",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      yield* eventSink.commandThreadLink({
+        action: "link",
+        commandId: CommandId.make("runtime-thread-delete-link"),
+        threadId,
+        peerThreadId,
+        workspaceThreadId: peerThreadId,
+      });
+
+      for (const targetProjectId of [projectId, peerProjectId]) {
+        const refused = yield* projects
+          .delete({
+            commandId: CommandId.make(`mcp-delete-linked:${targetProjectId}`),
+            projectId: targetProjectId,
+            force: true,
+            mcpCallerThreadId: threadId,
+          })
+          .pipe(Effect.flip);
+        assert.isTrue(isThreadLinkMutationDenied(refused));
+      }
+      assert.isNotNull(yield* orchestrator.getThreadShell(threadId));
+      assert.isNotNull(yield* orchestrator.getThreadShell(peerThreadId));
 
       const updateReady = yield* Deferred.make<void>();
       const releaseUpdate = yield* Deferred.make<void>();
@@ -432,6 +477,15 @@ it.layer(layerProjectDeletionTest)("project deletion during thread commands", (i
         assert.isNotNull(deletedProject.deletedAt);
         assert.isNotNull(projection.thread.deletedAt);
         assert.equal(projection.thread.title, "Updated before deletion");
+        const surviving = yield* orchestrator.getThreadProjection(peerThreadId);
+        assert.isUndefined(surviving.thread.threadLink);
+        assert.isTrue(
+          surviving.turnItems.some(
+            (item) =>
+              item.type === "system_notice" &&
+              item.message === "Unlinked from “Updated before deletion”",
+          ),
+        );
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {

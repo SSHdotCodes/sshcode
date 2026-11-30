@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
@@ -13,6 +14,7 @@ import * as Schema from "effect/Schema";
 
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 export const MARKER = "T3CODE_QA_SANDBOX";
+export const sandboxDirectory = (id: string) => NodePath.join(NodeOS.tmpdir(), `t3-qa-${id}`);
 const decodePairing = Schema.decodeUnknownSync(Schema.Struct({ credential: Schema.String }));
 
 export interface SandboxFiles {
@@ -193,7 +195,7 @@ export const layer = Layer.effect(
           ]) {
             await NodeFSP.access(NodePath.join(root, file));
           }
-          const directory = `/private/tmp/t3-qa-${id}`;
+          const directory = sandboxDirectory(id);
           const logPath = `${directory}.log`;
           await NodeFSP.mkdir(NodePath.join(directory, "home"), { recursive: true, mode: 0o700 });
           const serverPort = await freePort();
@@ -261,7 +263,7 @@ setInterval(async () => {
         }).pipe(
           Effect.onError(() =>
             attempt("prepare cleanup", () =>
-              NodeFSP.rm(`/private/tmp/t3-qa-${id}`, { recursive: true, force: true }),
+              NodeFSP.rm(sandboxDirectory(id), { recursive: true, force: true }),
             ).pipe(Effect.ignore),
           ),
         ),

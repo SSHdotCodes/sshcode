@@ -12,15 +12,15 @@ import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import { resolveCloudPublicConfig, resolveRelayTracingConfig } from "../cloud/publicConfig";
 import * as ClientTracer from "../observability/clientTracer";
+import { environmentFetch } from "./environmentFetch";
 
 function configuredRelayUrl(): string {
   return resolveCloudPublicConfig().relayUrl ?? "http://relay.invalid";
 }
 
 // Named through its factory: the inferred type refers to client-runtime internals.
-const layerHttpClient: ReturnType<typeof layerRemoteHttpClient> = layerRemoteHttpClient(
-  (input, init) => globalThis.fetch(input, init),
-);
+const layerHttpClient: ReturnType<typeof layerRemoteHttpClient> =
+  layerRemoteHttpClient(environmentFetch);
 const layerRelayTracing = RelayTracing.layer(resolveRelayTracingConfig(), {
   serviceName: "t3code-web",
   serviceVersion: import.meta.env.APP_VERSION,

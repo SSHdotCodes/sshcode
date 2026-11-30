@@ -99,6 +99,12 @@ export const T3ProjectFile = Schema.Struct({
         'How new worktrees populate git submodules: "recursive" (the default) initializes nested submodules too, "top-level" initializes only those declared by this repository, and "none" leaves every submodule empty for a setup script to handle. A project or environment setting in SSHCode overrides this.',
     }),
   ),
+  heavy: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "When true, agents in this project run typechecks and test suites through `t3 heavy` so machine-wide heavy-command slots stay fair.",
+    }),
+  ),
   worktreeSetupCache: Schema.optionalKey(
     Schema.Struct({
       inputs: Schema.Array(
@@ -114,6 +120,22 @@ export const T3ProjectFile = Schema.Struct({
       description:
         "Opt in to warm subagent worktrees. The repository's setup command must support T3CODE_WORKTREE_SETUP_CACHE=prepare (install only into node_modules) and =reuse (recreate any other per-checkout setup without reinstalling dependencies). Include every tracked install input. The project file itself is always included.",
     }),
+  ),
+  mergeChecks: Schema.optionalKey(
+    Schema.Array(
+      trimmedNonEmpty(
+        {
+          description:
+            "Shell command run in a temporary merge worktree before merge_task records a validated merge.",
+        },
+        4096,
+      ),
+    )
+      .check(Schema.isMaxLength(20))
+      .annotate({
+        description:
+          "Verification commands for merge_task. Each runs for at most 30 minutes; all must pass before merge_task records the validated merge ref.",
+      }),
   ),
   scripts: Schema.optionalKey(
     Schema.Array(T3ProjectFileScript)

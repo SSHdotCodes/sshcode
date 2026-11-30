@@ -251,6 +251,98 @@ export function subagentResultForRun(
   };
 }
 
+/** Sits between a wake reply and the earlier report `delegatedTaskResult` attaches to it. */
+export const EARLIER_REPLY_SEPARATOR = "\n\nEarlier reply in this task:\n\n";
+
+/** The task's runs, and their user messages, that decide what its result is. */
+export interface DelegatedTaskResultContext {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "id" | "notification" | "delegatedCompletion">
+  >;
+}
+
+/**
+ * Earlier completed runs of the task whose reply may be the real report: a
+ * completed result run that an automatic wake started (a watch or subagent
+ * ending after the report) often answers in a line. Failed, cancelled,
+ * interrupted and rolled-back runs never count: their text is a draft.
+ */
+export function delegatedTaskEarlierRuns(
+  run: OrchestrationV2Run,
+  context: DelegatedTaskResultContext,
+): ReadonlyArray<OrchestrationV2Run> {
+  if (run.status !== "completed") return [];
+  const message = context.messages.find((candidate) => candidate.id === run.userMessageId);
+  if (message?.notification === undefined && message?.delegatedCompletion === undefined) return [];
+  return context.runs.filter(
+    (candidate) =>
+      candidate.id !== run.id && candidate.status === "completed" && runRanAfter(run, candidate),
+  );
+}
+
+/** Runs whose assistant records `delegatedTaskResult` needs for `run`. */
+export function delegatedTaskResultRunIds(
+  run: OrchestrationV2Run,
+  context: DelegatedTaskResultContext,
+): ReadonlyArray<RunId> {
+  return [run.id, ...delegatedTaskEarlierRuns(run, context).map((candidate) => candidate.id)];
+}
+
+/**
+ * A delegated task's result. A wake reply never replaces an earlier, longer
+ * report: the result then carries both, the wake reply first, and
+ * `earlierReply` names the report it attached. A wake run that wrote nothing
+ * delivers the report alone. `projection` holds the result run's assistant
+ * and error records plus the earlier runs' assistant records.
+ */
+export function delegatedTaskResult(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
+  run: OrchestrationV2Run,
+  context: DelegatedTaskResultContext,
+): ReturnType<typeof subagentResultForRun> & {
+  readonly earlierReply?: {
+    readonly itemId: OrchestrationV2TurnItem["id"] | null;
+    readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
+    readonly text: string;
+  };
+} {
+  const earlierRuns = delegatedTaskEarlierRuns(run, context);
+  if (earlierRuns.length === 0) return subagentResultForRun(projection, run);
+  const records = new Map<
+    RunId,
+    {
+      messages: Array<OrchestrationV2ConversationMessage>;
+      turnItems: Array<OrchestrationV2TurnItem>;
+    }
+  >([run, ...earlierRuns].map((candidate) => [candidate.id, { messages: [], turnItems: [] }]));
+  for (const message of projection.messages)
+    if (message.runId !== null) records.get(message.runId)?.messages.push(message);
+  for (const item of projection.turnItems)
+    if (item.runId !== null) records.get(item.runId)?.turnItems.push(item);
+  const result = subagentResultForRun(records.get(run.id)!, run);
+  let earlier: ReturnType<typeof subagentResultForRun> | undefined;
+  for (const candidate of earlierRuns) {
+    const reply = subagentResultForRun(records.get(candidate.id)!, candidate);
+    if (reply.turnItemId === null && reply.messageId === null) continue;
+    if (reply.text.length > (earlier?.text.length ?? 0)) earlier = reply;
+  }
+  if (earlier === undefined) return result;
+  const earlierReply = {
+    itemId: earlier.turnItemId,
+    messageId: earlier.messageId,
+    text: earlier.text,
+  };
+  if (result.turnItemId === null && result.messageId === null)
+    return { ...result, text: earlier.text, earlierReply };
+  if (earlier.text.length <= result.text.length) return result;
+  return {
+    ...result,
+    text: `${result.text}${EARLIER_REPLY_SEPARATOR}${earlier.text}`,
+    earlierReply,
+  };
+}
+
 /** A finished turn can still own live children or queued completion follow-ups. */
 export function delegatedTaskProgress(projection: {
   readonly hasOpenMonitors?: boolean;

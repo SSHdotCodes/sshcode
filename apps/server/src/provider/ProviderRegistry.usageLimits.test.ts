@@ -91,7 +91,7 @@ const withRegistry = <A, E, R>(
   );
 };
 
-it.effect("keeps cached Google models, drops old quota and never retries unsupported limits", () =>
+it.effect("restores Google Pro to its notice, never to old windows, and never retries it", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-google-limits-" });

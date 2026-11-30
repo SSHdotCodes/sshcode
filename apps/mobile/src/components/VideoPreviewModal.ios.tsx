@@ -1,3 +1,5 @@
+import { useEnvironmentFile } from "../lib/useEnvironmentFile";
+import { requireNativePresentationUri } from "../lib/nativePresentationUri";
 import { useIsFocused } from "@react-navigation/native";
 import { requireNativeModule } from "expo";
 import { useEffect, useEffectEvent, useId, useState } from "react";
@@ -29,11 +31,21 @@ function NativeVideoPreview(props: {
   const localAttachment = source.type === "local" ? source.attachment : null;
   const identifier = useId();
   const onRequestClose = useEffectEvent(props.onRequestClose);
-  const environmentId =
-    source.type === "media" && "environmentId" in source ? source.environmentId : null;
-  const resource = source.type === "media" && "resource" in source ? source.resource : null;
+  const actions = source.type === "media" ? source.actionsSource : undefined;
+  const hosted =
+    source.type === "media" && "resource" in source
+      ? source
+      : actions && "resource" in actions
+        ? actions
+        : null;
+  const environmentId = hosted?.environmentId ?? null;
+  const resource = hosted?.resource ?? null;
   const preparedConnection = usePreparedConnection(environmentId);
-  const assetUrl = useAssetUrlState(environmentId, resource);
+  const encrypted = preparedConnection._tag === "Some" && preparedConnection.value.e2e === true;
+  const assetUrl = useAssetUrlState(
+    environmentId,
+    source.type === "media" && "resource" in source ? resource : null,
+  );
   const refreshAssetUrl = useEffectEvent(useRefreshAssetUrl(environmentId, resource));
   const name = source.type === "media" ? source.name : source.attachment.name;
   // The first minted URL is kept so a background refresh does not restart playback.
@@ -41,15 +53,18 @@ function NativeVideoPreview(props: {
     source.type === "media"
       ? mediaVideoPreviewUri(source, assetUrl._tag === "Success" ? assetUrl.url : null)
       : null;
-  const [playbackUrl, setPlaybackUrl] = useState<string | null>(resolvedUrl);
+  const cached = useEnvironmentFile(resolvedUrl, resource);
+  const [playbackUrl, setPlaybackUrl] = useState<string | null>(cached.uri);
   const loadError =
-    resource !== null && playbackUrl === null
-      ? preparedConnection._tag === "None"
-        ? "Reconnect to this environment and open the video again."
-        : assetUrl._tag === "Failure"
-          ? "Could not load this video. Check the connection and try again."
-          : null
-      : null;
+    cached.error !== null
+      ? "Could not download this video."
+      : resource !== null && playbackUrl === null
+        ? preparedConnection._tag === "None"
+          ? "Reconnect to this environment and open the video again."
+          : assetUrl._tag === "Failure"
+            ? "Could not load this video. Check the connection and try again."
+            : null
+        : null;
 
   useEffect(() => Keyboard.dismiss(), []);
   useEffect(() => {
@@ -57,8 +72,8 @@ function NativeVideoPreview(props: {
     return () => fullscreenVideoClosed();
   }, []);
   useEffect(() => {
-    if (playbackUrl === null && resolvedUrl !== null) setPlaybackUrl(resolvedUrl);
-  }, [playbackUrl, resolvedUrl]);
+    if (playbackUrl === null && cached.uri !== null) setPlaybackUrl(cached.uri);
+  }, [playbackUrl, cached.uri]);
   useEffect(() => {
     if (!loadError) return;
     Alert.alert("Could not open video", loadError);
@@ -79,7 +94,7 @@ function NativeVideoPreview(props: {
         if (controller.signal.aborted) return;
         ready = true;
         await NativeControls.presentVideo(
-          file?.uri ?? playbackUrl!,
+          requireNativePresentationUri(file?.uri ?? playbackUrl!, encrypted),
           name,
           source.sourceIdentifier ?? "",
           identifier,
@@ -107,7 +122,7 @@ function NativeVideoPreview(props: {
       controller.abort();
       void NativeControls.dismissVideo(identifier).catch(() => undefined);
     };
-  }, [localAttachment, name, source.sourceIdentifier, playbackUrl, identifier]);
+  }, [localAttachment, name, source.sourceIdentifier, playbackUrl, identifier, encrypted]);
 
   return null;
 }

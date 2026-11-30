@@ -1,3 +1,8 @@
+import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
+import { Link2Icon, Unlink2Icon } from "lucide-react";
+import type { ThreadLinkPeer } from "@t3tools/contracts";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
+import { useServerConfigs } from "../../state/entities";
 import { createThreadProjectionCache } from "../../lib/threadProjectionCache";
 import { teamBoardNote } from "@t3tools/client-runtime/work-log/team-board-note";
 import { openTeamBoard } from "../../state/teamBoard";
@@ -52,6 +57,7 @@ import {
 } from "./timelineMinimapItems";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   COMPOSER_CONTEXT_KINDS,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type AssistantCitation,
@@ -2718,12 +2724,13 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
   const arrived = use(TimelineArrivalIdsCtx).has(row.id);
   const searchJumpHighlighted = searchJumpRowId === row.id;
   if (row.kind === "steer-reply") return casualVoice ? <SteerReplyTimelineRow row={row} /> : null;
-  const terminalDivider =
+  const noticeEntry =
     row.kind === "work" &&
     row.groupedEntries.length === 1 &&
     row.groupedEntries[0]?.itemType === "system_notice" &&
-    row.groupedEntries[0].id.startsWith("terminal:")
-      ? row.groupedEntries[0].label
+    (row.groupedEntries[0].id.startsWith("terminal:") ||
+      row.groupedEntries[0].id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX))
+      ? row.groupedEntries[0]
       : null;
   const isExpandedToolGroup = row.kind === "work" && row.isExpandedToolGroup;
   const botWakeRunId = botChat && row.kind === "work" ? botWakeRowRunId(row) : null;
@@ -2816,13 +2823,12 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
           <DiscordActivityHeader row={row} />
         ) : null}
         {row.kind === "work" ? <WakeModelSwitchDivider row={row} /> : null}
-        {terminalDivider ? (
-          <div
-            role="separator"
-            className="my-3 border-y py-3 text-center text-xs text-muted-foreground"
-          >
-            {terminalDivider}
-          </div>
+        {noticeEntry ? (
+          <NoticeDividerRow
+            key={noticeEntry.id}
+            label={noticeEntry.label}
+            cutText={noticeEntry.cutText}
+          />
         ) : row.kind === "work" && botWakeRunId !== null ? (
           <BotWakeTimelineRow row={row} runId={botWakeRunId} />
         ) : row.kind === "thinking" && row.groupId === undefined ? (
@@ -3245,6 +3251,41 @@ function UserModelSwitchDivider({ row }: { row: Extract<TimelineRow, { kind: "me
   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
   return modelSwitch === undefined ? null : (
     <ModelSwitchRow providers={ctx.providerStatuses} modelSwitch={modelSwitch} />
+  );
+}
+
+/** A notice between rules; an Antigravity cut notice carries a toggle that shows the cut text inside the row. */
+function NoticeDividerRow({ label, cutText }: { label: string; cutText: string | undefined }) {
+  const [open, setOpen] = useState(false);
+  if (cutText === undefined) {
+    return (
+      <div
+        role="separator"
+        className="my-3 border-y py-3 text-center text-xs text-muted-foreground"
+      >
+        {label}
+      </div>
+    );
+  }
+  return (
+    <div className="my-3 border-y py-3 text-center text-xs text-muted-foreground">
+      <p>
+        {label}{" "}
+        <button
+          type="button"
+          aria-expanded={open}
+          className="cursor-pointer underline decoration-muted-foreground/40 underline-offset-2 hover:text-foreground hover:decoration-current focus-visible:text-foreground focus-visible:decoration-current focus-visible:outline-none"
+          onClick={() => setOpen((value) => !value)}
+        >
+          {open ? "Hide cut text" : "Show cut text"}
+        </button>
+      </p>
+      {open ? (
+        <pre className="mt-3 max-h-60 cursor-text overflow-auto whitespace-pre-wrap break-words rounded-md bg-muted/40 p-3 text-left font-mono text-(length:--font-size-code,var(--text-2xs)) leading-relaxed select-text">
+          {cutText}
+        </pre>
+      ) : null}
+    </div>
   );
 }
 
@@ -3739,6 +3780,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         <AgentMessageRow
           preview={agentMessagePreview(plainText)}
           senderThreadId={senderThreadId}
+          linkedPeer={row.message.linkedPeer}
           intent={row.message.agentWasWaiting ? undefined : row.message.inputIntent}
           deliveryStatus={deliveryStatus}
           createdAt={row.message.createdAt}
@@ -3889,6 +3931,7 @@ function DeliveryStatusChip({ status }: { status: string }) {
 function AgentMessageRow({
   preview,
   senderThreadId,
+  linkedPeer,
   intent,
   deliveryStatus,
   createdAt,
@@ -3897,6 +3940,7 @@ function AgentMessageRow({
 }: {
   readonly preview: string;
   readonly senderThreadId: ThreadId | undefined;
+  readonly linkedPeer?: ThreadLinkPeer | undefined;
   readonly intent: ChatMessage["inputIntent"];
   readonly deliveryStatus: string | null;
   readonly createdAt: string;
@@ -3909,9 +3953,11 @@ function AgentMessageRow({
   );
   // The live shell index leaves out archived and deleted threads; those read as "another agent".
   const senderTitle = sender?.title.trim() || null;
-  const heading = `${
-    intent === "steer" || intent === "promoted_queued_to_steer" ? "Steer" : "Message"
-  } from ${senderTitle ?? "another agent"}`;
+  const privateLabel = usePrivacyLabel();
+  const heading =
+    linkedPeer === undefined
+      ? `${intent === "steer" || intent === "promoted_queued_to_steer" ? "Steer" : "Message"} from ${senderTitle ?? "another agent"}`
+      : `From “${senderThreadId ? privateLabel("Chat", senderThreadId, linkedPeer.title) : linkedPeer.title}”`;
   return (
     <WorkLogRow
       data-agent-message-row
@@ -3927,7 +3973,13 @@ function AgentMessageRow({
           onToggle();
         }
       }}
-      icon={<BotMessageSquareIcon aria-hidden className="size-4 text-info" />}
+      icon={
+        linkedPeer === undefined ? (
+          <BotMessageSquareIcon aria-hidden className="size-4 text-info" />
+        ) : (
+          <LinkedPeerMascot peer={linkedPeer} />
+        )
+      }
       label={
         <p className="flex min-w-0 items-baseline gap-1.5 text-sm leading-relaxed">
           <span className="min-w-0 max-w-[60%] shrink-0 truncate font-medium text-foreground/90">
@@ -3959,6 +4011,21 @@ function AgentMessageRow({
       }
     />
   );
+}
+
+function LinkedPeerMascot({ peer }: { readonly peer: ThreadLinkPeer }) {
+  const { activeThreadEnvironmentId } = use(TimelineRowCtx);
+  const configs = useServerConfigs();
+  const config = configs.get(activeThreadEnvironmentId);
+  const provider = config?.providers.find(
+    (candidate) => candidate.instanceId === peer.providerInstanceId,
+  );
+  const driver = provider?.driver ?? peer.providerInstanceId.split(":")[0];
+  const agentId = harnessMascotAgentId(
+    driver,
+    config?.settings.providerInstances[peer.providerInstanceId]?.config,
+  );
+  return <HarnessMascot driver={driver} agentId={agentId} size={19} still />;
 }
 
 /** Without the question's card loaded, the answer message's own text gives the preview. */
@@ -7013,7 +7080,8 @@ function NativeAppToolActivityIcon(props: {
     _tag: "native-app-icon",
     app: props.app,
   });
-  if (asset._tag !== "Success") {
+  const { url } = useEnvironmentObjectUrl(asset._tag === "Success" ? asset.url : null);
+  if (url === null) {
     return (
       <WorkEntryIcon
         name={props.fallbackName}
@@ -7024,13 +7092,13 @@ function NativeAppToolActivityIcon(props: {
   const cacheKey = getProjectFaviconCacheKey(
     activeThreadEnvironmentId,
     JSON.stringify(props.app),
-    asset.url,
+    url,
   );
   return (
     <ToolActivityImageIcon
       key={cacheKey}
       cacheKey={cacheKey}
-      src={asset.url}
+      src={url}
       fallbackName={props.fallbackName}
       className={props.className}
       muted={props.muted}
@@ -7357,6 +7425,15 @@ type WorkEntryRowProps = {
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
   const ctx = use(TimelineRowCtx);
   const item = props.workEntry.projectedItem?.item;
+  if (item?.type === "system_notice" && item.id.startsWith("link:")) {
+    const Icon = item.message.startsWith("Unlinked") ? Unlink2Icon : Link2Icon;
+    return (
+      <div role="status" className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <Icon aria-hidden className="size-3.5" />
+        {item.message}
+      </div>
+    );
+  }
   if (item?.type === "thread_created")
     return (
       <CreatedChatTimelineLink
@@ -7868,11 +7945,13 @@ function QuestionAnswerHistory({
           <div className="flex flex-wrap gap-2">
             {(answer.attachmentsByQuestionId[questionId] ?? []).map((attachment) => {
               const url = urls[attachments.indexOf(attachment)];
+              const save = url?.startsWith("blob:");
               return (
                 <a
                   key={attachment.id}
                   href={url ?? undefined}
-                  target="_blank"
+                  download={save ? attachment.name : undefined}
+                  target={save ? undefined : "_blank"}
                   rel="noreferrer"
                   className="text-sm underline"
                 >

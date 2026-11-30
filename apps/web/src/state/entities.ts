@@ -197,6 +197,17 @@ export function useThreadShell(
   );
 }
 
+const linkSourceShellAtom = Atom.family((key: string) =>
+  Atom.map(environmentThreadShells.threadShellAtom(parseThreadKey(key)), (shell) =>
+    shell?.threadLink === undefined ? null : shell,
+  ),
+);
+
+/** An ordinary chat header subscribes only while its chat belongs to a link. */
+export function useLinkSourceShell(ref: ScopedThreadRef | null): EnvironmentThreadShell | null {
+  return useAtomValue(ref === null ? EMPTY_THREAD_SHELL_ATOM : linkSourceShellAtom(threadKey(ref)));
+}
+
 const linkedThreadShellAtom = Atom.family((key: string) => {
   const ref = parseThreadKey(key);
   return Atom.make((get) => {

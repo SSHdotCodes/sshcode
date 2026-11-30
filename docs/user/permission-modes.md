@@ -1,12 +1,12 @@
 # Permission modes
 
-Permission modes control when an agent needs your approval to act. Choose a mode in the message
-composer; it applies to that thread.
+Permission modes control when an agent needs your approval to act. New chats use the mode in
+**Settings → General → New chats → Permissions** or the project's own default when configured.
+Fresh installations start in **Auto**.
 
-Set the default for new threads in **Settings → General → New chats → Permissions**.
-Projects can override the environment default. New threads use this setting rather than the
-mode of the thread you were viewing. The initial default is **Full access**; existing threads
-and modes you choose in a draft keep their permissions.
+On installations that remember chat permission changes, choosing **Full access** in a chat
+also makes it the default for later chats on the same server. Choose **Auto** in a chat to make
+it the default again.
 
 | Mode                  | Behavior                                                                              |
 | --------------------- | ------------------------------------------------------------------------------------- |

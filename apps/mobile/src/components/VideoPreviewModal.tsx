@@ -15,7 +15,7 @@ import {
   type MediaVideoPreviewSource,
   type VideoPreviewSource,
 } from "../lib/videoPreviewSource";
-import { useAssetUrlState, useRefreshAssetUrl } from "../state/assets";
+import { useMediaAssetUrlState, useRefreshMediaAssetUrl } from "../state/useMediaAssetUrl";
 import { usePreparedConnection } from "../state/session";
 import { AppText } from "./AppText";
 import { SymbolView } from "./AppSymbol";
@@ -37,8 +37,8 @@ function useMediaPlayback(source: MediaVideoPreviewSource): PlaybackState {
   const environmentId = "environmentId" in source ? source.environmentId : null;
   const resource = "resource" in source ? source.resource : null;
   const connection = usePreparedConnection(environmentId);
-  const asset = useAssetUrlState(environmentId, resource);
-  const refreshAssetUrl = useRefreshAssetUrl(environmentId, resource);
+  const asset = useMediaAssetUrlState(environmentId, resource);
+  const refreshAssetUrl = useRefreshMediaAssetUrl(environmentId, resource);
   const uri = mediaVideoPreviewUri(source, asset._tag === "Success" ? asset.url : null);
   return {
     uri,

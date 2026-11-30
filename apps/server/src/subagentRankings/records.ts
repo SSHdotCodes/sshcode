@@ -7,6 +7,7 @@ import {
   SubagentThumb,
   type SubagentRankingsSnapshot,
 } from "@t3tools/contracts";
+import { modelRankingFamily } from "@t3tools/shared/modelRankings";
 import * as Schema from "effect/Schema";
 
 export const RecordedGrade = Schema.Struct({
@@ -103,6 +104,8 @@ export function inferTaskKind(title: string, isolated: boolean): SubagentTaskKin
 /**
  * Leads flag only work that fell short since 11-25: 88% of earlier grades
  * were 8-10. A run that finished on its own after it and nobody graded counts as fine.
+ * A run its lead had to message again before it finished did not finish on its own: with no
+ * flag it stays unrated (45 of 48 such runs had been credited 8.5 by 11-28).
  */
 export const FLAG_ONLY_GRADING_SINCE = Date.UTC(2026, 10, 25, 19);
 /** About the mean of the earlier grades that weren't low (8.65), so averages stay comparable. */
@@ -114,7 +117,8 @@ function countsAsUnflagged(turn: RunRecord | FollowUp): boolean {
     turn.thumb === undefined &&
     turn.outcome === "completed" &&
     turn.finishedAt !== undefined &&
-    turn.finishedAt >= FLAG_ONLY_GRADING_SINCE
+    turn.finishedAt >= FLAG_ONLY_GRADING_SINCE &&
+    !("fixRounds" in turn && turn.fixRounds > 0)
   );
 }
 
@@ -280,10 +284,22 @@ export function rankingsSnapshot(
       .map((all) => {
         const active = all;
         const first = all[0]!;
+        const oldDriver =
+          first.family === "provider:acpRegistry"
+            ? "acpRegistry"
+            : first.family === "claude"
+              ? "claudeAgent"
+              : undefined;
         return {
           instanceId: first.instanceId,
           model: first.model,
-          family: first.family,
+          family:
+            oldDriver === undefined
+              ? first.family
+              : modelRankingFamily(
+                  { slug: first.model },
+                  { driver: oldDriver, instanceId: first.instanceId },
+                ),
           yourRuns: summary(active) + kindNotes(active),
           stats: stats(active),
           byKind: TASK_KINDS.flatMap((kind) => {

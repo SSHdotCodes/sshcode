@@ -50,6 +50,7 @@ import {
 } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import {
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type EnvironmentId,
   type RunId,
@@ -119,7 +120,7 @@ import Animated, {
   withSequence,
   withTiming,
 } from "react-native-reanimated";
-import { useAssetUrl } from "../../state/assets";
+import { useMediaAssetUrl } from "../../state/useMediaAssetUrl";
 
 const SHIMMER_WIDTH = 72;
 const SHIMMER_SWEEP_MS = 1_350;
@@ -446,10 +447,15 @@ export function workRowSymbolName(icon: ThreadFeedActivity["icon"]): WorkContent
       return "magnifyingglass";
     case "hammer":
       return { ios: "hammer", android: "construction" };
+    case "link":
+      return "link";
     case "lock":
       return { ios: "lock", android: "lock" };
     case "message":
       return { ios: "bubble.left", android: "chat_bubble" };
+    case "unlink":
+      // The Unlink menu item's glyph.
+      return "xmark.circle";
     case "warning":
       return { ios: "xmark", android: "close" };
     case "wrench":
@@ -902,6 +908,43 @@ function ReplCodeText({
   );
 }
 
+/** A divider notice; an Antigravity cut notice can show the text it cut. Starts collapsed. */
+function NoticeDividerRow(props: {
+  readonly message: string;
+  readonly cutText: string | undefined;
+}) {
+  const [showCut, setShowCut] = useState(false);
+  return (
+    <View className="my-3 border-y border-border py-3">
+      <Text className="text-center text-xs text-foreground-muted">
+        {props.message}
+        {props.cutText === undefined ? null : (
+          <Text
+            accessibilityRole="button"
+            className="text-xs text-foreground-muted"
+            onPress={() => setShowCut((shown) => !shown)}
+          >
+            {` ${showCut ? "Hide cut text" : "Show cut text"}`}
+          </Text>
+        )}
+      </Text>
+      {showCut && props.cutText !== undefined ? (
+        <ScrollView
+          nestedScrollEnabled
+          directionalLockEnabled
+          showsVerticalScrollIndicator
+          className="mt-2 max-h-60"
+          contentContainerStyle={{ paddingRight: 8 }}
+        >
+          <Text selectable className="font-mono text-2xs leading-normal text-foreground-muted">
+            {props.cutText}
+          </Text>
+        </ScrollView>
+      ) : null}
+    </View>
+  );
+}
+
 function ThreadWorkLogRow(props: ComponentProps<typeof ThreadWorkLogRowContent>) {
   const item = props.row.projectedItem.item;
   const fallback = <ThreadWorkLogRowContent {...props} />;
@@ -1142,15 +1185,10 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
 
   if (
     row.projectedItem.item.type === "system_notice" &&
-    row.projectedItem.item.id.startsWith("terminal:")
+    (row.projectedItem.item.id.startsWith("terminal:") ||
+      row.projectedItem.item.id.startsWith(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX))
   ) {
-    return (
-      <View className="my-3 border-y border-border py-3">
-        <Text className="text-center text-xs text-foreground-muted">
-          {row.projectedItem.item.message}
-        </Text>
-      </View>
-    );
+    return <NoticeDividerRow message={row.projectedItem.item.message} cutText={row.cutText} />;
   }
 
   return (
@@ -1755,7 +1793,7 @@ function NativeAppToolActivityIcon(props: {
   readonly color: ColorValue;
   readonly themeAppearance: "light" | "dark";
 }) {
-  const source = useAssetUrl(props.environmentId, {
+  const source = useMediaAssetUrl(props.environmentId, {
     _tag: "native-app-icon",
     app: props.app,
   });

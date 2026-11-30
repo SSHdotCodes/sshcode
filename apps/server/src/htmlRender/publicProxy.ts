@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect has no SOCKS proxy or address block list.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - Effect has no SOCKS proxy or address block list; socket deadlines are plain Node timers.
 import * as NodeDnsPromises from "node:dns/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -24,10 +24,13 @@ for (const [network, prefix] of [
 // without checking it: IPv4-compatible, local-use NAT64, and Teredo.
 for (const [network, prefix] of [
   ["::", 96],
+  // IPv4-translated (SIIT, RFC 2765), which a translator routes to the IPv4 address.
+  ["::ffff:0:0:0", 96],
   ["64:ff9b:1::", 48],
   ["2001::", 32],
   ["fc00::", 7],
   ["fe80::", 10],
+  ["fec0::", 10],
   ["ff00::", 8],
 ] as const) {
   LOCAL_ADDRESSES.addSubnet(network, prefix, "ipv6");
@@ -106,6 +109,21 @@ const publicAddresses = async (host: string) => {
 // SOCKS5 (RFC 1928) replies: success, refused by rule, host unreachable, command unsupported.
 const reply = (code: number) => Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
 
+// Chrome keeps at most 32 sockets per proxy, plus WebSockets; anything past
+// this is not the preview browser, so further connections are dropped.
+const MAX_CONNECTIONS = 128;
+
+/**
+ * A client gets `handshakeMs` from connecting to an open tunnel, and a tunnel
+ * that carries nothing either way for `idleMs` is closed, so idle sockets cannot
+ * hold the connection cap through a render.
+ */
+export interface PublicProxyLimits {
+  readonly handshakeMs: number;
+  readonly idleMs: number;
+}
+const DEFAULT_LIMITS: PublicProxyLimits = { handshakeMs: 10_000, idleMs: 15_000 };
+
 // What a client may send before its tunnel opens; a TLS hello fits easily.
 const MAX_EARLY_BYTES = 64 * 1024;
 
@@ -140,105 +158,121 @@ const readRequest = (data: Buffer) => {
 /**
  * Starts a SOCKS5 proxy on loopback for the life of the scope and returns its
  * port. The preview browser sends every connection through it, and it only
- * connects to public addresses. Chrome's Local Network Access misses some
+ * connects to public addresses. It has no credential because Chrome cannot
+ * send one to a SOCKS proxy, so anything else that reaches it while a render
+ * runs gets the same public-only egress. Chrome's Local Network Access misses some
  * requests, such as speculation-rules prefetches; nothing misses this. It
  * carries bytes only, so HTTP, TLS, and WebSockets pass through unchanged.
  */
-export const publicProxy = Effect.acquireRelease(
-  Effect.callback<
-    { readonly server: NodeNet.Server; readonly sockets: Set<NodeNet.Socket> },
-    Error
-  >((resume) => {
-    const sockets = new Set<NodeNet.Socket>();
-    const track = (socket: NodeNet.Socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", () => socket.destroy());
-      return socket;
-    };
-    const server = NodeNet.createServer((client) => {
-      track(client);
-      let data = Buffer.alloc(0);
-      let greeted = false;
-      const onData = (chunk: Buffer) => {
-        data = Buffer.concat([data, chunk]);
-        if (!greeted) {
-          if (data.length < 2 || data.length < 2 + data[1]!) return;
-          // Version 5, offering "no authentication".
-          if (data[0] !== 5 || !data.subarray(2, 2 + data[1]!).includes(0)) {
-            return void client.end(Buffer.from([5, 0xff]));
-          }
-          data = data.subarray(2 + data[1]!);
-          greeted = true;
-          client.write(Buffer.from([5, 0]));
-        }
-        const request = readRequest(data);
-        if (request === "short") return;
-        client.off("data", onData);
-        if (request === undefined || request.command !== 1 || request.port === 0) {
-          return refuse(client, 7);
-        }
-        // Keeps reading while the target resolves, so a client that leaves is
-        // noticed, and holds what it sends early up to a small cap.
-        const early: Array<Buffer> = [request.rest];
-        let earlyBytes = request.rest.length;
-        const holdEarly = (chunk: Buffer) => {
-          earlyBytes += chunk.length;
-          if (earlyBytes > MAX_EARLY_BYTES) return void client.destroy();
-          early.push(chunk);
-        };
-        client.on("data", holdEarly);
-        void publicAddresses(request.host).then((addresses) => {
-          if (client.destroyed) return;
-          client.off("data", holdEarly);
-          if (addresses === undefined) return refuse(client, 2);
-          client.pause();
-          // Tries every checked address, IPv6 and IPv4 alike, so a host is
-          // still reached on a network whose IPv6 route is broken. A name goes
-          // through `lookup`, which hands back only the checked addresses; an
-          // address literal connects as itself.
-          const upstream = track(
-            NodeNet.connect({
-              host: request.host,
-              port: request.port,
-              autoSelectFamily: true,
-              lookup: (_host, options, callback) =>
-                options.all
-                  ? callback(null, addresses)
-                  : callback(null, addresses[0]!.address, addresses[0]!.family),
-            }),
-          );
-          upstream.once("connect", () => {
-            client.write(reply(0));
-            for (const chunk of early) upstream.write(chunk);
-            upstream.pipe(client);
-            client.pipe(upstream);
-          });
-          upstream.on("close", () => client.destroy());
-          client.on("close", () => upstream.destroy());
-        });
+export const makePublicProxy = (limits: PublicProxyLimits = DEFAULT_LIMITS) =>
+  Effect.acquireRelease(
+    Effect.callback<
+      { readonly server: NodeNet.Server; readonly sockets: Set<NodeNet.Socket> },
+      Error
+    >((resume) => {
+      const sockets = new Set<NodeNet.Socket>();
+      const track = (socket: NodeNet.Socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        socket.on("error", () => socket.destroy());
+        return socket;
       };
-      client.on("data", onData);
-    });
-    // A failure to listen fails this preview; once listening, a server error
-    // must not reach Node as an unhandled event either.
-    let listening = false;
-    server.on("error", (error) => {
-      if (!listening) resume(Effect.fail(error));
-    });
-    server.listen(0, "127.0.0.1", () => {
-      listening = true;
-      resume(Effect.succeed({ server, sockets }));
-    });
-  }),
-  ({ server, sockets }) =>
-    Effect.callback<void>((resume) => {
-      for (const socket of sockets) socket.destroy();
-      server.close(() => resume(Effect.void));
+      const server = NodeNet.createServer((client) => {
+        track(client);
+        const handshake = setTimeout(() => client.destroy(), limits.handshakeMs);
+        handshake.unref();
+        client.on("close", () => clearTimeout(handshake));
+        let data = Buffer.alloc(0);
+        let greeted = false;
+        const onData = (chunk: Buffer) => {
+          data = Buffer.concat([data, chunk]);
+          if (!greeted) {
+            if (data.length < 2 || data.length < 2 + data[1]!) return;
+            // Version 5, offering "no authentication".
+            if (data[0] !== 5 || !data.subarray(2, 2 + data[1]!).includes(0)) {
+              return void client.end(Buffer.from([5, 0xff]));
+            }
+            data = data.subarray(2 + data[1]!);
+            greeted = true;
+            client.write(Buffer.from([5, 0]));
+          }
+          const request = readRequest(data);
+          if (request === "short") return;
+          client.off("data", onData);
+          if (request === undefined || request.command !== 1 || request.port === 0) {
+            return refuse(client, 7);
+          }
+          // Keeps reading while the target resolves, so a client that leaves is
+          // noticed, and holds what it sends early up to a small cap.
+          const early: Array<Buffer> = [request.rest];
+          let earlyBytes = request.rest.length;
+          const holdEarly = (chunk: Buffer) => {
+            earlyBytes += chunk.length;
+            if (earlyBytes > MAX_EARLY_BYTES) return void client.destroy();
+            early.push(chunk);
+          };
+          client.on("data", holdEarly);
+          void publicAddresses(request.host).then((addresses) => {
+            if (client.destroyed) return;
+            client.off("data", holdEarly);
+            if (addresses === undefined) return refuse(client, 2);
+            client.pause();
+            // Tries every checked address, IPv6 and IPv4 alike, so a host is
+            // still reached on a network whose IPv6 route is broken. A name goes
+            // through `lookup`, which hands back only the checked addresses; an
+            // address literal connects as itself.
+            const upstream = track(
+              NodeNet.connect({
+                host: request.host,
+                port: request.port,
+                autoSelectFamily: true,
+                lookup: (_host, options, callback) =>
+                  options.all
+                    ? callback(null, addresses)
+                    : callback(null, addresses[0]!.address, addresses[0]!.family),
+              }),
+            );
+            upstream.once("connect", () => {
+              clearTimeout(handshake);
+              for (const socket of [client, upstream]) {
+                socket.setTimeout(limits.idleMs, () => {
+                  client.destroy();
+                  upstream.destroy();
+                });
+              }
+              client.write(reply(0));
+              for (const chunk of early) upstream.write(chunk);
+              upstream.pipe(client);
+              client.pipe(upstream);
+            });
+            upstream.on("close", () => client.destroy());
+            client.on("close", () => upstream.destroy());
+          });
+        };
+        client.on("data", onData);
+      });
+      server.maxConnections = MAX_CONNECTIONS;
+      // A failure to listen fails this preview; once listening, a server error
+      // must not reach Node as an unhandled event either.
+      let listening = false;
+      server.on("error", (error) => {
+        if (!listening) resume(Effect.fail(error));
+      });
+      server.listen(0, "127.0.0.1", () => {
+        listening = true;
+        resume(Effect.succeed({ server, sockets }));
+      });
     }),
-).pipe(
-  Effect.map(({ server }) => {
-    const address = server.address();
-    return typeof address === "object" && address !== null ? address.port : 0;
-  }),
-);
+    ({ server, sockets }) =>
+      Effect.callback<void>((resume) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => resume(Effect.void));
+      }),
+  ).pipe(
+    Effect.map(({ server }) => {
+      const address = server.address();
+      return typeof address === "object" && address !== null ? address.port : 0;
+    }),
+  );
+
+export const publicProxy = makePublicProxy();

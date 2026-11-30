@@ -105,6 +105,28 @@ const runCli: (
 const provideCliTestLayers = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.provide(effect, Layer.mergeAll(layerCliRuntime, TestConsole.layer));
 
+it.effect("refuses a CLI bearer with the reserved desktop bootstrap subject", () =>
+  provideCliTestLayers(
+    Effect.gen(function* () {
+      const error = yield* runCli([
+        "auth",
+        "session",
+        "issue",
+        "--base-dir",
+        makeTempDir("t3-reserved-cli-"),
+        "--subject",
+        "desktop-bootstrap",
+        "--token-only",
+      ]).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "UserError",
+        cause: "The desktop-bootstrap subject is reserved for desktop bootstrap.",
+      });
+      expect(yield* TestConsole.logLines).toEqual([]);
+    }),
+  ),
+);
+
 // Console output accumulates across CLI runs within a test, and each
 // Console.log call is one entry — so the latest command's output is the last
 // entry, even when it spans many lines.

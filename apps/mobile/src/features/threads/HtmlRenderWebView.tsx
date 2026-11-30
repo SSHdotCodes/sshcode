@@ -8,7 +8,7 @@ import {
   type HtmlRenderReference,
   type HtmlRenderTheme,
 } from "@t3tools/shared/htmlRender";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, View, type ColorValue } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 
@@ -18,6 +18,13 @@ import { mobileHtmlRenderTheme } from "../../lib/htmlRenderTheme";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+
+import {
+  allowsPreviewNavigation,
+  retainedPreviewUri,
+  LINKED_FILES_NOTICE,
+} from "../files/encryptedWebPreview";
+import { useEncryptedWebPreview } from "../files/useEncryptedWebPreview";
 
 const ROW_BOTTOM_MARGIN = 8;
 const FULL_SCREEN_GUTTER = 16;
@@ -44,9 +51,9 @@ function useHtmlRenderTheme() {
   );
 }
 
-function postTheme(view: WebView<object> | null, theme: HtmlRenderTheme) {
+function postTheme(view: WebView<object> | null, theme: HtmlRenderTheme, framed: boolean) {
   view?.injectJavaScript(
-    `window.postMessage(${JSON.stringify(htmlRenderThemeMessage(theme))}, "*"); true;`,
+    `${framed ? 'document.querySelector("iframe")?.contentWindow' : "window"}.postMessage(${JSON.stringify(htmlRenderThemeMessage(theme))}, "*"); true;`,
   );
 }
 
@@ -54,7 +61,40 @@ const OVERFLOW_MESSAGE_TYPE = "t3-html-render-overflow";
 
 // Reports which ways the page overflows its frame, so a feed row only takes
 // scroll gestures from a page that can use them.
-const OVERFLOW_SCRIPT = `(function(){var last;function report(){var d=document.documentElement,b=document.body;var x=Math.max(d.scrollWidth,b?b.scrollWidth:0)>window.innerWidth+1,y=Math.max(d.scrollHeight,b?b.scrollHeight:0)>window.innerHeight+1,o=x+","+y;if(o===last)return;last=o;window.ReactNativeWebView.postMessage(JSON.stringify({type:${JSON.stringify(OVERFLOW_MESSAGE_TYPE)},x:x,y:y}));}report();if(window.ResizeObserver){var r=new ResizeObserver(report);r.observe(document.documentElement);if(document.body)r.observe(document.body);}window.addEventListener("resize",report);})();true;`;
+function overflowScript(framed: boolean) {
+  const measure = `var last;
+    function report(){
+      var d=document.documentElement,b=document.body;
+      var x=Math.max(d.scrollWidth,b?b.scrollWidth:0)>window.innerWidth+1;
+      var y=Math.max(d.scrollHeight,b?b.scrollHeight:0)>window.innerHeight+1;
+      var o=x+","+y;if(o===last)return;last=o;
+      var data={type:${JSON.stringify(OVERFLOW_MESSAGE_TYPE)},x:x,y:y};
+      ${framed ? 'window.parent.postMessage(data,"*");' : "window.ReactNativeWebView.postMessage(JSON.stringify(data));"}
+    }
+    report();
+    if(window.ResizeObserver){var r=new ResizeObserver(report);r.observe(document.documentElement);if(document.body)r.observe(document.body);}
+    window.addEventListener("resize",report);`;
+  if (!framed) return `(function(){${measure}})();true;`;
+  // WK injects this in both documents. The opaque child can measure its scroll area;
+  // only the trusted local shell has the React Native message handler.
+  return `(function(){
+    if(window===window.top){
+      var frame=document.querySelector("iframe");if(!frame)return;
+      window.addEventListener("message",function(e){
+        if(e.source===frame.contentWindow && e.data && e.data.type===${JSON.stringify(OVERFLOW_MESSAGE_TYPE)})
+          window.ReactNativeWebView.postMessage(JSON.stringify(e.data));
+      });
+      frame.contentWindow.postMessage("t3-measure-overflow","*");
+    }else{
+      ${measure}
+      window.addEventListener("message",function(e){
+        if(e.source===window.parent&&e.data==="t3-measure-overflow"){last=undefined;report();}
+      });
+    }
+  })();true;`;
+}
+const OVERFLOW_SCRIPT = overflowScript(false);
+const FRAMED_OVERFLOW_SCRIPT = overflowScript(true);
 
 type Overflow = { readonly x: boolean; readonly y: boolean };
 
@@ -85,6 +125,7 @@ const withoutFragment = (url: string) => url.split("#", 1)[0];
  * The page may move within its own document; links leave for the browser.
  */
 export function HtmlRenderWebView(props: {
+  readonly environmentId: EnvironmentId | null;
   readonly uri: string;
   readonly title: string;
   /** Inside the feed, the page takes scroll gestures only when it overflows its frame. */
@@ -100,15 +141,21 @@ export function HtmlRenderWebView(props: {
   const crashes = useRef(0);
   // The theme the loaded document shows; null until it loads.
   const shownTheme = useRef<HtmlRenderTheme | null>(null);
-  const source = useMemo(
-    () => ({ uri: props.uri + htmlRenderThemeFragment(initialTheme) }),
-    [props.uri, initialTheme],
-  );
+  const fragment = useMemo(() => htmlRenderThemeFragment(initialTheme), [initialTheme]);
+  const preview = useEncryptedWebPreview(props.uri, "file", props.environmentId, fragment);
+  const file = preview.kind === "file" ? preview.file : null;
+  const failed = preview.kind === "error";
+  const notifyFailure = useEffectEvent(() => props.onLoadError?.());
+  useEffect(() => {
+    if (failed && Platform.OS === "ios") notifyFailure();
+  }, [failed]);
+  const viewUri = preview.kind === "plain" ? props.uri + fragment : file?.uri;
+  const source = useMemo(() => (viewUri ? { uri: viewUri } : null), [viewUri]);
   useEffect(() => {
     if (shownTheme.current === null || shownTheme.current === theme) return;
     shownTheme.current = theme;
-    postTheme(webView.current, theme);
-  }, [theme]);
+    postTheme(webView.current, theme, !!file);
+  }, [theme, file]);
   const restart = () => {
     // A page that keeps crashing its web process is not reloaded forever.
     crashes.current += 1;
@@ -121,6 +168,9 @@ export function HtmlRenderWebView(props: {
     setOverflow(NO_OVERFLOW);
     setGeneration((value) => value + 1);
   };
+  if (preview.kind === "error")
+    return <Text className="p-3 text-sm text-foreground-muted">{preview.message}</Text>;
+  if (!source) return <ActivityIndicator />;
   const scrollable = !props.nested || overflow.x || overflow.y;
   // Pages have no horizontal padding of their own, so full screen adds the
   // feed's gutter in the page's background color.
@@ -136,10 +186,20 @@ export function HtmlRenderWebView(props: {
             }
       }
     >
+      {file?.html ? (
+        <Text className="py-1 text-xs text-foreground-muted">{LINKED_FILES_NOTICE}</Text>
+      ) : null}
       <WebView<object>
         key={generation}
         ref={webView}
         source={source}
+        {...(file && {
+          allowingReadAccessToURL: file.directory,
+          allowFileAccessFromFileURLs: false,
+          allowUniversalAccessFromFileURLs: false,
+          originWhitelist: ["*"],
+          incognito: true,
+        })}
         accessibilityLabel={props.title}
         style={{ flex: 1, backgroundColor: "transparent" }}
         allowsInlineMediaPlayback
@@ -157,17 +217,19 @@ export function HtmlRenderWebView(props: {
         // dropped. A link the reader taps opens as a new window, which the
         // platform allows only from a tap, and goes to the browser.
         onShouldStartLoadWithRequest={(request) =>
-          request.isTopFrame === false ||
-          withoutFragment(request.url) === withoutFragment(props.uri)
+          file
+            ? allowsPreviewNavigation(request, file)
+            : request.isTopFrame === false ||
+              withoutFragment(request.url) === withoutFragment(props.uri)
         }
         onOpenWindow={(event) => {
           const url = event.nativeEvent.targetUrl;
-          if (/^https?:/i.test(url)) void tryOpenExternalUrl(url, "html-render");
+          if (!file && /^https?:/i.test(url)) void tryOpenExternalUrl(url, "html-render");
         }}
         onLoadEnd={() => {
           setLoaded(true);
           shownTheme.current = theme;
-          if (theme !== initialTheme) postTheme(webView.current, theme);
+          if (theme !== initialTheme) postTheme(webView.current, theme, !!file);
         }}
         onError={props.onLoadError}
         onHttpError={props.onLoadError}
@@ -175,7 +237,8 @@ export function HtmlRenderWebView(props: {
         onRenderProcessGone={restart}
         {...(props.nested
           ? {
-              injectedJavaScript: OVERFLOW_SCRIPT,
+              injectedJavaScript: file ? FRAMED_OVERFLOW_SCRIPT : OVERFLOW_SCRIPT,
+              ...(file && { injectedJavaScriptForMainFrameOnly: false }),
               onMessage: (event: WebViewMessageEvent) => {
                 const next = readOverflowMessage(event.nativeEvent.data);
                 if (next !== null) setOverflow(next);
@@ -219,7 +282,10 @@ export function ThreadHtmlRender(props: {
   const refresh = useRefreshAssetUrl(props.environmentId, resource);
   // Signed URLs are re-minted periodically; following them would reload the page.
   const [uri, setUri] = useState<string | null>(null);
-  if (uri === null && asset._tag === "Success") setUri(asset.url);
+  if (asset._tag === "Success") {
+    const next = retainedPreviewUri(uri, asset.url);
+    if (next !== uri) setUri(next);
+  }
   const [failed, setFailed] = useState(false);
   // A failed load retries once with a fresh URL, or remounts on the same one,
   // since the failure may have been the connection rather than the URL.
@@ -244,6 +310,7 @@ export function ThreadHtmlRender(props: {
         {uri !== null && !failed ? (
           <HtmlRenderWebView
             key={`${uri}:${attempt}`}
+            environmentId={props.environmentId}
             uri={uri}
             title={title}
             nested

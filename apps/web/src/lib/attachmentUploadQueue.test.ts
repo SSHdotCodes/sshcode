@@ -2,6 +2,7 @@ import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AsyncResult } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
 
 import {
   composerFileNeedsReattach,
@@ -12,6 +13,7 @@ import {
 } from "../composerDraftStore";
 
 const mocks = vi.hoisted(() => ({
+  environmentFetch: vi.fn(),
   connectionStateAtom: vi.fn(),
   createAssetUrl: vi.fn(),
   createUploadUrl: Symbol("create-upload-url"),
@@ -20,6 +22,11 @@ const mocks = vi.hoisted(() => ({
   runAtomCommand: vi.fn(),
   readEnvironmentScope: vi.fn(),
   readPreparedConnection: vi.fn(),
+}));
+
+vi.mock("./environmentFetch", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./environmentFetch")>()),
+  environmentFetch: mocks.environmentFetch,
 }));
 
 vi.mock("@t3tools/client-runtime/state/runtime", () => ({
@@ -171,6 +178,7 @@ describe("attachmentUploadQueue", () => {
     setConnected(secondEnvironment, true);
     TestXmlHttpRequest.requests = [];
     mocks.createAssetUrl.mockReset();
+    mocks.environmentFetch.mockReset();
     mocks.createAssetUrl.mockImplementation((target: unknown) => target);
     mocks.executeAtomQuery.mockReset();
     mocks.executeAtomQuery.mockResolvedValue({ _tag: "Success", value: {} });
@@ -209,6 +217,39 @@ describe("attachmentUploadQueue", () => {
       releaseAttachmentUpload(imageId);
     }
     vi.unstubAllGlobals();
+  });
+
+  it("does not send the encrypted upload URL through XHR or advance without credit", async () => {
+    const image = makeImage("encrypted");
+    const origin = pseudoOrigin(firstEnvironment);
+    let finishUpload!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      finishUpload = resolve;
+    });
+    mocks.readPreparedConnection.mockReturnValue({ httpBaseUrl: origin });
+    mocks.environmentFetch.mockReturnValue(response);
+    startAttachmentUpload({ environmentId: firstEnvironment, image });
+    await Promise.resolve();
+    const settled = awaitAttachmentUploads([image.id]);
+    try {
+      expect(TestXmlHttpRequest.requests).toHaveLength(0);
+      expect(mocks.environmentFetch).toHaveBeenCalledExactlyOnceWith(
+        `${origin}/api/attachments/upload/pending-environment-1-encrypted.png`,
+        expect.objectContaining({ method: "POST", signal: expect.any(AbortSignal) }),
+      );
+      expect(readAttachmentUpload(image.id)).toMatchObject({ status: "uploading", progress: 0 });
+      const init = mocks.environmentFetch.mock.calls[0]![1];
+      init.onUploadProgress(2);
+      expect(readAttachmentUpload(image.id)).toMatchObject({
+        status: "uploading",
+        progress: 2 / 3,
+      });
+    } finally {
+      finishUpload(new Response(null, { status: 204 }));
+      for (const request of TestXmlHttpRequest.requests) request.complete();
+      await settled;
+    }
+    expect(readAttachmentUpload(image.id)).toMatchObject({ status: "ready" });
   });
 
   it("reuploads an expired image while retaining other ready images", async () => {

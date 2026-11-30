@@ -8,6 +8,7 @@ import { Check, Code2, Copy, Eye, Table2 } from "lucide";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
+import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "~/components/ui/scroll-area";
@@ -15,6 +16,8 @@ import { toastManager } from "~/components/ui/toast";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { useClientSettings, useUpdateClientSettings } from "~/hooks/useSettings";
 import { cn } from "~/lib/utils";
+import { downloadBlob } from "~/lib/environmentDownload";
+import { environmentFetch } from "~/lib/environmentFetch";
 
 import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame } from "./BrowserDocumentFrame";
@@ -138,6 +141,7 @@ export function AttachmentFilePreview(props: {
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Retry must reauthorize the remote file.
   }, [props.file, refresh, revision]);
   const url = props.file ? localUrl : remoteUrl;
+  const media = useEnvironmentObjectUrl(kind === "image" || kind === "video" ? url : null);
   const needsText = kind === "text" || kind === "markdown" || (kind === "html" && !rendered);
   useEffect(() => {
     if (!needsText || !url) return;
@@ -162,7 +166,7 @@ export function AttachmentFilePreview(props: {
       }
       const response = file
         ? { ok: true, body: file.stream() }
-        : await fetch(url, {
+        : await environmentFetch(url, {
             signal: controller.signal,
             ...(props.sizeBytes > 0
               ? { headers: { Range: `bytes=0-${FILE_TEXT_PREVIEW_MAX_BYTES}` } }
@@ -177,7 +181,7 @@ export function AttachmentFilePreview(props: {
     });
     return () => controller.abort();
   }, [url, needsText, revision, props.sizeBytes, props.file, refresh]);
-  const failure = error ?? (needsText ? contentError : null);
+  const failure = error ?? (needsText ? contentError : null) ?? media.error?.message ?? null;
   const wordWrap = useClientSettings((settings) => settings.wordWrap);
   const updateClientSettings = useUpdateClientSettings();
   // Only the raw-text body honours word wrap. A rendered table or Markdown lays itself out,
@@ -193,24 +197,14 @@ export function AttachmentFilePreview(props: {
     setSaving(true);
     void (async () => {
       try {
-        let file = props.file;
-        if (!file) {
+        if (props.file) {
+          downloadBlob(props.file, props.name);
+        } else {
           const target = await prepareDownload();
           if (!target) throw new Error("Reconnect to the environment and try again.");
-          const response = await fetch(target);
+          const response = await environmentFetch(target);
           if (!response.ok) throw new Error("The file could not be loaded. Try again.");
-          file = await response.blob();
-        }
-        // A Blob keeps cross-origin downloads inside the desktop client instead of
-        // navigating its custom app scheme to an external browser.
-        const downloadUrl = URL.createObjectURL(file);
-        try {
-          const anchor = document.createElement("a");
-          anchor.href = downloadUrl;
-          anchor.download = props.name;
-          anchor.click();
-        } finally {
-          setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
+          downloadBlob(await response.blob(), props.name);
         }
       } catch (cause) {
         toastManager.add({
@@ -237,7 +231,7 @@ export function AttachmentFilePreview(props: {
         setRevision((value) => value + 1);
       }}
     />
-  ) : !url || (needsText && !content) ? (
+  ) : !url || (needsText && !content) || ((kind === "image" || kind === "video") && !media.url) ? (
     <FileSurfaceLoading />
   ) : needsText && content ? (
     delimiter && rendered ? (
@@ -264,7 +258,7 @@ export function AttachmentFilePreview(props: {
       <video
         controls
         playsInline
-        src={url}
+        src={media.url ?? undefined}
         aria-label={props.name}
         className="max-h-full max-w-full"
         onError={() => setError("Unable to load video.")}
@@ -274,7 +268,7 @@ export function AttachmentFilePreview(props: {
     // oxlint-disable-next-line t3code/require-centered-scroll-gutter -- The image is capped at max-h-full max-w-full, so this never scrolls.
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
       <img
-        src={url}
+        src={media.url ?? undefined}
         alt={props.name}
         className="max-h-full max-w-full object-contain"
         onError={() => setError("Unable to load image.")}

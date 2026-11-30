@@ -1,4 +1,9 @@
 import {
+  isModelScopeQwenInstanceId,
+  MODELSCOPE_API_KEY_ENV,
+  MODELSCOPE_FIXED_QWEN4_MAX_DISPLAY_NAME,
+  MODELSCOPE_FIXED_QWEN4_MAX_MODEL_ID,
+  MODELSCOPE_QWEN_HOME_DIR_NAME,
   officialAcpRegistryIconUrlForAgentId,
   ProviderDriverKind,
   resolveOfficialAcpRegistryIconUrl,
@@ -19,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -67,7 +73,15 @@ import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
 import { withDevinLightningSpeed, withoutDevinEffortSuffix } from "./devinAcp.ts";
 import { makeDevinUsageLimitsProbe } from "./devinUsageLimits.ts";
-import { makeMistralUsageLimitsProbe } from "./mistralUsageLimits.ts";
+import { readMistralUsageLimits } from "./mistralUsageLimits.ts";
+import {
+  discoverModelScopeModels,
+  MODELSCOPE_NOT_SET_UP_MESSAGE,
+  ModelScopeEndpoints,
+  readModelScopeUsageLimits,
+  syncModelScopeQwenHomeSettings,
+  type ModelScopeCatalogModel,
+} from "./modelscope.ts";
 import { makeAcpRegistryLearnedModelOptions } from "./learnedModelOptions.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("acpRegistry");
@@ -601,6 +615,65 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
 export type AcpRegistryDriverEnv = AcpRegistryAdapterV2DriverEnv | ProviderHost.ProviderHost;
 
 /** Canonical provider-instance wrapper for ACP Registry orchestration adapters. */
+/**
+ * Qwen Code 0.28.7 formats ACP model ids as `<id>(<authType>)` (e.g.
+ * `Qwen-Ambassador/Qwen4-Max(openai)`). Strip any trailing auth-type suffix
+ * when matching against ModelScope catalog entries.
+ */
+function stripAcpAuthTypeSuffix(slug: string): string {
+  return slug.replace(/\s*\([^()]+\)$/u, "");
+}
+
+/**
+ * Applies ModelScope catalog metadata (such as the fixed `Qwen4 Max` label and
+ * image input capability) to the models reported by Qwen Code ACP, and strips
+ * any synthetic `"default"` placeholder when the endpoint is not ready.
+ */
+function applyModelScopeCatalog(
+  provider: ServerProvider,
+  catalogModels: ReadonlyArray<ModelScopeCatalogModel>,
+  warning?: string,
+): ServerProvider {
+  if (provider.status !== "ready") {
+    return {
+      ...provider,
+      models: provider.models.filter((model) => model.slug !== "default" || model.isCustom),
+    };
+  }
+  const byId = new Map(catalogModels.map((model) => [model.id, model]));
+  const models = provider.models
+    .filter((model) => model.slug !== "default" || model.isCustom)
+    .map((model): ServerProviderModel => {
+      const baseId = stripAcpAuthTypeSuffix(model.slug);
+      const catalog = byId.get(baseId);
+      const isFixedQwen4Max = baseId === MODELSCOPE_FIXED_QWEN4_MAX_MODEL_ID;
+      const imageInput =
+        catalog?.imageInput ?? (isFixedQwen4Max ? true : model.capabilities?.imageInput);
+      const name = isFixedQwen4Max
+        ? MODELSCOPE_FIXED_QWEN4_MAX_DISPLAY_NAME
+        : catalog !== undefined && (model.name === model.slug || model.name === baseId)
+          ? catalog.name
+          : model.name;
+      const capabilities =
+        imageInput === undefined
+          ? model.capabilities
+          : createModelCapabilities({
+              optionDescriptors: model.capabilities?.optionDescriptors ?? [],
+              imageInput,
+            });
+      return {
+        ...model,
+        name,
+        ...(capabilities === undefined ? {} : { capabilities }),
+      };
+    });
+  return {
+    ...provider,
+    ...(warning !== undefined && provider.message === undefined ? { message: warning } : {}),
+    models,
+  };
+}
+
 export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryDriverEnv> = {
   driverKind: DRIVER_KIND,
   metadata: {
@@ -631,6 +704,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       const path = yield* Path.Path;
       const hostEnvironment = yield* HostProcess.Environment;
       const host = yield* ProviderHost.ProviderHost;
+      const modelScopeEndpoints = Option.getOrUndefined(
+        yield* Effect.serviceOption(ModelScopeEndpoints),
+      );
       const continuationIdentity = defaultProviderContinuationIdentity({
         driverKind: DRIVER_KIND,
         instanceId,
@@ -642,10 +718,36 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         continuationKey: continuationIdentity.continuationKey,
       };
       const effectiveConfig = { ...config, enabled } satisfies AcpRegistrySettings;
-      const processEnvironment = yield* mergeProviderInstanceEnvironment(
-        environment,
+      const isModelScopeQwen =
+        isModelScopeQwenInstanceId(instanceId) &&
+        effectiveConfig.source === "registry" &&
+        effectiveConfig.agentId === "qwen-code";
+      // ModelScope always owns its dedicated directory under stateDir; any QWEN_HOME variable is ignored.
+      const modelScopeQwenHome = isModelScopeQwen
+        ? path.join(host.paths.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME)
+        : undefined;
+      const modelScopeApiKey = isModelScopeQwen
+        ? environment?.find((variable) => variable.name === MODELSCOPE_API_KEY_ENV)?.value.trim() ||
+          undefined
+        : undefined;
+      const effectiveEnvironmentVariables =
+        isModelScopeQwen && modelScopeQwenHome !== undefined
+          ? [
+              ...(environment ?? []).filter((variable) => variable.name !== "QWEN_HOME"),
+              { name: "QWEN_HOME", value: modelScopeQwenHome, sensitive: false },
+            ]
+          : environment;
+      const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
+        effectiveEnvironmentVariables,
         hostEnvironment,
       );
+      // Do not fall back to an ambient MODELSCOPE_API_KEY when the Settings shared key is absent.
+      const processEnvironment: NodeJS.ProcessEnv =
+        isModelScopeQwen && modelScopeApiKey === undefined
+          ? Object.fromEntries(
+              Object.entries(mergedEnvironment).filter(([key]) => key !== MODELSCOPE_API_KEY_ENV),
+            )
+          : mergedEnvironment;
       const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
         catalog.maintenance(effectiveConfig, processEnvironment).pipe(
           Effect.orElseSucceed(() => ({
@@ -660,7 +762,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         instanceId,
         displayName,
         accentColor,
-        environment,
+        environment: effectiveEnvironmentVariables,
         enabled,
         config,
       }).pipe(
@@ -723,7 +825,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
                   ...provider,
                   models: withoutDevinEffortSuffix(withDevinLightningSpeed(provider.models)),
                 }
-              : provider,
+              : isModelScopeQwen
+                ? applyModelScopeCatalog(provider, [])
+                : provider,
           ),
         );
       const withLiveRuntimeStateUndecorated = (input: ServerProvider) =>
@@ -757,8 +861,33 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
                 }),
               );
         });
+      const nonInteractiveSetup = (
+        setup: ServerProvider["setup"],
+      ): NonNullable<ServerProvider["setup"]> => ({
+        canInstall: setup?.canInstall ?? false,
+        ...(setup?.documentationUrl ? { documentationUrl: setup.documentationUrl } : {}),
+        canAuthenticate: false,
+      });
       const checkProvider = checkAcpRegistryProviderReadiness(readinessInput).pipe(
         Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+        Effect.map((provider): ServerProvider => {
+          if (!isModelScopeQwen || !provider.enabled) return provider;
+          if (modelScopeApiKey === undefined) {
+            return {
+              ...provider,
+              status: "warning",
+              auth: { status: "unauthenticated", canLogout: false },
+              setup: nonInteractiveSetup(provider.setup),
+              message: MODELSCOPE_NOT_SET_UP_MESSAGE,
+              models: [],
+            };
+          }
+          // Real models come from ModelScope discovery + Qwen ACP; never advertise a placeholder "default".
+          return {
+            ...provider,
+            models: provider.models.filter((model) => model.slug !== "default" || model.isCustom),
+          };
+        }),
         Effect.flatMap(withLiveRuntimeState),
       );
       const devinUsageProbe = isDevin
@@ -778,11 +907,24 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           )
         : undefined;
       const checkUsageLimits = isMistral
-        ? yield* makeMistralUsageLimitsProbe(processEnvironment.MISTRAL_API_KEY).pipe(
+        ? readMistralUsageLimits(
+            Effect.suspend(() => {
+              const instanceKey = processEnvironment.MISTRAL_API_KEY?.trim();
+              return instanceKey
+                ? Effect.succeed(Redacted.make(instanceKey))
+                : (host.savedApiKey?.("MISTRAL_API_KEY") ?? Effect.undefined);
+            }),
+          ).pipe(
             Effect.provide(FetchHttpClient.layer),
+            Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
             Effect.provideService(Crypto.Crypto, crypto),
           )
-        : devinUsageProbe?.probe;
+        : isModelScopeQwen && modelScopeApiKey !== undefined
+          ? readModelScopeUsageLimits(
+              Effect.succeed(Redacted.make(modelScopeApiKey)),
+              modelScopeEndpoints ? { endpoints: modelScopeEndpoints } : undefined,
+            ).pipe(Effect.provideService(Crypto.Crypto, crypto))
+          : devinUsageProbe?.probe;
       const enrichmentCache = yield* Ref.make<{
         readonly generation: number;
         readonly entry: {
@@ -818,11 +960,55 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ) {
             return yield* publishCurrent({ ...cached.provider, checkedAt: baseSnapshot.checkedAt });
           }
+          let modelScopeCatalog: ReadonlyArray<ModelScopeCatalogModel> | undefined;
+          let modelScopeWarning: string | undefined;
+          if (isModelScopeQwen) {
+            if (modelScopeApiKey === undefined || modelScopeQwenHome === undefined) {
+              return;
+            }
+            const discovery = yield* discoverModelScopeModels(
+              Redacted.make(modelScopeApiKey),
+              modelScopeEndpoints ? { endpoints: modelScopeEndpoints } : undefined,
+            );
+            if (discovery.status === "auth_failed") {
+              return yield* publishCurrent({
+                ...baseSnapshot,
+                status: "warning",
+                auth: { status: "unauthenticated", canLogout: false },
+                setup: nonInteractiveSetup(baseSnapshot.setup),
+                message: discovery.message,
+                models: [],
+              });
+            }
+            modelScopeCatalog = discovery.models;
+            if (discovery.status === "models_unavailable") {
+              modelScopeWarning = discovery.warning;
+            }
+            const syncResult = yield* syncModelScopeQwenHomeSettings({
+              qwenHome: modelScopeQwenHome,
+              models: discovery.models,
+              ...(modelScopeEndpoints?.inferenceBaseUrl
+                ? { inferenceBaseUrl: modelScopeEndpoints.inferenceBaseUrl }
+                : {}),
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.result,
+            );
+            if (syncResult._tag === "Failure") {
+              return yield* publishCurrent({
+                ...baseSnapshot,
+                status: "error",
+                message: "Could not write ModelScope settings for Qwen Code.",
+                models: [],
+              });
+            }
+          }
           const previousModels = yield* savedModelOptions.withSaved(
             cached?.provider.models ?? published,
           );
           let incomplete = false;
-          const enriched = yield* checkAcpRegistryProviderStatus(
+          const rawEnriched = yield* checkAcpRegistryProviderStatus(
             {
               ...readinessInput,
               cwd: host.paths.cwd,
@@ -838,7 +1024,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
                       .map((model) => model.id),
                   );
                   yield* savedModelOptions.remember(provider.models, read);
-                  if (partial) return yield* publishCurrent(provider);
+                  if (partial) {
+                    return yield* publishCurrent(
+                      modelScopeCatalog !== undefined
+                        ? applyModelScopeCatalog(provider, modelScopeCatalog, modelScopeWarning)
+                        : provider,
+                    );
+                  }
                   if (read.size > 0) {
                     const confirmed = yield* savedModelOptions.readModelIds;
                     incomplete = probe.models.some(
@@ -856,6 +1048,10 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
             Effect.provideService(Crypto.Crypto, crypto),
           );
+          const enriched =
+            modelScopeCatalog !== undefined
+              ? applyModelScopeCatalog(rawEnriched, modelScopeCatalog, modelScopeWarning)
+              : rawEnriched;
           if (enriched.status === "ready") {
             yield* Ref.update(enrichmentCache, (current) =>
               current.generation === cacheState.generation
@@ -881,6 +1077,16 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         haveSettingsChanged: haveProviderSnapshotSettingsChanged,
         initialSnapshot: () =>
           buildInitialAcpRegistrySnapshot(readinessInput).pipe(
+            Effect.map((initial) =>
+              isModelScopeQwen
+                ? {
+                    ...initial,
+                    models: initial.models.filter(
+                      (model) => model.slug !== "default" || model.isCustom,
+                    ),
+                  }
+                : initial,
+            ),
             Effect.flatMap(withLiveRuntimeState),
           ),
         checkProvider,
@@ -901,6 +1107,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
                 }),
               });
             });
+          if (isModelScopeQwen && modelScopeApiKey === undefined) {
+            return publishSnapshot(snapshot);
+          }
           if (!snapshot.installed && !awaitsRegistryDownload(snapshot)) return Effect.void;
           const enrich = getSnapshot.pipe(
             Effect.flatMap((current) =>
@@ -1054,7 +1263,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         snapshot: {
           ...snapshot,
           refresh: snapshot.refresh.pipe(
-            Effect.tap(() => controller.refreshMethods ?? Effect.void),
+            Effect.tap(() =>
+              isModelScopeQwen ? Effect.void : (controller.refreshMethods ?? Effect.void),
+            ),
           ),
         },
         invalidateCaches: (Option.isSome(runtimeCoordinator)

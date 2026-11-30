@@ -29,7 +29,11 @@ export const RuntimeMode = Schema.Literals([
   "full-access",
 ]);
 export type RuntimeMode = typeof RuntimeMode.Type;
-export const DEFAULT_RUNTIME_MODE: RuntimeMode = "full-access";
+
+// The public build sets this to "auto".
+export const DEFAULT_RUNTIME_MODE: RuntimeMode = "auto";
+// Derive the picker behavior from the same switch so the build changes one line.
+export const REMEMBER_CHAT_RUNTIME_MODE = (DEFAULT_RUNTIME_MODE as RuntimeMode) !== "full-access";
 
 export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
 export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;

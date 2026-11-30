@@ -16,6 +16,7 @@ import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as ServerConfig from "../config.ts";
+import { routeMiddleware } from "../http/routeRegistry.ts";
 import { appBrowserOrigins, isAppBrowserRequest } from "../httpCors.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as McpOAuth from "./McpOAuth.ts";
@@ -294,29 +295,32 @@ const GATED_PATHS = new Map<string, "missing" | "refused" | "page">([
  * While outside agents are off, an agent finds no way to sign in. The
  * approval page's own calls stay open and explain the setting instead.
  */
-export const layerOutsideAgentsGate = Layer.unwrap(
-  Effect.map(OutsideAgents.OutsideAgents, (outsideAgents) =>
-    HttpRouter.middleware(
-      (httpEffect) =>
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const gate = GATED_PATHS.get(routedPath(request.url));
-          if (gate === undefined || (yield* outsideAgents.enabled)) return yield* httpEffect;
-          if (gate === "page") {
-            return HttpServerResponse.text(renderErrorPage(OFF_DESCRIPTION), {
-              status: 403,
-              contentType: "text/html; charset=utf-8",
-              headers: PAGE_HEADERS,
-            });
-          }
-          return HttpServerResponse.jsonUnsafe(
-            gate === "missing"
-              ? { error: "not_found", error_description: OFF_DESCRIPTION }
-              : { error: "access_denied", error_description: OFF_DESCRIPTION },
-            { status: gate === "missing" ? 404 : 403, headers: { "cache-control": "no-store" } },
-          );
-        }),
-      { global: true },
+export const layerOutsideAgentsGate = routeMiddleware(
+  "outsideAgentsGate",
+  Layer.unwrap(
+    Effect.map(OutsideAgents.OutsideAgents, (outsideAgents) =>
+      HttpRouter.middleware(
+        (httpEffect) =>
+          Effect.gen(function* () {
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const gate = GATED_PATHS.get(routedPath(request.url));
+            if (gate === undefined || (yield* outsideAgents.enabled)) return yield* httpEffect;
+            if (gate === "page") {
+              return HttpServerResponse.text(renderErrorPage(OFF_DESCRIPTION), {
+                status: 403,
+                contentType: "text/html; charset=utf-8",
+                headers: PAGE_HEADERS,
+              });
+            }
+            return HttpServerResponse.jsonUnsafe(
+              gate === "missing"
+                ? { error: "not_found", error_description: OFF_DESCRIPTION }
+                : { error: "access_denied", error_description: OFF_DESCRIPTION },
+              { status: gate === "missing" ? 404 : 403, headers: { "cache-control": "no-store" } },
+            );
+          }),
+        { global: true },
+      ),
     ),
   ),
 );

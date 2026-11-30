@@ -1,3 +1,7 @@
+import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import type { File } from "expo-file-system";
+
+import { environmentFetch } from "./environmentFetch";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import {
   clampFileAttachmentUploadBytes,
@@ -286,6 +290,72 @@ async function composerImageAttachmentDataUrl(
   }
 }
 
+const UPLOAD_CHUNK_BYTES = 256 * 1024;
+
+async function uploadEncryptedFile(
+  file: File,
+  url: string,
+  attachment: DraftComposerAttachment,
+  signal: AbortSignal,
+  onProgress?: (fraction: number) => void,
+): Promise<number> {
+  const { FileMode } = await import("expo-file-system");
+  if (signal.aborted) throw new Error("Upload cancelled.");
+  const handle = file.open(FileMode.ReadOnly);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  let offset = 0;
+  let readFailure: unknown;
+  try {
+    // Native file sizes can be BigInt even though the Expo types say number.
+    if (handle.size === null || Number(handle.size) !== attachment.sizeBytes)
+      throw new Error("The attachment changed before upload.");
+    const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
+      {
+        async pull(stream) {
+          try {
+            // E10a requests another chunk only after writing the previous one with credit.
+            if (offset > 0) onProgress?.(offset / attachment.sizeBytes);
+            if (offset === attachment.sizeBytes) {
+              stream.close();
+              return;
+            }
+            const bytes = await handle.readBytes(
+              Math.min(UPLOAD_CHUNK_BYTES, attachment.sizeBytes - offset),
+            );
+            if (bytes.length === 0)
+              throw new Error("The attachment ended before its expected size.");
+            offset += bytes.length;
+            stream.enqueue(bytes);
+          } catch (error) {
+            readFailure = error;
+            stream.error(error);
+            abort();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = await environmentFetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": composerAttachmentWireMimeType(attachment),
+        "Content-Length": String(attachment.sizeBytes),
+      },
+      body,
+      signal: controller.signal,
+    });
+    await response.body?.cancel();
+    return response.status;
+  } catch (error) {
+    throw readFailure ?? error;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    handle.close();
+  }
+}
+
 async function uploadFileBytes(
   environmentId: EnvironmentId,
   attachment: DraftComposerAttachment,
@@ -316,23 +386,30 @@ async function uploadFileBytes(
         encoding: "base64",
       });
     }
-    const result = await file.upload(url, {
-      httpMethod: "POST",
-      uploadType: UploadType.BINARY_CONTENT,
-      headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
-      signal,
-      ...(onProgress
-        ? {
-            // Native Int64 counts arrive as BigInt despite the number type.
-            onProgress: ({ bytesSent, totalBytes }) => {
-              const total = Number(totalBytes);
-              if (total > 0) onProgress(Number(bytesSent) / total);
-            },
-          }
-        : {}),
-    });
-    if (result.status < 200 || result.status >= 300) {
-      throw new Error(`Upload failed for '${attachment.name}' (${result.status}).`);
+    let status: number;
+    if (pseudoOriginTarget(url) !== null) {
+      status = await uploadEncryptedFile(file, url, attachment, signal, onProgress);
+    } else {
+      // oxlint-disable-next-line t3code/no-plaintext-environment-io -- Only plain URLs reach the native uploader.
+      const result = await file.upload(url, {
+        httpMethod: "POST",
+        uploadType: UploadType.BINARY_CONTENT,
+        headers: { "Content-Type": composerAttachmentWireMimeType(attachment) },
+        signal,
+        ...(onProgress
+          ? {
+              // Native Int64 counts arrive as BigInt despite the number type.
+              onProgress: ({ bytesSent, totalBytes }) => {
+                const total = Number(totalBytes);
+                if (total > 0) onProgress(Number(bytesSent) / total);
+              },
+            }
+          : {}),
+      });
+      status = result.status;
+    }
+    if (status < 200 || status >= 300) {
+      throw new Error(`Upload failed for '${attachment.name}' (${status}).`);
     }
   } finally {
     if (fileUri === undefined && file.exists) file.delete();
@@ -412,9 +489,11 @@ export async function prepareTurnAttachments(input: {
     const currentConnection = appAtomRegistry.get(
       environmentSession.preparedConnectionValueAtom(environmentId),
     );
-    return Option.isNone(currentConnection)
-      ? null
-      : resolveAssetUrl(currentConnection.value.httpBaseUrl, relativeUrl);
+    if (Option.isNone(currentConnection)) return null;
+    const { httpBaseUrl, e2e } = currentConnection.value;
+    const resolved = resolveAssetUrl(httpBaseUrl, relativeUrl);
+    if (e2e && resolved && new URL(resolved).origin !== new URL(httpBaseUrl).origin) return null;
+    return resolved;
   };
   const uploadOriginal = async (
     attachment: DraftComposerImageAttachment,

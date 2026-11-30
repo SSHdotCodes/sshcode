@@ -28,6 +28,7 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { buildConnectAuthorizeRequestUrl } from "@t3tools/shared/connectAuth";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { registerRoute } from "../http/routeRegistry.ts";
 import * as ExternalLauncher from "../process/externalLauncher.ts";
 import {
   cloudCliOAuthConfig,
@@ -35,6 +36,7 @@ import {
   type CloudCliOAuthConfig,
 } from "./publicConfig.ts";
 import { renderLoopbackAuthorizationCompleteHtml } from "./cliAuthHtml.ts";
+import { timingSafeEqualText } from "../auth/utils.ts";
 
 const CLOUD_CLI_OAUTH_TOKEN_SECRET = "cloud-cli-oauth-token";
 const CLOUD_CLI_OAUTH_CALLBACK_TIMEOUT = Duration.minutes(10);
@@ -429,14 +431,15 @@ export const make = Effect.gen(function* () {
     const hostedAppUrl = yield* hostedAppUrlConfig;
     const { verifier, challenge, state } = yield* makePkceRequest;
     const callback = yield* Deferred.make<string>();
-    const layerCallbackRoute = HttpRouter.add(
+    const layerCallbackRoute = registerRoute(
+      "cliLoginCallback",
       "GET",
       "/callback",
       Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
         const url = new URL(request.originalUrl, metadata.redirectUri);
         const code = url.searchParams.get("code");
-        if (url.searchParams.get("state") !== state || !code) {
+        if (!timingSafeEqualText(url.searchParams.get("state") ?? "", state) || !code) {
           return HttpServerResponse.text("Invalid T3 Connect authorization callback.", {
             status: 400,
           });

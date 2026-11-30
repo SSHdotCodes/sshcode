@@ -363,19 +363,21 @@ export function threadUsageRows(
         ...usage.notes,
       ],
     });
-  if (usage.subagents.length > 0)
+  if (usage.subagents.length > 0) {
+    const subagentTokens = usage.subagents.reduce((sum, model) => sum + model.tokens, 0);
     rows.push({
       label: "Subagents",
-      value: `${formatCount(usage.subagentRuns)} · ${formatTokens(usage.subagents.reduce((sum, model) => sum + model.tokens, 0))}`,
+      value: `${formatCount(usage.subagentRuns)} ${usage.subagentRuns === 1 ? "run" : "runs"} · ${formatTokens(subagentTokens)} tokens`,
       fill: null,
       details: [
         ...usage.subagents.map(
           (model) =>
-            `${model.model} ${formatCount(model.runs)} runs · ${formatTokens(model.tokens)}`,
+            `${model.model} ${formatCount(model.runs)} ${model.runs === 1 ? "run" : "runs"} · ${formatTokens(model.tokens)} tokens`,
         ),
         ...usage.notes,
       ],
     });
+  }
   return rows;
 }
 

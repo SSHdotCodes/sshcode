@@ -3,6 +3,7 @@ import { useRoute, type RouteProp } from "@react-navigation/native";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   EnvironmentId,
+  REMEMBER_CHAT_RUNTIME_MODE,
   ThreadId,
   type ScopedProjectRef,
   type ScopedThreadRef,
@@ -12,7 +13,7 @@ import * as Option from "effect/Option";
 
 import { retainThreadCache } from "../persistence/thread-cache-retention";
 import { scopedThreadKey } from "../lib/scopedEntities";
-import { useProject, useThreadShell } from "../state/entities";
+import { useEnvironmentServerConfig, useProject, useThreadShell } from "../state/entities";
 import { useEnvironmentThread } from "../state/threads";
 import {
   resolvePendingThreadCreation,
@@ -91,15 +92,26 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
     needsDetail ? (selectedThreadDetailRef?.threadId ?? null) : null,
   );
   const selectedThreadDetail = Option.getOrNull(selectedThreadDetailState.data);
+  const pendingSettings = useEnvironmentServerConfig(
+    REMEMBER_CHAT_RUNTIME_MODE && pendingCreation?.message.runtimeMode === undefined
+      ? (pendingCreation?.message.environmentId ?? null)
+      : null,
+  )?.settings;
   const selectedThread = useMemo(
     () =>
       selectedThreadShell ??
       (selectedThreadRef !== null && selectedThreadDetail !== null
         ? threadDetailToShell(selectedThreadRef.environmentId, selectedThreadDetail)
         : pendingCreation !== null
-          ? pendingThreadCreationShell(pendingCreation.message)
+          ? pendingThreadCreationShell(pendingCreation.message, pendingSettings)
           : null),
-    [pendingCreation, selectedThreadDetail, selectedThreadRef, selectedThreadShell],
+    [
+      pendingCreation,
+      pendingSettings,
+      selectedThreadDetail,
+      selectedThreadRef,
+      selectedThreadShell,
+    ],
   );
   const selectedThreadCreation = resolvePendingThreadCreation({
     threadKey: selectedThreadKey,

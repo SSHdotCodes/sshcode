@@ -234,14 +234,14 @@ const make = Effect.gen(function* () {
   registerKnownBotThreadCheck((threadId) => knownThreads.has(threadId));
   // A bot answers in cards, so its chat lists show_card up front at every Token use level.
   registerEagerCardsCheck(isBotThread);
-  registerBotInstructions((threadId) => {
+  registerBotInstructions((threadId, options) => {
     const runtime = runtimeForThread(threadId);
     if (runtime === undefined) return null;
     return botInstructions({
       name: runtime.bot.name,
       personality: runtime.bot.personality,
       permissions: runtime.bot.permissions,
-      memory: runtime.memory,
+      memory: options?.memory === false ? [] : runtime.memory,
       cards: showCardAvailable(),
     });
   });
@@ -542,36 +542,46 @@ const make = Effect.gen(function* () {
   const applyView = (next: BotsView) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
-        view = next;
-        knownThreads.clear();
-        for (const bot of next.list) knownThreads.add(bot.threadId);
         const live = next.active ? next.list.filter((bot) => SAFE_ID.test(bot.id)) : [];
-        // First, before any file reads: MCP tool lists refresh on this same settings change.
+        const ids = new Set(live.map((bot) => bot.id));
+        const removed = [...runtimes].filter(([id]) => !ids.has(id));
+        for (const [, runtime] of removed) yield* stopTimer(runtime);
+        const loaded = new Map<string, BotRuntime>();
+        for (const bot of live) {
+          if (!runtimes.has(bot.id)) loaded.set(bot.id, yield* loadRuntime(bot));
+        }
+        // One step with no yield: a turn that starts meanwhile sees the old bots
+        // or the new ones, never a chat missing its bot (or its bot block) or a
+        // bot block with another save's permissions. MCP tool lists read the
+        // permissions too; McpHttpServer announces the change on its own.
         setBotThreads({
           active: next.active,
           threads: new Map(live.map((bot) => [bot.threadId, { permissions: bot.permissions }])),
         });
-        const ids = new Set(live.map((bot) => bot.id));
-        for (const [id, runtime] of runtimes) {
-          if (ids.has(id)) continue;
-          yield* stopTimer(runtime);
-          runtimes.delete(id);
-        }
+        view = next;
+        knownThreads.clear();
+        for (const bot of next.list) knownThreads.add(bot.threadId);
+        for (const [id] of removed) runtimes.delete(id);
         byThread.clear();
+        const kept: Array<{ readonly runtime: BotRuntime; readonly resumed: boolean }> = [];
         for (const bot of live) {
           byThread.set(bot.threadId, bot.id);
           const existing = runtimes.get(bot.id);
           if (existing !== undefined) {
-            const resumed = existing.bot.paused === true && bot.paused !== true;
+            kept.push({ runtime: existing, resumed: existing.bot.paused === true && !bot.paused });
             existing.bot = bot;
-            if (bot.paused) yield* stopTimer(existing);
-            else if (resumed) yield* deliver(existing);
-            continue;
+          } else {
+            runtimes.set(bot.id, loaded.get(bot.id)!);
           }
-          const runtime = yield* loadRuntime(bot);
-          runtimes.set(bot.id, runtime);
+        }
+        for (const { runtime, resumed } of kept) {
+          if (runtime.bot.paused) yield* stopTimer(runtime);
+          else if (resumed) yield* deliver(runtime);
+        }
+        for (const runtime of loaded.values()) {
           // Updates the last server held wait out a fresh window.
-          if (runtime.held.length > 0 && !bot.paused) yield* schedule(runtime, BOT_BATCH_WINDOW_MS);
+          if (runtime.held.length > 0 && !runtime.bot.paused)
+            yield* schedule(runtime, BOT_BATCH_WINDOW_MS);
         }
         if (next.active) yield* startWatcher;
         else yield* stopWatcher;

@@ -19,6 +19,8 @@ import type { ConnectionTarget, PersistedConnectionTarget } from "../connection/
 export interface CachedThreadPreview {
   readonly role: "user" | "assistant";
   readonly text: string;
+  /** Set when the message came from a linked chat, which the preview names instead of "You". */
+  readonly linkedPeerTitle?: string;
 }
 
 export class ConnectionPersistenceError extends Schema.TaggedError<ConnectionPersistenceError>()(

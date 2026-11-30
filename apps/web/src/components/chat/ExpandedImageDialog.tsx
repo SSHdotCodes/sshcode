@@ -1,3 +1,4 @@
+import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import {
   memo,
   useCallback,
@@ -124,6 +125,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
     selectedItem && selectedItem.src === null && imageUrl._tag === "Success"
       ? { ...selectedItem, src: imageUrl.url + (selectedItem.srcFragment ?? "") }
       : selectedItem;
+  const displayImage = useEnvironmentObjectUrl(item?.type === "video" ? null : (item?.src ?? null));
   const source: MediaActionSource = item?.actionsSource ?? {
     kind: item?.type === "video" ? "video" : "image",
     name: item?.name ?? "Media",
@@ -291,9 +293,11 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                     className="h-[min(var(--media-height),40rem)] w-[min(var(--media-width),42rem)] transition-opacity duration-140 ease-out starting:opacity-0 rounded-lg border border-border/70 bg-background p-4 text-xs leading-5 shadow-2xl motion-reduce:transition-none"
                   />
                 ) : null
-              ) : item.src === null && imageAsset && imageUrl._tag !== "Failure" ? (
+              ) : displayImage.url === null &&
+                !displayImage.error &&
+                (displayImage.encrypted || (imageAsset && imageUrl._tag !== "Failure")) ? (
                 <div className={EXPANDED_MEDIA_STATE_CLASS_NAME}>Loading image…</div>
-              ) : item.src === null || failedImageSrc === item.src ? (
+              ) : displayImage.url === null || failedImageSrc === item.src ? (
                 <ExpandedMediaFailure>
                   <p>
                     {openOriginalLink
@@ -314,7 +318,7 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                   <ZoomableImage
                     ref={zoomableImageRef}
                     key={`${index}:${item.src}`}
-                    src={item.src}
+                    src={displayImage.url}
                     name={item.name}
                     onError={() => setFailedImageSrc(item.src)}
                   />

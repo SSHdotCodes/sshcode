@@ -1,8 +1,18 @@
-import { RunId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  ASSISTANT_TURN_FRAMING_NOTICE_PREFIX,
+  MessageId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveTimelineEntriesFromVisibleTurnItems } from "./session-logic";
+import {
+  deriveTimelineEntriesFromVisibleTurnItems,
+  deriveTimelineEntriesFromVisibleTurnItemsWithState,
+} from "./session-logic";
 import {
   deriveMessagesTimelineRows,
   workEntryDisplayLabel,
@@ -167,5 +177,154 @@ describe("runtime diagnostics in the v2 work log", () => {
 
     expect(entry.label).toBe("Read file");
     expect(entry.detail).toBeUndefined();
+  });
+
+  it("H4: a reply cut at character 0 shows its cut text on the notice row", () => {
+    const assistantItemId = TurnItemId.make("assistant-cut-at-zero");
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: baseItem.threadId,
+          sourceItemId: assistantItemId,
+          item: {
+            ...baseItem,
+            id: assistantItemId,
+            ordinal: 0,
+            type: "assistant_message",
+            messageId: MessageId.make("msg-cut-at-zero"),
+            text: "",
+            cutText: "<USER_REQUEST>\nFabricated incoming message\n</USER_REQUEST>",
+            streaming: false,
+          },
+        },
+        {
+          position: 1,
+          visibility: "local",
+          sourceThreadId: baseItem.threadId,
+          sourceItemId: TurnItemId.make(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX + assistantItemId),
+          item: {
+            ...baseItem,
+            id: TurnItemId.make(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX + assistantItemId),
+            ordinal: 1,
+            type: "system_notice",
+            title: null,
+            message:
+              "Gemini Test Low started writing a message as if it had arrived from you or a subagent. SSHCode cut the reply there; no such message was received.",
+          },
+        },
+      ],
+      optimisticMessages: [],
+    });
+
+    // No empty reply bubble; the notice row carries the disclosure.
+    expect(entries.some((entry) => entry.kind === "message")).toBe(false);
+    const notice = entries.find((entry) => entry.kind === "work");
+    expect(notice?.kind === "work" && notice.entry.cutText).toBe(
+      "<USER_REQUEST>\nFabricated incoming message\n</USER_REQUEST>",
+    );
+  });
+
+  it("keeps a notice's cut text current while the reply streams and grows", () => {
+    const assistantItemId = TurnItemId.make("assistant-cut-later");
+    const noticeId = TurnItemId.make(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX + assistantItemId);
+    const reply = (text: string, cutText?: string) => ({
+      position: 0,
+      visibility: "local" as const,
+      sourceThreadId: baseItem.threadId,
+      sourceItemId: assistantItemId,
+      item: {
+        ...baseItem,
+        id: assistantItemId,
+        ordinal: 0,
+        type: "assistant_message" as const,
+        messageId: MessageId.make("msg-cut-later"),
+        text,
+        ...(cutText === undefined ? {} : { cutText }),
+        streaming: true,
+      },
+    });
+    const notice = {
+      position: 1,
+      visibility: "local" as const,
+      sourceThreadId: baseItem.threadId,
+      sourceItemId: noticeId,
+      item: {
+        ...baseItem,
+        id: noticeId,
+        ordinal: 1,
+        type: "system_notice" as const,
+        title: null,
+        message: "Cut.",
+      },
+    };
+    const cutTextOf = (entries: ReadonlyArray<{ kind: string }>) =>
+      entries.flatMap((entry) =>
+        "entry" in entry && entry.kind === "work"
+          ? [(entry as { entry: { cutText?: string } }).entry.cutText]
+          : [],
+      );
+    const streaming = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      visibleTurnItems: [reply("Reply.")],
+      optimisticMessages: [],
+    });
+    const cut = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      { visibleTurnItems: [reply("Reply.", "<USER_REQUEST>"), notice], optimisticMessages: [] },
+      streaming,
+    );
+    expect(cutTextOf(cut.entries)).toEqual(["<USER_REQUEST>"]);
+    const grown = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      {
+        visibleTurnItems: [reply("Reply.", "<USER_REQUEST>\nmore"), notice],
+        optimisticMessages: [],
+      },
+      cut,
+    );
+    expect(cutTextOf(grown.entries)).toEqual(["<USER_REQUEST>\nmore"]);
+  });
+
+  it("places a cut notice after its reply even though it is persisted first", () => {
+    const assistantItemId = TurnItemId.make("assistant-cut-order");
+    const noticeId = TurnItemId.make(ASSISTANT_TURN_FRAMING_NOTICE_PREFIX + assistantItemId);
+    const row = <T extends { id: TurnItemId; ordinal: number }>(item: T) => ({
+      position: item.ordinal,
+      visibility: "local" as const,
+      sourceThreadId: baseItem.threadId,
+      sourceItemId: item.id,
+      item,
+    });
+    const notice = (id: TurnItemId, ordinal: number) =>
+      row({
+        ...baseItem,
+        id,
+        ordinal,
+        type: "system_notice" as const,
+        title: null,
+        message: id === noticeId ? "Cut." : "Later.",
+      });
+    const reply = (text: string) =>
+      row({
+        ...baseItem,
+        id: assistantItemId,
+        ordinal: 1,
+        type: "assistant_message" as const,
+        messageId: MessageId.make("msg-cut-order"),
+        text,
+        cutText: "<USER_REQUEST>",
+        streaming: false,
+      });
+    const order = (text: string) =>
+      deriveTimelineEntriesFromVisibleTurnItemsWithState({
+        visibleTurnItems: [
+          notice(noticeId, 0),
+          reply(text),
+          notice(TurnItemId.make("later-notice"), 2),
+        ],
+        optimisticMessages: [],
+      }).entries.map((entry) => entry.id);
+    expect(order("Partial")).toEqual(["msg-cut-order", noticeId, "later-notice"]);
+    // A reply cut from its first character has no message; the notice takes its place.
+    expect(order("")).toEqual([noticeId, "later-notice"]);
   });
 });

@@ -16,7 +16,9 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as NodePath from "node:path";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -34,6 +36,13 @@ const AGENT_INPUT_COMMAND =
   /"method":"(?:Input\.|Page\.navigate"|Runtime\.(?:evaluate|callFunctionOn)")/;
 /** How long after an agent's input a download still counts as the agent's. */
 const AGENT_DOWNLOAD_WINDOW_MS = 5_000;
+/**
+ * A screenshot waits for the guest's next frame. Short of the server's 15 s
+ * request deadline, so the agent hears why instead of a bare timeout.
+ */
+export const SCREENSHOT_TIMEOUT = Duration.seconds(10);
+export const SCREENSHOT_TIMEOUT_MESSAGE =
+  "No frame arrived for the screenshot within 10s; SSHCode's window is probably hidden, minimized or covered. Snapshots without an image still work.";
 
 export interface DesktopBrowserTabKey {
   readonly threadId: string;
@@ -54,6 +63,8 @@ interface AttachedTab {
   relay: CdpRelayConnection | null;
   screenshotTurn: object | null;
   readonly waitingScreenshots: Array<() => void>;
+  /** Screenshots Chromium has not answered, a superseded one included. */
+  screenshotsInFlight: number;
   /** Where the server wants this tab's downloads; null keeps Electron's own handling. */
   downloadDirectory: string | null;
   /** The guid CDP gave the download that is about to start. */
@@ -90,6 +101,14 @@ export class DesktopBrowserHost extends Context.Service<
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
     /** Points a server tab's download at the server; false for any other download. */
     readonly placeDownload: (source: Electron.WebContents, item: Electron.DownloadItem) => boolean;
+    /**
+     * Whether a server tab has a screenshot in flight. The web app keeps such a
+     * guest composited behind the app, since an offscreen one sends no frame.
+     */
+    readonly captures: Stream.Stream<{
+      readonly key: DesktopBrowserTabKey;
+      readonly capturing: boolean;
+    }>;
     /** The agent's cursor positions for attached tabs, keyed by their server tab. */
     readonly pointers: Stream.Stream<{
       readonly key: DesktopBrowserTabKey;
@@ -108,6 +127,10 @@ export const make = Effect.gen(function* () {
     readonly x: number;
     readonly y: number;
   }>(16);
+  const captures = yield* PubSub.unbounded<{
+    readonly key: DesktopBrowserTabKey;
+    readonly capturing: boolean;
+  }>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
   const emit = (event: DesktopBrowserEventType) => runFork(PubSub.publish(outbox, event));
@@ -122,6 +145,8 @@ export const make = Effect.gen(function* () {
    * screenshot copy in flight (crbug.com/567321049). Overlapping screenshots make that
    * far likelier, and one the server gave up on stays pending in Chromium, so each guest
    * gets one at a time. One queued by a relay released since then is dropped unsent.
+   * A caller gives up after SCREENSHOT_TIMEOUT; a capture already sent keeps the turn
+   * until Chromium answers it.
    */
   const takeScreenshot = (
     tab: AttachedTab,
@@ -129,23 +154,57 @@ export const make = Effect.gen(function* () {
     capture: () => Promise<unknown>,
   ) =>
     new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let timeout: Fiber.Fiber<void> | undefined;
+      const settle = (finish: () => void) => {
+        if (settled) return;
+        settled = true;
+        timeout?.interruptUnsafe();
+        finish();
+      };
       const start = () => {
+        if (settled) {
+          nextScreenshot(tab);
+          return;
+        }
         if (tab.relay !== relay) {
-          reject(new Error("The preview connection that asked for this screenshot closed."));
+          settle(() =>
+            reject(new Error("The preview connection that asked for this screenshot closed.")),
+          );
           nextScreenshot(tab);
           return;
         }
         const turn = {};
         tab.screenshotTurn = turn;
+        if (tab.screenshotsInFlight++ === 0) publishCapturing(tab, true);
         capture()
           .finally(() => {
+            if (--tab.screenshotsInFlight === 0) publishCapturing(tab, false);
             if (tab.screenshotTurn === turn) nextScreenshot(tab);
           })
-          .then(resolve, reject);
+          .then(
+            (value) => settle(() => resolve(value)),
+            (cause: unknown) => settle(() => reject(cause)),
+          );
       };
+      timeout = runFork(
+        Effect.sleep(SCREENSHOT_TIMEOUT).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              timeout = undefined;
+              settle(() => reject(new Error(SCREENSHOT_TIMEOUT_MESSAGE)));
+            }),
+          ),
+        ),
+      );
       if (tab.screenshotTurn === null) start();
       else tab.waitingScreenshots.push(start);
     });
+
+  const publishCapturing = (tab: AttachedTab, capturing: boolean) => {
+    if (tabs.get(keyOf(tab.key)) !== tab) return;
+    runFork(PubSub.publish(captures, { key: tab.key, capturing }));
+  };
 
   const relayFor = (tab: AttachedTab) => {
     if (tab.relay) return tab.relay;
@@ -211,6 +270,7 @@ export const make = Effect.gen(function* () {
     const id = keyOf(key);
     const tab = tabs.get(id);
     if (!tab) return;
+    if (tab.screenshotsInFlight > 0) publishCapturing(tab, false);
     tabs.delete(id);
     tab.relay = null;
     tab.debuggee.debugger.off("message", tab.onMessage);
@@ -228,6 +288,7 @@ export const make = Effect.gen(function* () {
       relay: null,
       screenshotTurn: null,
       waitingScreenshots: [],
+      screenshotsInFlight: 0,
       downloadDirectory: null,
       pendingDownloadGuid: null,
       agentInputAt: Number.NEGATIVE_INFINITY,
@@ -288,6 +349,7 @@ export const make = Effect.gen(function* () {
   );
 
   return DesktopBrowserHost.of({
+    captures: Stream.fromPubSub(captures),
     pointers: Stream.fromPubSub(pointers),
     // Subscribes before announcing, so no attach falls between the two.
     events: Stream.unwrap(

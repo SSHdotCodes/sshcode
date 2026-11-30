@@ -50,6 +50,8 @@ import {
 } from "@t3tools/client-runtime/state/session-boxes";
 import type { SessionBoxIconId } from "@t3tools/shared/sessionBoxes";
 import { SessionBoxPainting } from "../sessionBoxes/SessionBoxTile";
+import { linkedPeerIds } from "@t3tools/client-runtime/thread-links";
+import { useThreadLinkMenu } from "./useThreadLinkMenu";
 
 /** The chat's painting at the start of a list row: big enough to read, unlike in the boxes. */
 const ROW_PAINTING_SIZE = 36;
@@ -766,6 +768,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     [props.titleRegenerationSupported, thread.titleRegeneration],
   );
   const chatTabMenu = useChatTabRowMenu(thread);
+  const linkMenu = useThreadLinkMenu(thread, onSelectThread);
+  const linkMenuActions = useMemo<MenuAction[]>(
+    () => linkMenu.items.map((item) => ({ id: item.id, title: item.label, image: item.icon })),
+    [linkMenu.items],
+  );
   const menuActions = useMemo<MenuAction[]>(
     () => [
       ...(readMenuAction ? [readMenuAction] : []),
@@ -779,6 +786,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ]
         : []),
       { id: "copy-thread-id", title: "Copy chat ID", image: "doc.on.doc" },
+      ...linkMenuActions,
       ...(snoozedRow
         ? [WAKE_MENU_ACTION]
         : [
@@ -810,6 +818,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [
       readMenuAction,
+      linkMenuActions,
       chatTabMenu.action,
       arrangementMenuItems,
       props.settlementSupported,
@@ -828,6 +837,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         return;
       }
       if (chatTabMenu.handle(nativeEvent.event)) return;
+      if (linkMenu.handle(nativeEvent.event)) return;
       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
       if (nativeEvent.event === "unsnooze") handleUnsnooze();
       if (nativeEvent.event === "pin") handlePin();
@@ -861,6 +871,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     },
     [
       changeReadState,
+      linkMenu,
       chatTabMenu,
       onNewThreadOnBranch,
       thread,
@@ -954,6 +965,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   // state. Sidebar rows use navigation foregrounds on their active and idle
   // surfaces.
   const child = thread.lineage.relationshipToParent === "subagent";
+  const linked = linkedPeerIds(thread).length > 0;
   const needsCount =
     Number(thread.hasPendingApprovals) + Number(thread.hasPendingUserInput) ||
     (thread.pendingSubagentRequest != null || status === "failed" || status === "limited" ? 1 : 0);
@@ -1083,6 +1095,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           }}
         >
           <Text style={{ fontSize: 12, fontWeight: "700", color: "#FFFFFF" }}>{needsCount}</Text>
+        </View>
+      ) : null}
+      {linked ? (
+        <View accessible accessibilityLabel="Linked chat">
+          <SymbolView name="link" size={12} tintColorClassName="accent-foreground-muted" />
         </View>
       ) : null}
       {props.searchMatch && !privacy ? (

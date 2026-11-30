@@ -1,7 +1,12 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { landingReady, resolveScratchEnvironment } from "./useScratchProject";
+import {
+  landingReady,
+  resolveNewChatScratchEnvironment,
+  resolveScratchEnvironment,
+} from "./useScratchProject";
+import { resolveRememberedNewChatComputer } from "./useNewChatComputer";
 
 const mac = EnvironmentId.make("mac");
 const nova = EnvironmentId.make("nova");
@@ -57,6 +62,45 @@ describe("resolveScratchEnvironment", () => {
     // A machine the user is already on is unaffected.
     expect(resolveScratchEnvironment(onlyNova, nova, true)).toBe(nova);
   });
+});
+
+describe("remembered new-chat computer", () => {
+  const other = EnvironmentId.make("other");
+  const connected = [
+    { environmentId: mac, phase: "connected" as const, serverConfig: ready },
+    { environmentId: other, phase: "connected" as const, serverConfig: ready },
+    { environmentId: nova, phase: "connected" as const, serverConfig: ready },
+  ];
+  const fallback = [
+    ["sidebar machine filter", other],
+    ["keyboard from a chat", mac],
+    ["command palette from a chat", mac],
+    ["empty state on the primary machine", mac],
+  ] as const;
+
+  it.each(fallback)("opens on the remembered computer from the %s", (_entry, current) => {
+    const preferred = resolveRememberedNewChatComputer(
+      nova,
+      connected.map((entry) => ({ ...entry, connection: { phase: entry.phase } })),
+    );
+    expect(resolveNewChatScratchEnvironment(connected, current, false, preferred)).toBe(nova);
+  });
+
+  it.each(fallback)(
+    "restores the %s default when the remembered computer disconnects",
+    (_entry, current) => {
+      const disconnected = connected.map((entry) =>
+        entry.environmentId === nova ? { ...entry, phase: "offline" as const } : entry,
+      );
+      const preferred = resolveRememberedNewChatComputer(
+        nova,
+        disconnected.map((entry) => ({ ...entry, connection: { phase: entry.phase } })),
+      );
+      expect(resolveNewChatScratchEnvironment(disconnected, current, false, preferred)).toBe(
+        current,
+      );
+    },
+  );
 });
 
 describe("landingReady", () => {

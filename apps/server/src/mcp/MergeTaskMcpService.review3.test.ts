@@ -366,7 +366,23 @@ it.effect("R3-2: checks receive exactly the scrubbed environment", () =>
       "NO_COLOR",
       "FORCE_COLOR",
     ]);
-    const unexpected = names.filter((name) => !allowed.has(name) && !name.startsWith("LC_"));
+    // The check shell's own startup files may export more (a CI image's zshenv does). Those are
+    // not passed down by the server: the same shell started with only the allowed names shows
+    // them too, so anything beyond that baseline came through the scrub.
+    const minimal = Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => allowed.has(name) || name.startsWith("LC_")),
+    );
+    const baseline = new Set(
+      NodeChildProcess.spawnSync(process.env.SHELL || "/bin/sh", ["-c", "env"], {
+        env: minimal,
+        encoding: "utf8",
+      })
+        .stdout.split("\n")
+        .map((line) => line.split("=")[0] ?? ""),
+    );
+    const unexpected = names.filter(
+      (name) => !allowed.has(name) && !name.startsWith("LC_") && !baseline.has(name),
+    );
     assert.deepEqual(unexpected, []);
     assert.isFalse(names.some((name) => name.startsWith("GIT_")));
   }),

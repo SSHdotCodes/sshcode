@@ -4,7 +4,9 @@ import {
   isThreadLinkDeliveryBlocked,
   isLinkedMember,
   isThreadLinkMutationDenied,
+  isRemoteLink,
   linkById,
+  remoteLinkPeer,
   linksOf,
   linkPeerTitle,
   LINK_PEER_TEXT_ONLY,
@@ -228,10 +230,18 @@ export class OrchestratorThreadAlreadyExistsError extends Schema.TaggedError<Orc
 
 export class OrchestratorCommandRejectedError extends Schema.TaggedError<OrchestratorCommandRejectedError>()(
   "OrchestratorCommandRejectedError",
-  { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    commandId: CommandId,
+    commandType: Schema.String,
+    reason: Schema.optional(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
-    return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
+    return (
+      this.reason ??
+      `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`
+    );
   }
 }
 
@@ -1497,20 +1507,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         linkedPeer.quiet === true ||
         link === undefined ||
         now === undefined ||
-        quietLinkTarget(thread, now, link.id) ||
-        senderThreadId === undefined ||
-        !link.memberIds.includes(senderThreadId)
+        quietLinkTarget(thread, now, link.id)
       )
         continue;
-      const sender = yield* projectionStore.getThreadShell(senderThreadId);
-      if (
-        sender === null ||
-        linkById(sender, linkedPeer.linkId) === undefined ||
-        sender.archivedAt !== null ||
-        sender.deletedAt !== null ||
-        exceededDispatchModeLimit(sender, thread) !== undefined
-      )
-        continue;
+      if (linkedPeer.remote === true && senderThreadId === undefined) {
+        // A chat on another computer: its active link record stands in for the sender.
+        if (!isRemoteLink(link) || link.remote.state !== "active") continue;
+      } else {
+        if (
+          isRemoteLink(link) ||
+          senderThreadId === undefined ||
+          !link.memberIds.includes(senderThreadId)
+        )
+          continue;
+        const sender = yield* projectionStore.getThreadShell(senderThreadId);
+        if (
+          sender === null ||
+          linkById(sender, linkedPeer.linkId) === undefined ||
+          sender.archivedAt !== null ||
+          sender.deletedAt !== null ||
+          exceededDispatchModeLimit(sender, thread) !== undefined
+        )
+          continue;
+      }
       const { runtimeRequests } = yield* projectionStore.getThreadRecords(
         thread.id,
         ["runtimeRequests"],
@@ -3054,6 +3073,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
+    if (
+      command.type === "thread.unarchive" &&
+      (thread.movedTo !== undefined || thread.moveImport !== undefined)
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        reason: "A moved chat can't be restored here.",
+      });
+    }
+    if (command.type === "thread.archive" && command.move !== undefined) {
+      const control = yield* loadProjectionForCommand(
+        command,
+        ["runs", "runtimeRequests", "subagents", "turnItems"],
+        {
+          activeRunsOnly: true,
+          pendingRuntimeRequestsOnly: true,
+          turnItemTypes: ["secret_request"],
+        },
+      );
+      if (
+        thread.archivedAt !== null ||
+        thread.movedTo !== undefined ||
+        thread.moveImport !== undefined ||
+        thread.lineage.relationshipToParent === "subagent" ||
+        control.runs.length > 0 ||
+        control.runtimeRequests.some((request) => request.status === "pending") ||
+        control.subagents.some(
+          (task) =>
+            task.status === "pending" || task.status === "running" || task.status === "waiting",
+        ) ||
+        control.turnItems.some(
+          (item) => item.type === "secret_request" && item.secretStatus === "pending",
+        )
+      ) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          reason: "This chat changed. Try moving it again.",
+        });
+      }
+    }
     if (thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -3485,6 +3546,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // An archived thread takes no wakes, so its watches end like a settled thread's.
           return {
             ...thread,
+            ...(command.move === undefined ? {} : { movedTo: command.move.destination }),
             archivedAt: now,
             titleRegeneration: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -13458,6 +13520,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
             ),
           );
+        if (projection.thread.moveImport !== undefined && projection.thread.deletedAt === null) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            reason: "This chat is still moving.",
+          });
+        }
         return yield* mapDispatchError(command)(
           planThreadDeletion({
             command,
@@ -13517,6 +13586,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (thread.archivedAt !== null || thread.deletedAt !== null)
         )
           break;
+        if (thread.movedTo !== undefined || thread.moveImport !== undefined) {
+          return yield* new OrchestratorCommandRejectedError({
+            commandId: command.commandId,
+            commandType: command.type,
+            reason:
+              thread.movedTo === undefined
+                ? "This chat is still moving."
+                : "This chat has moved to another computer.",
+          });
+        }
         if (isProviderNativeSubagentThread(thread)) {
           return yield* new OrchestratorSubagentThreadReadOnlyError({
             commandId: command.commandId,
@@ -13556,6 +13635,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...command,
               notifySenderOnCompletion: false,
               linkedPeer: quiet ? { ...provenance, quiet: true } : provenance,
+            },
+            events,
+            effects,
+          );
+          break;
+        }
+        // A message from a chat on another computer, built by RemoteLinkService from a frame:
+        // provenance and text only, from the active link record.
+        if (
+          command.linkedPeer?.remote === true &&
+          command.senderThreadId === undefined &&
+          command.createdBy === "agent" &&
+          command.creationSource === "mcp"
+        ) {
+          const remoteLink = linkById(thread, command.linkedPeer.linkId);
+          if (!isRemoteLink(remoteLink) || remoteLink.remote.state !== "active")
+            return yield* new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: "This link has changed.",
+            });
+          if (command.mcpAttachmentSend === true || command.attachments.length > 0)
+            return yield* new OrchestratorCommandRejectedError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: LINK_PEER_TEXT_ONLY,
+            });
+          const provenance = remoteLinkPeer(remoteLink);
+          // Only these fields: never a model, mode, context, notification or continuation.
+          yield* dispatchMessage(
+            {
+              type: "message.dispatch",
+              commandId: command.commandId,
+              threadId: command.threadId,
+              messageId: command.messageId,
+              text: command.text,
+              attachments: [],
+              createdBy: "agent",
+              creationSource: "mcp",
+              dispatchMode: { type: "start_immediately" },
+              deliveryIntent: "auto",
+              notifySenderOnCompletion: false,
+              linkedPeer: inactiveLinkTarget(thread, yield* DateTime.now)
+                ? { ...provenance, quiet: true }
+                : provenance,
             },
             events,
             effects,
@@ -14073,6 +14197,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: commandThreadId(command),
         commandType: command.type,
         acceptedAt,
+        ...(command.type === "thread.archive" && command.move !== undefined
+          ? { moveRevision: command.move.revision }
+          : {}),
         ...(linkActor === undefined ? {} : { linkActor }),
         ...(steerGuard === undefined ? {} : { steerGuard }),
         events: plan.events,

@@ -120,6 +120,8 @@ import { ensureLocalApi, readLocalApi } from "../../localApi";
 import { isMacPlatform } from "../../lib/utils";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
+import { archiveLoadNotice } from "@t3tools/client-runtime/state/threads";
+import { useEnvironments } from "../../state/environments";
 import { formatRelativeTimeLabel } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -481,9 +483,13 @@ function AboutVersionSection() {
   const description = waiting
     ? `Installs when chats finish (${formatWorkingChats(waiting.working)} working).`
     : action === "install"
-      ? "Update downloaded and ready to install."
+      ? updateState?.downloadedVersion
+        ? `Update ${updateState.downloadedVersion} downloaded and ready to install.`
+        : "Update downloaded and ready to install."
       : action === "download"
-        ? "Update available."
+        ? updateState?.availableVersion
+          ? `Update ${updateState.availableVersion} available.`
+          : "Update available."
         : "Current version of the application.";
 
   return (
@@ -3859,10 +3865,28 @@ export function ArchivedThreadsPanel() {
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
   const {
     snapshots: archivedSnapshots,
-    error: archiveError,
+    failedEnvironmentIds: failedArchiveEnvironmentIds,
     isLoading: isLoadingArchive,
     refresh: refreshArchivedThreads,
   } = useArchivedThreadSnapshots(scope.environmentIds);
+  const { environments } = useEnvironments();
+  // A computer that is asleep or out of reach is not an error: it gets one quiet line.
+  const archiveNotice = useMemo(
+    () =>
+      archiveLoadNotice({
+        failedEnvironmentIds: failedArchiveEnvironmentIds,
+        connectedEnvironmentIds: new Set(
+          environments
+            .filter((environment) => environment.connection.phase === "connected")
+            .map((environment) => environment.environmentId),
+        ),
+        labels: Object.fromEntries(
+          environments.map((environment) => [environment.environmentId, environment.label]),
+        ),
+      }),
+    [environments, failedArchiveEnvironmentIds],
+  );
+  const archiveError = archiveNotice.error;
 
   const archivedGroups = useMemo(() => {
     const selectedProjectKeys =
@@ -3913,12 +3937,17 @@ export function ArchivedThreadsPanel() {
   }, [archivedSnapshots, scope]);
 
   const handleArchivedThreadContextMenu = useCallback(
-    async (threadRef: ScopedThreadRef, position: { x: number; y: number }) => {
+    async (
+      threadRef: ScopedThreadRef,
+      position: { x: number; y: number },
+      canUnarchive: boolean,
+      title: string,
+    ) => {
       const api = readLocalApi();
       if (!api) return;
       const clicked = await api.contextMenu.show(
         [
-          { id: "unarchive", label: "Unarchive" },
+          ...(canUnarchive ? [{ id: "unarchive", label: "Unarchive" }] : []),
           { id: "delete", label: "Delete", destructive: true },
         ],
         position,
@@ -3942,7 +3971,7 @@ export function ArchivedThreadsPanel() {
       }
 
       if (clicked === "delete") {
-        const result = await confirmAndDeleteThread(threadRef);
+        const result = await confirmAndDeleteThread(threadRef, title);
         if (result._tag === "Success") {
           refreshArchivedThreads();
         } else if (!isAtomCommandInterrupted(result)) {
@@ -3980,6 +4009,7 @@ export function ArchivedThreadsPanel() {
               isLoadingArchive
                 ? "Checking connected environments."
                 : (archiveError ??
+                  archiveNotice.offline ??
                   "Chats you archive will appear here. You can restore them anytime.")
             }
           />
@@ -4005,6 +4035,8 @@ export function ArchivedThreadsPanel() {
                           x: event.clientX,
                           y: event.clientY,
                         },
+                        thread.source.movedTo === undefined,
+                        thread.title,
                       ),
                     );
                     if (result._tag === "Failure") {
@@ -4029,43 +4061,61 @@ export function ArchivedThreadsPanel() {
                   </>
                 }
                 control={
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="shrink-0"
-                    onClick={() => {
-                      void (async () => {
-                        const result = await unarchiveThread(
-                          scopeThreadRef(thread.environmentId, thread.id),
-                        );
-                        if (result._tag === "Success") {
-                          refreshArchivedThreads();
-                          return;
-                        }
-                        if (!isAtomCommandInterrupted(result)) {
-                          const error = squashAtomCommandFailure(result);
-                          toastManager.add(
-                            stackedThreadToast({
-                              type: "error",
-                              title: "Failed to unarchive chat",
-                              description:
-                                error instanceof Error ? error.message : "An error occurred.",
-                            }),
+                  thread.source.movedTo !== undefined ? (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      render={
+                        <Link
+                          to="/$environmentId/$threadId"
+                          params={{ environmentId: thread.environmentId, threadId: thread.id }}
+                        />
+                      }
+                    >
+                      Open chat
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      className="shrink-0"
+                      onClick={() => {
+                        void (async () => {
+                          const result = await unarchiveThread(
+                            scopeThreadRef(thread.environmentId, thread.id),
                           );
-                        }
-                      })();
-                    }}
-                  >
-                    <ArchiveX className="size-3.5" />
-                    <span>Unarchive</span>
-                  </Button>
+                          if (result._tag === "Success") {
+                            refreshArchivedThreads();
+                            return;
+                          }
+                          if (!isAtomCommandInterrupted(result)) {
+                            const error = squashAtomCommandFailure(result);
+                            toastManager.add(
+                              stackedThreadToast({
+                                type: "error",
+                                title: "Failed to unarchive chat",
+                                description:
+                                  error instanceof Error ? error.message : "An error occurred.",
+                              }),
+                            );
+                          }
+                        })();
+                      }}
+                    >
+                      <ArchiveX className="size-3.5" />
+                      <span>Unarchive</span>
+                    </Button>
+                  )
                 }
               />
             ))}
           </SettingsSection>
         ))
       )}
+      {archivedGroups.length > 0 && archiveNotice.offline ? (
+        <p className="px-1 text-xs text-muted-foreground">{archiveNotice.offline}</p>
+      ) : null}
     </SettingsPageContainer>
   );
 }

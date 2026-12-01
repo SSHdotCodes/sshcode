@@ -665,6 +665,7 @@ interface MessagesTimelineProps {
   awaitingUser?: boolean;
   /** Thread state shown after the last message, such as a settled or snoozed line. */
   footer?: ReactNode;
+  historyStart?: ReactNode;
 
   listRef: React.RefObject<LegendListRef | null>;
   mediaJump?: TimelineJumpRequest | null;
@@ -792,6 +793,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   liveProgress,
   worktreeSetup = null,
   footer = null,
+  historyStart = null,
   onCancelWorktreeSetup,
   retryableWorkspacePreparationRunIds = EMPTY_RUN_IDS,
   onRetryWorkspacePreparation,
@@ -1993,9 +1995,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
         {parentThreadLink === null ? leadingContent : null}
         {historyControls ? <TimelineHistoryControl {...historyControls} /> : null}
         {parentThreadLink !== null ? leadingContent : null}
+        {!historyControls?.hasMoreHistory ? historyStart : null}
       </>
     );
-  }, [historyControls, onOpenThread, parentThreadLink, topFadeEnabled]);
+  }, [
+    citationThreadRef,
+    historyControls,
+    historyStart,
+    onOpenThread,
+    parentThreadLink,
+    topFadeEnabled,
+  ]);
 
   const canvas = useChatCanvas();
   const registerTimeline = canvas?.registerTimeline;
@@ -2117,7 +2127,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     parentThreadLink === null &&
     historyControls === undefined &&
     // A status line (settled, snoozed) still needs the list, whose footer renders it.
-    footer === null
+    footer === null &&
+    historyStart === null
   ) {
     if (hideEmptyPlaceholder) {
       // Occupy the pane with the theme surface so a thread switch cannot

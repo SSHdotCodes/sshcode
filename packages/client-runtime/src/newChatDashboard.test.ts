@@ -177,6 +177,15 @@ describe("new chat activity", () => {
     expect(activity.total).toBe(1);
     expect(activity.month).toEqual({ chats: 1, activeDays: 1 });
     expect(buildNewChatActivity([valid], null, now).total).toBe(0);
+    // The new-chat screen counts every connected computer, whichever one the draft points at.
+    const elsewhere = {
+      ...valid,
+      id: ThreadId.make("elsewhere"),
+      environmentId: EnvironmentId.make("machine-b"),
+    };
+    expect(buildNewChatActivity([valid, elsewhere], environmentId, now).total).toBe(1);
+    expect(buildNewChatActivity([valid, elsewhere], environmentId, now, "all").total).toBe(2);
+    expect(buildNewChatActivity([valid, elsewhere], null, now, "all").total).toBe(2);
   });
 
   it("compares January so far with the same days of December", () => {

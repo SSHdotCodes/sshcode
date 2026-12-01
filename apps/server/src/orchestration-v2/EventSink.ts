@@ -1,3 +1,4 @@
+import * as ThreadMoveRevision from "./ThreadMoveRevision.ts";
 import {
   CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
@@ -40,6 +41,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
+import { ResourceCleanupService } from "./ResourceCleanupService.ts";
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import {
   boundCommandOutputForStorage,
@@ -51,6 +53,8 @@ import { retrySqliteTransaction } from "../persistence/retrySqliteFull.ts";
 import {
   activeLinkAfterOwnerInput,
   deniesLinkedThreadMutation,
+  isRemoteLink,
+  linkPeerTitle,
   quietLinkTarget,
   isLinkWorkTool,
   linkById,
@@ -65,6 +69,7 @@ import {
   withLinkStateOf,
   withThreadLinks,
 } from "./ThreadLinks.ts";
+import { remoteLinkNotice } from "./RemoteLinks.ts";
 import { exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { threadSendCompletionEffects } from "./ThreadSendCompletion.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -132,6 +137,13 @@ const decodeQuietPeerMessage = Schema.decodeUnknownOption(
 const decodeLinkActivityItem = Schema.decodeUnknownOption(
   Schema.fromJsonString(OrchestrationV2TurnItemJson),
 );
+
+export interface RemoteLinkChange {
+  readonly thread: OrchestrationV2AppThread;
+  readonly notices?: ReadonlyArray<string>;
+  /** Cancel the queued runs this link's messages started (the link ended). */
+  readonly cancelQueuedOf?: CommandId;
+}
 
 /**
  * SERVICE DEFINITION
@@ -208,7 +220,7 @@ export interface EventSinkV2Shape {
   readonly readQuietPeerMessages: (
     threadId: ThreadId,
   ) => Effect.Effect<
-    ReadonlyArray<{ runId: RunId; peer: ThreadLinkPeer; text: string; senderThreadId: ThreadId }>,
+    ReadonlyArray<{ runId: RunId; peer: ThreadLinkPeer; text: string; senderThreadId?: ThreadId }>,
     EventSinkV2Error
   >;
   readonly acknowledgeThreadLink: (
@@ -218,12 +230,34 @@ export interface EventSinkV2Shape {
     },
   ) => Effect.Effect<void, EventSinkV2Error>;
   readonly commandThreadLink: (input: ThreadLinkCommand) => Effect.Effect<void, ThreadLinkError>;
+  /** The chat as stored, or undefined when it does not exist. */
+  readonly readLinkThread: (
+    threadId: ThreadId,
+  ) => Effect.Effect<OrchestrationV2AppThread | undefined>;
+  /** Every remote link and the chat holding it, read once at startup. */
+  readonly remoteLinkThreads: Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly linkId: string }>
+  >;
+  /**
+   * One change to a chat's remote link state, read and written in one transaction. `change`
+   * sees the stored chat and returns the chat to store, rows to add, and whether to cancel the
+   * queued runs a link's messages started. A `key` already committed changes nothing.
+   */
+  readonly changeRemoteLink: (input: {
+    readonly key: string;
+    readonly threadId: ThreadId;
+    readonly change: (
+      thread: OrchestrationV2AppThread,
+      now: DateTime.Utc,
+    ) => Effect.Effect<RemoteLinkChange | undefined, ThreadLinkError>;
+  }) => Effect.Effect<OrchestrationV2AppThread | undefined, ThreadLinkError>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly linkActor?: ThreadId;
+    readonly moveRevision?: number;
     readonly steerGuard?: {
       readonly runId: RunId;
       readonly attemptId: RunAttemptId;
@@ -317,6 +351,7 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const resourceCleanup = yield* ResourceCleanupService;
     // A positive is only a hint: unlink and rollback may leave an ID here. Mark
     // candidates before committing so a concurrent transaction cannot miss a link.
     const possibleLinks = new Set(
@@ -566,7 +601,18 @@ const layerBase: Layer.Layer<
           }
         }
         if (pending.length > 0) yield* effectOutbox.enqueue(pending);
+        const attachmentThreads = events.flatMap((event) =>
+          event.type === "thread.created" ||
+          event.type === "thread.archived" ||
+          event.type === "thread.metadata-updated" ||
+          event.type === "thread.deleted"
+            ? [event.payload]
+            : [],
+        );
         const saves = [
+          ...(attachmentThreads.length > 0
+            ? [Effect.sync(() => attachmentThreads.forEach(resourceCleanup.trackThread))]
+            : []),
           ...(pending.length > 0 ? [effectOutbox.notifyAvailable(pending.length)] : []),
           ...(projectionStore.prepareSubagentRankings
             ? [yield* projectionStore.prepareSubagentRankings(events)]
@@ -929,6 +975,21 @@ const layerBase: Layer.Layer<
             linksOf(member).filter((entry) => entry.id !== link.id),
           ),
         );
+        if (isRemoteLink(link)) {
+          // The peer is on another computer: this chat is the only member here.
+          events.push(
+            ...(yield* cancelFormerPeerRuns(`${key}:${link.id}`, member, now, {
+              linkIds: [link.id],
+            })),
+            remoteLinkNotice(
+              `${key}:${link.id}`,
+              member,
+              `Unlinked from “${linkPeerTitle(link.remote.peerName)}”`,
+              now,
+            ),
+          );
+          continue;
+        }
         if (peer === undefined) continue;
         events.push(
           ...(yield* cancelFormerPeerRuns(`${key}:${link.id}`, member, now, {
@@ -1136,17 +1197,22 @@ const layerBase: Layer.Layer<
       const peer = message.linkedPeer;
       const senderId = message.senderThreadId;
       const target = yield* readLinkThread(incoming.threadId);
-      const sender = senderId === undefined ? undefined : yield* readLinkThread(senderId);
       const link = linkById(target, peer.linkId);
+      // A chat on another computer has no sender thread here; its active link record stands in.
+      const remote = peer.remote === true && senderId === undefined;
+      const sender = senderId === undefined ? undefined : yield* readLinkThread(senderId);
       if (
         target === undefined ||
-        sender === undefined ||
         link === undefined ||
-        !link.memberIds.includes(sender.id) ||
-        linkById(sender, peer.linkId) === undefined ||
-        sender.archivedAt !== null ||
-        sender.deletedAt !== null ||
-        exceededDispatchModeLimit(sender, target) !== undefined
+        (remote
+          ? !isRemoteLink(link) || link.remote.state !== "active"
+          : sender === undefined ||
+            isRemoteLink(link) ||
+            !link.memberIds.includes(sender.id) ||
+            linkById(sender, peer.linkId) === undefined ||
+            sender.archivedAt !== null ||
+            sender.deletedAt !== null ||
+            exceededDispatchModeLimit(sender, target) !== undefined)
       )
         return yield* new ThreadLinkDeliveryBlocked({});
       if (!delivering) return events;
@@ -1170,7 +1236,9 @@ const layerBase: Layer.Layer<
       )
         return events;
 
-      const anchorId = link.anchorThreadId === target.id ? target.id : sender.id;
+      // Each side of a remote link counts from its own chat only.
+      const anchorId =
+        link.anchorThreadId === target.id || sender === undefined ? target.id : sender.id;
       // A declined steer can requeue the same message. Charge the logical
       // delivery once, using the same event identity across outbox recovery.
       const wakeKey = `wake:${link.id}:${messageId}`;
@@ -1182,7 +1250,8 @@ const layerBase: Layer.Layer<
       const updated = new Map<ThreadId, OrchestrationV2AppThread>();
       const current = (thread: OrchestrationV2AppThread) =>
         updated.get(thread.id) ?? threadAfterEvents(thread, events);
-      const pause = (thread: OrchestrationV2AppThread, linkId: CommandId) => {
+      const pause = (thread: OrchestrationV2AppThread | undefined, linkId: CommandId) => {
+        if (thread === undefined) return;
         const latest = current(thread);
         const copy = linkById(latest, linkId);
         if (copy !== undefined && copy.pausedAt === undefined)
@@ -1190,7 +1259,7 @@ const layerBase: Layer.Layer<
       };
 
       // Per link: the anchor's copy counts wakes across this link, both directions.
-      const anchor = current(anchorId === target.id ? target : sender);
+      const anchor = current(anchorId === target.id || sender === undefined ? target : sender);
       const anchorLink = linkById(anchor, link.id)!;
       const wakes = (anchorLink.chatOnlyWakes ?? 0) + 1;
       updated.set(
@@ -1225,7 +1294,7 @@ const layerBase: Layer.Layer<
             const member =
               memberId === target.id
                 ? target
-                : memberId === sender.id
+                : memberId === sender?.id
                   ? sender
                   : yield* readLinkThread(memberId);
             if (member === undefined) continue;
@@ -1394,6 +1463,15 @@ const layerBase: Layer.Layer<
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
+          if (
+            input.moveRevision !== undefined &&
+            (yield* ThreadMoveRevision.read(sql, input.threadId)) !== input.moveRevision
+          ) {
+            return yield* new EventSinkWriteError({
+              eventCount: input.events.length,
+              commandId: input.commandId,
+            });
+          }
           if (input.steerGuard !== undefined) {
             const guard = input.steerGuard;
             const rows = yield* sql<{ readonly valid: number }>`
@@ -1747,13 +1825,22 @@ const layerBase: Layer.Layer<
             runId: RunId;
             peer: ThreadLinkPeer;
             text: string;
-            senderThreadId: ThreadId;
+            senderThreadId?: ThreadId;
           }> = [];
           const senders = new Map<ThreadId, OrchestrationV2AppThread | undefined>();
           for (const row of rows) {
             const message = Option.getOrUndefined(decodeQuietPeerMessage(row.payload_json));
-            if (message?.linkedPeer === undefined || message.senderThreadId === undefined) continue;
+            if (message?.linkedPeer === undefined) continue;
             const link = linkById(target, message.linkedPeer.linkId);
+            if (message.senderThreadId === undefined) {
+              if (
+                message.linkedPeer.remote === true &&
+                isRemoteLink(link) &&
+                link.remote.state === "active"
+              )
+                entries.push({ runId: row.run_id, peer: message.linkedPeer, text: message.text });
+              continue;
+            }
             if (link === undefined || !link.memberIds.includes(message.senderThreadId)) continue;
             if (!senders.has(message.senderThreadId))
               senders.set(message.senderThreadId, yield* readLinkThread(message.senderThreadId));
@@ -1821,6 +1908,53 @@ const layerBase: Layer.Layer<
               message: "This command ID belongs to another operation.",
             });
         }).pipe(
+          Effect.mapError((cause) =>
+            isThreadLinkError(cause)
+              ? cause
+              : new ThreadLinkError({ message: "Could not update the link." }),
+          ),
+        ),
+      readLinkThread: (threadId) =>
+        readLinkThread(threadId).pipe(Effect.orElseSucceed(() => undefined)),
+      remoteLinkThreads: sql<{ threadId: ThreadId; linkId: string }>`
+        SELECT t.thread_id AS "threadId", json_extract(l.value, '$.id') AS "linkId"
+        FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$.threadLinks') l
+        WHERE json_type(t.payload_json, '$.threadLinks') = 'array'
+          AND json_type(l.value, '$.remote') = 'object'
+      `.pipe(Effect.orDie),
+      changeRemoteLink: (input) =>
+        commitThenPublish(
+          Effect.gen(function* () {
+            const thread = yield* readLinkThread(input.threadId);
+            if (thread === undefined) return { thread: undefined, stored: [] };
+            const seen = yield* sql<{ seen: number }>`
+              SELECT 1 AS seen FROM orchestration_events
+              WHERE event_id = ${`link:${input.key}:${input.threadId}`}
+            `;
+            if (seen.length > 0) return { thread, stored: [] };
+            const now = yield* DateTime.now;
+            const change = yield* input.change(thread, now);
+            if (change === undefined) return { thread, stored: [] };
+            if (linksOf(change.thread).length > 0) possibleLinks.add(thread.id);
+            const events: OrchestrationV2DomainEvent[] = [
+              threadLinkEvent(input.key, change.thread, now),
+              ...(change.cancelQueuedOf === undefined
+                ? []
+                : yield* cancelFormerPeerRuns(input.key, thread, now, {
+                    linkIds: [change.cancelQueuedOf],
+                  })),
+              ...(change.notices ?? []).map((message, index) =>
+                remoteLinkNotice(`${input.key}:${index}`, thread, message, now),
+              ),
+            ];
+            const normalized = yield* normalizeEvents(events);
+            const stored = yield* eventStore.append({ events: normalized });
+            yield* applyStoredEvents(stored);
+            return { thread: change.thread, stored };
+          }),
+          ({ stored }) => publishStoredEvents(stored),
+        ).pipe(
+          Effect.map(({ thread }) => thread),
           Effect.mapError((cause) =>
             isThreadLinkError(cause)
               ? cause

@@ -157,6 +157,7 @@ const descriptions: Readonly<Record<string, string>> = {
     "List, read, edit, cancel, or reorder queued messages; promote_to_steer targets an active run.",
   search_x: "Search X posts via keywords/operators. Defaults to 7 days; deep searches all dates.",
   team_board: TEAM_BOARD_DESCRIPTION,
+  t3_link_files: "List, read or plain search a linked folder.",
   t3_pending_request_list: "List pending user questions for this or another accessible thread.",
   t3_pending_request_read: "Read a pending user question and its options.",
   t3_pending_request_respond: "Answer a pending user question by requestId and question IDs.",
@@ -218,6 +219,9 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     schedule:
       "interval needs everyMs; fixed_time needs timeOfDay (HH:mm); once needs runAt (ISO timestamp); webhook needs only type.",
     weekdays: "0=Sunday through 6=Saturday; omit for every day.",
+  },
+  t3_link_files: {
+    link: "Link id; omit with one link.",
   },
   t3_thread_read: {
     itemId: "Read full item text; pass nextTextOffset as textOffset to continue.",

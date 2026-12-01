@@ -42,6 +42,34 @@ describe("RPC authorization scopes", () => {
     expect(clientRpcRequiredScopes(WS_METHODS.threadLinksCommand, undefined)).toEqual([
       AuthOrchestrationOperateScope,
     ]);
+    // Remote links: invites, approval and held messages need the same permission.
+    expect(requiredScopeForRpcMethod(WS_METHODS.threadLinksRemote)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(clientRpcRequiredScopes(WS_METHODS.threadLinksRemote, undefined)).toEqual([
+      AuthOrchestrationOperateScope,
+    ]);
+  });
+  it("needs the settings and folder-read grants to make, approve or change a link to another computer (review H6)", () => {
+    // Attack: a session that may only operate chats opens one to an outside computer, or
+    // exposes its folder to it. The server checks the same table the client shows.
+    for (const action of [
+      "create-invite",
+      "paste-invite",
+      "revoke-invite",
+      "approve",
+      "decline",
+      "set-policy",
+    ])
+      expect(clientRpcRequiredScopes(WS_METHODS.threadLinksRemote, { action })).toEqual([
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+        AuthFilesystemReadScope,
+      ]);
+    for (const action of ["list-held", "deliver-held", "discard-held"])
+      expect(clientRpcRequiredScopes(WS_METHODS.threadLinksRemote, { action })).toEqual([
+        AuthOrchestrationOperateScope,
+      ]);
   });
   it("requires owner settings access to record Auto model feedback", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.serverRecordAutoModelFeedback)).toBe(

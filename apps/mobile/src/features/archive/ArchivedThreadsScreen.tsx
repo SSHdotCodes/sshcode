@@ -183,6 +183,7 @@ function ArchivedThreadRow(props: {
   readonly onSwipeableWillOpen: (methods: SwipeableMethods) => void;
   readonly simultaneousSwipeGesture?: ComponentProps<typeof ThreadSwipeable>["simultaneousWith"];
   readonly onUnarchive: () => void;
+  readonly onOpen: () => void;
   readonly thread: EnvironmentThreadShell;
 }) {
   const { width: windowWidth } = useWindowDimensions();
@@ -195,7 +196,8 @@ function ArchivedThreadRow(props: {
   const subtitle = [props.environmentLabel, props.thread.branch].filter((part): part is string =>
     Boolean(part),
   );
-  const rowContent = (
+  const moved = props.thread.source.movedTo !== undefined;
+  const content = (
     <View
       className={`flex-row items-center gap-3 bg-grouped-card px-4 py-3 ${props.isLast ? "" : "border-b border-separator"}`}
     >
@@ -239,6 +241,17 @@ function ArchivedThreadRow(props: {
       </View>
     </View>
   );
+  const rowContent = moved ? (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`Open ${props.thread.title}`}
+      onPress={props.onOpen}
+    >
+      {content}
+    </Pressable>
+  ) : (
+    content
+  );
   // Keep the group's rounded corners on both interactive and read-only rows.
   const containerStyle = {
     borderTopLeftRadius: props.isFirst ? 20 : 0,
@@ -260,10 +273,10 @@ function ArchivedThreadRow(props: {
       onSwipeableClose={props.onSwipeableClose}
       onSwipeableWillOpen={props.onSwipeableWillOpen}
       primaryAction={{
-        accessibilityLabel: `Unarchive ${props.thread.title}`,
-        icon: "arrow.uturn.backward",
-        label: "Unarchive",
-        onPress: props.onUnarchive,
+        accessibilityLabel: `${moved ? "Open" : "Unarchive"} ${props.thread.title}`,
+        icon: moved ? "arrow.right" : "arrow.uturn.backward",
+        label: moved ? "Open chat" : "Unarchive",
+        onPress: moved ? props.onOpen : props.onUnarchive,
       }}
       simultaneousWith={props.simultaneousSwipeGesture}
       threadTitle={props.thread.title}
@@ -290,6 +303,8 @@ function ArchiveError(props: { readonly message: string; readonly onRetry: () =>
 export function ArchivedThreadsScreen(props: {
   readonly environments: ReadonlyArray<ArchivedThreadsHeaderEnvironment>;
   readonly error: string | null;
+  /** Says which computers are not connected, so their archived chats are not listed. */
+  readonly offlineNote?: string | null;
   readonly groups: ReadonlyArray<ArchivedThreadGroup>;
   readonly isLoading: boolean;
   readonly searchQuery: string;
@@ -303,6 +318,7 @@ export function ArchivedThreadsScreen(props: {
   readonly onUnarchiveThread: (thread: EnvironmentThreadShell) => void;
 }) {
   const { onDeleteThread, onUnarchiveThread } = props;
+  const navigation = useNavigation();
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
   const archiveScrollGesture = useNativeGesture();
   const environmentLabelsById = useMemo(
@@ -376,6 +392,12 @@ export function ArchivedThreadsScreen(props: {
           onSwipeableClose={handleSwipeableClose}
           onSwipeableWillOpen={handleSwipeableWillOpen}
           onUnarchive={() => onUnarchiveThread(item.thread)}
+          onOpen={() =>
+            navigation.navigate("Thread", {
+              environmentId: item.thread.environmentId,
+              threadId: item.thread.id,
+            })
+          }
           simultaneousSwipeGesture={archiveScrollGesture}
           thread={item.thread}
         />
@@ -387,6 +409,7 @@ export function ArchivedThreadsScreen(props: {
       handleSwipeableWillOpen,
       onDeleteThread,
       onUnarchiveThread,
+      navigation,
     ],
   );
   const listEmptyComponent = useMemo(() => {
@@ -443,6 +466,13 @@ export function ArchivedThreadsScreen(props: {
             ListEmptyComponent={listEmptyComponent}
             ListHeaderComponent={
               props.error ? <ArchiveError message={props.error} onRetry={props.onRefresh} /> : null
+            }
+            ListFooterComponent={
+              props.offlineNote ? (
+                <Text className="px-4 pt-5 text-center text-xs leading-snug text-foreground-tertiary">
+                  {props.offlineNote}
+                </Text>
+              ) : null
             }
             onScrollBeginDrag={() => openSwipeableRef.current?.close()}
             refreshControl={

@@ -138,6 +138,7 @@ import {
 import { threadRouteIsHydrating } from "./thread-route-hydration";
 import { useThreadPromptLink } from "../prompt-links/useThreadPromptLink";
 import { ThreadHeader } from "./ThreadHeader";
+import { useThreadListActions } from "../home/useThreadListActions";
 import { ThreadMediaGallery } from "./ThreadMediaGallery";
 import { useUiMode } from "../discord/useUiMode";
 import {
@@ -354,6 +355,10 @@ function ThreadRouteContent(
     selectedThread?.environmentId ?? null,
     AuthOrchestrationOperateScope,
   );
+  const { archiveThread } = useThreadListActions();
+  const handleArchiveChat = useCallback(() => {
+    if (selectedThread !== null) archiveThread(selectedThread);
+  }, [archiveThread, selectedThread]);
   const canReadTerminal = useEnvironmentScope(
     selectedThread?.environmentId ?? null,
     AuthTerminalReadScope,
@@ -1421,6 +1426,8 @@ function ThreadRouteContent(
           canOperateThread={canOperateThread}
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
           selectedThreadDetailRef={selectedThreadDetailRef}
+          movedTo={selectedThreadDetail?.thread.movedTo}
+          movedFrom={selectedThreadDetail?.thread.movedFrom}
           mediaJump={
             mediaJump?.threadKey ===
             scopedThreadKey(selectedThread.environmentId, selectedThread.id)
@@ -1543,6 +1550,14 @@ function ThreadRouteContent(
         title={selectedThread.title}
         subtitle={headerSubtitle}
         usesNativeHeaderGlass={usesNativeHeaderGlass}
+        onArchiveChat={
+          canOperateThread &&
+          selectedThreadDetailRef !== null &&
+          selectedThread.archivedAt === null &&
+          (selectedThreadDetail?.thread.movedTo ?? selectedThread.source.movedTo) === undefined
+            ? handleArchiveChat
+            : undefined
+        }
         gitControls={threadGitControlProps}
         hasThreadCwd={selectedThreadCwd !== null}
         hasWorkspaceRoot={Boolean(selectedThreadProject?.workspaceRoot)}

@@ -420,6 +420,30 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   .annotate(Tool.Title, "Interrupt a SSHCode thread")
   .annotate(Tool.Destructive, true);
 
+const LinkFilesInput = Schema.Struct({
+  op: Schema.Literals(["list", "read", "search"]),
+  link: Schema.optionalKey(Schema.String.annotate({ description: "Link id; omit with one link." })),
+  path: Schema.optionalKey(Schema.String),
+  depth: Schema.optionalKey(Schema.Int),
+  startLine: Schema.optionalKey(Schema.Int),
+  lineCount: Schema.optionalKey(Schema.Int),
+  query: Schema.optionalKey(Schema.String),
+  caseSensitive: Schema.optionalKey(Schema.Boolean),
+});
+
+export const LinkFilesTool = Tool.make("t3_link_files", {
+  description: "List, read or plain search a linked folder.",
+  parameters: LinkFilesInput,
+  success: Schema.Struct({ text: Schema.String }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read a linked chat's folder")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 const monitorDependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
@@ -538,6 +562,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadSendTool,
   ThreadWaitTool,
   ThreadInterruptTool,
+  LinkFilesTool,
   TeamBoardTool,
 );
 

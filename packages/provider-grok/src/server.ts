@@ -11,6 +11,13 @@ export {
 } from "./server/adapter.ts";
 
 export {
+  GROK_SHARED_ENTRIES,
+  linkGrokHomeToMain,
+  makeGrokContinuationGroupKey,
+  makeGrokEnvironment,
+  resolveGrokHomePath,
+} from "./server/home.ts";
+export {
   GROK_USAGE_URL,
   GrokUsageResponse,
   grokUsageResponseToLimits,

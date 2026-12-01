@@ -1,13 +1,16 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, type OrchestrationV2AppThread } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
+  parseThreadSegmentFromAttachmentId,
   resolveAttachmentOriginalPathById,
   resolveAttachmentPathById,
+  toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as PreviewManager from "../preview/Manager.ts";
@@ -24,6 +27,7 @@ export class ResourceCleanupError extends Schema.TaggedError<ResourceCleanupErro
 ) {}
 
 export class ResourceCleanupService extends Context.Reference<{
+  readonly trackThread: (thread: AttachmentThread) => void;
   readonly cleanupTerminals: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
   /** Closes every preview session of the thread; server browser tabs end with them. */
   readonly cleanupPreviews: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
@@ -32,11 +36,17 @@ export class ResourceCleanupService extends Context.Reference<{
   ) => Effect.Effect<void, ResourceCleanupError>;
 }>("t3/orchestration-v2/ResourceCleanupService", {
   defaultValue: () => ({
+    trackThread: () => {},
     cleanupTerminals: () => Effect.void,
     cleanupPreviews: () => Effect.void,
     cleanupAttachments: () => Effect.void,
   }),
 }) {}
+
+type AttachmentThread = Pick<
+  OrchestrationV2AppThread,
+  "id" | "deletedAt" | "movedFrom" | "movedTo" | "forkedFrom"
+>;
 
 export const layer = Layer.effect(
   ResourceCleanupService,
@@ -45,7 +55,64 @@ export const layer = Layer.effect(
     const previews = yield* PreviewManager.PreviewManager;
     const fileSystem = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;
+    const sql = yield* SqlClient.SqlClient;
+    const moved = new Set<string>();
+    const deletedMoved = new Set<string>();
+    const alive = new Set<string>();
+    const owners = new Map<string, Set<string>>();
+    const forks = new Map<string, Set<string>>();
+    const remember = (index: Map<string, Set<string>>, key: string, id: string) => {
+      let ids = index.get(key);
+      if (ids === undefined) index.set(key, (ids = new Set()));
+      ids.add(id);
+    };
+    const track = (id: string, deleted: boolean, hasMoved: boolean, parent: string | null) => {
+      const segment = toSafeThreadAttachmentSegment(id);
+      if (segment !== null) remember(owners, segment, id);
+      if (parent !== null) remember(forks, parent, id);
+      if (deleted) alive.delete(id);
+      else alive.add(id);
+      if (hasMoved && !deleted) moved.add(id);
+      else moved.delete(id);
+      if (hasMoved && deleted) deletedMoved.add(id);
+      else deletedMoved.delete(id);
+    };
+    const existing = yield* sql<{
+      readonly thread_id: string;
+      readonly deleted_at: string | null;
+      readonly moved: number;
+      readonly parent: string | null;
+    }>`
+      SELECT thread_id, deleted_at,
+             (json_type(payload_json, '$.movedFrom') IS NOT NULL
+               OR json_type(payload_json, '$.movedTo') IS NOT NULL) AS moved,
+             CASE WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
+               THEN json_extract(payload_json, '$.forkedFrom.threadId') END AS parent
+      FROM orchestration_v2_projection_threads
+    `.pipe(Effect.orDie);
+    for (const row of existing)
+      track(row.thread_id, row.deleted_at !== null, row.moved === 1, row.parent);
+
+    const hasLiveFork = (id: string) => {
+      const descendants = [...(forks.get(id) ?? [])];
+      const seen = new Set([id]);
+      while (descendants.length > 0) {
+        const child = descendants.pop()!;
+        if (seen.has(child)) continue;
+        if (alive.has(child)) return true;
+        seen.add(child);
+        for (const fork of forks.get(child) ?? []) descendants.push(fork);
+      }
+      return false;
+    };
     return {
+      trackThread: (thread: AttachmentThread) =>
+        track(
+          thread.id,
+          thread.deletedAt !== null,
+          thread.movedFrom !== undefined || thread.movedTo !== undefined,
+          thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : null,
+        ),
       cleanupTerminals: (threadId: string) =>
         terminals
           .close({ threadId, deleteHistory: true })
@@ -62,9 +129,43 @@ export const layer = Layer.effect(
               (cause) => new ResourceCleanupError({ operation: "preview", threadId, cause }),
             ),
           ),
-      cleanupAttachments: (attachmentIds: ReadonlyArray<string>) =>
-        Effect.forEach(
-          attachmentIds,
+      cleanupAttachments: Effect.fnUntraced(function* (attachmentIds: ReadonlyArray<string>) {
+        if (attachmentIds.length === 0) return;
+        // Attachment ids encode their owner. Only those owners and moved copies
+        // can hold a local message row for a shared file. Forks read the owner's rows.
+        const candidates = new Set(moved);
+        for (const id of deletedMoved) {
+          if (hasLiveFork(id)) candidates.add(id);
+        }
+        for (const attachmentId of attachmentIds) {
+          const segment = parseThreadSegmentFromAttachmentId(attachmentId);
+          if (segment === null) continue;
+          for (const owner of owners.get(segment) ?? []) {
+            if (alive.has(owner) || hasLiveFork(owner)) candidates.add(owner);
+          }
+        }
+        const retained = new Set<string>();
+        const candidateIds = [...candidates];
+        for (let start = 0; start < candidateIds.length; start += 100) {
+          for (let offset = 0; offset < attachmentIds.length; offset += 100) {
+            const shared = yield* sql<{ readonly id: string }>`
+              SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
+              FROM orchestration_v2_projection_messages AS message
+                INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+              CROSS JOIN json_each(message.payload_json, '$.attachments') AS attachment
+              WHERE message.thread_id IN ${sql.in(candidateIds.slice(start, start + 100))}
+                AND instr(message.payload_json, '"attachments":[{') > 0
+                AND json_extract(attachment.value, '$.id') IN ${sql.in(attachmentIds.slice(offset, offset + 100))}
+            `.pipe(
+              Effect.mapError(
+                (cause) => new ResourceCleanupError({ operation: "attachment", cause }),
+              ),
+            );
+            for (const row of shared) retained.add(row.id);
+          }
+        }
+        yield* Effect.forEach(
+          attachmentIds.filter((attachmentId) => !retained.has(attachmentId)),
           (attachmentId) =>
             Effect.forEach(
               [
@@ -90,7 +191,8 @@ export const layer = Layer.effect(
               { discard: true, concurrency: 1 },
             ),
           { discard: true, concurrency: 4 },
-        ),
+        );
+      }),
     };
   }),
 );

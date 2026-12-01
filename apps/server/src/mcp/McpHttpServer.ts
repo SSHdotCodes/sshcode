@@ -1224,6 +1224,7 @@ const presentOrchestratorResult = (
 export const layerOrchestratorToolkit = toolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
+  presentOrchestratorResult,
 ).pipe(
   Layer.provide(layerOrchestratorMcpService),
   Layer.provide(ThreadMetadataMcpService.layer),

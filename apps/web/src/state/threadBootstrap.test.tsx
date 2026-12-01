@@ -11,7 +11,7 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../test-fixtures";
-import { useThreadBootstrap, useThreadVisibleTurnItems } from "./entities";
+import { useThreadBootstrap, useThreadShell, useThreadVisibleTurnItems } from "./entities";
 
 const state = vi.hoisted(() => ({
   loads: 0,
@@ -114,6 +114,35 @@ describe("thread bootstrap", () => {
     await mount(false);
     expect(state.loads).toBe(1);
     expect(JSON.stringify(renderer!.toJSON())).toContain("Hello from the agent");
+  });
+
+  it("keeps the destination link when opening a moved archive without an active shell", async () => {
+    const movedTo = {
+      environmentId: EnvironmentId.make("tower"),
+      threadId: fixture.threadId,
+      label: "Tower",
+      movedAt: "2026-01-01T00:00:00.000Z",
+    };
+    registry.set(state.remote, {
+      environmentId,
+      projection: {
+        ...projection,
+        thread: { ...projection.thread, archivedAt: projection.thread.updatedAt, movedTo },
+      },
+    });
+    function ArchivedCopy() {
+      const shell = useThreadShell(ref, true);
+      const label = shell?.source.movedTo?.label;
+      return label === undefined ? null : <span>Open on {label}</span>;
+    }
+    await act(async () => {
+      renderer = create(
+        <RegistryContext.Provider value={registry}>
+          <ArchivedCopy />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(renderer!.root.findByType("span").children.join("")).toBe("Open on Tower");
   });
 
   it("does not repeatedly load a genuinely missing server thread", async () => {

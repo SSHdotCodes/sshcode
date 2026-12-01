@@ -3,6 +3,9 @@ import {
   THREAD_LINKS_LIMIT,
   type ServerProvider,
   type ThreadId,
+  type ThreadLinkError,
+  type ThreadLinkRemoteEndedReason,
+  type ThreadLinkRemoteShell,
 } from "@t3tools/contracts";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 
@@ -154,4 +157,225 @@ export function linkShortFolder(path: string): string {
 export function matchesLinkSearch(values: ReadonlyArray<string>, query: string): boolean {
   const search = query.trim().toLowerCase();
   return values.some((value) => value.toLowerCase().includes(search));
+}
+
+type ShellLink = NonNullable<EnvironmentThreadShell["threadLinks"]>[number];
+
+/** One link as a client shows it: a local peer thread, or a remote computer from `remote`. */
+export type ThreadLinkEntry =
+  | {
+      readonly kind: "local";
+      readonly link: ShellLink;
+      readonly peerThreadId: ThreadId;
+    }
+  | {
+      readonly kind: "remote";
+      readonly link: ShellLink;
+      readonly remote: ThreadLinkRemoteShell;
+    };
+
+/**
+ * Every visible link of a chat in link order. A remote link deliberately has no local peer id:
+ * its `memberIds` contains only this chat, so readers must use `remote` rather than
+ * `linkedPeerIds`.
+ */
+export function threadLinkEntries(
+  thread: LinkShell | null | undefined,
+): ReadonlyArray<ThreadLinkEntry> {
+  const id = thread?.id;
+  if (id === undefined) return [];
+  return threadLinksOf(thread).flatMap((link): ThreadLinkEntry[] => {
+    if (link.remote !== undefined) return [{ kind: "remote" as const, link, remote: link.remote }];
+    const peerThreadId = link.memberIds.find((memberId) => memberId !== id);
+    return peerThreadId === undefined ? [] : [{ kind: "local" as const, link, peerThreadId }];
+  });
+}
+
+/** Remote links only, in link order. */
+export function remoteThreadLinkEntries(thread: LinkShell | null | undefined) {
+  return threadLinkEntries(thread).filter(
+    (entry): entry is Extract<ThreadLinkEntry, { kind: "remote" }> => entry.kind === "remote",
+  );
+}
+
+/** Finds the visible entry for a link id. */
+export function threadLinkEntryById(
+  thread: LinkShell | null | undefined,
+  linkId: string,
+): ThreadLinkEntry | undefined {
+  return threadLinkEntries(thread).find((entry) => entry.link.id === linkId);
+}
+
+/** Both halves of the capability: links exist, and this server speaks `threadLinks.remote`. */
+export function supportsRemoteThreadLinks(capabilities: {
+  readonly threadLinks?: boolean | undefined;
+  readonly threadLinksRemote?: boolean | undefined;
+}): boolean {
+  return capabilities.threadLinks === true && capabilities.threadLinksRemote === true;
+}
+
+/** What an ended remote link says, verbatim from the design. */
+export function remoteLinkEndedReasonText(reason: ThreadLinkRemoteEndedReason): string {
+  switch (reason) {
+    case "declined":
+      return "The other side declined";
+    case "peer-unlinked":
+      return "The other side ended this link";
+    case "encryption":
+      return "Ended: this computer requires end-to-end encryption";
+    case "peer-encryption":
+      return "Ended: the other computer requires end-to-end encryption";
+    case "silent":
+      return "Ended after 30 days without contact";
+    case "expired":
+      return "The invite expired";
+  }
+}
+
+/** The screen words for the remote-link failure reasons; anything else is the server's message. */
+export function remoteLinkErrorText(error: Pick<ThreadLinkError, "message" | "reason">): string {
+  switch (error.reason) {
+    case "no-guest-address":
+      return "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.";
+    case "encryption-required":
+      return "Links to other computers are off while this computer requires end-to-end encryption.";
+    case "invite-invalid":
+      return "This is not a valid SSHCode link invite, or it has expired.";
+    case "peer-too-old":
+      return "The other SSHCode is too old for linking.";
+    case "link-limit":
+      return "This chat already has four links.";
+    default:
+      return error.message;
+  }
+}
+
+/** A remote peer's screen name when its first facts have not arrived yet. */
+export function remoteLinkPeerName(remote: Pick<ThreadLinkRemoteShell, "peerName">): string {
+  return remote.peerName.trim() || "The other computer";
+}
+
+/**
+ * A compact linked-with label for the glyph and the chat header (phone and Mac/web). With two or
+ * more links it names no peer: a long first title would hide the count.
+ */
+export function linkedChatsSummary(firstName: string | null, count: number): string | null {
+  if (count <= 0) return null;
+  if (count > 1) return `${count} linked chats`;
+  return firstName === null ? null : `Linked with “${firstName}”`;
+}
+
+export type ThreadLinkActionMenuEntry = {
+  readonly id: string;
+  readonly label: string;
+  readonly destructive?: boolean;
+  readonly children?: ReadonlyArray<ThreadLinkActionMenuEntry>;
+};
+
+const linkedEntryLabel = (
+  entry: ThreadLinkEntry,
+  localPeerLabel: (peerThreadId: ThreadId) => string | null,
+) =>
+  entry.kind === "remote"
+    ? remoteLinkPeerName(entry.remote)
+    : (localPeerLabel(entry.peerThreadId) ?? "Linked chat");
+
+const openAction = (entry: Extract<ThreadLinkEntry, { kind: "local" }>) => ({
+  id: `open-linked-chat:${entry.link.id}`,
+  label: "Open",
+});
+const settingsAction = (entry: Extract<ThreadLinkEntry, { kind: "remote" }>) => ({
+  id: `link-settings:${entry.link.id}`,
+  label: "Link settings…",
+});
+const unlinkAction = (entry: ThreadLinkEntry) => ({
+  id: `unlink-chat:${entry.link.id}`,
+  label: "Unlink",
+  destructive: true,
+});
+
+/**
+ * The structured Link actions for the web's native/fallback context menus. Without the remote
+ * capability this intentionally returns the pre-L8 flat model, so an old server changes nothing.
+ */
+export function threadLinkActionMenuItems(input: {
+  readonly thread: Parameters<typeof canLinkChat>[0] & LinkShell;
+  readonly supported: boolean;
+  readonly remoteSupported: boolean;
+  readonly permitted: boolean;
+  readonly localPeerLabel?: ((peerThreadId: ThreadId) => string | null) | undefined;
+}): ReadonlyArray<ThreadLinkActionMenuEntry> {
+  // Without links to other computers (the owner's switch is off, or an older server) a chat
+  // starts no link: chats on one computer already message each other. What shows or ends an
+  // existing link stays.
+  if (!input.remoteSupported) {
+    return threadLinkMenuItems(input)
+      .filter((item) => item.id !== "link-chat")
+      .map((item) => ({ id: item.id, label: item.label }));
+  }
+  if (!input.supported || !canLinkChat(input.thread)) return [];
+  const entries = threadLinkEntries(input.thread);
+  const localPeerLabel = input.localPeerLabel ?? (() => null);
+  const items: ThreadLinkActionMenuEntry[] = [];
+  if (entries.length === 1) {
+    const entry = entries[0]!;
+    items.push(
+      entry.kind === "local"
+        ? { ...openAction(entry), label: "Open linked chat" }
+        : settingsAction(entry),
+    );
+    if (input.permitted) items.push(unlinkAction(entry));
+  } else if (entries.length > 1) {
+    items.push({
+      id: "linked-chats",
+      label: "Linked chats",
+      children: entries.map((entry) => ({
+        id: `linked-chat:${entry.link.id}`,
+        label: linkedEntryLabel(entry, localPeerLabel),
+        children: [
+          ...(entry.kind === "local" ? [openAction(entry)] : [settingsAction(entry)]),
+          ...(input.permitted ? [unlinkAction(entry)] : []),
+        ],
+      })),
+    });
+  }
+  if (input.permitted && entries.length < THREAD_LINKS_LIMIT) {
+    items.push({ id: "link-chat", label: "Link to another chat…" });
+  }
+  return items;
+}
+
+/** Parses the menu ids produced by `threadLinkActionMenuItems`. */
+export function parseThreadLinkActionId(
+  id: string,
+):
+  | { readonly action: "link-chat" }
+  | { readonly action: "open" | "settings" | "unlink"; readonly linkId: string }
+  | null {
+  if (id === "link-chat") return { action: "link-chat" };
+  const prefix = id.startsWith("open-linked-chat:")
+    ? "open-linked-chat:"
+    : id.startsWith("link-settings:")
+      ? "link-settings:"
+      : id.startsWith("unlink-chat:")
+        ? "unlink-chat:"
+        : null;
+  if (prefix === null) {
+    // The pre-L8 flat rows still occur on one-link legacy menus.
+    if (id === "open-linked-chat" || id === "unlink-chat") {
+      return { action: id === "open-linked-chat" ? "open" : "unlink", linkId: "" };
+    }
+    return null;
+  }
+  const linkId = id.slice(prefix.length);
+  return {
+    action:
+      prefix === "open-linked-chat:" ? "open" : prefix === "link-settings:" ? "settings" : "unlink",
+    linkId,
+  };
+}
+
+/** Count row shown in Overview when incoming remote messages wait for review. */
+export function remoteHeldNeedsYouText(count: number, peerName: string): string {
+  return `${count} message${count === 1 ? "" : "s"} from “${peerName}” to review`;
 }

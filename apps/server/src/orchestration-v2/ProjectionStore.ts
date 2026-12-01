@@ -2389,6 +2389,13 @@ export function threadShellFromProjection(
     lineage: projection.thread.lineage,
     forkedFrom: projection.thread.forkedFrom,
     activeProviderThreadId: projection.thread.activeProviderThreadId,
+    ...(projection.thread.movedFrom === undefined
+      ? {}
+      : { movedFrom: projection.thread.movedFrom }),
+    ...(projection.thread.movedTo === undefined ? {} : { movedTo: projection.thread.movedTo }),
+    ...(projection.thread.moveImport === undefined
+      ? {}
+      : { moveImport: projection.thread.moveImport }),
     ...(projection.thread.historyOrigin === undefined
       ? {}
       : { historyOrigin: projection.thread.historyOrigin }),
@@ -2731,6 +2738,13 @@ function shellFromState(input: {
     lineage: input.state.thread.lineage,
     forkedFrom: input.state.thread.forkedFrom,
     activeProviderThreadId: input.state.thread.activeProviderThreadId,
+    ...(input.state.thread.movedFrom === undefined
+      ? {}
+      : { movedFrom: input.state.thread.movedFrom }),
+    ...(input.state.thread.movedTo === undefined ? {} : { movedTo: input.state.thread.movedTo }),
+    ...(input.state.thread.moveImport === undefined
+      ? {}
+      : { moveImport: input.state.thread.moveImport }),
     ...(input.state.thread.historyOrigin === undefined
       ? {}
       : { historyOrigin: input.state.thread.historyOrigin }),

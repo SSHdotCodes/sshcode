@@ -50,6 +50,32 @@ export interface ThreadHeaderSideChat {
   readonly onOpen: () => void;
 }
 
+function nativeLinkMenuItems(
+  items: ReadonlyArray<import("./useThreadLinkMenu").ThreadLinkMenuItem>,
+  handle: (id: string) => boolean,
+): ReadonlyArray<Record<string, unknown>> {
+  return items.map((item) =>
+    item.items
+      ? {
+          type: "submenu" as const,
+          label: item.label,
+          ...(item.icon === undefined
+            ? {}
+            : { icon: { name: item.icon, type: "sfSymbol" as const } }),
+          items: nativeLinkMenuItems(item.items, handle),
+        }
+      : {
+          type: "action" as const,
+          label: item.label,
+          ...(item.icon === undefined
+            ? {}
+            : { icon: { name: item.icon, type: "sfSymbol" as const } }),
+          destructive: item.destructive,
+          onPress: () => void handle(item.id),
+        },
+  );
+}
+
 export function useThreadHeaderOptions(props: {
   readonly title: string;
   readonly subtitle: string;
@@ -60,6 +86,7 @@ export function useThreadHeaderOptions(props: {
   readonly sideChat?: ThreadHeaderSideChat | null;
   readonly onOpenMedia?: (() => void) | undefined;
   readonly onFindInChat?: (() => void) | undefined;
+  readonly onArchiveChat?: (() => void) | undefined;
 }) {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
@@ -99,14 +126,21 @@ export function useThreadHeaderOptions(props: {
       ? null
       : teamBoardHistoryLabel(teamBoardPast, teamBoardSummary?.postCount ?? 0);
   const teamBoardMenuList = teamBoardPast?.kind === "pushes";
-  const { linkPeer, linkMenu, openThread } = useThreadHeaderLink(headerThread);
+  const linkState = useThreadHeaderLink(headerThread);
+  const { linkPeer, linkMenu, openThread } = linkState;
   const peerTitle = linkPeer === null ? null : privateLabel("Chat", linkPeer.id, linkPeer.title);
-  const linkLine = peerTitle === null ? null : `Linked with “${peerTitle}”`;
-  // The chat overflow menu contains linked chats and past team board pushes. A live push opens from its
+  const archiveChat = props.onArchiveChat;
+  const linkLine = linkState.linkLine ?? (peerTitle === null ? null : `Linked with “${peerTitle}”`);
+  const openLinked =
+    linkState.openLinked ??
+    (() => {
+      if (linkPeer !== null) openThread(linkPeer);
+    });
+  // The chat's overflow menu: Link, then past team board pushes. A live push opens from its
   // pill and presence chips; past pushes stay here, read-only, even while a new one runs.
   const moreHeaderItem = useMemo(
     () =>
-      teamBoardMenuLabel !== null || linkMenu.items.length > 0
+      teamBoardMenuLabel !== null || linkMenu.items.length > 0 || archiveChat !== undefined
         ? {
             accessibilityLabel: "More",
             icon: { name: "ellipsis.circle", type: "sfSymbol" },
@@ -114,12 +148,7 @@ export function useThreadHeaderOptions(props: {
             label: "More",
             menu: {
               items: [
-                ...linkMenu.items.map((item) => ({
-                  icon: { name: item.icon, type: "sfSymbol" as const },
-                  label: item.label,
-                  onPress: () => void linkMenu.handle(item.id),
-                  type: "action" as const,
-                })),
+                ...nativeLinkMenuItems(linkMenu.items, linkMenu.handle),
                 ...(teamBoardMenuLabel === null
                   ? []
                   : [
@@ -139,6 +168,16 @@ export function useThreadHeaderOptions(props: {
                         type: "action" as const,
                       },
                     ]),
+                ...(archiveChat === undefined
+                  ? []
+                  : [
+                      {
+                        type: "action" as const,
+                        label: "Archive chat",
+                        icon: { name: "archivebox", type: "sfSymbol" as const },
+                        onPress: archiveChat,
+                      },
+                    ]),
               ],
             },
             sharesBackground: true,
@@ -148,6 +187,7 @@ export function useThreadHeaderOptions(props: {
         : null,
     [
       linkMenu,
+      archiveChat,
       teamBoardMenuLabel,
       teamBoardMenuList,
       navigation,
@@ -504,13 +544,13 @@ export function useThreadHeaderOptions(props: {
           ? () => <BotParkedHeaderTitle entry={parkedBot} maxWidth={botTitleWidth} />
           : discord
             ? `# ${title}`
-            : linkPeer !== null && linkLine !== null
+            : linkLine !== null
               ? () => (
                   <LinkedChatHeaderTitle
                     title={title}
                     linkedLabel={linkLine}
+                    onOpenLinked={openLinked}
                     maxWidth={botTitleWidth}
-                    onOpenPeer={() => openThread(linkPeer)}
                   />
                 )
               : title,
@@ -541,7 +581,7 @@ export function useThreadHeaderOptions(props: {
           : compactRightHeaderItems,
     unstable_headerToolbarItems: () => [],
     unstable_headerSubtitle:
-      props.usesNativeHeaderGlass && bot === null && parkedBot === null && linkPeer === null
+      props.usesNativeHeaderGlass && bot === null && parkedBot === null && linkLine === null
         ? privacy
           ? "Details hidden"
           : props.subtitle

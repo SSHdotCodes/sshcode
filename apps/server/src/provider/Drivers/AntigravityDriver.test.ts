@@ -24,6 +24,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as Stream from "effect/Stream";
@@ -82,6 +83,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   const nodePath = yield* HostProcess.ExecutablePath;
   const baseEnv = yield* HostProcess.Environment;
   const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-driver-" });
+  const home = path.join(root, "home");
   const instanceId = ProviderInstanceId.make(path.basename(root));
   const mockAgentPath = yield* path.fromFileUrl(
     new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
@@ -147,6 +149,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   } = { selected: first, failResolution: false, beforeAcquire: Effect.void };
   const acquisitions: Array<{ binaryPath: string | undefined; path: string | undefined }> = [];
   const releases: Array<string | null> = [];
+  const released = yield* Queue.unbounded<string | null>();
   const launches: Array<{
     command: string;
     args: ReadonlyArray<string>;
@@ -185,9 +188,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         }
         const selected = controls.selected;
         yield* Effect.addFinalizer(() =>
-          Effect.sync(() => {
-            releases.push(selected.version);
-          }),
+          Effect.sync(() => releases.push(selected.version)).pipe(
+            Effect.andThen(Queue.offer(released, selected.version)),
+          ),
         );
         return selected;
       }),
@@ -232,6 +235,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     enabled: options.enabled ?? true,
     config: { ...AntigravityDriver.defaultConfig(), ...options.config },
     environment: [
+      { name: "HOME", value: home },
       { name: "PATH", value: instancePath },
       { name: "T3_ACP_ANTIGRAVITY", value: "1" },
       { name: "T3_ACP_REQUEST_LOG_PATH", value: requestLog },
@@ -269,6 +273,15 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       }
     }
   });
+  const createSavedSignIn = Effect.fnUntraced(function* (cli = false) {
+    const file = cli
+      ? path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+      : path.join(profileDirectory, "antigravity-acp", "acp_token.json");
+    yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+    yield* fs.writeFileString(file, "fixture");
+    yield* fs.utimes(file, 100, 100);
+    return file;
+  });
   return {
     instance,
     refresh,
@@ -284,6 +297,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     controls,
     acquisitions,
     releases,
+    nextRelease: Queue.take(released),
+    createSavedSignIn,
     launches,
     readRequests,
     assertClosed,
@@ -322,6 +337,167 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  it.effect.skipIf(windowsHost)("loads the catalog from a saved Google sign-in at startup", () =>
+    Effect.gen(function* () {
+      for (const cli of [false, true]) {
+        const h = yield* makeHarness({
+          environment: [{ name: "T3_ACP_REQUIRE_AUTH", value: "1" }],
+        });
+        if (cli) h.controls.selected = { ...h.first, harnessPath: null };
+        yield* h.createSavedSignIn(cli);
+        yield* TestClock.adjust("1 second");
+        yield* h.nextRelease;
+        const snapshot = yield* h.instance.snapshot.getSnapshot;
+        expect(snapshot).toMatchObject({ status: "ready", auth: { status: "authenticated" } });
+        expect(snapshot.models.map((model) => model.slug)).toEqual([
+          "gemini-test-low",
+          "gemini-test-high",
+        ]);
+        expect(yield* h.instance.auth!.subscribe("settings").pipe(Stream.runHead)).toMatchObject({
+          value: { phase: "idle", interaction: null, flowId: null },
+        });
+        expect(h.acquisitions).toHaveLength(1);
+      }
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "leaves an unchecked sign-in alone until the saved file changes",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        h.controls.selected = h.signedOut;
+        const file = yield* h.createSavedSignIn();
+        yield* h.instance.snapshot.refresh;
+        yield* h.nextRelease;
+        const before = yield* h.instance.snapshot.getSnapshot;
+        expect(before).toMatchObject({
+          status: "warning",
+          auth: { status: "unknown" },
+          models: [],
+          message: "Antigravity is installed. Google account access is not checked yet.",
+        });
+        expect(yield* h.instance.auth!.subscribe("settings").pipe(Stream.runHead)).toMatchObject({
+          value: { phase: "idle", interaction: null, authorizationUrl: null },
+        });
+        yield* h.instance.snapshot.refresh;
+        yield* TestClock.adjust("2 seconds");
+        expect(h.acquisitions).toHaveLength(1);
+        h.controls.selected = h.second;
+        yield* h.fs.utimes(file, 200, 200);
+        yield* h.instance.snapshot.refresh;
+        expect(yield* h.nextRelease).toBe(h.second.version);
+        expect((yield* h.instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "does not launch the agent without a saved file or for an API key",
+    () =>
+      Effect.gen(function* () {
+        const google = yield* makeHarness();
+        const apiKey = yield* makeHarness({
+          config: { authMethod: "gemini-api-key", apiKey: "fixture-api-key" },
+        });
+        yield* apiKey.createSavedSignIn();
+        yield* google.instance.snapshot.refresh;
+        yield* apiKey.instance.snapshot.refresh;
+        yield* TestClock.adjust("2 seconds");
+        expect(google.launches).toEqual([]);
+        expect(apiKey.launches).toEqual([]);
+        expect(google.acquisitions).toEqual([]);
+        expect(apiKey.acquisitions).toEqual([]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)("defers the saved sign-in check while a session is starting", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const started = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      h.controls.beforeAcquire = Deferred.succeed(started, undefined).pipe(
+        Effect.andThen(Deferred.await(resume)),
+      );
+      const cwd = yield* h.fs.makeTempDirectoryScoped();
+      const threadId = ThreadId.make("antigravity-saved-sign-in-session");
+      const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd,
+      });
+      const startup = yield* h.instance.orchestrationAdapter
+        .openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("antigravity-saved-sign-in-session"),
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(
+          Effect.flatMap((session) =>
+            session.ensureThread({ threadId, modelSelection, runtimePolicy }),
+          ),
+          Effect.forkScoped,
+        );
+      yield* Deferred.await(started);
+      yield* h.createSavedSignIn();
+      yield* h.instance.snapshot.refresh;
+      yield* TestClock.adjust("2 seconds");
+      expect(h.acquisitions).toHaveLength(1);
+      expect(h.launches).toEqual([]);
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(startup);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)("defers the saved sign-in check while a user signs in", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const entered = yield* Deferred.make<void>();
+      h.controls.beforeAcquire = Deferred.succeed(entered, undefined).pipe(
+        Effect.andThen(Effect.never),
+      );
+      const auth = h.instance.auth!;
+      const flow = yield* auth.start("settings");
+      yield* Deferred.await(entered);
+      yield* h.createSavedSignIn();
+      yield* h.instance.snapshot.refresh;
+      yield* TestClock.adjust("2 seconds");
+      expect(h.acquisitions).toHaveLength(1);
+      yield* auth.cancel("settings", flow.flowId!);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)("gives explicit sign-in priority over a background check", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      h.controls.beforeAcquire = Effect.suspend(() =>
+        h.acquisitions.length === 1
+          ? Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+            )
+          : Effect.void,
+      );
+      yield* h.createSavedSignIn();
+      yield* h.instance.snapshot.refresh;
+      yield* Deferred.await(entered);
+      const auth = h.instance.auth!;
+      const flow = yield* auth.start("settings");
+      expect(flow.phase).toBe("starting");
+      yield* Deferred.await(interrupted);
+      const finished = yield* auth.subscribe("settings").pipe(
+        Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+        Stream.runHead,
+      );
+      expect(finished).toMatchObject({ value: { flowId: flow.flowId, phase: "succeeded" } });
+      expect(h.acquisitions).toHaveLength(2);
+      yield* h.assertClosed;
+    }).pipe(Effect.scoped),
+  );
+
   it.effect.skipIf(windowsHost)("opens agy CLI threads in Full access and Auto-accept edits", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness();

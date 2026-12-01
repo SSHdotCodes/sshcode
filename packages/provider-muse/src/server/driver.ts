@@ -134,6 +134,15 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
             : undefined;
           return latestVersion !== undefined ? { ...capabilities, latestVersion } : capabilities;
         });
+      const home = processEnvironment.HOME || (yield* HostProcess.HomeDirectory);
+      const authPath = path.resolve(
+        cwd,
+        processEnvironment.MUSE_AUTH_PATH ||
+          path.join(
+            processEnvironment.XDG_CONFIG_HOME || path.join(home, ".config"),
+            "muse/auth.json",
+          ),
+      );
       // The last allowance Muse put numbers on; an unused window's week carries over from it.
       // One small file keeps the week across a restart.
       const weekFilePath = path.join(
@@ -154,6 +163,7 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
         haveSettingsChanged: haveProviderSnapshotSettingsChanged,
         initialSnapshot: (settings) =>
           makePendingMuseProvider(settings.provider).pipe(Effect.map(stampIdentity)),
+        signInFiles: [authPath],
         checkProvider: checkMuseProviderStatus(effectiveConfig, processEnvironment, cwd).pipe(
           // A plan's allowance is also the one sign-in signal Muse gives without a turn.
           Effect.flatMap((current) =>
@@ -214,20 +224,12 @@ export const MuseDriver: ProviderDriver<MuseSettings, MuseDriverEnv, Path.Path> 
             }),
         ),
       );
-      const home = processEnvironment.HOME || (yield* HostProcess.HomeDirectory);
       const auth = yield* makeMuseAuth({
         instanceId,
         binaryPath: effectiveConfig.binaryPath,
         environment: processEnvironment,
         cwd,
-        authPath: path.resolve(
-          cwd,
-          processEnvironment.MUSE_AUTH_PATH ||
-            path.join(
-              processEnvironment.XDG_CONFIG_HOME || path.join(home, ".config"),
-              "muse/auth.json",
-            ),
-        ),
+        authPath,
         checkCanSignIn: snapshot.getSnapshot.pipe(
           Effect.map(
             (current) =>

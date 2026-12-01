@@ -87,6 +87,12 @@ export function ProviderAuthenticationSection({
     provider.status === "warning" &&
     provider.auth.status === "unknown" &&
     !usesCredentials;
+  // Ready with no account to show: it runs on a saved key or needs none.
+  const readyWithoutAccount =
+    !signedIn &&
+    provider.driver === "acpRegistry" &&
+    provider.status === "ready" &&
+    provider.auth.status === "unknown";
   const accountDescription = active
     ? auth?.phase === "starting"
       ? (auth.message ?? (usesCredentials ? "Connecting…" : "Starting sign-in…"))
@@ -103,17 +109,19 @@ export function ProviderAuthenticationSection({
               : "Finish signing in in your browser."
     : signedIn
       ? "Signed in."
-      : isDiscovering
-        ? "Discovering sign-in methods…"
-        : needsExternalSetup
-          ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
-          : usesCredentials
-            ? `Connect on ${environmentLabel} to load models.`
-            : signInUnchecked
-              ? "Sign-in not checked yet. Checks on first chat, or sign in below."
-              : muse && !canSignIn
-                ? "Muse is installed."
-                : `Sign in on ${environmentLabel}.`;
+      : readyWithoutAccount
+        ? "Ready."
+        : isDiscovering
+          ? "Discovering sign-in methods…"
+          : needsExternalSetup
+            ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
+            : usesCredentials
+              ? `Connect on ${environmentLabel} to load models.`
+              : signInUnchecked
+                ? "Sign-in not checked yet. Checks on first chat, or sign in below."
+                : muse && !canSignIn
+                  ? "Muse is installed."
+                  : `Sign in on ${environmentLabel}.`;
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;

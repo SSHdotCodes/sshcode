@@ -1,5 +1,6 @@
 import {
   ProviderSetupError,
+  type ProviderAuthResponse,
   type ProviderAuthState,
   type ProviderInstanceId,
 } from "@t3tools/contracts";
@@ -20,9 +21,12 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as AcpErrors from "effect-acp/errors";
 
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { runSignInTerminal } from "@t3tools/provider-core/server/signInTerminal";
+import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import {
   parseAntigravityAuthorizationUrl,
   type AntigravityAuthorizationUrl,
+  type buildAntigravityCliLoginCommand,
 } from "./antigravityAuthSupport.ts";
 import {
   forwardAntigravityCallback,
@@ -45,6 +49,9 @@ const NO_RESPONSE_MESSAGE =
 const UNREACHABLE_MESSAGE =
   "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again.";
 const FORWARDING_FAILED_MESSAGE = "Could not deliver the sign-in response. Start sign-in again.";
+const NO_TERMINAL_MESSAGE =
+  "This computer has no screen to open Google's sign-in page. Run `agy acp --login` in a terminal there, then press Sign in again.";
+const TERMINAL_FAILED_MESSAGE = "Google sign-in did not finish. Start sign-in again.";
 const isSetupError = Schema.is(ProviderSetupError);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpProcessExitedError = Schema.is(AcpErrors.AcpProcessExitedError);
@@ -64,6 +71,9 @@ interface AuthFlow {
   callbackSent: boolean;
   fiber: Fiber.Fiber<void> | undefined;
   forwarding: Fiber.Fiber<void, ProviderSetupError> | undefined;
+  respond:
+    | ((response: ProviderAuthResponse) => Effect.Effect<void, ProviderSetupError>)
+    | undefined;
 }
 
 interface OwnedProcess {
@@ -73,6 +83,10 @@ interface OwnedProcess {
 
 export interface AntigravityAuth {
   readonly controller: ProviderAuthController;
+  /** Admits a quiet check only when no explicit flow or provider process is active. */
+  readonly confirmSavedSignIn: <E>(
+    task: Effect.Effect<void, E, Scope.Scope>,
+  ) => Effect.Effect<void>;
   /** Tracks startup and the process scope so sign-out cannot leave cached credentials in memory. */
   readonly withProcess: <A, E, R>(
     stop: Effect.Effect<void>,
@@ -85,7 +99,11 @@ export interface AntigravityAuth {
 export type AntigravityAuthRuntime = Pick<
   AcpSessionRuntime.AcpSessionRuntime["Service"],
   "initialize" | "start" | "request"
->;
+> & {
+  readonly terminalLogin?: ReturnType<typeof buildAntigravityCliLoginCommand> & {
+    readonly stopAcp: Effect.Effect<void>;
+  };
+};
 
 export interface AntigravityAuthOptions<
   Runtime extends AntigravityAuthRuntime = AcpSessionRuntime.AcpSessionRuntime["Service"],
@@ -155,6 +173,10 @@ function safeAuthFailure(cause: Cause.Cause<unknown>, usesBrowser: boolean): str
     : "Antigravity could not authenticate with the configured credentials.";
 }
 
+function withoutLinks(message: string): string {
+  return message.replace(/(?:[a-z][a-z\d+.-]*:\/\/|www\.)[^\s<>"'`]+/gi, "").trim();
+}
+
 /** Owns one instance's explicit sign-in and all process admission around sign-out. */
 export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   Runtime extends AntigravityAuthRuntime,
@@ -162,6 +184,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   options: AntigravityAuthOptions<Runtime>,
 ): Effect.fn.Return<AntigravityAuth, never, Crypto.Crypto | Scope.Scope> {
   const crypto = yield* Crypto.Crypto;
+  const pty = yield* Effect.serviceOption(PtyAdapter.PtyAdapter);
   const instanceScope = yield* Scope.Scope;
   const usesBrowser = options.usesBrowser ?? true;
   const lock = yield* Semaphore.make(1);
@@ -179,6 +202,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
     state: emptyState,
   });
   const processes = new Set<OwnedProcess>();
+  let savedSignIn: Fiber.Fiber<void> | undefined;
   let activeFlow: AuthFlow | undefined;
   let operation: "idle" | "auth" | "logout" | "cancel" | "closed" = "idle";
 
@@ -205,6 +229,26 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       { discard: true, concurrency: "unbounded" },
     ),
   );
+  const stopSavedSignIn = Effect.suspend(() =>
+    savedSignIn ? Fiber.interrupt(savedSignIn) : Effect.void,
+  );
+  const confirmSavedSignIn: AntigravityAuth["confirmSavedSignIn"] = (task) =>
+    lock.withPermits(1)(
+      Effect.gen(function* () {
+        if (operation !== "idle" || processes.size > 0 || savedSignIn) return;
+        const fiber = yield* task.pipe(
+          Effect.scoped,
+          Effect.timeoutOption("90 seconds"),
+          Effect.ignore,
+          Effect.interruptible,
+          Effect.forkIn(instanceScope),
+        );
+        savedSignIn = fiber;
+        fiber.addObserver(() => {
+          if (savedSignIn === fiber) savedSignIn = undefined;
+        });
+      }),
+    );
 
   const withProcess: AntigravityAuth["withProcess"] = (stop, task) =>
     Effect.uninterruptibleMask((restore) =>
@@ -226,7 +270,9 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                 processes.delete(owned);
               }),
             );
-            const child = yield* restore(task).pipe(Effect.forkIn(scope));
+            const child = yield* restore(stopSavedSignIn.pipe(Effect.andThen(task))).pipe(
+              Effect.forkIn(scope),
+            );
             owned.startup = child;
             return child;
           }),
@@ -256,6 +302,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
           phase: Exit.isSuccess(result) ? "succeeded" : "failed",
           authorizationUrl: null,
           expiresAt: null,
+          interaction: null,
           message: Exit.isSuccess(result)
             ? usesBrowser
               ? "Signed in with Google."
@@ -304,10 +351,26 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       Effect.forkScoped,
     );
 
+  const verifying = (flow: AuthFlow) =>
+    lock.withPermits(1)(
+      Effect.gen(function* () {
+        if (activeFlow !== flow) return;
+        flow.pending = undefined;
+        flow.respond = undefined;
+        yield* publishFlow(flow, {
+          ...flow.state,
+          phase: "verifying",
+          authorizationUrl: null,
+          interaction: null,
+          message: "Checking Antigravity access and models.",
+        });
+      }),
+    );
+
   const runSignIn = (flow: AuthFlow, stopSessions: Effect.Effect<void, ProviderSetupError>) =>
     Effect.gen(function* () {
       yield* stopSessions.pipe(Effect.ensuring(stopOwnedProcesses));
-      const runtime = yield* options.makeRuntime({
+      let runtime = yield* options.makeRuntime({
         onAuthorizationUrl: (url) => receiveAuthorizationUrl(flow, url),
       });
       const startupHint = yield* publishStartingHint(flow, STARTUP_HINT_MS, NOT_STARTED_MESSAGE);
@@ -316,17 +379,71 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       flow.initialized = true;
       yield* Fiber.interrupt(startupHint);
       yield* publishStartingHint(flow, NO_RESPONSE_HINT_MS, NO_RESPONSE_MESSAGE);
-      const started = yield* runtime.start();
-      yield* lock.withPermits(1)(
-        Effect.gen(function* () {
-          if (activeFlow !== flow) return;
-          flow.pending = undefined;
-          yield* publishFlow(flow, {
-            ...flow.state,
-            phase: "verifying",
-            authorizationUrl: null,
-            message: "Checking Antigravity access and models.",
-          });
+      const started = yield* runtime.start().pipe(
+        Effect.tap(() => verifying(flow)),
+        Effect.catchTags({
+          AcpRequestError: (error) =>
+            Effect.gen(function* () {
+              const login = runtime.terminalLogin;
+              if (
+                !usesBrowser ||
+                !login ||
+                error.method !== "authenticate" ||
+                !/no browser is available/i.test(error.errorMessage)
+              ) {
+                return yield* error;
+              }
+              if (Option.isNone(pty)) return yield* setupError("start", NO_TERMINAL_MESSAGE);
+              yield* login.stopAcp;
+              const result = yield* runSignInTerminal({
+                ...login,
+                pty: pty.value,
+                instanceId: options.instanceId,
+                context: {
+                  setInteraction: (interaction, respond) =>
+                    lock.withPermits(1)(
+                      Effect.gen(function* () {
+                        if (activeFlow !== flow || operation !== "auth") return;
+                        flow.pending = undefined;
+                        flow.respond = respond;
+                        yield* publishFlow(flow, {
+                          ...flow.state,
+                          phase: "waiting",
+                          authorizationUrl: null,
+                          interaction,
+                          message: "Complete sign-in in the terminal below.",
+                        });
+                      }),
+                    ),
+                },
+              }).pipe(Effect.scoped);
+              if (result.exitCode !== 0) {
+                const detail = withoutLinks(result.lastCompleteLine ?? "")
+                  .slice(0, 500)
+                  .trimEnd();
+                return yield* setupError(
+                  "start",
+                  detail ? `${TERMINAL_FAILED_MESSAGE} ${detail}` : TERMINAL_FAILED_MESSAGE,
+                );
+              }
+              yield* verifying(flow);
+              // Starting a fresh runtime authenticates again using the CLI's saved sign-in.
+              runtime = yield* options.makeRuntime({});
+              return yield* runtime.start().pipe(
+                Effect.catchTags({
+                  AcpRequestError: (error) =>
+                    error.method === "authenticate"
+                      ? Effect.fail(
+                          setupError(
+                            "start",
+                            withoutLinks(error.errorMessage).slice(0, 500) ||
+                              TERMINAL_FAILED_MESSAGE,
+                          ),
+                        )
+                      : Effect.fail(error),
+                }),
+              );
+            }),
         }),
       );
       yield* options.onAuthenticated(started, runtime);
@@ -364,6 +481,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               phase,
               authorizationUrl: null,
               expiresAt: null,
+              interaction: null,
               message,
             });
             return true;
@@ -429,14 +547,15 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
               callbackSent: false,
               fiber: undefined,
               forwarding: undefined,
+              respond: undefined,
             };
             activeFlow = flow;
             operation = "auth";
             yield* publishFlow(flow, state);
-            flow.fiber = yield* runSignIn(flow, stopSessions).pipe(
-              Effect.interruptible,
-              Effect.forkIn(instanceScope),
-            );
+            flow.fiber = yield* runSignIn(
+              flow,
+              stopSavedSignIn.pipe(Effect.andThen(stopSessions)),
+            ).pipe(Effect.interruptible, Effect.forkIn(instanceScope));
             return state;
           }),
         ),
@@ -492,6 +611,22 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       }
       return pending.flow.state;
     }),
+    respond: (ownerSessionId, input) =>
+      lock.withPermits(1)(
+        Effect.gen(function* () {
+          const flow = yield* requireFlow(ownerSessionId, input.flowId, "respond");
+          const interaction = flow.state.interaction;
+          if (
+            interaction?.type !== "terminal" ||
+            input.interactionId !== interaction.id ||
+            input.response.type !== "terminal" ||
+            !flow.respond
+          )
+            return yield* setupError("respond", "This sign-in terminal is no longer available.");
+          yield* flow.respond(input.response);
+          return flow.state;
+        }),
+      ),
     cancel: Effect.fn("AntigravityAuth.cancel")(function* (ownerSessionId, flowId) {
       const flow = yield* lock.withPermits(1)(requireFlow(ownerSessionId, flowId, "cancel"));
       yield* stopFlow(flow, "cancelled", "Google sign-in was cancelled.");
@@ -515,6 +650,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                   phase: "cancelled",
                   authorizationUrl: null,
                   expiresAt: null,
+                  interaction: null,
                   message: "Google sign-in was cancelled by sign-out.",
                 });
               }
@@ -528,6 +664,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
           });
           const result = yield* restore(
             Effect.gen(function* () {
+              yield* stopSavedSignIn;
               yield* stopSessions.pipe(Effect.ensuring(stopRemaining));
               const runtime = yield* options.makeRuntime({});
               const initialized = yield* runtime.initialize();
@@ -590,7 +727,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
                     requiresConsent: false,
                     acceptsCallback: true,
                   }
-                : null,
+                : (state.interaction ?? null),
           };
         }),
         Stream.interruptWhen(Deferred.await(closed)),
@@ -608,6 +745,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
         if (flow.forwarding) yield* Fiber.interrupt(flow.forwarding);
         if (flow.fiber) yield* Fiber.interrupt(flow.fiber);
       }
+      yield* stopSavedSignIn;
       yield* stopOwnedProcesses;
       yield* Deferred.succeed(closed, undefined);
     }),
@@ -621,5 +759,5 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
       : value,
   );
 
-  return { controller, withProcess, onSignedInElsewhere };
+  return { controller, confirmSavedSignIn, withProcess, onSignedInElsewhere };
 });

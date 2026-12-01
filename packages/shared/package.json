@@ -7,6 +7,10 @@
       "types": "./src/acpComposer.ts",
       "import": "./src/acpComposer.ts"
     },
+    "./guestPrompt": {
+      "types": "./src/guestPrompt.ts",
+      "import": "./src/guestPrompt.ts"
+    },
     "./messagePreview": {
       "types": "./src/messagePreview.ts",
       "import": "./src/messagePreview.ts"
@@ -398,6 +402,14 @@
     "./threadLinks": {
       "types": "./src/threadLinks.ts",
       "import": "./src/threadLinks.ts"
+    },
+    "./linkFrames": {
+      "types": "./src/linkFrames.ts",
+      "import": "./src/linkFrames.ts"
+    },
+    "./linkFolderSecrets": {
+      "types": "./src/linkFolderSecrets.ts",
+      "import": "./src/linkFolderSecrets.ts"
     },
     "./composerContextReferences": {
       "types": "./src/composerContextReferences.ts",

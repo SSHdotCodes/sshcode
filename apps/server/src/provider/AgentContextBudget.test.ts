@@ -242,15 +242,17 @@ const listedBytes = (withBots: boolean) =>
       agentToolListVisible(DEFAULT_AGENT_TOOL_POLICY, name, chatScope(threadId), {
         subagentsEnabled: () => true,
       });
-    // Like McpHttpServer: a compact list holds show_card back unless cards are eager, and a
-    // bot's chat always has eager cards.
+    // Like McpHttpServer: a compact list holds show_card (unless cards are eager) and
+    // deferred-only tools (t3_link_files) back at default tokens.
     const withoutCards = (names: (name: string) => boolean) => (name: string) =>
-      name !== "show_card" && names(name);
+      name !== "show_card" && name !== "t3_link_files" && names(name);
+    const withoutDeferredOnly = (names: (name: string) => boolean) => (name: string) =>
+      name !== "t3_link_files" && names(name);
     const lists = () => ({
       chat: json(visibleIn(CHAT_THREAD)),
       chatEager: json(withoutCards(visibleIn(CHAT_THREAD)), withCompactAgentCatalog),
       bot: json(visibleIn(BOT_THREAD)),
-      botEager: json(visibleIn(BOT_THREAD), withCompactAgentCatalog),
+      botEager: json(withoutDeferredOnly(visibleIn(BOT_THREAD)), withCompactAgentCatalog),
       chatDeferred: deferred(visibleIn(CHAT_THREAD), false),
       botDeferred: deferred(visibleIn(BOT_THREAD), true),
     });
@@ -610,7 +612,7 @@ it.effect("agent context matches the committed budget", () =>
       inventoryNames.has(name) && name !== TEAM_BOARD_TOOL;
     const discovery = agentToolDiscoveryCatalog(discoveryWithoutBoard);
     const compactDiscovery = agentToolDiscoveryCatalog(
-      (name) => discoveryWithoutBoard(name) && name !== "show_card",
+      (name) => discoveryWithoutBoard(name) && name !== "show_card" && name !== "t3_link_files",
     );
     const caller = {
       environmentId: EnvironmentId.make("board-budget"),
@@ -681,13 +683,13 @@ it.effect("agent context matches the committed budget", () =>
       McpHttpServer.layerAgentTools,
       "input",
       withCompactAgentCatalog,
-      (name) => name !== "show_card" && name !== TEAM_BOARD_TOOL,
+      (name) => name !== "show_card" && name !== "t3_link_files" && name !== TEAM_BOARD_TOOL,
     );
     const eagerGemini = yield* toolListBytes(
       McpHttpServer.layerAgentTools,
       "input",
       withCompactGeminiCatalog,
-      (name) => name !== "show_card" && name !== TEAM_BOARD_TOOL,
+      (name) => name !== "show_card" && name !== "t3_link_files" && name !== TEAM_BOARD_TOOL,
     );
     const deferredBytes = (
       includeBoard: boolean,
@@ -819,7 +821,7 @@ it.effect("agent context matches the committed budget", () =>
           McpHttpServer.layerAgentTools,
           "input",
           withCompactAgentCatalog,
-          (name) => name !== "show_card",
+          (name) => name !== "show_card" && name !== "t3_link_files",
         )) - eagerCatalog,
       teamBoardClaudeToolAddedBytes:
         (yield* toolListBytes(
@@ -833,7 +835,7 @@ it.effect("agent context matches the committed budget", () =>
           McpHttpServer.layerAgentTools,
           "input",
           withCompactGeminiCatalog,
-          (name) => name !== "show_card",
+          (name) => name !== "show_card" && name !== "t3_link_files",
         )) - eagerGemini,
       assistantCitationPromptBytes: utf8Bytes(
         projectComposerContextForProvider({ text: `Use ${citation}`, records: [] }),
@@ -928,7 +930,7 @@ it.effect("agent context matches the committed budget", () =>
         McpHttpServer.layerAgentTools,
         "input",
         withCompactAgentCatalog,
-        (name) => name !== "show_card" && name !== TEAM_BOARD_TOOL,
+        (name) => name !== "show_card" && name !== "t3_link_files" && name !== TEAM_BOARD_TOOL,
       ),
       eagerAgentGeminiMcpToolListJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
@@ -1054,6 +1056,11 @@ it.effect("agent context matches the committed budget", () =>
       })),
     };
     const inventory = yield* toolInventory;
+    const linkFilesTool = inventory.tools.find((tool) => tool.name === "t3_link_files");
+    expect(linkFilesTool).toBeDefined();
+    expect(
+      linkFilesTool!.nameBytes + linkFilesTool!.descriptionBytes + linkFilesTool!.inputSchemaBytes,
+    ).toBeLessThanOrEqual(450);
     const discoveryNames = discovery.split("\n").map((line) => line.split(" — ")[0]);
     expect(discoveryNames.toSorted()).toEqual(
       inventory.tools.map((tool) => tool.name).filter((name) => name !== TEAM_BOARD_TOOL),

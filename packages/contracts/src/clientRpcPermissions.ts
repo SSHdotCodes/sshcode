@@ -4,9 +4,12 @@ import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
+  AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
+  AuthRelayWriteScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
   type AuthEnvironmentScope,
@@ -41,6 +44,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.teamBoardSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.teamBoardPost]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadLinksCommand]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLinksRemote]: AuthOrchestrationOperateScope,
   [WS_METHODS.sharedSkillsCommand]: AuthSettingsWriteScope,
   [WS_METHODS.workflowsMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.workflowsCompile]: AuthOrchestrationOperateScope,
@@ -121,6 +125,17 @@ export function clientRpcRequiredScopes(
       ? [AuthProvidersManageScope]
       : [...new Set([...scopes, AuthProvidersManageScope])];
   }
+  // A link to another computer is outside access, and its folder can be read: making,
+  // approving or changing one needs the settings grant and folder reads too.
+  if (
+    method === WS_METHODS.threadLinksRemote &&
+    typeof input === "object" &&
+    input !== null &&
+    "action" in input
+  )
+    return ["list-held", "deliver-held", "discard-held"].includes(String(input.action))
+      ? [AuthOrchestrationOperateScope]
+      : [AuthOrchestrationOperateScope, AuthSettingsWriteScope, AuthFilesystemReadScope];
   // State includes approval codes, so reading it requires the same grant as approving.
   // Approving can grant up to full access, so the approver must hold all of it.
   if (method === WS_METHODS.outsideAgentsSubscribe || method === WS_METHODS.outsideAgentsCommand)

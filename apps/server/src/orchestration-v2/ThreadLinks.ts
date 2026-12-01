@@ -1,3 +1,4 @@
+import { unwrapToolCall } from "@t3tools/shared/cards";
 import {
   resolveT3McpDispatch,
   resolveT3McpToolId,
@@ -15,7 +16,10 @@ import {
   type ThreadLink,
   type ThreadLinkGuard,
   type ThreadLinkPeer,
+  type ThreadLinkRemote,
+  type ThreadLinkRemoteShell,
   type ThreadLinkShell,
+  ProviderInstanceId,
   type ThreadId,
   type ProviderThreadId,
   TurnItemId,
@@ -62,6 +66,19 @@ export function linkById<L extends { readonly id: string }>(
   return linksOf(thread).find((link) => link.id === linkId);
 }
 
+/**
+ * The link a message may still run through: a link to another computer counts only while active
+ * (an ended one stays on the chat until unlinked, but delivers nothing).
+ */
+export function liveLinkById<L extends { readonly id: string }>(
+  thread: LinkHolder<L> | null | undefined,
+  linkId: string,
+): L | undefined {
+  const link = linkById(thread, linkId);
+  const remote = (link as { readonly remote?: { readonly state: string } } | undefined)?.remote;
+  return remote !== undefined && remote.state !== "active" ? undefined : link;
+}
+
 /** The link that joins `left` and `right`, as `left` holds it, when both still hold it. */
 export function sharedLink(
   left: Pick<OrchestrationV2AppThread, "id" | "threadLink" | "threadLinks">,
@@ -99,13 +116,64 @@ export function deniesLinkedThreadMutation(
     : isLinkedMember(target, actor);
 }
 
+/** What clients see of a remote link: never the share id, the dialer's origin or counters. */
+export function remoteLinkShell(remote: ThreadLinkRemote): ThreadLinkRemoteShell {
+  const {
+    shareId: _shareId,
+    origin: _origin,
+    lastSeenAt: _lastSeenAt,
+    peerFactsRev: _rev,
+    ...shell
+  } = remote;
+  return shell;
+}
+
 function linkShell(link: ThreadLink): ThreadLinkShell {
   return {
     id: link.id,
     anchorThreadId: link.anchorThreadId,
     memberIds: link.memberIds,
     ...(link.pausedAt === undefined ? {} : { pausedAt: link.pausedAt }),
+    ...(link.remote === undefined ? {} : { remote: remoteLinkShell(link.remote) }),
   };
+}
+
+/** Provider id every message from a chat on another computer carries. */
+export const REMOTE_LINK_PROVIDER = ProviderInstanceId.make("linked-remote");
+
+/** How the agent addresses a remote peer: `link:<uuid>`. */
+export const remoteLinkAddress = (linkId: string) => `link:${linkId}`;
+
+/** The link id a `link:<uuid>` reference names, or undefined for any other reference. */
+export function remoteLinkIdOf(reference: string): ThreadLink["id"] | undefined {
+  const match = /^link:([0-9a-f-]{36})$/u.exec(reference);
+  return match?.[1] as ThreadLink["id"] | undefined;
+}
+
+export type RemoteThreadLink = ThreadLink & { readonly remote: ThreadLinkRemote };
+
+export const isRemoteLink = (link: ThreadLink | undefined): link is RemoteThreadLink =>
+  link?.remote !== undefined;
+
+/** Provenance of a message across `link`, from the link record only. */
+export function remoteLinkPeer(link: RemoteThreadLink): ThreadLinkPeer {
+  return {
+    linkId: link.id,
+    title: linkPeerTitle(link.remote.peerName),
+    providerInstanceId: REMOTE_LINK_PROVIDER,
+    remote: true,
+  };
+}
+
+/** The awareness line for a peer on another computer; its full address so the agent can copy it. */
+export function remoteLinkAwareness(link: RemoteThreadLink): string {
+  const address = remoteLinkAddress(link.id);
+  const title = clipUtf8(linkPeerTitle(link.remote.peerName), 40);
+  const model =
+    link.remote.peerModel === undefined
+      ? "model not shared"
+      : clipUtf8(plainLinkText(link.remote.peerModel) || "model not shared", 30);
+  return `SSHCode note: Linked chat “${title}” [${address}] (another computer, ${model}). t3_thread_send to ${address} when needed or when its request is done. Skip acknowledgements.\n\n`;
 }
 
 /** The shell's link fields; nothing at all for a chat with no link. */
@@ -206,7 +274,7 @@ export function threadLinkNotice(
   linked: boolean,
   now: DateTime.Utc,
 ): OrchestrationV2DomainEvent {
-  const id = TurnItemId.make(`link:${key}:${thread.id}`);
+  const id = linkNoticeItemId(key, thread.id);
   return {
     id: EventId.make(`notice:${id}`),
     threadId: thread.id,
@@ -291,7 +359,7 @@ export function quietLinkTarget(
 }
 
 export function quietPeerPrompt(
-  entries: ReadonlyArray<{ peer: ThreadLinkPeer; text: string; senderThreadId: ThreadId }>,
+  entries: ReadonlyArray<{ peer: ThreadLinkPeer; text: string; senderThreadId?: ThreadId }>,
 ) {
   let room = 4_096;
   const prompts: string[] = [];
@@ -362,6 +430,52 @@ export function activeLinkAfterOwnerInput(link: ThreadLink) {
 const chatTransport =
   /(?:^|[^a-z0-9])(?:t3_thread_[a-z0-9_]*|t3_pending_request_[a-z0-9_]*|t3_link_files)$/iu;
 
+/**
+ * Every system row about a link, on this computer or another, has an id built here; guest
+ * sharing drops those rows by this prefix, so a new kind of link notice must use it too.
+ */
+export const LINK_NOTICE_ID_PREFIX = "link:";
+export const linkNoticeItemId = (key: string, threadId: string) =>
+  TurnItemId.make(`${LINK_NOTICE_ID_PREFIX}${key}:${threadId}`);
+
+export const isLinkNotice = (item: OrchestrationV2TurnItem) =>
+  item.type === "system_notice" && item.id.startsWith(LINK_NOTICE_ID_PREFIX);
+
+// The deferred-tool dispatcher and this app's own MCP server, under any provider's spelling.
+const t3Dispatcher = /(?:^|[^a-z0-9])t3_tool$/iu;
+const ownServer = /^(?:mcp[-_]{1,2})?t3[-_ ]?code(?![a-z0-9])/iu;
+
+/**
+ * A call of a tool that reaches another chat or a linked computer (`t3_thread_*`,
+ * `t3_pending_request_*`, `t3_link_files`, also through the `t3_tool` dispatcher and inside a
+ * provider's wrapper), whatever its outcome. Fails closed: a dispatcher call, or a call into this
+ * app's own server, whose tool cannot be told counts as link traffic.
+ */
+export function isLinkTrafficTool(item: OrchestrationV2TurnItem) {
+  if (item.type !== "dynamic_tool") return false;
+  const call = unwrapToolCall(item.input);
+  const wrapped =
+    call.tool === undefined
+      ? undefined
+      : call.server === undefined
+        ? call.tool
+        : `${call.server}.${call.tool}`;
+  let dispatcher = false;
+  for (const name of [item.toolName ?? undefined, wrapped]) {
+    if (name === undefined) continue;
+    const known = resolveT3McpToolId(name);
+    const tool = known ?? name;
+    if (chatTransport.test(tool)) return true;
+    if (t3Dispatcher.test(tool)) dispatcher = true;
+    else if (known === null && ownServer.test(name)) return true;
+  }
+  if (!dispatcher) return false;
+  // A dispatcher call is the tool it names; a guest sees it only when that tool is known.
+  const args = call.input;
+  const meant = typeof args === "object" && args !== null ? Reflect.get(args, "name") : undefined;
+  return typeof meant !== "string" || t3Dispatcher.test(meant) || chatTransport.test(meant);
+}
+
 export function isLinkWorkTool(item: OrchestrationV2TurnItem) {
   if (item.startedAt === null) return false;
   switch (item.type) {
@@ -404,6 +518,13 @@ export const prepareThreadLinkAwareness = Effect.fnUntraced(function* (
 ) {
   const notes: Array<{ linkId: ThreadLink["id"]; key: string; text: string }> = [];
   for (const link of linksOf(thread)) {
+    if (isRemoteLink(link)) {
+      if (link.remote.state !== "active") continue;
+      const text = remoteLinkAwareness(link);
+      const key = `${providerThreadId}\n${text}`;
+      if (link.awarenessReceipt !== key) notes.push({ linkId: link.id, key, text });
+      continue;
+    }
     const peerId = link.memberIds.find((id) => id !== thread.id);
     if (peerId === undefined) continue;
     const peer = yield* projections.getThread(peerId).pipe(Effect.orElseSucceed(() => undefined));

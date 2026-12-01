@@ -25,10 +25,11 @@ import {
   linkModelDisplayName,
   linkShortFolder,
   matchesLinkSearch,
+  supportsRemoteThreadLinks,
 } from "@t3tools/client-runtime/thread-links";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { useNowMinuteMs } from "~/hooks/useNowMinute";
-import { useProjects, useThreadShell, useThreadShells } from "~/state/entities";
+import { useProjects, useServerConfigs, useThreadShell, useThreadShells } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { formatRelativeTimeLabel } from "~/timestampFormat";
@@ -49,6 +50,7 @@ import { Input } from "../ui/input";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { ScrollArea } from "../ui/scroll-area";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { RemoteLinkPane } from "./RemoteLinkPane";
 
 const EMPTY_PROVIDERS: ReadonlyArray<ServerProvider> = [];
 
@@ -59,6 +61,7 @@ export function LinkChatDialog({
   readonly source: EnvironmentThreadShell;
   readonly onClose: () => void;
 }) {
+  const [pane, setPane] = useState<"this" | "remote">("this");
   const [query, setQuery] = useState("");
   const [peerId, setPeerId] = useState<ThreadId | null>(null);
   const [folder, setFolder] = useState<"from" | "other" | "separate">("from");
@@ -71,6 +74,10 @@ export function LinkChatDialog({
   const projects = useProjects();
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(source.environmentId)) ?? EMPTY_PROVIDERS;
+  const serverConfigs = useServerConfigs();
+  const remoteSupported = supportsRemoteThreadLinks(
+    serverConfigs.get(source.environmentId)?.environment.capabilities ?? {},
+  );
   const linkCommand = useAtomCommand(serverEnvironment.threadLinksCommand);
   const roots = useMemo(
     () =>
@@ -166,141 +173,178 @@ export function LinkChatDialog({
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
-          <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
-            <Input
-              autoFocus
-              aria-label="Search chats"
-              placeholder="Search chats"
-              value={query}
-              onChange={(event) => setQuery(event.currentTarget.value)}
-            />
-            <div className="overflow-hidden rounded-md border border-border">
-              <ScrollArea scrollFade scrollFadePadding={false} className="max-h-84">
-                <div role="group" aria-label="Choose a chat" className="divide-y divide-border/50">
-                  {visibleCandidates.length === 0 ? (
-                    <p className="px-3 py-4 text-sm text-muted-foreground">
-                      {candidates.length === 0
-                        ? "No other chats are available to link."
-                        : "No matching chats"}
+          {remoteSupported ? (
+            <div
+              role="tablist"
+              aria-label="Link chats"
+              className="mb-3 grid grid-cols-2 rounded-lg bg-muted p-1"
+            >
+              {(
+                [
+                  ["this", "This computer"],
+                  ["remote", "Another computer"],
+                ] as const
+              ).map(([choice, label]) => (
+                <button
+                  key={choice}
+                  type="button"
+                  role="tab"
+                  aria-selected={pane === choice}
+                  className="rounded-md px-3 py-1.5 text-sm font-medium text-muted-foreground aria-selected:bg-background aria-selected:text-foreground aria-selected:shadow-xs"
+                  onClick={() => setPane(choice)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {pane === "remote" && remoteSupported ? (
+            <RemoteLinkPane source={source} />
+          ) : (
+            <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
+              <Input
+                autoFocus
+                aria-label="Search chats"
+                placeholder="Search chats"
+                value={query}
+                onChange={(event) => setQuery(event.currentTarget.value)}
+              />
+              <div className="overflow-hidden rounded-md border border-border">
+                <ScrollArea scrollFade scrollFadePadding={false} className="max-h-84">
+                  <div
+                    role="group"
+                    aria-label="Choose a chat"
+                    className="divide-y divide-border/50"
+                  >
+                    {visibleCandidates.length === 0 ? (
+                      <p className="px-3 py-4 text-sm text-muted-foreground">
+                        {candidates.length === 0
+                          ? "No other chats are available to link."
+                          : "No matching chats"}
+                      </p>
+                    ) : (
+                      visibleCandidates.map((thread) => {
+                        const path = directory(thread);
+                        const folderShort = shortFolder(path);
+                        const modelName = modelDisplayName(thread);
+                        const activityAt = sidebarSessionActivityAt(thread) ?? thread.updatedAt;
+                        const relativeTime = formatRelativeTimeLabel(activityAt, nowMs);
+                        const paint = candidatePaintings.get(thread.id);
+                        const showPathTooltip = path !== null && !privacy;
+                        return (
+                          <button
+                            key={thread.id}
+                            type="button"
+                            aria-pressed={peerId === thread.id}
+                            className="flex w-full min-w-0 items-center gap-2.5 px-3 py-2 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none aria-pressed:bg-primary/10"
+                            onClick={() => {
+                              setPeerId(thread.id);
+                              setFolder("from");
+                            }}
+                          >
+                            {paint ? <SessionBoxPainting box={paint} size={28} /> : null}
+                            <span className="grid min-w-0 flex-1 gap-0.5">
+                              <span className="truncate text-sm font-medium text-foreground">
+                                {privateLabel("Chat", thread.id, thread.title)}
+                              </span>
+                              <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+                                {showPathTooltip ? (
+                                  <Tooltip>
+                                    <TooltipTrigger
+                                      render={
+                                        <span className="min-w-0 truncate">{folderShort}</span>
+                                      }
+                                    />
+                                    <TooltipPopup side="top">{path}</TooltipPopup>
+                                  </Tooltip>
+                                ) : (
+                                  <span className="min-w-0 truncate">{folderShort}</span>
+                                )}
+                                <span aria-hidden>·</span>
+                                <span className="shrink-0 truncate">{modelName}</span>
+                                <span aria-hidden>·</span>
+                                <span className="shrink-0 tabular-nums">{relativeTime}</span>
+                              </span>
+                            </span>
+                            {peerId === thread.id && (
+                              <CheckIcon aria-hidden className="size-4 shrink-0 text-primary" />
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </ScrollArea>
+              </div>
+              {peer && (
+                <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1.5 text-sm">
+                  <div>
+                    <div className="font-medium">Shared folder</div>
+                    <p className="text-xs text-muted-foreground">
+                      Both agents are told to work here.
                     </p>
+                  </div>
+                  {sameFolder ? (
+                    <span className="min-w-0 text-muted-foreground">
+                      <MiddleTruncate value={folderLabel(sourcePath)} />
+                    </span>
                   ) : (
-                    visibleCandidates.map((thread) => {
-                      const path = directory(thread);
-                      const folderShort = shortFolder(path);
-                      const modelName = modelDisplayName(thread);
-                      const activityAt = sidebarSessionActivityAt(thread) ?? thread.updatedAt;
-                      const relativeTime = formatRelativeTimeLabel(activityAt, nowMs);
-                      const paint = candidatePaintings.get(thread.id);
-                      const showPathTooltip = path !== null && !privacy;
-                      return (
-                        <button
-                          key={thread.id}
-                          type="button"
-                          aria-pressed={peerId === thread.id}
-                          className="flex w-full min-w-0 items-center gap-2.5 px-3 py-2 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none aria-pressed:bg-primary/10"
-                          onClick={() => {
-                            setPeerId(thread.id);
-                            setFolder("from");
-                          }}
-                        >
-                          {paint ? <SessionBoxPainting box={paint} size={28} /> : null}
-                          <span className="grid min-w-0 flex-1 gap-0.5">
-                            <span className="truncate text-sm font-medium text-foreground">
-                              {privateLabel("Chat", thread.id, thread.title)}
-                            </span>
-                            <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
-                              {showPathTooltip ? (
-                                <Tooltip>
-                                  <TooltipTrigger
-                                    render={<span className="min-w-0 truncate">{folderShort}</span>}
-                                  />
-                                  <TooltipPopup side="top">{path}</TooltipPopup>
-                                </Tooltip>
-                              ) : (
-                                <span className="min-w-0 truncate">{folderShort}</span>
-                              )}
-                              <span aria-hidden>·</span>
-                              <span className="shrink-0 truncate">{modelName}</span>
-                              <span aria-hidden>·</span>
-                              <span className="shrink-0 tabular-nums">{relativeTime}</span>
-                            </span>
+                    <fieldset aria-label="Shared folder" className="grid min-w-0 gap-1.5">
+                      {(
+                        [
+                          [
+                            "from",
+                            `This chat's folder · ${shortFolder(sourcePath)}`,
+                            folderLabel(sourcePath),
+                          ],
+                          [
+                            "other",
+                            `“${peerTitle}” folder · ${shortFolder(peerPath)}`,
+                            folderLabel(peerPath),
+                          ],
+                          ["separate", "Each keeps its own", null],
+                        ] as const
+                      ).map(([choice, label, path]) => (
+                        <label key={choice} className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="radio"
+                            name="link-workspace"
+                            checked={folder === choice}
+                            onChange={() => setFolder(choice)}
+                          />
+                          <span className="grid min-w-0 grid-cols-[minmax(0,1fr)]">
+                            <span className="truncate">{label}</span>
+                            {path !== null && (
+                              <span className="min-w-0 text-xs text-muted-foreground">
+                                <MiddleTruncate value={path} />
+                              </span>
+                            )}
                           </span>
-                          {peerId === thread.id && (
-                            <CheckIcon aria-hidden className="size-4 shrink-0 text-primary" />
-                          )}
-                        </button>
-                      );
-                    })
+                        </label>
+                      ))}
+                    </fieldset>
                   )}
                 </div>
-              </ScrollArea>
+              )}
+              {direction && <p className="text-sm text-muted-foreground">{direction}</p>}
+              {error && (
+                <p role="alert" className="text-sm text-destructive">
+                  {error}
+                </p>
+              )}
             </div>
-            {peer && (
-              <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1.5 text-sm">
-                <div>
-                  <div className="font-medium">Shared folder</div>
-                  <p className="text-xs text-muted-foreground">
-                    Both agents are told to work here.
-                  </p>
-                </div>
-                {sameFolder ? (
-                  <span className="min-w-0 text-muted-foreground">
-                    <MiddleTruncate value={folderLabel(sourcePath)} />
-                  </span>
-                ) : (
-                  <fieldset aria-label="Shared folder" className="grid min-w-0 gap-1.5">
-                    {(
-                      [
-                        [
-                          "from",
-                          `This chat's folder · ${shortFolder(sourcePath)}`,
-                          folderLabel(sourcePath),
-                        ],
-                        [
-                          "other",
-                          `“${peerTitle}” folder · ${shortFolder(peerPath)}`,
-                          folderLabel(peerPath),
-                        ],
-                        ["separate", "Each keeps its own", null],
-                      ] as const
-                    ).map(([choice, label, path]) => (
-                      <label key={choice} className="flex min-w-0 items-center gap-2">
-                        <input
-                          type="radio"
-                          name="link-workspace"
-                          checked={folder === choice}
-                          onChange={() => setFolder(choice)}
-                        />
-                        <span className="grid min-w-0 grid-cols-[minmax(0,1fr)]">
-                          <span className="truncate">{label}</span>
-                          {path !== null && (
-                            <span className="min-w-0 text-xs text-muted-foreground">
-                              <MiddleTruncate value={path} />
-                            </span>
-                          )}
-                        </span>
-                      </label>
-                    ))}
-                  </fieldset>
-                )}
-              </div>
-            )}
-            {direction && <p className="text-sm text-muted-foreground">{direction}</p>}
-            {error && (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
-            )}
-          </div>
+          )}
         </DialogPanel>
-        <DialogFooter>
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            Cancel
-          </Button>
-          <Button type="button" onClick={submit} disabled={peer === undefined || submitting}>
-            <Link2Icon /> {submitting ? "Linking…" : "Link"}
-          </Button>
-        </DialogFooter>
+        {pane === "this" || !remoteSupported ? (
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+              Cancel
+            </Button>
+            <Button type="button" onClick={submit} disabled={peer === undefined || submitting}>
+              <Link2Icon /> {submitting ? "Linking…" : "Link"}
+            </Button>
+          </DialogFooter>
+        ) : null}
       </DialogPopup>
     </Dialog>
   );

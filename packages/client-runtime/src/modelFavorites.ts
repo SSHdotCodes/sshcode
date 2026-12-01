@@ -23,7 +23,13 @@ export function favoritesByIdentity(
     string,
     Array<{ readonly environmentId: EnvironmentId; readonly favorite: ModelFavorite }>
   >();
-  for (const [environmentId, { providers, settings }] of configs) {
+  // The picker's own computer goes first, so its saved order leads and other computers' extra
+  // stars follow in theirs.
+  const pickerFirst = [...configs].sort(
+    ([left], [right]) =>
+      Number(right === pickerEnvironmentId) - Number(left === pickerEnvironmentId),
+  );
+  for (const [environmentId, { providers, settings }] of pickerFirst) {
     const drivers = new Map(providers.map((provider) => [provider.instanceId, provider.driver]));
     const favorites =
       settings.favorites ?? (environmentId === pickerEnvironmentId ? legacyFavorites : []);
@@ -53,9 +59,16 @@ export function favoriteModelOptions<T extends FavoriteOption>(
   legacyFavorites: ReadonlyArray<ModelFavorite>,
 ): ReadonlyArray<T> {
   const favorites = favoritesByIdentity(configs, pickerEnvironmentId, legacyFavorites);
-  return options.filter((option) =>
-    favorites.has(favoriteIdentity(option.providerDriver, option.selection.model)),
-  );
+  // In the order the user saved them (the one dragged on the Mac), not the catalog's. Accounts
+  // that share a star stay together, in catalog order.
+  const rank = new Map([...favorites.keys()].map((key, index) => [key, index]));
+  return options
+    .flatMap((option, index) => {
+      const saved = rank.get(favoriteIdentity(option.providerDriver, option.selection.model));
+      return saved === undefined ? [] : [{ option, saved, index }];
+    })
+    .sort((left, right) => left.saved - right.saved || left.index - right.index)
+    .map(({ option }) => option);
 }
 
 export function planModelFavoriteToggle(input: {

@@ -86,6 +86,7 @@ const purposes: Readonly<Record<string, string>> = {
   scheduled_task_runs: "List schedule outcomes",
   search_x: "Search X posts",
   show_card: "Show a native card",
+  t3_link_files: "Read a linked chat's folder",
   t3_pending_request_list: "List unanswered cards",
   t3_pending_request_read: "Read a question's options",
   t3_pending_request_respond: "Answer a question card",

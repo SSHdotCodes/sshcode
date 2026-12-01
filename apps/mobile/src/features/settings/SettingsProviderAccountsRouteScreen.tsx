@@ -147,6 +147,12 @@ function ProviderAccount({
     provider.status === "warning" &&
     provider.auth.status === "unknown" &&
     !usesCredentials;
+  // Ready with no account to show: it runs on a saved key or needs none.
+  const readyWithoutAccount =
+    !signedIn &&
+    provider.driver === "acpRegistry" &&
+    provider.status === "ready" &&
+    provider.auth.status === "unknown";
   const url =
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url
@@ -215,22 +221,26 @@ function ProviderAccount({
         <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
           {interaction?.type === "deviceCode"
             ? "Open the link and enter this code."
-            : active || state?.phase === "failed" || state?.phase === "cancelled"
-              ? state.message
-              : signedIn
-                ? "Signed in."
-                : isDiscovering
-                  ? "Discovering sign-in methods…"
-                  : needsExternalSetup
-                    ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
-                    : usesCredentials
-                      ? "Connect to load models"
-                      : signInUnchecked
-                        ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
-                        : muse
-                          ? (provider.message ??
-                            (canSignIn ? "Sign in on this computer." : "Muse is installed."))
-                          : "Connect this provider."}
+            : interaction?.type === "terminal"
+              ? "Complete sign-in in the terminal below."
+              : active || state?.phase === "failed" || state?.phase === "cancelled"
+                ? state.message
+                : signedIn
+                  ? "Signed in."
+                  : readyWithoutAccount
+                    ? "Ready."
+                    : isDiscovering
+                      ? "Discovering sign-in methods…"
+                      : needsExternalSetup
+                        ? "No in-app sign-in advertised. Follow the provider's docs to finish setup."
+                        : usesCredentials
+                          ? "Connect to load models"
+                          : signInUnchecked
+                            ? "Installed · Sign-in not checked. Checks on first chat, or sign in below."
+                            : muse
+                              ? (provider.message ??
+                                (canSignIn ? "Sign in on this computer." : "Muse is installed."))
+                              : "Connect this provider."}
         </Text>
         {signedIn && !active && provider.auth.email?.trim() ? (
           <ProviderAccountEmail key={provider.auth.email} email={provider.auth.email} />

@@ -4,6 +4,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
+  supportsRemoteThreadLinks,
   linkCandidates,
   linkDirectionNote,
   linkModelDisplayName,
@@ -21,6 +22,7 @@ import { AppText as Text, AppTextInput as TextInput } from "../../components/App
 import { ListChoiceRow } from "../../components/ListChoiceRow";
 import { ListRowLayout } from "../../components/ListRowLayout";
 import { ListSection } from "../../components/ListSection";
+import { SegmentedControl } from "../../components/SegmentedControl";
 import { uuidv4 } from "../../lib/uuid";
 import {
   useEnvironmentServerConfig,
@@ -32,6 +34,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { usePrivacyLabel, usePrivacyMode } from "../../state/use-privacy-mode";
 import { BotSheetFrame } from "../bots/BotSheetFrame";
+import { RemoteLinkPane } from "./RemoteLinkPane";
 
 type LinkChatParams = { readonly environmentId: string; readonly threadId: string };
 
@@ -43,16 +46,18 @@ export function LinkChatSheet({ route }: StaticScreenProps<LinkChatParams>) {
       ThreadId.make(route.params.threadId),
     ),
   );
-  const supported =
-    useEnvironmentServerConfig(source?.environmentId ?? null)?.environment.capabilities
-      .threadLinks === true;
+  const remoteSupported = supportsRemoteThreadLinks(
+    useEnvironmentServerConfig(source?.environmentId ?? null)?.environment.capabilities ?? {},
+  );
   if (source === null)
     return (
       <BotSheetFrame title="Link chats">
         <Text className="px-6 pt-6 text-base text-foreground-muted">This chat is gone.</Text>
       </BotSheetFrame>
     );
-  if (!supported)
+  // Starting a link needs the server's links with other computers (see phoneLinkMenuEntries);
+  // a stale route or deep link lands here without it.
+  if (!remoteSupported)
     return (
       <BotSheetFrame title="Link chats">
         <Text className="px-6 pt-6 text-base text-foreground-muted">
@@ -67,6 +72,7 @@ const EMPTY_PROVIDERS: ReadonlyArray<ServerProvider> = [];
 
 function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadShell }) {
   const navigation = useNavigation();
+  const [pane, setPane] = useState<"local" | "remote">("local");
   const [query, setQuery] = useState("");
   const [peerId, setPeerId] = useState<ThreadId | null>(null);
   const [folder, setFolder] = useState<LinkFolderChoice>("from");
@@ -75,6 +81,10 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const threads = useThreadShells();
+  const remoteSupported = supportsRemoteThreadLinks(
+    useEnvironmentServerConfig(source.environmentId)?.environment.capabilities ?? {},
+  );
+  const activePane = remoteSupported ? pane : "local";
   const projects = useProjects();
   const providers =
     useAtomValue(serverEnvironment.providersValueAtom(source.environmentId)) ?? EMPTY_PROVIDERS;
@@ -158,11 +168,15 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
   return (
     <BotSheetFrame
       title="Link chats"
-      action={{
-        label: submitting ? "Linking…" : "Link",
-        onPress: () => void submit(),
-        disabled: peer === undefined || submitting,
-      }}
+      action={
+        activePane === "local"
+          ? {
+              label: submitting ? "Linking…" : "Link",
+              onPress: () => void submit(),
+              disabled: peer === undefined || submitting,
+            }
+          : undefined
+      }
     >
       <ScrollView
         className="flex-1"
@@ -171,52 +185,68 @@ function LinkChatSheetContent({ source }: { readonly source: EnvironmentThreadSh
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="interactive"
       >
-        <ListSection>
-          <TextInput
-            value={query}
-            onChangeText={setQuery}
-            placeholder="Search chats"
-            accessibilityLabel="Search chats"
-            autoCapitalize="none"
-            autoCorrect={false}
-            clearButtonMode="while-editing"
-            className="px-4 py-3 text-base"
+        {remoteSupported ? (
+          <SegmentedControl
+            options={[
+              { value: "local", label: "This computer" },
+              { value: "remote", label: "Another computer" },
+            ]}
+            selected={pane}
+            onSelect={setPane}
+            role="tab"
           />
-        </ListSection>
-        <View className="gap-2">
-          <ListSection title="Choose a chat" separated>
-            {visibleCandidates.length === 0 ? (
-              <ListRowLayout
-                label={
-                  candidates.length === 0
-                    ? "No other chats are available to link."
-                    : "No matching chats"
-                }
-                disabled
-              />
-            ) : (
-              visibleCandidates.map((thread) => (
-                <ListChoiceRow
-                  key={thread.id}
-                  label={privateLabel("Chat", thread.id, thread.title)}
-                  description={`${shortFolder(directory(thread))} · ${modelLabel(thread)}`}
-                  selected={peerId === thread.id}
-                  onPress={() => {
-                    void Haptics.selectionAsync();
-                    setPeerId(thread.id);
-                    setFolder("from");
-                  }}
-                />
-              ))
-            )}
+        ) : null}
+        {activePane === "remote" ? <RemoteLinkPane source={source} /> : null}
+        {activePane === "local" ? (
+          <ListSection>
+            <TextInput
+              value={query}
+              onChangeText={setQuery}
+              placeholder="Search chats"
+              accessibilityLabel="Search chats"
+              autoCapitalize="none"
+              autoCorrect={false}
+              clearButtonMode="while-editing"
+              className="px-4 py-3 text-base"
+            />
           </ListSection>
-          {error ? (
-            <Text accessibilityRole="alert" className="px-2 text-sm text-danger-foreground">
-              {error}
-            </Text>
-          ) : null}
-        </View>
-        {peer ? (
+        ) : null}
+        {activePane === "local" ? (
+          <View className="gap-2">
+            <ListSection title="Choose a chat" separated>
+              {visibleCandidates.length === 0 ? (
+                <ListRowLayout
+                  label={
+                    candidates.length === 0
+                      ? "No other chats are available to link."
+                      : "No matching chats"
+                  }
+                  disabled
+                />
+              ) : (
+                visibleCandidates.map((thread) => (
+                  <ListChoiceRow
+                    key={thread.id}
+                    label={privateLabel("Chat", thread.id, thread.title)}
+                    description={`${shortFolder(directory(thread))} · ${modelLabel(thread)}`}
+                    selected={peerId === thread.id}
+                    onPress={() => {
+                      void Haptics.selectionAsync();
+                      setPeerId(thread.id);
+                      setFolder("from");
+                    }}
+                  />
+                ))
+              )}
+            </ListSection>
+            {error ? (
+              <Text accessibilityRole="alert" className="px-2 text-sm text-danger-foreground">
+                {error}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+        {activePane === "local" && peer ? (
           <View className="gap-2">
             <ListSection
               title="Shared folder"

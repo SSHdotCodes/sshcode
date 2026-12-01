@@ -1,8 +1,14 @@
 import { Link2Icon } from "lucide-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { linkedPeerIds } from "@t3tools/client-runtime/thread-links";
+import {
+  linkedChatsSummary,
+  linkedPeerIds,
+  remoteLinkPeerName,
+  supportsRemoteThreadLinks,
+  threadLinkEntries,
+} from "@t3tools/client-runtime/thread-links";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
-import { useLinkedThreadShell } from "~/state/entities";
+import { useLinkedThreadShell, useServerConfigs } from "~/state/entities";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function LinkedChatGlyph({ thread }: { readonly thread: EnvironmentThreadShell }) {
@@ -11,16 +17,40 @@ export function LinkedChatGlyph({ thread }: { readonly thread: EnvironmentThread
     peerId === undefined ? null : { environmentId: thread.environmentId, threadId: peerId },
   );
   const privateLabel = usePrivacyLabel();
-  const label =
-    peer === null ? "Linked chat" : `Linked with “${privateLabel("Chat", peer.id, peer.title)}”`;
+  const configs = useServerConfigs();
+  const remoteSupported = supportsRemoteThreadLinks(
+    configs.get(thread.environmentId)?.environment.capabilities ?? {},
+  );
+  const allEntries = threadLinkEntries(thread);
+  const entries = remoteSupported
+    ? allEntries
+    : allEntries.filter((entry) => entry.kind === "local");
+  if (entries.length === 0) return null;
+  const first = entries[0]!;
+  const firstName =
+    first.kind === "remote"
+      ? remoteLinkPeerName(first.remote)
+      : peer === null
+        ? null
+        : privateLabel("Chat", peer.id, peer.title);
+  const label = linkedChatsSummary(firstName, entries.length) ?? "Linked chat";
   return (
     <Tooltip>
       <TooltipTrigger
         render={
-          <span role="img" aria-label={label} className="inline-flex shrink-0 items-center" />
+          <span
+            role="img"
+            aria-label={label}
+            className="inline-flex shrink-0 items-center gap-0.5"
+          />
         }
       >
         <Link2Icon aria-hidden className="pointer-events-none size-3 text-muted-foreground" />
+        {entries.length > 1 ? (
+          <span aria-hidden className="text-3xs leading-none text-muted-foreground tabular-nums">
+            {entries.length}
+          </span>
+        ) : null}
       </TooltipTrigger>
       <TooltipPopup>{label}</TooltipPopup>
     </Tooltip>

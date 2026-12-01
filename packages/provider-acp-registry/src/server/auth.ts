@@ -5,22 +5,20 @@ import {
 } from "@t3tools/contracts";
 import type { AcpRegistrySettings } from "../settings.ts";
 import * as Crypto from "effect/Crypto";
-import * as NodeUtil from "node:util";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import type * as AcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
+import { runSignInTerminal } from "@t3tools/provider-core/server/signInTerminal";
 import {
   normalizeAcpRegistryAuthMethods,
   normalizeAcpRegistryWebUrl,
@@ -49,22 +47,6 @@ const appendDetail = (detail: string, reason: string): string => {
 export const formatFailureDetail = (detail: string, cause?: unknown): string => {
   const unwrapped = Cause.isCause(cause) ? Cause.squash(cause) : cause;
   return isAcpRequestError(unwrapped) ? appendDetail(detail, unwrapped.errorMessage) : detail;
-};
-
-const MAX_LOGIN_OUTPUT_LINES = 5;
-
-const lastPrintedLines = (output: string): string => {
-  const lines = NodeUtil.stripVTControlCharacters(output)
-    .split("\n")
-    .map((line) => line.trimEnd())
-    // A carriage return inside a line redraws it, so only the text after the last one is visible.
-    .map((line) => line.slice(line.lastIndexOf("\r") + 1).trim())
-    .filter((line) => line.length > 0)
-    .slice(-MAX_LOGIN_OUTPUT_LINES)
-    .join(" ");
-  return lines.length > MAX_ERROR_MESSAGE_LENGTH
-    ? `…${lines.slice(-MAX_ERROR_MESSAGE_LENGTH).trimStart()}`
-    : lines;
 };
 
 type Runtime = Pick<
@@ -206,93 +188,6 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
         )
     : discoverMethods;
 
-  const runTerminal = Effect.fnUntraced(function* (
-    resolved: AcpRegistrySupport.ResolvedAcpRegistryAgent,
-    method: Extract<AcpSchema.AuthMethod, { readonly type: "terminal" }>,
-    context: ProviderAuthFlow.ProviderAuthFlowContext,
-  ) {
-    if (Option.isNone(pty))
-      return yield* failure(
-        "start",
-        "Interactive provider login is unavailable on this environment.",
-      );
-    const exited = yield* Deferred.make<number>();
-    const output = yield* Queue.sliding<string>(64);
-    const process = yield* pty.value
-      .spawn({
-        shell: resolved.spawn.command,
-        args: [...resolved.spawn.args, ...(method.args ?? [])],
-        cwd: options.cwd,
-        cols: 80,
-        rows: 24,
-        env: stripAcpBridgeEnvironment({
-          ...options.environment,
-          ...resolved.spawn.env,
-          ...method.env,
-        }),
-      })
-      .pipe(
-        Effect.mapError((cause) =>
-          failure("start", "Could not open the provider sign-in terminal.", cause),
-        ),
-      );
-    // Kept in the callback so output that arrives just before exit is not lost to the reader.
-    let printed = "";
-    const detachData = process.onData((data) => {
-      printed = (printed + data).slice(-4_096);
-      Queue.offerUnsafe(output, data.slice(-16_384));
-    });
-    const detachExit = process.onExit(({ exitCode }) => {
-      Deferred.doneUnsafe(exited, Effect.succeed(exitCode));
-    });
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        detachData();
-        detachExit();
-        try {
-          process.kill();
-        } catch {
-          /* The login process may already have exited. */
-        }
-      }),
-    );
-    let transcript = "";
-    let outputOffset = 0;
-    const update = () =>
-      context.setInteraction(
-        { type: "terminal", id: "terminal", output: transcript, outputOffset },
-        (response) =>
-          response.type === "terminal"
-            ? Effect.try({
-                try: () => {
-                  if (response.size) process.resize(response.size.cols, response.size.rows);
-                  if (response.data) process.write(response.data);
-                },
-                catch: () =>
-                  failure("respond", "The provider sign-in terminal is no longer available."),
-              })
-            : Effect.void,
-      );
-    yield* update();
-    yield* Queue.take(output).pipe(
-      Effect.flatMap((data) => {
-        outputOffset += data.length;
-        transcript = (transcript + data).slice(-16_384);
-        return update();
-      }),
-      Effect.forever,
-      Effect.forkScoped,
-    );
-    if ((yield* Deferred.await(exited)) !== 0)
-      return yield* failure(
-        "start",
-        appendDetail(
-          "The provider login command did not finish successfully.",
-          lastPrintedLines(printed),
-        ),
-      );
-  });
-
   const authenticate = (methodId: string, context: ProviderAuthFlow.ProviderAuthFlowContext) =>
     Effect.gen(function* () {
       if (!options.settings.enabled)
@@ -343,7 +238,35 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
             return yield* failure("start", "The agent no longer advertises this sign-in method.");
           if (method.type === "terminal") {
             yield* Scope.close(runtimeScope, Exit.void);
-            yield* runTerminal(resolved, method, context).pipe(Effect.scoped);
+            if (Option.isNone(pty))
+              return yield* failure(
+                "start",
+                "Interactive provider login is unavailable on this environment.",
+              );
+            const { exitCode, lastLines } = yield* runSignInTerminal({
+              pty: pty.value,
+              instanceId: options.instanceId,
+              command: resolved.spawn.command,
+              args: [...resolved.spawn.args, ...(method.args ?? [])],
+              cwd: options.cwd,
+              env: stripAcpBridgeEnvironment({
+                ...options.environment,
+                ...resolved.spawn.env,
+                ...method.env,
+              }),
+              context,
+            }).pipe(Effect.scoped);
+            if (exitCode !== 0) {
+              const printed = lastLines.join(" ");
+              const detail =
+                printed.length > MAX_ERROR_MESSAGE_LENGTH
+                  ? `…${printed.slice(-MAX_ERROR_MESSAGE_LENGTH).trimStart()}`
+                  : printed;
+              return yield* failure(
+                "start",
+                appendDetail("The provider login command did not finish successfully.", detail),
+              );
+            }
             // Terminal login is a separate invocation. Reconnect after it exits so
             // the ACP process reads the credentials its login command persisted.
             const verifiedRuntime = yield* makeRuntime(unscopedAcpSpawn(resolved.spawn));

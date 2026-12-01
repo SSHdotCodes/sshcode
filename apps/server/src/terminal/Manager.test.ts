@@ -1131,6 +1131,9 @@ it.layer(
         "1200 millis",
       );
 
+      expect(yield* manager.hasRunningThreadCommand!("thread-1")).toBe(true);
+      expect(yield* manager.hasRunningThreadCommand!("another-chat")).toBe(false);
+
       inspect = { hasRunningSubprocess: false, childCommand: null, processIds: [] };
       yield* waitFor(
         Effect.map(getEvents, (events) =>
@@ -1143,6 +1146,7 @@ it.layer(
         ),
         "1200 millis",
       );
+      expect(yield* manager.hasRunningThreadCommand!("thread-1")).toBe(false);
     }),
   );
 

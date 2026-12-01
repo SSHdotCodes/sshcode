@@ -1,6 +1,6 @@
 import {
   linkedPeerPrompt,
-  linkById,
+  liveLinkById,
   linksOf,
   prepareThreadLinkAwareness,
   quietHistoryFrame,
@@ -635,7 +635,7 @@ export const layer: Layer.Layer<
               message);
         if (
           providerMessage.linkedPeer !== undefined &&
-          linkById(projection.thread, providerMessage.linkedPeer.linkId) === undefined
+          liveLinkById(projection.thread, providerMessage.linkedPeer.linkId) === undefined
         ) {
           yield* settleRunBeforeStart({
             signal: "link-unlinked",

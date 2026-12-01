@@ -271,10 +271,12 @@ function baseSnapshot(
     readonly previousModels?: ReadonlyArray<ServerProviderModel>;
   },
 ): ServerProvider {
+  const savedIconUrl = resolveOfficialAcpRegistryIconUrl(input.settings.registryIconUrl);
   const iconUrl =
     input.settings.source === "local"
-      ? null
+      ? savedIconUrl
       : (resolveOfficialAcpRegistryIconUrl(input.probe?.probe.icon) ??
+        savedIconUrl ??
         officialAcpRegistryIconUrlForAgentId(input.settings.agentId));
   return {
     instanceId: input.instanceId,

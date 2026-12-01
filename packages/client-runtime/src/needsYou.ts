@@ -17,7 +17,7 @@ import * as DateTime from "effect/DateTime";
 
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { failureNeedsYou, UNOPENED_FAILURE_ATTENTION_MS } from "./state/threadInbox.ts";
-import { threadLinksOf } from "./threadLinks.ts";
+import { remoteHeldNeedsYouText, remoteLinkPeerName, threadLinksOf } from "./threadLinks.ts";
 
 /**
  * Overview's "Needs you" list: one row per thing that waits on the person,
@@ -33,6 +33,8 @@ export const NEEDS_YOU_KINDS = [
   "failed",
   "restart-stopped",
   "link-paused",
+  "remote-link-request",
+  "remote-held",
   "sign-in",
   "scheduled-task",
   "monitor-died",
@@ -58,6 +60,10 @@ export type NeedsYouAction =
   | { readonly type: "continue"; readonly label: "Continue" }
   | { readonly type: "continue-link"; readonly label: "Continue"; readonly linkId: CommandId }
   | { readonly type: "unlink"; readonly label: "Unlink"; readonly linkId: CommandId }
+  | { readonly type: "remote-approve"; readonly label: "Approve"; readonly linkId: CommandId }
+  | { readonly type: "remote-decline"; readonly label: "Decline"; readonly linkId: CommandId }
+  | { readonly type: "remote-deliver-held"; readonly label: "Deliver"; readonly linkId: CommandId }
+  | { readonly type: "remote-discard-held"; readonly label: "Discard"; readonly linkId: CommandId }
   | { readonly type: "sign-in"; readonly label: "Sign in" }
   | { readonly type: "run-now"; readonly label: "Run now" }
   | { readonly type: "outside-agent"; readonly label: "Review" }
@@ -95,6 +101,8 @@ export interface NeedsYouRow {
 export interface NeedsYouEnvironment {
   readonly environmentId: EnvironmentId;
   readonly includePausedLinks?: boolean;
+  /** Server advertises threadLinksRemote; without it remote rows are hidden entirely. */
+  readonly includeRemoteLinks?: boolean;
   readonly shells: ReadonlyArray<EnvironmentThreadShell>;
   /** The server's list; null while it loads or when the server predates it. */
   readonly items: ReadonlyArray<NeedsYouItem> | null;
@@ -344,6 +352,53 @@ export function needsYouEnvironmentRows(
     };
   };
 
+  for (const shell of environment.includeRemoteLinks === true ? environment.shells : []) {
+    if (!isLive(shell)) continue;
+    for (const link of threadLinksOf(shell)) {
+      const remote = link.remote;
+      if (remote === undefined) continue;
+      const name = remoteLinkPeerName(remote);
+      if (remote.state === "pending" && remote.role === "host") {
+        rows.push({
+          ...base,
+          key: `${environmentId}:remote-request:${link.id}`,
+          kind: "remote-link-request",
+          threadId: shell.id,
+          openThreadId: shell.id,
+          title: `Link request from “${name}”`,
+          providerInstanceId: null,
+          text: `“${name}” wants to link with this chat.`,
+          since: now,
+          actions: [
+            { type: "remote-approve", label: "Approve", linkId: link.id },
+            { type: "remote-decline", label: "Decline", linkId: link.id },
+            OPEN,
+          ],
+          shell,
+        });
+      }
+      if ((remote.heldCount ?? 0) > 0) {
+        rows.push({
+          ...base,
+          key: `${environmentId}:remote-held:${link.id}:${remote.heldCount}`,
+          kind: "remote-held",
+          threadId: shell.id,
+          openThreadId: shell.id,
+          title: shell.title,
+          providerInstanceId: null,
+          text: remoteHeldNeedsYouText(remote.heldCount ?? 0, name),
+          since: now,
+          actions: [
+            { type: "remote-deliver-held", label: "Deliver", linkId: link.id },
+            { type: "remote-discard-held", label: "Discard", linkId: link.id },
+            OPEN,
+          ],
+          shell,
+        });
+      }
+    }
+  }
+
   if (environment.includePausedLinks) {
     for (const shell of environment.shells) {
       if (!isLive(shell)) continue;
@@ -590,6 +645,8 @@ const KIND_WORDS: Record<NeedsYouKind, string> = {
   failed: "Failed",
   "restart-stopped": "Interrupted",
   "link-paused": "Link paused",
+  "remote-link-request": "Link request",
+  "remote-held": "Held message",
   "sign-in": "Sign-in",
   "scheduled-task": "Scheduled task",
   "monitor-died": "Monitor",

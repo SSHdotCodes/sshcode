@@ -9,10 +9,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
@@ -34,13 +37,55 @@ export const MAX_UNCHANGED_REFRESH_INTERVALS = 6;
 
 /**
  * A check that failed says nothing about the provider, and nobody may be
- * looking at provider status to ask again, so an installed provider left in
- * `error` is checked again after these waits, whether or not anyone is
- * looking. After the last one the plain rules apply.
+ * looking at provider status to ask again, so a provider left in `error` is
+ * checked again after these waits, whether or not anyone is looking. After
+ * the last one the plain rules apply. That includes one whose program was not
+ * there yet: on another computer the server starts first and its tools are
+ * installed a minute later, and it kept saying "not available" until someone
+ * opened the provider list.
  */
 export const ERROR_RECHECK_WAITS_MS: ReadonlyArray<number> = [30_000, 120_000, 600_000];
 
-const inError = (snapshot: ServerProvider) => snapshot.installed && snapshot.status === "error";
+const inError = (snapshot: ServerProvider) => snapshot.status === "error";
+
+interface SignInFileFingerprint {
+  readonly path: string;
+  readonly exists: boolean;
+  readonly size: string | null;
+  readonly mtimeMs: number | null;
+}
+
+const missingSignInFile = (path: string): SignInFileFingerprint => ({
+  path,
+  exists: false,
+  size: null,
+  mtimeMs: null,
+});
+
+const signInFileFingerprint = (
+  fileSystem: FileSystem.FileSystem,
+  path: string,
+): Effect.Effect<SignInFileFingerprint> =>
+  fileSystem.stat(path).pipe(
+    Effect.map((info) => ({
+      path,
+      exists: true,
+      size: info.size.toString(),
+      mtimeMs: Option.getOrNull(info.mtime)?.getTime() ?? null,
+    })),
+    // A missing folder or file means the account file is absent, never a watch failure.
+    Effect.catch(() => Effect.succeed(missingSignInFile(path))),
+  );
+
+const sameSignInFileFingerprints = (
+  previous: ReadonlyArray<SignInFileFingerprint>,
+  next: ReadonlyArray<SignInFileFingerprint>,
+) => JSON.stringify(previous) === JSON.stringify(next);
+
+const signInFilePathsEffect = (
+  paths: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>,
+): Effect.Effect<ReadonlyArray<string>> =>
+  Effect.isEffect(paths) ? (paths as Effect.Effect<ReadonlyArray<string>>) : Effect.succeed(paths);
 
 /** What a check found, without the times it was read at. */
 const snapshotFindings = (snapshot: ServerProvider): string =>
@@ -77,6 +122,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   readonly refreshInterval?: Duration.Input;
   readonly refreshOnInterval?: boolean | ((snapshot: ServerProvider) => boolean);
   readonly checkProviderOnSettingsChange?: (previous: Settings, next: Settings) => boolean;
+  /** Sign-in files to stat every 30 seconds; a changed size, modification time, or existence refreshes once. */
+  readonly signInFiles?: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>;
 }): Effect.fn.Return<
   ManagedServerProvider,
   ServerSettingsError,
@@ -309,6 +356,43 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     const nextSettings = yield* input.getSettings;
     return yield* applySnapshot(nextSettings, { forceRefresh: true });
   });
+
+  if (input.signInFiles !== undefined) {
+    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+    if (Option.isSome(fileSystemOption)) {
+      const fileSystem = fileSystemOption.value;
+      const fingerprintsRef = yield* Ref.make<ReadonlyArray<SignInFileFingerprint> | null>(null);
+      const readSignInFilePaths = signInFilePathsEffect(input.signInFiles);
+      const pollSignInFiles = Effect.gen(function* () {
+        const enabled = (yield* Ref.get(snapshotStateRef)).snapshot.enabled;
+        if (!enabled) {
+          yield* Ref.set(fingerprintsRef, null);
+          return;
+        }
+        const paths = yield* readSignInFilePaths.pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>)),
+        );
+        const uniquePaths = [...new Set(paths)].sort();
+        const next = yield* Effect.all(
+          uniquePaths.map((path) => signInFileFingerprint(fileSystem, path)),
+          { concurrency: "unbounded" },
+        );
+        const previous = yield* Ref.getAndSet(fingerprintsRef, next);
+        const samePaths =
+          previous !== null &&
+          previous.length === next.length &&
+          previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
+        if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
+          yield* refreshSnapshot().pipe(Effect.ignoreCause({ log: true }));
+        }
+      });
+      yield* Stream.fromEffectSchedule(pollSignInFiles, Schedule.spaced("30 seconds")).pipe(
+        Stream.runDrain,
+        Effect.ignoreCause({ log: true }),
+        Effect.forkScoped,
+      );
+    }
+  }
 
   const periodicRefresh = Effect.gen(function* () {
     const before = snapshotFindings((yield* Ref.get(snapshotStateRef)).snapshot);

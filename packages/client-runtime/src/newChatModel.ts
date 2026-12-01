@@ -1,9 +1,18 @@
 import {
   resolveProjectProviderInstanceEnabled,
+  ProviderInstanceId,
+  type EnvironmentId,
+  type HarnessDefaultsState,
   type ModelSelection,
   type ProjectId,
   type ServerConfig as T3ServerConfig,
 } from "@t3tools/contracts";
+import {
+  resolveNewChatModelSelection,
+  resolveProjectSettings,
+} from "@t3tools/shared/projectSettings";
+
+import { usedModels } from "@t3tools/shared/continueOnModel";
 
 export function findCatalogModel(
   provider: T3ServerConfig["providers"][number] | undefined,
@@ -53,7 +62,7 @@ export function resolveProvidersEnabledForProject(
 /** Find the same model in the destination catalog before applying its option constraints. */
 export function matchNewTaskModelOnComputer(
   config: Pick<T3ServerConfig, "providers" | "settings">,
-  projectId: ProjectId,
+  projectId: ProjectId | null,
   selection: ModelSelection,
   sourceDriver: string | null,
 ): ModelSelection | null {
@@ -111,7 +120,7 @@ export interface UsedModelChoice {
  */
 export function usedModelOnComputer(
   config: Pick<T3ServerConfig, "providers" | "settings">,
-  projectId: ProjectId,
+  projectId: ProjectId | null,
   used: ReadonlyArray<UsedModelChoice>,
 ): ModelSelection | null {
   for (const { selection, driver } of used) {
@@ -126,4 +135,72 @@ export function usedModelOnComputer(
     if (matched) return matched;
   }
   return null;
+}
+
+/**
+ * The models the owner starts chats with, on any computer, most used first. Each carries the
+ * harness of the account it ran on, read from that chat's own computer.
+ */
+export function draftComputerUsedModels(
+  chats: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly source: { readonly createdBy: string };
+    readonly createdAt: string;
+    readonly modelSelection: ModelSelection;
+  }>,
+  configs: ReadonlyMap<EnvironmentId, Pick<T3ServerConfig, "providers">>,
+  now: number,
+): ReadonlyArray<UsedModelChoice> {
+  const drivers = new Map<string, string>();
+  for (const chat of chats) {
+    const id = chat.modelSelection.instanceId;
+    if (drivers.has(id)) continue;
+    const driver = configs
+      .get(chat.environmentId)
+      ?.providers.find((provider) => provider.instanceId === id)?.driver;
+    if (driver !== undefined) drivers.set(id, driver);
+  }
+  return usedModels(
+    chats.map((chat) => ({
+      createdBy: chat.source.createdBy,
+      createdAt: Date.parse(chat.createdAt),
+      modelSelection: chat.modelSelection,
+    })),
+    now,
+  ).map((entry) => ({
+    selection: {
+      instanceId: ProviderInstanceId.make(entry.instanceId),
+      model: entry.model,
+      ...(entry.options ? { options: entry.options } : {}),
+    },
+    driver: drivers.get(entry.instanceId) ?? null,
+  }));
+}
+
+export function resolveDraftComputerModel(
+  config: Pick<T3ServerConfig, "providers" | "settings">,
+  project: { readonly id: ProjectId; readonly defaultModelSelection: ModelSelection | null } | null,
+  selection: ModelSelection,
+  sourceDriver: string | null,
+  harnessDefaults: HarnessDefaultsState | null,
+  used: ReadonlyArray<UsedModelChoice> = [],
+) {
+  const projectId = project?.id ?? null;
+  const matched = matchNewTaskModelOnComputer(config, projectId, selection, sourceDriver);
+  if (matched) return { kind: "matched" as const, selection: matched };
+
+  const usual = usedModelOnComputer(config, projectId, used);
+  if (usual) return { kind: "fallback" as const, selection: usual };
+
+  const providers = resolveProvidersEnabledForProject(config, projectId);
+  const projectDefault = resolveProjectSettings(config.settings, projectId, project).settings
+    .defaultModelSelection;
+  return {
+    kind: "fallback" as const,
+    selection: resolveNewChatModelSelection({
+      providers,
+      harnessDefaults,
+      fallbackSelection: projectDefault,
+    }),
+  };
 }

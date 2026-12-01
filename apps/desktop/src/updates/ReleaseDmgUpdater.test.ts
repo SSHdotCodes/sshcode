@@ -363,6 +363,61 @@ describe("createReleaseDmgUpdater", () => {
     );
   });
 
+  it("finds the update from the release page when GitHub limits API calls from this network", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-limit-"));
+    roots.push(root);
+    const app = NodePath.join(root, "Applications", "SSHCode.app");
+    await NodeFSP.mkdir(NodePath.join(app, "Contents", "MacOS"), { recursive: true });
+    const appUpdateYml = NodePath.join(root, "app-update.yml");
+    await NodeFSP.writeFile(appUpdateYml, "owner: SSHdotCodes\nrepo: sshcode\nprovider: github\n");
+    let pageAnswers = true;
+    const asked: Array<string> = [];
+    const updater = createReleaseDmgUpdater({
+      fetch: (async (url: string, init?: RequestInit) => {
+        asked.push(url);
+        if (url.startsWith("https://api.github.com/")) {
+          return new Response("rate limit exceeded", { status: 403 });
+        }
+        if (url === "https://github.com/SSHdotCodes/sshcode/releases/latest") {
+          expect(init?.redirect).toBe("manual");
+          return pageAnswers
+            ? new Response(null, {
+                status: 302,
+                headers: { location: "https://github.com/SSHdotCodes/sshcode/releases/tag/v0.1.1" },
+              })
+            : new Response("unavailable", { status: 503 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as unknown as typeof globalThis.fetch,
+      run: async () => "",
+      spawnDetached: () => {},
+      quit: () => {},
+      currentVersion: () => "0.1.0",
+      arch: "arm64",
+      execPath: NodePath.join(app, "Contents", "MacOS", "SSHCode"),
+      pid: 4242,
+      appUpdateYmlPath: appUpdateYml,
+      updatesDir: () => NodePath.join(root, "updates"),
+    });
+    const available: Array<unknown> = [];
+    updater.on("update-available", (info: unknown) => available.push(info));
+
+    await updater.checkForUpdates();
+    expect(available).toEqual([
+      { version: "0.1.1", releaseNotes: undefined, releaseDate: undefined },
+    ]);
+    // The image and checksum are asked for by the names the release workflow gives them.
+    await expect(updater.downloadUpdate()).rejects.toThrow("GitHub answered 404");
+    expect(asked).toContain(
+      "https://github.com/SSHdotCodes/sshcode/releases/download/v0.1.1/SSHCode-0.1.1-arm64.dmg.sha256",
+    );
+
+    pageAnswers = false;
+    await expect(updater.checkForUpdates()).rejects.toThrow(
+      "GitHub is limiting update checks from this network right now. Try again in an hour.",
+    );
+  });
+
   it("install script restores the original app cleanly when moving the staged app leaves a partial target", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "release-updater-script-"));
     roots.push(root);

@@ -272,6 +272,25 @@ function workspaceOf(items: ReadonlyArray<OrchestrationV2TurnItem>) {
   };
 }
 
+export function selectLegacyImportHistory(input: {
+  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly threadId: ThreadId;
+  readonly budget: number;
+}) {
+  const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
+  return {
+    coverage,
+    ...selectHistory({
+      messages: input.items.flatMap((item) => {
+        const message = handoffMessage(item);
+        return message === null ? [] : [message];
+      }),
+      coverage,
+      budget: input.budget,
+    }),
+  };
+}
+
 const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffService.layer")(
   function* () {
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -308,15 +327,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
                 }),
             ),
           );
-        const coverage = handoffCoverage({ ...input, coveredRunOrdinals: { from: 1, to: 1 } });
-        const selected = selectHistory({
-          messages: input.items.flatMap((item) => {
-            const message = handoffMessage(item);
-            return message === null ? [] : [message];
-          }),
-          coverage,
-          budget: tokenCap,
-        });
+        const selected = selectLegacyImportHistory({ ...input, budget: tokenCap });
         return {
           id: handoffId,
           transferId: null,
@@ -331,7 +342,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
           summaryText: makeLegacyImportSummary(input.items),
           history: {
             messages: selected.messages,
-            coverage,
+            coverage: selected.coverage,
             omittedItems: selected.omittedItems,
             omittedItemIds: selected.omittedItemIds,
           },

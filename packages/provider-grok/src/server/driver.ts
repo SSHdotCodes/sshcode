@@ -34,6 +34,8 @@ import {
   resolveGrokHomePath,
 } from "./home.ts";
 import { discoverGrokSkills } from "./skills.ts";
+import { makeGrokAuth } from "./auth.ts";
+import { grokProbeEnvironment } from "./probeEnvironment.ts";
 import {
   makeCachedProviderMaintenanceResolution,
   makePackageManagedProviderMaintenanceResolver,
@@ -178,6 +180,14 @@ export const GrokDriver: ProviderDriver<
         accentColor,
         continuationGroupKey: continuationIdentity.continuationKey,
       });
+      const stampSnapshot: typeof stampIdentity = (draft) =>
+        stampIdentity({
+          ...draft,
+          auth: { ...draft.auth, canLogout: false },
+          ...(draft.enabled && draft.installed
+            ? { setup: { canAuthenticate: true, canInstall: false } }
+            : {}),
+        });
       const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
         resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
           binaryPath: effectiveConfig.binaryPath,
@@ -227,7 +237,7 @@ export const GrokDriver: ProviderDriver<
               )
             : Effect.succeed(snapshot),
         ),
-        Effect.map(stampIdentity),
+        Effect.map(stampSnapshot),
         Effect.provideService(HttpClient.HttpClient, httpClient),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -242,8 +252,9 @@ export const GrokDriver: ProviderDriver<
         streamSettings: snapshotSettings.streamSettings,
         haveSettingsChanged: haveProviderSnapshotSettingsChanged,
         initialSnapshot: (settings) =>
-          buildInitialGrokProviderSnapshot(settings.provider).pipe(Effect.map(stampIdentity)),
+          buildInitialGrokProviderSnapshot(settings.provider).pipe(Effect.map(stampSnapshot)),
         checkProvider,
+        signInFiles: [path.join(processEnv.GROK_HOME, "auth.json")],
         enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
           resolveMaintenance().pipe(
             Effect.flatMap((maintenanceCapabilities) =>
@@ -286,6 +297,31 @@ export const GrokDriver: ProviderDriver<
                 ),
               ),
             ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })));
+      const signInEnvironment = grokProbeEnvironment(processEnv);
+      const auth = yield* makeGrokAuth({
+        instanceId,
+        binaryPath: effectiveConfig.binaryPath,
+        environment: signInEnvironment,
+        cwd,
+        authPath: path.join(processEnv.GROK_HOME, "auth.json"),
+        checkCanSignIn: snapshot.getSnapshot.pipe(
+          Effect.map(
+            (current) =>
+              current.enabled && current.installed && current.setup?.canAuthenticate === true,
+          ),
+        ),
+        refresh: snapshot.refresh,
+      }).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ProviderDriverError({
+              driver: DRIVER_KIND,
+              instanceId,
+              detail: "Failed to build Grok sign-in.",
+              cause,
+            }),
+        ),
+      );
 
       return {
         instanceId,
@@ -297,6 +333,7 @@ export const GrokDriver: ProviderDriver<
         snapshot,
         snapshotForCwd,
         orchestrationAdapter,
+        auth,
         textGeneration,
         ...(enabled
           ? {

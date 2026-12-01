@@ -9,7 +9,7 @@ export function LinkedChatHeaderTitle(props: {
   readonly title: string;
   readonly linkedLabel: string;
   readonly maxWidth?: number;
-  readonly onOpenPeer: () => void;
+  readonly onOpenLinked: () => void;
 }) {
   const { color: headerColor } = useResolveClassNames("text-header-foreground");
   const label = props.linkedLabel;
@@ -29,10 +29,11 @@ export function LinkedChatHeaderTitle(props: {
         accessibilityRole="button"
         accessibilityLabel={label}
         accessibilityHint="Opens the linked chat"
-        onPress={props.onOpenPeer}
+        onPress={props.onOpenLinked}
         hitSlop={6}
         className="flex-row items-center gap-1 active:opacity-60"
       >
+        {/* With two or more links the label itself is the count ("2 linked chats"). */}
         <SymbolView name="link" size={11} tintColorClassName="accent-foreground-muted" />
         <Text className="shrink text-[12px] leading-4 text-foreground-muted" numberOfLines={1}>
           {label}

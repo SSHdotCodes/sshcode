@@ -676,25 +676,46 @@ export function validateAndNormalizeCardInput(raw: unknown): CardValidationResul
 
 const ANY_PREFIX_SHOW_CARD = /(?:^|(?:__|[:./\- ]))show_card$/i;
 
-function unwrapToolInput(value: unknown): unknown {
+/**
+ * A tool item's input with any provider wrapper taken off, and the wrapper's server and tool
+ * names when it had one. Cursor stores `{ providerIdentifier, toolName, args }`, ACP/Codex may
+ * store `{ server, tool, arguments }`; other providers store the arguments themselves. A JSON
+ * string is parsed first; one that does not parse has no input.
+ */
+export function unwrapToolCall(value: unknown): {
+  readonly input: unknown;
+  readonly server?: string;
+  readonly tool?: string;
+} {
   let current = value;
   if (typeof current === "string") {
     try {
       current = JSON.parse(current);
     } catch {
-      return undefined;
+      return { input: undefined };
     }
   }
-  if (!isRecord(current)) return current;
-  // Cursor stores `{ toolName, args }`, ACP/Codex may store `{ server, tool, arguments }`.
+  if (!isRecord(current)) return { input: current };
   if (typeof current.toolName === "string" && isRecord(current.args)) {
-    return current.args;
+    return {
+      input: current.args,
+      tool: current.toolName,
+      ...(typeof current.providerIdentifier === "string"
+        ? { server: current.providerIdentifier }
+        : {}),
+    };
   }
   if (typeof current.tool === "string" && isRecord(current.arguments)) {
-    return current.arguments;
+    return {
+      input: current.arguments,
+      tool: current.tool,
+      ...(typeof current.server === "string" ? { server: current.server } : {}),
+    };
   }
-  return current;
+  return { input: current };
 }
+
+const unwrapToolInput = (value: unknown): unknown => unwrapToolCall(value).input;
 
 /** True when a dynamic tool item represents a `show_card` call under any MCP prefix or via `t3_tool`. */
 export function isShowCardToolCall(toolName: string | null | undefined, input?: unknown): boolean {

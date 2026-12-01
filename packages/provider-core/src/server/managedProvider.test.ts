@@ -6,11 +6,16 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as ByteSize from "effect/ByteSize";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -127,6 +132,103 @@ function layerProviderHost(input: {
 const layerAlwaysRunTest = layerProviderHost({ runBackgroundWork: true });
 const layerNeverRunTest = layerProviderHost({ runBackgroundWork: false });
 
+interface WatchedSignInFile {
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+const signInFileInfo = (file: WatchedSignInFile): FileSystem.File.Info => ({
+  type: "File",
+  mtime: Option.some(DateTime.toDateUtc(DateTime.makeUnsafe(file.mtimeMs))),
+  atime: Option.none(),
+  birthtime: Option.none(),
+  dev: 1,
+  ino: Option.none(),
+  mode: 0o100644,
+  nlink: Option.none(),
+  uid: Option.none(),
+  gid: Option.none(),
+  rdev: Option.none(),
+  size: ByteSize.bytes(file.size),
+  blksize: Option.none(),
+  blocks: Option.none(),
+});
+
+const makeSignInWatchFixture = Effect.fnUntraced(function* (input: {
+  readonly enabled: boolean;
+  readonly initialFile?: WatchedSignInFile;
+}) {
+  const watchedPath = "/provider-home/auth.json";
+  const file = yield* Ref.make<WatchedSignInFile | undefined>(input.initialFile);
+  const statCalls = yield* Ref.make(0);
+  const openCalls = yield* Ref.make(0);
+  const checkCalls = yield* Ref.make(0);
+  const initialCheckDone = yield* Deferred.make<void>();
+  const fileSystem = FileSystem.makeNoop({
+    stat: (path) =>
+      Effect.gen(function* () {
+        yield* Ref.update(statCalls, (count) => count + 1);
+        if (path !== watchedPath) {
+          return yield* PlatformError.systemError({
+            _tag: "NotFound",
+            module: "FileSystem",
+            method: "stat",
+            description: "Unexpected path",
+            pathOrDescriptor: path,
+          });
+        }
+        const current = yield* Ref.get(file);
+        if (current === undefined) {
+          return yield* PlatformError.systemError({
+            _tag: "NotFound",
+            module: "FileSystem",
+            method: "stat",
+            description: "Missing sign-in file",
+            pathOrDescriptor: path,
+          });
+        }
+        return signInFileInfo(current);
+      }),
+    open: (path) =>
+      Ref.update(openCalls, (count) => count + 1).pipe(
+        Effect.andThen(
+          Effect.die(new Error(`The sign-in watch opened ${path}; it may only stat it`)),
+        ),
+      ),
+    readFile: (path) =>
+      Ref.update(openCalls, (count) => count + 1).pipe(
+        Effect.andThen(
+          Effect.die(new Error(`The sign-in watch read ${path}; it may only stat it`)),
+        ),
+      ),
+    readFileString: (path) =>
+      Ref.update(openCalls, (count) => count + 1).pipe(
+        Effect.andThen(
+          Effect.die(new Error(`The sign-in watch read ${path}; it may only stat it`)),
+        ),
+      ),
+  });
+  const provider = yield* makeManagedServerProvider<TestSettings>({
+    resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+    getSettings: Effect.succeed({ enabled: input.enabled }),
+    streamSettings: Stream.empty,
+    haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+    initialSnapshot: () => Effect.succeed({ ...initialSnapshot, enabled: input.enabled }),
+    checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+      Effect.tap((count) =>
+        count === 1
+          ? Deferred.succeed(initialCheckDone, undefined).pipe(Effect.ignore)
+          : Effect.void,
+      ),
+      Effect.as({ ...refreshedSnapshot, enabled: input.enabled }),
+    ),
+    refreshInterval: "1 hour",
+    signInFiles: [watchedPath],
+  }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+  const passPoll = TestClock.adjust("30 seconds").pipe(Effect.andThen(Effect.yieldNow));
+  return { provider, file, statCalls, openCalls, checkCalls, initialCheckDone, passPoll };
+});
+
 const enrichedSnapshotSecond: ServerProvider = {
   ...refreshedSnapshotSecond,
   checkedAt: "2026-04-10T00:00:04.000Z",
@@ -221,6 +323,52 @@ describe("makeManagedServerProvider", () => {
         // Ready, and nobody looking: no more checks.
         yield* TestClock.adjust("1 hour");
         assert.strictEqual(yield* Ref.get(checkCalls), 2);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("finds a provider whose program was installed after the first check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // The first check ran before the program existed (a tool installed after the server
+        // started); the next one finds it. Nobody is looking at provider status.
+        const missing: ServerProvider = {
+          ...refreshedSnapshot,
+          installed: false,
+          version: null,
+          status: "error",
+          auth: { status: "unknown" },
+          message: "Local ACP executable is not available on this environment's PATH.",
+        };
+        const checkCalls = yield* Ref.make(0);
+        const initialCheckDone = yield* Deferred.make<void>();
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Ref.updateAndGet(checkCalls, (count) => count + 1).pipe(
+            Effect.tap((count) =>
+              count === 1
+                ? Deferred.succeed(initialCheckDone, undefined).pipe(Effect.ignore)
+                : Effect.void,
+            ),
+            Effect.map((count) => (count < 3 ? missing : refreshedSnapshot)),
+          ),
+          refreshInterval: "5 minutes",
+        });
+
+        yield* Deferred.await(initialCheckDone);
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("31 seconds");
+        assert.strictEqual(yield* Ref.get(checkCalls), 2);
+        assert.strictEqual((yield* provider.getSnapshot).installed, false);
+        yield* TestClock.adjust("2 minutes");
+        assert.strictEqual(yield* Ref.get(checkCalls), 3);
+        assert.strictEqual((yield* provider.getSnapshot).status, "ready");
+        yield* TestClock.adjust("1 hour");
+        assert.strictEqual(yield* Ref.get(checkCalls), 3);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
   );
@@ -935,5 +1083,95 @@ describe("makeManagedServerProvider", () => {
           assert.strictEqual(switched.usageLimits?.unavailable?.reason, "probeFailed");
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect("refreshes once for a sign-in file size change and once for a time-only change", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeSignInWatchFixture({
+          enabled: true,
+          initialFile: { size: 3, mtimeMs: 1_000 },
+        });
+        yield* Effect.yieldNow;
+        yield* Deferred.await(fixture.initialCheckDone);
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
+
+        yield* Ref.set(fixture.file, { size: 4, mtimeMs: 1_000 });
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 2);
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 2);
+
+        yield* Ref.set(fixture.file, { size: 4, mtimeMs: 2_000 });
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 3);
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 3);
+        assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("refreshes once when a sign-in file appears and once when it disappears", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeSignInWatchFixture({ enabled: true });
+        yield* Effect.yieldNow;
+        yield* Deferred.await(fixture.initialCheckDone);
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
+
+        yield* Ref.set(fixture.file, { size: 3, mtimeMs: 1_000 });
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 2);
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 2);
+
+        yield* Ref.set(fixture.file, undefined);
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 3);
+        yield* fixture.passPoll;
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 3);
+        assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("does not refresh while sign-in files are unchanged across many polls", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeSignInWatchFixture({
+          enabled: true,
+          initialFile: { size: 3, mtimeMs: 1_000 },
+        });
+        yield* Effect.yieldNow;
+        yield* Deferred.await(fixture.initialCheckDone);
+        const initialStatCalls = yield* Ref.get(fixture.statCalls);
+        for (let index = 0; index < 5; index += 1) {
+          yield* fixture.passPoll;
+        }
+        assert.strictEqual((yield* Ref.get(fixture.statCalls)) > initialStatCalls + 3, true);
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
+        assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
+
+  it.effect("never stats sign-in files for a disabled provider", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fixture = yield* makeSignInWatchFixture({
+          enabled: false,
+          initialFile: { size: 3, mtimeMs: 1_000 },
+        });
+        yield* Effect.yieldNow;
+        yield* Deferred.await(fixture.initialCheckDone);
+        for (let index = 0; index < 5; index += 1) {
+          yield* fixture.passPoll;
+        }
+        assert.strictEqual(yield* Ref.get(fixture.statCalls), 0);
+        assert.strictEqual(yield* Ref.get(fixture.checkCalls), 1);
+        assert.strictEqual(yield* Ref.get(fixture.openCalls), 0);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
   );
 });

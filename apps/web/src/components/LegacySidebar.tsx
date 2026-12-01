@@ -2,10 +2,14 @@ import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
 import { isSplittableChat, useOpenChatBeside } from "../hooks/useOpenChatBeside";
 import { useSplitChatStore } from "../splitChatStore";
 import { LinkChatDialogFor, useUnlinkChat } from "./chat/LinkChatDialog";
+import { RemoteLinkSettingsDialog } from "./chat/RemoteLinkSettingsDialog";
 import {
   linkedPeerIds,
-  threadLinkMenuItems,
-  threadLinkWith,
+  parseThreadLinkActionId,
+  supportsRemoteThreadLinks,
+  threadLinkActionMenuItems,
+  threadLinkEntries,
+  threadLinkEntryById,
 } from "@t3tools/client-runtime/thread-links";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "../state/server";
@@ -58,6 +62,7 @@ import { CSS } from "@dnd-kit/utilities";
 import {
   AuthOrchestrationOperateScope,
   AuthPreviewOperateScope,
+  type CommandId,
   type ContextMenuItem,
   type EnvironmentId,
   ProjectId,
@@ -840,7 +845,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
             </a>
           ) : null}
           {threadStatus && <ThreadStatusLabel status={threadStatus} />}
-          {linkedPeerIds(thread).length > 0 ? <LinkedChatGlyph thread={thread} /> : null}
+          {threadLinkEntries(thread).length > 0 ? <LinkedChatGlyph thread={thread} /> : null}
           {canOperateThread && !privacy && renamingThreadKey === threadKey ? (
             <input
               ref={handleRenameInputRef}
@@ -1225,6 +1230,10 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
   const serverConfigs = useServerConfigs();
   const unlinkChat = useUnlinkChat();
   const [linkDialogFor, setLinkDialogFor] = useState<ScopedThreadRef | null>(null);
+  const [linkSettingsFor, setLinkSettingsFor] = useState<{
+    readonly threadRef: ScopedThreadRef;
+    readonly linkId: CommandId;
+  } | null>(null);
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const {
@@ -2383,16 +2392,24 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         AuthOrchestrationOperateScope,
       );
       // This layout has no guest sharing item, so Link follows Open beside.
-      const supportsLink =
-        serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLinks === true;
-      const linkItems = threadLinkMenuItems({
+      const capabilities = serverConfigs.get(thread.environmentId)?.environment.capabilities;
+      const supportsLink = capabilities?.threadLinks === true;
+      const linkItems = threadLinkActionMenuItems({
         thread,
         supported: supportsLink,
+        remoteSupported: supportsRemoteThreadLinks(capabilities ?? {}),
         permitted:
           supportsLink &&
           appAtomRegistry.get(
             serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
           ),
+        localPeerLabel: (peerThreadId) => {
+          const peer = readThreadShell({
+            environmentId: thread.environmentId,
+            threadId: peerThreadId,
+          });
+          return peer === null ? null : privateLabel("Chat", peer.id, peer.title);
+        },
       });
       const clicked = await api.contextMenu.show(
         [
@@ -2421,17 +2438,21 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         await openBeside(threadRef);
         return;
       }
-      if (clicked === "open-linked-chat") {
-        const peerId = linkedPeerIds(thread)[0];
-        if (peerId === undefined) return;
-        const peerRef = { environmentId: thread.environmentId, threadId: peerId };
+      const linkAction = typeof clicked === "string" ? parseThreadLinkActionId(clicked) : null;
+      if (linkAction?.action === "open") {
+        const entry =
+          linkAction.linkId === ""
+            ? threadLinkEntries(thread).find((candidate) => candidate.kind === "local")
+            : threadLinkEntryById(thread, linkAction.linkId);
+        if (entry?.kind !== "local") return;
+        const peerRef = { environmentId: thread.environmentId, threadId: entry.peerThreadId };
         // Side by side with this chat when both can split, otherwise just go to it.
         if (isSplittableChat(threadRef) && isSplittableChat(peerRef))
           await openBeside(peerRef, threadRef);
         else await navigateToThread(peerRef);
         return;
       }
-      if (clicked === "link-chat" || clicked === "unlink-chat") {
+      if (linkAction !== null) {
         // The grant can change while the native menu is open.
         if (
           !appAtomRegistry.get(
@@ -2439,11 +2460,15 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
           )
         )
           return;
-        if (clicked === "link-chat") setLinkDialogFor(threadRef);
+        if (linkAction.action === "link-chat") setLinkDialogFor(threadRef);
+        else if (linkAction.action === "settings")
+          setLinkSettingsFor({ threadRef, linkId: linkAction.linkId as CommandId });
         else {
-          const peerId = linkedPeerIds(thread)[0];
-          const link = peerId === undefined ? undefined : threadLinkWith(thread, peerId);
-          if (link !== undefined) unlinkChat(threadRef, link.id);
+          const entry =
+            linkAction.linkId === ""
+              ? threadLinkEntries(thread)[0]
+              : threadLinkEntryById(thread, linkAction.linkId);
+          if (entry !== undefined) unlinkChat(threadRef, entry.link.id);
         }
         return;
       }
@@ -2560,6 +2585,17 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
     <>
       {linkDialogFor ? (
         <LinkChatDialogFor threadRef={linkDialogFor} onClose={() => setLinkDialogFor(null)} />
+      ) : null}
+      {linkSettingsFor ? (
+        <RemoteLinkSettingsDialog
+          environmentId={linkSettingsFor.threadRef.environmentId}
+          threadId={linkSettingsFor.threadRef.threadId}
+          linkId={linkSettingsFor.linkId}
+          open
+          onOpenChange={(open) => {
+            if (!open) setLinkSettingsFor(null);
+          }}
+        />
       ) : null}
       <div className="group/project-header relative">
         <SidebarMenuButton

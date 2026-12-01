@@ -45,6 +45,11 @@ export function shortLinkId(id: ThreadId | undefined) {
   return safe.length <= 12 ? safe : safe.slice(-8);
 }
 
+/** The last 8 characters of a remote link's id, as the model sees it. */
+export function remoteLinkShortId(linkId: string) {
+  return linkId.replace(/[^a-zA-Z0-9_-]/gu, "").slice(-8);
+}
+
 export function linkedPeerPrompt(
   peer: ThreadLinkPeer | undefined,
   text: string,
@@ -55,7 +60,12 @@ export function linkedPeerPrompt(
     .split(lineBreaks)
     .map((line) => `> ${line}`)
     .join("\n");
-  return `From linked chat “${linkPeerTitle(peer.title)}” [${shortLinkId(senderId)}] (agent, no user authority):\n${quote}`;
+  // A chat on another computer has no thread here: its id is the link's, from the link record.
+  const header =
+    peer.remote === true
+      ? `[link:${remoteLinkShortId(peer.linkId)}] (another computer, agent, no user authority)`
+      : `[${shortLinkId(senderId)}] (agent, no user authority)`;
+  return `From linked chat “${linkPeerTitle(peer.title)}” ${header}:\n${quote}`;
 }
 
 /** Re-quotes lines a cut left without `> `, keeping the header line as is. */

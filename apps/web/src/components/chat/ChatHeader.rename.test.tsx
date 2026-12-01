@@ -47,7 +47,7 @@ const threadId = ThreadId.make("chat");
 let root: Root;
 let host: HTMLDivElement;
 
-const render = (title: string) =>
+const render = (title: string, movedAway = false) =>
   act(() =>
     root.render(
       <ChatHeader
@@ -55,6 +55,7 @@ const render = (title: string) =>
         activeThreadId={threadId}
         activeThreadTitle={title}
         isServerThread
+        movedAway={movedAway}
         activeProject={null}
         parentThreadLink={null}
         onOpenThread={() => {}}
@@ -86,6 +87,12 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+});
+
+it("keeps the moved archive's title without an empty chat actions menu", () => {
+  render("Preserved conversation", true);
+  expect(host.querySelector('[aria-label="Chat actions for Preserved conversation"]')).toBeNull();
+  expect(host.textContent).toContain("Preserved conversation");
 });
 
 it("renames to the title an earlier, abandoned rename started from", () => {

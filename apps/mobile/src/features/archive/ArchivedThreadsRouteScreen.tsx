@@ -1,10 +1,14 @@
+import { archiveLoadNotice } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useMemo, useState } from "react";
 
-import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+import {
+  useRemoteConnectionStatus,
+  useSavedRemoteConnections,
+} from "../../state/use-remote-environment-registry";
 import { useArchivedThreadListActions } from "../home/useThreadListActions";
 import {
   ArchivedThreadsScreen,
@@ -45,7 +49,23 @@ export function ArchivedThreadsRouteScreen() {
       ),
     [environments],
   );
-  const { error, isLoading, refresh, snapshots } = useArchivedThreadSnapshots(environmentIds);
+  const { failedEnvironmentIds, isLoading, refresh, snapshots } =
+    useArchivedThreadSnapshots(environmentIds);
+  const { connectedEnvironments } = useRemoteConnectionStatus();
+  // A computer that is asleep or out of reach is not an error: say it in one quiet line.
+  const notice = useMemo(
+    () =>
+      archiveLoadNotice({
+        failedEnvironmentIds,
+        connectedEnvironmentIds: new Set(
+          connectedEnvironments
+            .filter((environment) => environment.connectionState === "connected")
+            .map((environment) => environment.environmentId),
+        ),
+        labels: environmentLabels,
+      }),
+    [connectedEnvironments, environmentLabels, failedEnvironmentIds],
+  );
   const groups = useMemo(
     () =>
       buildArchivedThreadGroups({
@@ -75,7 +95,8 @@ export function ArchivedThreadsRouteScreen() {
   return (
     <ArchivedThreadsScreen
       environments={environments}
-      error={error}
+      error={notice.error}
+      offlineNote={notice.offline}
       groups={groups}
       isLoading={isLoading}
       onDeleteThread={confirmDeleteThread}

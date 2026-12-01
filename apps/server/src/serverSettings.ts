@@ -165,11 +165,13 @@ const normalizeServerSettings = (
   );
 
 export function redactServerSettingsForClient(settings: ServerSettings): ServerSettings {
-  return mapSettingsSecrets(settings, (secret) =>
+  const redacted = mapSettingsSecrets(settings, (secret) =>
     secret.sensitive
       ? { value: "", redacted: secret.redacted || secret.value.length > 0 }
       : { value: secret.value, redacted: false },
   );
+  // Always present for clients: its absence tells them this server has no such setting.
+  return { ...redacted, remoteLinks: settings.remoteLinks === true };
 }
 
 export function applyProviderInstanceMutation(
@@ -239,7 +241,8 @@ export class ServerSettingsService extends Context.Service<
 
     /**
      * Settings read without provider secrets, so a secret read never fails it: instance
-     * enablement (config flags, project overrides) and the levels that shape agent rules.
+     * enablement (config flags, project overrides), the levels that shape agent rules, and the
+     * remote links switch.
      */
     readonly getProviderPolicy: Effect.Effect<
       Pick<
@@ -249,6 +252,7 @@ export class ServerSettingsService extends Context.Service<
         | "subagentGrading"
         | "agentBehavior"
         | "modelRankings"
+        | "remoteLinks"
       >,
       ServerSettingsError
     >;

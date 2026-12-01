@@ -478,6 +478,42 @@ it.layer(NodeServices.layer)("casual voice mode service", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("keeps choices another writer saved while it ran when it saves a rewrite", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "voice-copied-" });
+      const file = `${dir}/userdata/casual-voice-v1.json`;
+      yield* fs.makeDirectory(`${dir}/userdata`, { recursive: true });
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({ version: 1, backend: providerBackend, chats: {}, entries: [] }),
+      );
+      const service = yield* acquire(dir, () => Effect.succeed({ output: decisions(original) }));
+      // Another computer's copy replaces the choices while this server runs.
+      const copied = {
+        ...cloudBackend("cloud-model"),
+        modelSelection: { instanceId, model: "copied-model" },
+      };
+      yield* fs.writeFileString(
+        file,
+        JSON.stringify({
+          version: 1,
+          backend: copied,
+          mode: "cloud",
+          saveTraining: false,
+          chats: {},
+          entries: [],
+        }),
+      );
+      yield* service.request({ action: "rewrite", threadId, messageId });
+      const saved = JSON.parse(yield* fs.readFileString(file));
+      expect(saved.backend).toEqual(copied);
+      expect(saved.mode).toBe("cloud");
+      expect(saved.saveTraining).toBe(false);
+      expect(saved.entries).toHaveLength(1);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("stores medium effort for a picked cloud model and sends it on the rewrite", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

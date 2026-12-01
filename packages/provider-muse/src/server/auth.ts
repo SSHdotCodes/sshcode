@@ -1,8 +1,12 @@
 import { ProviderSetupError, type ProviderInstanceId } from "@t3tools/contracts";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
+import { runSignInTerminal } from "@t3tools/provider-core/server/signInTerminal";
+import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -43,6 +47,7 @@ export const makeMuseAuth = Effect.fn("makeMuseAuth")(function* (options: {
   readonly timeoutMs?: number;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const pty = yield* Effect.serviceOption(PtyAdapter.PtyAdapter);
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const problem = (detail: string, operation = "start") =>
@@ -63,48 +68,88 @@ export const makeMuseAuth = Effect.fn("makeMuseAuth")(function* (options: {
     logout: unsupportedLogout,
     authenticate: (_, context) =>
       Effect.gen(function* () {
-        const spawn = yield* resolveSpawnCommand(options.binaryPath, ["login"], {
-          env: options.environment,
-        }).pipe(Effect.mapError(failed));
-        const child = yield* spawner
-          .spawn(
-            ChildProcess.make(spawn.command, spawn.args, {
-              shell: spawn.shell,
-              env: options.environment,
-              extendEnv: false,
-              cwd: options.cwd,
-              forceKillAfter: "2 seconds",
-            }),
-          )
-          .pipe(Effect.mapError(failed));
+        const firstOutput = yield* Deferred.make<void>();
+        const deviceCode =
+          yield* Deferred.make<NonNullable<ReturnType<typeof parseMuseDeviceCode>>>();
         let output = "";
-        let published = false;
-        const [exitCode] = yield* Effect.all(
-          [
-            child.exitCode,
-            child.all.pipe(
-              Stream.decodeText(),
-              Stream.runForEach((chunk) =>
-                Effect.gen(function* () {
-                  if (published) return;
-                  output = `${output}${chunk}`.slice(-8192);
-                  const complete = output.lastIndexOf("\n");
-                  if (complete === -1) return;
-                  const code = parseMuseDeviceCode(output.slice(0, complete + 1));
-                  if (!code) return;
-                  output = "";
-                  published = true;
-                  yield* context.setInteraction({
-                    type: "deviceCode",
-                    id: context.flowId,
-                    ...code,
-                  });
-                }),
-              ),
+        let foundCode = false;
+        const onOutput = (chunk: string) => {
+          if (!chunk || foundCode) return;
+          Deferred.doneUnsafe(firstOutput, Effect.void);
+          output = (output + chunk).slice(-8192);
+          const complete = output.lastIndexOf("\n");
+          if (complete === -1) return;
+          const code = parseMuseDeviceCode(output.slice(0, complete + 1));
+          if (!code) return;
+          output = "";
+          foundCode = true;
+          Deferred.doneUnsafe(deviceCode, Effect.succeed(code));
+        };
+        const run = Effect.gen(function* () {
+          yield* Deferred.await(deviceCode).pipe(
+            Effect.flatMap((code) =>
+              context.setInteraction({ type: "deviceCode", id: context.flowId, ...code }),
             ),
-          ],
-          { concurrency: "unbounded" },
-        ).pipe(Effect.mapError(failed));
+            Effect.forkScoped,
+          );
+          const spawn = yield* resolveSpawnCommand(options.binaryPath, ["login"], {
+            env: options.environment,
+          }).pipe(Effect.mapError(failed));
+          if (Option.isSome(pty)) {
+            const result = yield* runSignInTerminal({
+              pty: pty.value,
+              instanceId: options.instanceId,
+              command: spawn.shell ? (options.environment.ComSpec ?? "cmd.exe") : spawn.command,
+              args: spawn.shell ? ["/d", "/s", "/c", spawn.command] : spawn.args,
+              cwd: options.cwd,
+              env: options.environment,
+              context: {
+                setInteraction: (interaction, respond) =>
+                  Effect.suspend(() =>
+                    foundCode ? Effect.void : context.setInteraction(interaction, respond),
+                  ),
+              },
+              onOutput,
+              showTerminal: Deferred.await(firstOutput).pipe(
+                Effect.andThen(Effect.sleep("8 seconds")),
+                Effect.flatMap(() => (foundCode ? Effect.never : Effect.void)),
+              ),
+            });
+            return result.exitCode;
+          }
+
+          const child = yield* spawner
+            .spawn(
+              ChildProcess.make(spawn.command, spawn.args, {
+                shell: spawn.shell,
+                env: options.environment,
+                extendEnv: false,
+                cwd: options.cwd,
+                forceKillAfter: "2 seconds",
+              }),
+            )
+            .pipe(Effect.mapError(failed));
+          const [exitCode] = yield* Effect.all(
+            [
+              child.exitCode,
+              child.all.pipe(
+                Stream.decodeText(),
+                Stream.runForEach((chunk) => Effect.sync(() => onOutput(chunk))),
+              ),
+            ],
+            { concurrency: "unbounded" },
+          ).pipe(Effect.mapError(failed));
+          return exitCode;
+        });
+        const noOutput = Deferred.await(firstOutput).pipe(
+          Effect.timeoutOption("20 seconds"),
+          Effect.flatMap((printed) =>
+            Option.isNone(printed)
+              ? Effect.fail(problem("Muse did not show a sign-in code. Start sign-in again."))
+              : Effect.never,
+          ),
+        );
+        const exitCode = yield* Effect.raceFirst(run, noOutput).pipe(Effect.scoped);
         if (exitCode !== 0) return yield* failed();
         yield* context.verifying;
         yield* options.refresh;

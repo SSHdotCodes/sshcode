@@ -62,6 +62,7 @@ import * as KeepAwake from "./background/KeepAwake.ts";
 import * as NonBlockingSpawner from "./process/NonBlockingSpawner.ts";
 import * as ServerConfig from "./config.ts";
 import * as ControlListener from "./control/ControlListener.ts";
+import * as LinkServices from "./link/LinkServices.ts";
 import * as E2eDeviceStore from "./e2e/E2eDeviceStore.ts";
 import * as E2eEnrollment from "./e2e/E2eEnrollment.ts";
 import * as E2eRequire from "./e2e/E2eRequire.ts";
@@ -1290,6 +1291,9 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
+      // Links to other computers. Without a host (guest sharing) this server accepts invites
+      // and dials out, but cannot create invites.
+      Layer.provideMerge(LinkServices.layer),
       // One instance: the sign-in page registers requests the app's RPCs answer.
       Layer.provideMerge(OutsideAgents.layer.pipe(Layer.provideMerge(McpOAuth.layer))),
       // The connect routes and the startup/shutdown link work share one instance.

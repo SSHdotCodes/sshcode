@@ -206,6 +206,30 @@ export interface AcpRegistryIndex {
 const decodeRegistryIndexEnvelope = Schema.decodeUnknownEffect(AcpRegistryIndexEnvelope);
 const decodeRegistryAgent = Schema.decodeUnknownOption(AcpRegistryAgent);
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+/** Read a recently fetched entry from disk without making a registry request. */
+export const readFreshAcpRegistryAgent = Effect.fn("readFreshAcpRegistryAgent")(function* (
+  cacheDir: string,
+  agentId: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const registry = path.join(cacheDir, "acp-registry", "registry.json");
+  return yield* Effect.gen(function* () {
+    const info = yield* fs.stat(registry);
+    if (info.type !== "File" || info.size > MAX_REGISTRY_BYTES || Option.isNone(info.mtime)) return;
+    const age = (yield* Clock.currentTimeMillis) - info.mtime.value.getTime();
+    if (age < 0 || age >= REGISTRY_SEARCH_MAX_AGE_MS) return;
+    const envelope = yield* fs
+      .readFileString(registry)
+      .pipe(Effect.flatMap(decodeJson), Effect.flatMap(decodeRegistryIndexEnvelope));
+    for (const candidate of envelope.agents) {
+      const agent = decodeRegistryAgent(candidate);
+      if (Option.isSome(agent) && agent.value.id === agentId) return agent.value;
+    }
+  }).pipe(Effect.orElseSucceed(() => undefined));
+});
+
 const decodeNpmPackageManifest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(NpmPackageManifest),
 );

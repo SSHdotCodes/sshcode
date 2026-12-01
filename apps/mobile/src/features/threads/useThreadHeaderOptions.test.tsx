@@ -168,12 +168,14 @@ function Header(props: {
   readonly title?: string;
   readonly onMergeBack?: () => void;
   readonly usesNativeHeaderGlass?: boolean;
+  readonly onArchiveChat?: () => void;
 }) {
   return (
     <ThreadHeader
       title={props.title ?? "Thread"}
       subtitle=""
       usesNativeHeaderGlass={props.usesNativeHeaderGlass ?? true}
+      onArchiveChat={props.onArchiveChat}
       sideChat={{ label: "Open side chat", onOpen: () => {} }}
       gitControls={{
         environmentId: "environment-1",
@@ -237,6 +239,18 @@ afterEach(() => {
 });
 
 describe("ThreadHeader", () => {
+  it("puts Archive in the More menu", () => {
+    const archive = vi.fn();
+    render(<Header gitStatus={null} onArchiveChat={archive} />);
+    const menu = harness.renderedRightItems
+      .at(-1)
+      ?.find((item) => item.identifier === "thread-right-more") as
+      | { menu: { items: Array<{ label: string; onPress: () => void }> } }
+      | undefined;
+    expect(menu?.menu.items.map((item) => item.label)).toEqual(["Archive chat"]);
+    act(() => menu?.menu.items[0]?.onPress());
+    expect(archive).toHaveBeenCalledOnce();
+  });
   it("updates native chrome when switching harnesses and clears overrides when disabled", () => {
     for (const driver of ["grok", "claudeAgent"]) {
       const scope = resolveMobileHarnessTheme(

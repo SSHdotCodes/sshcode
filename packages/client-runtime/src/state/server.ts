@@ -1100,6 +1100,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "thread-links:command",
       tag: WS_METHODS.threadLinksCommand,
     }),
+    threadLinksRemote: createEnvironmentRpcCommand(runtime, {
+      label: "thread-links:remote",
+      tag: WS_METHODS.threadLinksRemote,
+    }),
     chatTabsCommand: createEnvironmentRpcCommand(runtime, {
       label: "chat-tabs:command",
       tag: WS_METHODS.chatTabsCommand,

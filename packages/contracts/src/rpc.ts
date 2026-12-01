@@ -26,7 +26,12 @@ import {
   ClaudeRcError,
 } from "./claudeRc.ts";
 import { ApiKeyMetadata, ApiKeyManageInput, ApiKeyError } from "./apiKey.ts";
-import { ThreadLinkCommand, ThreadLinkError } from "./threadLinks.ts";
+import {
+  ThreadLinkCommand,
+  ThreadLinkError,
+  ThreadRemoteLinkCommand,
+  ThreadRemoteLinkResult,
+} from "./threadLinks.ts";
 import { ChatTabsCommand, ChatTabsError } from "./chatTabs.ts";
 import {
   ChatControlsCommand,
@@ -521,6 +526,7 @@ export const WS_METHODS = {
   teamBoardSubscribe: "teamBoard.subscribe",
   teamBoardPost: "teamBoard.post",
   threadLinksCommand: "threadLinks.command",
+  threadLinksRemote: "threadLinks.remote",
   sharedSkillsList: "sharedSkills.list",
   overviewNeedsYou: "overview.needsYou",
   sharedSkillsCommand: "sharedSkills.command",
@@ -1680,6 +1686,12 @@ const WsThreadLinksCommandRpc = Rpc.make(WS_METHODS.threadLinksCommand, {
   error: Schema.Union([ThreadLinkError, EnvironmentAuthorizationError]),
 });
 
+const WsThreadLinksRemoteRpc = Rpc.make(WS_METHODS.threadLinksRemote, {
+  payload: ThreadRemoteLinkCommand,
+  success: ThreadRemoteLinkResult,
+  error: Schema.Union([ThreadLinkError, EnvironmentAuthorizationError]),
+});
+
 const WsOverviewNeedsYouRpc = Rpc.make(WS_METHODS.overviewNeedsYou, {
   payload: NeedsYouInput,
   success: NeedsYouSnapshot,
@@ -2637,6 +2649,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsTeamBoardSubscribeRpc,
   WsTeamBoardPostRpc,
   WsThreadLinksCommandRpc,
+  WsThreadLinksRemoteRpc,
   WsSharedSkillsListRpc,
   WsOverviewNeedsYouRpc,
   WsSharedSkillsCommandRpc,

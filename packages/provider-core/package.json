@@ -111,6 +111,10 @@
       "types": "./src/server/providerAuthFlow.ts",
       "import": "./src/server/providerAuthFlow.ts"
     },
+    "./server/signInTerminal": {
+      "types": "./src/server/signInTerminal.ts",
+      "import": "./src/server/signInTerminal.ts"
+    },
     "./server/ProviderContinuationRequests": {
       "types": "./src/server/ProviderContinuationRequests.ts",
       "import": "./src/server/ProviderContinuationRequests.ts"

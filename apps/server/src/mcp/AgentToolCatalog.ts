@@ -210,6 +210,8 @@ export function agentToolListForScope(
   const eagerCards = cardsAreEager(scope?.thread?.threadId, settings.agentBehavior);
   const showCards =
     eagerCards || !compact || deferred !== undefined || settings.agentBehavior.tokens === "low";
+  const showLinkFiles =
+    !compact || deferred !== undefined || settings.agentBehavior.tokens !== "default";
   return {
     compact,
     deferred,
@@ -217,6 +219,7 @@ export function agentToolListForScope(
     visible: (name: string) =>
       name !== T3_MCP_DISPATCH_TOOL &&
       (name !== "show_card" || showCards) &&
+      (name !== "t3_link_files" || showLinkFiles) &&
       (name !== "merge_task" ||
         !compact ||
         deferred !== undefined ||

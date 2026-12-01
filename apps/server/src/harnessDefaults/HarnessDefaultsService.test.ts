@@ -74,6 +74,31 @@ describe("HarnessDefaultsService", () => {
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
+  it.effect("starts an update from the file another writer saved while it ran", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const file = path.join(config.stateDir, "harness-defaults.json");
+      const service = yield* openService;
+      const codex = ProviderInstanceId.make("codex");
+      const claude = ProviderInstanceId.make("claudeAgent");
+      yield* service.update({ harnesses: { [codex]: { model: "old-model" } } });
+      // Another computer's copy replaces the file under the running server.
+      yield* fs.writeFileString(
+        file,
+        `${JSON.stringify({ defaultHarness: claude, harnesses: { [claude]: { model: "copied" } } })}\n`,
+      );
+      yield* service.update({ harnesses: { [codex]: { model: "new-model" } } });
+      const expected = {
+        defaultHarness: claude,
+        harnesses: { [claude]: { model: "copied" }, [codex]: { model: "new-model" } },
+      };
+      expect(yield* decodeDefaults(yield* fs.readFileString(file))).toEqual(expected);
+      expect(yield* snapshot(service)).toEqual(expected);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
   it.effect("sets corrupt storage aside and starts empty rather than blocking startup", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

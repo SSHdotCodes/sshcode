@@ -259,6 +259,7 @@ export class TerminalManager extends Context.Service<
      */
     /** A terminal still running a command. */
     readonly hasBusyTerminal?: Effect.Effect<boolean>;
+    readonly hasRunningThreadCommand?: (threadId: string) => Effect.Effect<boolean>;
     /** A live terminal can still write files under this workspace. */
     readonly hasOpenInWorkspace?: (directory: string) => Effect.Effect<boolean>;
     readonly subscribeMetadata: (
@@ -3508,6 +3509,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         }
         return false;
       }),
+    hasRunningThreadCommand: (threadId) =>
+      sessionsForThread(threadId).pipe(
+        Effect.map((sessions) =>
+          sessions.some((session) => session.status === "running" && session.hasRunningSubprocess),
+        ),
+      ),
     hasBusyTerminal: SynchronizedRef.get(managerStateRef).pipe(
       Effect.map((state) =>
         [...state.sessions.values()].some(

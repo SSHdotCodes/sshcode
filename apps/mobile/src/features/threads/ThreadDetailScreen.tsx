@@ -10,7 +10,12 @@ import { type TimelineJumpRequest } from "@t3tools/client-runtime/state/thread-s
 import type { ThreadFindAnchorReader } from "./thread-find";
 import { ComparisonMembers } from "./ComparisonMembers";
 import { discordAvatarIdentity } from "@t3tools/shared/discordProfile";
-import type { OrchestrationV2ProviderTurnGeneration, OrchestrationV2Run } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ProviderTurnGeneration,
+  OrchestrationV2Run,
+  ThreadMovedFrom,
+  ThreadMovedTo,
+} from "@t3tools/contracts";
 import { CasualVoiceControl } from "../discord/CasualVoiceControl";
 import { useCasualVoiceActive, useUiMode } from "../discord/useUiMode";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
@@ -92,6 +97,7 @@ import {
   sideChatKindForDriver,
 } from "@t3tools/contracts";
 import { delegatedChildQuestionIsForParent } from "./delegatedChildQuestion";
+import { RemoteLinkCards } from "./RemoteLinkCards";
 import type { QueuedRunEdit } from "../../state/queued-run-edit";
 import type { FollowUpBehavior } from "../../lib/followUpBehavior";
 import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
@@ -222,6 +228,8 @@ export interface ThreadDetailScreenProps {
   readonly setupWorkingStartedAt?: string | null;
   readonly canOperateThread: boolean;
   readonly selectedThread: EnvironmentThreadShell;
+  readonly movedTo?: ThreadMovedTo | undefined;
+  readonly movedFrom?: ThreadMovedFrom | undefined;
   /**
    * Read thread details through this, not `selectedThread.id`: it stays null until
    * a queued creation reaches the server; see `useThreadSelection`.
@@ -1818,6 +1826,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       />
                     </Animated.View>
                   ) : null}
+                  <RemoteLinkCards thread={props.selectedThread} />
                   {usageLimitsReport && activeUserInputRequestId === null ? (
                     <Animated.View
                       className="shrink-0 px-4 pb-3"

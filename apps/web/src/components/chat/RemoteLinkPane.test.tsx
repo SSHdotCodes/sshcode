@@ -1,0 +1,166 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { Cause } from "effect";
+import { AsyncResult } from "effect/reactivity";
+import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+
+const state = vi.hoisted(() => ({
+  guestSharing: true as boolean | undefined,
+  invites: undefined as "ok" | "no-guest-address" | "encryption-required" | undefined,
+  command: vi.fn<(input: unknown) => Promise<unknown>>(),
+}));
+
+vi.mock("~/state/entities", () => ({
+  useServerConfigs: () =>
+    new Map([
+      [
+        "mac",
+        {
+          environment: {
+            capabilities: {
+              ...(state.guestSharing === undefined ? {} : { guestSharing: state.guestSharing }),
+              threadLinksRemoteInvites: state.invites,
+            },
+          },
+        },
+      ],
+    ]),
+}));
+vi.mock("~/state/use-atom-command", () => ({ useAtomCommand: () => state.command }));
+vi.mock("~/hooks/useCopyToClipboard", () => ({ writeTextToClipboard: vi.fn() }));
+
+import { RemoteLinkPane } from "./RemoteLinkPane";
+
+const source = {
+  id: ThreadId.make("source"),
+  environmentId: EnvironmentId.make("mac"),
+} as unknown as EnvironmentThreadShell;
+
+let container: HTMLDivElement;
+let root: Root;
+
+function render() {
+  act(() => root.render(<RemoteLinkPane source={source} />));
+}
+function button(name: string) {
+  const result = [...container.querySelectorAll("button")].find(
+    (candidate) => candidate.textContent?.trim() === name,
+  );
+  if (!result) throw new Error(`Missing button: ${name}`);
+  return result;
+}
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  state.guestSharing = true;
+  state.invites = "ok";
+  state.command.mockReset();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+it.each([
+  [
+    "no-guest-address",
+    "This computer needs a guest address before it can invite another computer.",
+  ],
+  [
+    "encryption-required",
+    'Turn off "require end-to-end encryption" to link with another computer.',
+  ],
+] as const)(
+  "offers no invite while the server says %s, says why, and keeps paste",
+  (invites, line) => {
+    // Bug covered: the pane offered Create invite from guest-sharing state the server's invite
+    // capability did not agree with, so the button could only fail (review 2 L4).
+    state.invites = invites;
+    render();
+    expect(container.textContent).toContain("Invite the other computer");
+    expect(container.textContent).not.toContain("Create invite");
+    expect(container.textContent).toContain(line);
+    expect(button("Link")).toBeDefined();
+  },
+);
+
+it("shows the public-address line without Create invite on a dialer-only server and keeps paste", () => {
+  state.guestSharing = undefined;
+  state.invites = "no-guest-address";
+  render();
+  expect(container.textContent).toContain("Invite the other computer");
+  expect(container.textContent).not.toContain("Create invite");
+  expect(container.textContent).toContain(
+    "To invite someone, use a computer with a public address.",
+  );
+  expect(button("Link")).toBeDefined();
+});
+
+it("creates an invite, keeps the one-time link only while mounted, and loses it when closed", async () => {
+  state.command.mockResolvedValue(
+    AsyncResult.success({
+      linkId: CommandId.make("link-1"),
+      inviteUrl: "https://share.example.test/link#secret",
+      inviteExpiresAt: "2026-11-30T12:00:00.000Z",
+    }),
+  );
+  render();
+  await act(async () => button("Create invite").click());
+  expect(state.command).toHaveBeenCalledExactlyOnceWith({
+    environmentId: source.environmentId,
+    input: expect.objectContaining({
+      action: "create-invite",
+      threadId: source.id,
+      audience: "own",
+    }),
+  });
+  expect(
+    (container.querySelector('input[aria-label="Invite link"]') as HTMLInputElement).value,
+  ).toBe("https://share.example.test/link#secret");
+  expect(container.textContent).toContain("Expires in 24 hours. Works once.");
+
+  act(() => root.unmount());
+  container.remove();
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  render();
+  expect(container.textContent).not.toContain("https://share.example.test/link#secret");
+  expect(button("Create invite")).toBeDefined();
+});
+
+it.each([
+  [
+    "no-guest-address",
+    "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.",
+  ],
+  [
+    "encryption-required",
+    "Links to other computers are off while this computer requires end-to-end encryption.",
+  ],
+  ["invite-invalid", "This is not a valid SSHCode link invite, or it has expired."],
+  ["peer-too-old", "The other SSHCode is too old for linking."],
+  ["link-limit", "This chat already has four links."],
+] as const)("shows the exact error copy for %s", async (reason, text) => {
+  const failure = Object.assign(new Error("server words"), { reason });
+  state.command.mockResolvedValue(AsyncResult.failure(Cause.fail(failure)));
+  render();
+  const input = container.querySelector('input[placeholder="Invite link"]') as HTMLInputElement;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+      input,
+      "https://share.example.test/link#bad",
+    );
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => button("Link").click());
+  expect(container.querySelector('[role="alert"]')?.textContent).toBe(text);
+});

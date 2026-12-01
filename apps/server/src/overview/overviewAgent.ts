@@ -50,6 +50,7 @@ export const AGENT_SURFACE_T3_MCP_TOOLS: ReadonlyArray<string> = [
   "t3_thread_send",
   "t3_thread_wait",
   "t3_thread_interrupt",
+  "t3_link_files",
   "t3_pending_request_list",
   "t3_pending_request_read",
   "t3_pending_request_respond",

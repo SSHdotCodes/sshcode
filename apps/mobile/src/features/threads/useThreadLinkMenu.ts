@@ -8,30 +8,60 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   linkedPeerIds,
-  threadLinkMenuItems,
+  parseThreadLinkActionId,
+  supportsRemoteThreadLinks,
+  threadLinkActionMenuItems,
+  threadLinkEntryById,
   threadLinkWith,
-  type LinkMenuItemId,
+  type ThreadLinkActionMenuEntry,
 } from "@t3tools/client-runtime/thread-links";
 import { CommandId } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 import { Alert } from "react-native";
 
 import { uuidv4 } from "../../lib/uuid";
+import { phoneLinkMenuEntries } from "./phoneLinkMenu";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useEnvironmentServerConfig } from "../../state/entities";
+import { useEnvironmentServerConfig, useThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 
-const LINK_MENU_ICONS: Record<LinkMenuItemId, string> = {
-  "link-chat": "link",
-  "open-linked-chat": "arrow.up.right.square",
-  "unlink-chat": "xmark.circle",
+export type ThreadLinkMenuItem = {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: string;
+  readonly destructive?: boolean;
+  readonly items?: ReadonlyArray<ThreadLinkMenuItem>;
 };
 
+function hasMenuItem(items: ReadonlyArray<ThreadLinkMenuItem>, id: string): boolean {
+  return items.some((item) => item.id === id || hasMenuItem(item.items ?? [], id));
+}
+
+function iconFor(id: string): string | undefined {
+  if (id === "link-chat" || id === "linked-chats") return "link";
+  if (id.startsWith("open-linked-chat")) return "arrow.up.right.square";
+  if (id.startsWith("link-settings")) return "gear";
+  if (id.startsWith("unlink-chat")) return "xmark.circle";
+  return undefined;
+}
+
+function phoneMenuItem(item: ThreadLinkActionMenuEntry): ThreadLinkMenuItem {
+  return {
+    id: item.id,
+    // The long label wraps in iOS phone menus; the sheet itself is still titled Link chats.
+    label: item.id === "link-chat" ? "Link chats…" : item.label,
+    ...(iconFor(item.id) === undefined ? {} : { icon: iconFor(item.id) }),
+    ...(item.destructive === true ? { destructive: true } : {}),
+    ...(item.children === undefined ? {} : { items: item.children.map(phoneMenuItem) }),
+  };
+}
+
 /**
- * One chat's Link menu items (Link, Open linked chat, Unlink) and what picking one does, for
- * the chat list's long-press menu and the open chat's menu. The Mac sidebar shows the same.
+ * One chat's Link menu items and what picking one does, for the chat list's long-press menu
+ * and the open chat's menu. The shape comes from the shared web/phone helper; phone only adds
+ * icons and the shorter Link chats label.
  */
 export function useThreadLinkMenu(
   thread: EnvironmentThreadShell | null,
@@ -39,8 +69,9 @@ export function useThreadLinkMenu(
 ) {
   const navigation = useNavigation();
   const environmentId = thread?.environmentId ?? null;
-  const supported =
-    useEnvironmentServerConfig(environmentId)?.environment.capabilities.threadLinks === true;
+  const config = useEnvironmentServerConfig(environmentId);
+  const supported = config?.environment.capabilities.threadLinks === true;
+  const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
   const permitted = useAtomValue(
     serverEnvironment.threadLinksCommand.permissionAtom(environmentId),
   );
@@ -48,23 +79,61 @@ export function useThreadLinkMenu(
     reportFailure: false,
     reportDefect: false,
   });
-  const items = useMemo(
-    () =>
-      thread === null
-        ? []
-        : threadLinkMenuItems({ thread, supported, permitted }).map((item) => ({
-            ...item,
-            icon: LINK_MENU_ICONS[item.id],
-          })),
-    [thread, supported, permitted],
+  const shells = useThreadShells();
+  const items = useMemo<ReadonlyArray<ThreadLinkMenuItem>>(() => {
+    if (thread === null) return [];
+    const titles = new Map(
+      shells
+        .filter((shell) => shell.environmentId === thread.environmentId)
+        .map((shell) => [shell.id, shell.title] as const),
+    );
+    const entries = threadLinkActionMenuItems({
+      thread,
+      supported,
+      remoteSupported,
+      permitted,
+      localPeerLabel: (peerThreadId) => titles.get(peerThreadId) ?? null,
+    });
+    return phoneLinkMenuEntries(entries, remoteSupported).map(phoneMenuItem);
+  }, [permitted, remoteSupported, shells, supported, thread]);
+
+  const unlink = useCallback(
+    (linkId: CommandId) => {
+      if (thread === null) return;
+      void command({
+        environmentId: thread.environmentId,
+        input: {
+          action: "unlink",
+          commandId: CommandId.make(uuidv4()),
+          threadId: thread.id,
+          linkId,
+        },
+      }).then((result) => {
+        if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        Alert.alert(
+          "Could not unlink chats",
+          error instanceof Error ? error.message : "Try again.",
+        );
+      });
+    },
+    [command, thread],
   );
 
   /** Runs a picked Link item; false when `id` is not one of them. */
   const handle = useCallback(
     (id: string): boolean => {
-      if (thread === null || !items.some((item) => item.id === id)) return false;
-      const peerId = linkedPeerIds(thread)[0];
-      if (id === "open-linked-chat") {
+      if (thread === null || !hasMenuItem(items, id)) return false;
+      const parsed = parseThreadLinkActionId(id);
+      if (parsed === null) return false;
+      if (parsed.action === "open") {
+        const entry = parsed.linkId === "" ? undefined : threadLinkEntryById(thread, parsed.linkId);
+        const peerId =
+          entry?.kind === "local"
+            ? entry.peerThreadId
+            : parsed.linkId === ""
+              ? linkedPeerIds(thread)[0]
+              : undefined;
         const peer =
           peerId === undefined
             ? null
@@ -76,37 +145,35 @@ export function useThreadLinkMenu(
         if (peer) openThread(peer);
         return true;
       }
+      if (parsed.action === "settings") {
+        navigation.navigate("LinkSettings", {
+          environmentId: String(thread.environmentId),
+          threadId: String(thread.id),
+          linkId: parsed.linkId,
+        });
+        return true;
+      }
       // The grant can change while the menu is open.
       if (!appAtomRegistry.get(serverEnvironment.threadLinksCommand.permissionAtom(environmentId)))
         return true;
-      if (id === "link-chat") {
+      if (parsed.action === "link-chat") {
         navigation.navigate("LinkChat", {
           environmentId: String(thread.environmentId),
           threadId: String(thread.id),
         });
         return true;
       }
-      const link = peerId === undefined ? undefined : threadLinkWith(thread, peerId);
-      if (link === undefined) return true;
-      void command({
-        environmentId: thread.environmentId,
-        input: {
-          action: "unlink",
-          commandId: CommandId.make(uuidv4()),
-          threadId: thread.id,
-          linkId: link.id,
-        },
-      }).then((result) => {
-        if (result._tag === "Success" || isAtomCommandInterrupted(result)) return;
-        const error = squashAtomCommandFailure(result);
-        Alert.alert(
-          "Could not unlink chats",
-          error instanceof Error ? error.message : "Try again.",
-        );
-      });
+      const linkId =
+        parsed.linkId !== ""
+          ? CommandId.make(parsed.linkId)
+          : (() => {
+              const peerId = linkedPeerIds(thread)[0];
+              return peerId === undefined ? undefined : threadLinkWith(thread, peerId)?.id;
+            })();
+      if (linkId !== undefined) unlink(linkId);
       return true;
     },
-    [command, environmentId, items, navigation, openThread, thread],
+    [environmentId, items, navigation, openThread, thread, unlink],
   );
 
   return useMemo(() => ({ items, handle }), [items, handle]);

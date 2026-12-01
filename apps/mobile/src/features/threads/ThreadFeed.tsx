@@ -415,6 +415,7 @@ export interface ThreadFeedProps {
   readonly contentTopInset?: number;
   readonly contentBottomInset?: number;
   readonly historyControls?: ThreadFeedHistoryControls;
+  readonly historyStart?: React.ReactNode;
   readonly contentMaxWidth?: number;
   readonly contentSideInsets?: { readonly left: number; readonly right: number };
   readonly layoutVariant?: LayoutVariant;
@@ -4335,6 +4336,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
                       {props.historyControls ? (
                         <ThreadFeedLoadEarlierControl {...props.historyControls} />
                       ) : null}
+                      {!props.historyControls?.hasMoreHistory ? props.historyStart : null}
                     </>
                   }
                   ListFooterComponent={
@@ -4360,6 +4362,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
         </View>
         {presentedFeed.length === 0 &&
         !props.worktreeSetup &&
+        props.historyStart == null &&
         (props.showLoadingPlaceholder ||
           (props.activeWorkStartedAt === null && props.contentPresentation.kind === "ready")) ? (
           <View

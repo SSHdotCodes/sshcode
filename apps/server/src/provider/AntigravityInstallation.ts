@@ -37,8 +37,10 @@ import { openZipArchive } from "../zipArchive.ts";
 import { managedReleaseRetention } from "./ManagedReleaseRetention.ts";
 import { makeAntigravityAcpRuntime } from "./acp/AntigravityAcpSupport.ts";
 import {
+  antigravityLinuxCpuList,
   buildAntigravityAcpSpawnInput,
   prepareAntigravityProfile,
+  type AntigravityLinuxCpuAffinity,
 } from "./antigravityAuthSupport.ts";
 import {
   resolveAntigravityReleaseAsset,
@@ -89,6 +91,7 @@ export interface AntigravityExecutable {
   readonly source: "override" | "managed" | "path";
   readonly version: string | null;
   readonly managedVersionDirectory: string | null;
+  readonly linuxCpuAffinity?: AntigravityLinuxCpuAffinity;
 }
 
 interface AntigravityInstallationService {
@@ -181,6 +184,20 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
   const platform = yield* HostProcess.Platform;
   const arch = yield* HostProcess.Architecture;
   const environment = yield* HostProcess.Environment;
+  const linuxCpuAffinity = yield* Effect.gen(function* () {
+    if (platform !== "linux") return undefined;
+    const status = yield* fs
+      .readFileString("/proc/self/status")
+      .pipe(Effect.orElseSucceed(() => undefined));
+    const list = antigravityLinuxCpuList(status);
+    if (!list) return undefined;
+    const taskset = yield* resolveCommandPath("taskset", { env: environment });
+    return taskset ? { taskset, list } : undefined;
+  });
+  const withCpuAffinity = (executable: AntigravityExecutable): AntigravityExecutable =>
+    linuxCpuAffinity && executable.harnessPath !== null
+      ? { ...executable, linuxCpuAffinity }
+      : executable;
   const releaseAsset =
     options.releaseAsset === undefined
       ? resolveAntigravityReleaseAsset(platform, arch)
@@ -388,6 +405,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           : `Google does not publish an Antigravity runtime for ${platform}-${arch}. Use a supported environment or a custom executable.`,
       );
     },
+    Effect.map(withCpuAffinity),
     Effect.mapError(
       wrapFailure(
         "resolve",
@@ -458,7 +476,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
         const runtime = yield* makeAntigravityAcpRuntime({
           runtimeVersion: expectedVersion,
           spawn: buildAntigravityAcpSpawnInput({
-            installation: executable,
+            installation: withCpuAffinity(executable),
             profile,
             cwd: profileDirectory,
             baseEnv: environment,

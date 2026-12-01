@@ -141,13 +141,13 @@ vi.mock("./useHandleNewThread", () => ({
   useNewThreadHandler: () => async () => recordEffect("draft"),
 }));
 vi.mock("./useSettings", () => ({
+  useClientSettingsHydrated: () => true,
   useClientSettings: (select: (settings: unknown) => unknown) =>
     select({
       confirmThreadDelete: true,
       confirmThreadArchive: true,
       timestampFormat: "12-hour",
     }),
-  useClientSettingsHydrated: () => true,
 }));
 vi.mock("./useThreadActions", () => ({
   useThreadActions: () =>

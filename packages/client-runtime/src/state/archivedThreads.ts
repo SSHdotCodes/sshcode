@@ -17,7 +17,40 @@ export interface ArchivedSnapshotEntry {
 export interface ArchivedThreadSnapshotsState {
   readonly snapshots: ReadonlyArray<ArchivedSnapshotEntry>;
   readonly error: string | null;
+  /** The environments whose archive could not be read, so a view can tell asleep from broken. */
+  readonly failedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   readonly isLoading: boolean;
+}
+
+/**
+ * How a failed archive read is told: a computer that is not connected (asleep, switched off,
+ * out of reach) gets one quiet line, since nothing is wrong; only a connected computer that
+ * failed is an error.
+ */
+export function archiveLoadNotice(input: {
+  readonly failedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
+  readonly labels: Readonly<Record<string, string>>;
+}): { readonly offline: string | null; readonly error: string | null } {
+  const offline: string[] = [];
+  const broken: string[] = [];
+  for (const environmentId of input.failedEnvironmentIds) {
+    const label = input.labels[environmentId]?.trim() || "A computer";
+    (input.connectedEnvironmentIds.has(environmentId) ? broken : offline).push(label);
+  }
+  const names = (labels: ReadonlyArray<string>) =>
+    labels.length <= 2
+      ? labels.join(" and ")
+      : `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`;
+  return {
+    offline:
+      offline.length === 0
+        ? null
+        : offline.length === 1
+          ? `${offline[0]} isn't connected. Its archived chats show when it is.`
+          : `${names(offline)} aren't connected. Their archived chats show when they are.`,
+    error: broken.length === 0 ? null : `Could not load archived chats from ${names(broken)}.`,
+  };
 }
 
 const ARCHIVED_THREADS_ENVIRONMENT_KEY_SEPARATOR = "\u001f";
@@ -51,6 +84,7 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
     Atom.make((get): ArchivedThreadSnapshotsState => {
       const snapshots: ArchivedSnapshotEntry[] = [];
       let error: string | null = null;
+      const failedEnvironmentIds: EnvironmentId[] = [];
       let isLoading = false;
 
       for (const environmentId of parseArchivedThreadsEnvironmentKey(environmentKey)) {
@@ -67,12 +101,13 @@ export function createArchivedThreadSnapshotsAtomFamily<E>(options: {
           });
         }
 
-        if (error === null && result._tag === "Failure") {
-          error = "Failed to load archived threads.";
+        if (result._tag === "Failure") {
+          failedEnvironmentIds.push(environmentId);
+          error ??= "Failed to load archived threads.";
         }
       }
 
-      return { snapshots, error, isLoading };
+      return { snapshots, error, failedEnvironmentIds, isLoading };
     }).pipe(Atom.withLabel(`${options.labelPrefix}:${environmentKey}`)),
   );
 }

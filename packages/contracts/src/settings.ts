@@ -1656,6 +1656,12 @@ export const ServerSettings = Schema.Struct({
    * connected tunnel.
    */
   confineManagedTunnel: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Links with chats on other computers (Settings › Connections). Absent means off: no link
+   * routes, invites, pastes or link tools. A server that knows the setting always reports it to
+   * clients, so its absence there means the server predates it.
+   */
+  remoteLinks: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -2007,6 +2013,7 @@ export const ServerSettingsPatch = Schema.Struct({
   usageModelAliases: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
+  remoteLinks: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2021,6 +2028,8 @@ export function requiredScopesForServerSettingsPatch(
     if (value === undefined) continue;
     // Letting outside agents sign in hands out access, like approving a device.
     if (key === "outsideAgents") changesAccess = true;
+    // So does accepting link connections from other computers.
+    if (key === "remoteLinks") changesAccess = true;
     if (
       key === "providers" ||
       key === "providerInstances" ||

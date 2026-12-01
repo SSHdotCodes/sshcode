@@ -5097,7 +5097,9 @@ export default function ChatView(props: ChatViewProps) {
   const showProviderSubagentBar = isProviderSubagent;
   // A bar stands in for the composer and its strips: a provider subagent, or a bot chat
   // while Bots are off.
-  const composerReplaced = showProviderSubagentBar || parkedBot !== undefined;
+  const movedTo = serverProjection?.thread.movedTo ?? activeThreadShell?.source.movedTo;
+  const composerReplaced =
+    movedTo !== undefined || showProviderSubagentBar || parkedBot !== undefined;
   const composerMounted =
     !composerReplaced &&
     (!props.comparisonColumn || pendingApprovals.length > 0 || activePendingUserInput !== null);
@@ -13294,6 +13296,7 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
+              movedAway={movedTo !== undefined}
               activeThreadTitle={activeThread.title}
               activeProject={activeProjectIsScratch ? null : (activeProject ?? null)}
               activeFolderPath={
@@ -13699,7 +13702,7 @@ export default function ChatView(props: ChatViewProps) {
                                   : "These chats share a folder and can see each other’s changes."}
                             </p>
                           ) : null}
-                          {parkedBot ? <BotsOffBar bot={parkedBot} /> : null}
+                          {parkedBot && !movedTo ? <BotsOffBar bot={parkedBot} /> : null}
                           {showProviderSubagentBar ? (
                             <ProviderSubagentBar
                               provider={selectedProviderEntry ?? null}

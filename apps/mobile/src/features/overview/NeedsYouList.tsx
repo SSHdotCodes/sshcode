@@ -17,6 +17,7 @@ import {
   type NeedsYouEnvironment,
   type NeedsYouRow,
 } from "@t3tools/client-runtime/needsYou";
+import { supportsRemoteThreadLinks } from "@t3tools/client-runtime/thread-links";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   isAtomCommandInterrupted,
@@ -179,6 +180,9 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
         return {
           environmentId,
           includePausedLinks: true,
+          includeRemoteLinks: supportsRemoteThreadLinks(
+            configs.get(environmentId)?.environment.capabilities ?? {},
+          ),
           shells: shellsByEnvironment.get(environmentId) ?? EMPTY_SHELLS,
           items: source?.items ?? null,
           providers: configs.get(environmentId)?.providers ?? NO_PROVIDERS,
@@ -198,6 +202,7 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
   const startTurn = useAtomCommand(threadEnvironment.startTurn, COMMAND_OPTIONS);
   const runNow = useAtomCommand(serverEnvironment.runScheduledTaskNow, COMMAND_OPTIONS);
   const changeLink = useAtomCommand(serverEnvironment.threadLinksCommand, COMMAND_OPTIONS);
+  const changeRemoteLink = useAtomCommand(serverEnvironment.threadLinksRemote, COMMAND_OPTIONS);
 
   const openSettings = (screen: "SettingsScheduledTasks" | "SettingsProviderAccounts") => {
     navigation.goBack();
@@ -231,6 +236,46 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
       const linkInput = needsYouLinkCommand(row, action, CommandId.make(uuidv4()));
       if (linkInput !== null) {
         result = await changeLink({ environmentId, input: linkInput });
+      } else if (
+        (action.type === "remote-approve" || action.type === "remote-decline") &&
+        threadId !== null
+      ) {
+        result = await changeRemoteLink({
+          environmentId,
+          input: {
+            action: action.type === "remote-approve" ? "approve" : "decline",
+            commandId: CommandId.make(uuidv4()),
+            threadId,
+            linkId: action.linkId,
+          },
+        });
+      } else if (
+        (action.type === "remote-deliver-held" || action.type === "remote-discard-held") &&
+        threadId !== null
+      ) {
+        const listed = await changeRemoteLink({
+          environmentId,
+          input: {
+            action: "list-held",
+            commandId: CommandId.make(uuidv4()),
+            threadId,
+            linkId: action.linkId,
+          },
+        });
+        const heldId = listed._tag === "Success" ? listed.value.held?.[0]?.heldId : undefined;
+        result =
+          heldId === undefined
+            ? listed
+            : await changeRemoteLink({
+                environmentId,
+                input: {
+                  action: action.type === "remote-deliver-held" ? "deliver-held" : "discard-held",
+                  commandId: CommandId.make(uuidv4()),
+                  threadId,
+                  linkId: action.linkId,
+                  heldId,
+                },
+              });
       } else if (action.type === "approval" && threadId && row.item?.requestId) {
         result = await respondToApproval({
           environmentId,

@@ -38,6 +38,9 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "devin", clearWhenEmpty: "persist" },
       }),
     ),
+    registryIconUrl: Schema.optional(TrimmedString).annotateKey({
+      providerSettingsForm: { hidden: true },
+    }),
     commandPath: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({

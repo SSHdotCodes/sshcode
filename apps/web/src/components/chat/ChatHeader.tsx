@@ -1,5 +1,12 @@
 import { linkedChatRef, LinkChatDialog, useUnlinkChat } from "./LinkChatDialog";
-import { linkDirectionNote } from "@t3tools/client-runtime/thread-links";
+import {
+  linkedChatsSummary,
+  linkDirectionNote,
+  remoteLinkPeerName,
+  supportsRemoteThreadLinks,
+  threadLinkEntries,
+  threadLinkEntryById,
+} from "@t3tools/client-runtime/thread-links";
 import { useOpenChatBeside } from "../../hooks/useOpenChatBeside";
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { DiscordMemberList } from "../discord/DiscordMemberList";
@@ -9,6 +16,7 @@ import { ComputerUseStatus } from "../computer-use/ComputerUseStatus";
 import { PinnedMessagesControl } from "./PinnedMessagesControl";
 import {
   AuthOrchestrationOperateScope,
+  type CommandId,
   type EnvironmentId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -59,13 +67,19 @@ import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { useUiMode } from "../../hooks/useTheme";
 import { useEnvironment } from "../../state/environments";
-import { useLinkedThreadShell, useLinkSourceShell, useThreadShell } from "../../state/entities";
+import {
+  useLinkedThreadShell,
+  useLinkSourceShell,
+  useServerConfigs,
+  useThreadShell,
+} from "../../state/entities";
 import { requestThreadFindOpen } from "./threadFindActionBus";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import * as Schema from "effect/Schema";
 import { useClientSettings } from "../../hooks/useSettings";
 import { WorkflowRunCrumb } from "../workflows/WorkflowRunCrumb";
+import { RemoteLinkSettingsDialog } from "./RemoteLinkSettingsDialog";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -73,6 +87,7 @@ interface ChatHeaderProps {
   activeThreadTitle: string;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
+  movedAway?: boolean;
   /** Null for threads without a project, which lead with nothing or their folder. */
   activeProject: EnvironmentProject | null;
   /** The folder a thread without a project was started in, if the user picked one. */
@@ -124,6 +139,7 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadId,
   activeThreadTitle,
   isServerThread,
+  movedAway = false,
   activeProject,
   activeFolderPath = null,
   parentThreadLink,
@@ -143,7 +159,9 @@ export const ChatHeader = memo(function ChatHeader({
     : "";
   const [uiMode] = useUiMode();
   const environment = useEnvironment(uiMode === "discord" ? activeThreadEnvironmentId : null);
+  const serverConfigs = useServerConfigs();
   const [linkDialogFor, setLinkDialogFor] = useState<ThreadId | null>(null);
+  const [settingsLinkId, setSettingsLinkId] = useState<CommandId | null>(null);
   const scope = isServerThread ? scopeThreadRef(activeThreadEnvironmentId, activeThreadId) : null;
   const headerShell = useThreadShell(
     uiMode === "discord" || linkDialogFor === activeThreadId ? scope : null,
@@ -287,12 +305,23 @@ export const ChatHeader = memo(function ChatHeader({
   const peer = useLinkedThreadShell(peerRef);
   const openBeside = useOpenChatBeside();
   const unlink = useUnlinkChat();
-  const openLinkedChat = () => {
-    if (peerRef !== null) void openBeside(peerRef, activeThreadRef);
+  const openLinkedChat = (linkId?: string) => {
+    const entry =
+      linkId === undefined
+        ? threadLinkEntries(headerThread).find((candidate) => candidate.kind === "local")
+        : threadLinkEntryById(headerThread, linkId);
+    if (entry?.kind !== "local") return;
+    void openBeside(
+      { environmentId: activeThreadEnvironmentId, threadId: entry.peerThreadId },
+      activeThreadRef,
+    );
   };
-  const unlinkChat = () => {
-    const linkId = headerThread?.threadLink?.id;
-    if (linkId !== undefined) unlink(activeThreadRef, linkId);
+  const unlinkChat = (linkId?: string) => {
+    const entry =
+      linkId === undefined
+        ? threadLinkEntries(headerThread)[0]
+        : threadLinkEntryById(headerThread, linkId);
+    if (entry !== undefined) unlink(activeThreadRef, entry.link.id);
   };
   const { openMenu, closeMenu } = useThreadActionMenu({
     threadRef: isServerThread ? activeThreadRef : null,
@@ -301,6 +330,7 @@ export const ChatHeader = memo(function ChatHeader({
     onLinkChat: () => setLinkDialogFor(activeThreadId),
     onOpenLinkedChat: openLinkedChat,
     onUnlinkChat: unlinkChat,
+    onLinkSettings: (linkId) => setSettingsLinkId(linkId as CommandId),
   });
   // Declared after the rename callbacks: linkDirectionNote below takes it, and the React Compiler
   // would otherwise widen its range over those callbacks and skip compiling ChatHeader.
@@ -310,24 +340,56 @@ export const ChatHeader = memo(function ChatHeader({
     headerThread && peer && peerTitle
       ? linkDirectionNote(headerThread, peer, displayThreadTitle, peerTitle)
       : null;
+  const remoteSupported = supportsRemoteThreadLinks(
+    serverConfigs.get(activeThreadEnvironmentId)?.environment.capabilities ?? {},
+  );
+  const allLinkEntries = threadLinkEntries(headerThread);
+  const linkEntries = remoteSupported
+    ? allLinkEntries
+    : allLinkEntries.filter((entry) => entry.kind === "local");
+  const firstLink = linkEntries[0];
+  const firstRemote = firstLink?.kind === "remote" ? firstLink.remote : undefined;
+  const firstLinkName =
+    firstLink === undefined
+      ? null
+      : firstLink.kind === "remote"
+        ? remoteLinkPeerName(firstLink.remote)
+        : peerTitle;
+  const remoteOfflineText =
+    firstRemote?.offlineSince == null
+      ? null
+      : `“${firstLinkName}” · offline since ${new Date(firstRemote.offlineSince).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })}`;
+  const linkedSummary =
+    linkEntries.length === 1 && firstLink?.kind === "remote"
+      ? (remoteOfflineText ?? `Linked with “${firstLinkName}” · another computer`)
+      : linkedChatsSummary(firstLinkName, linkEntries.length);
   const linkedChatControl =
-    peerTitle === null ? null : (
+    linkedSummary === null || firstLink === undefined ? null : (
       <Tooltip>
         <TooltipTrigger
           render={
             <button
               type="button"
-              onClick={openLinkedChat}
-              aria-label={`Linked with “${peerTitle}”. Click to open it beside this chat.`}
+              onClick={() => {
+                if (firstLink.kind === "local") openLinkedChat(firstLink.link.id);
+                else if (linkEntries.length === 1) setSettingsLinkId(firstLink.link.id);
+              }}
+              aria-label={
+                firstLink.kind === "local"
+                  ? `Linked with “${firstLinkName}”. Click to open it beside this chat.`
+                  : linkedSummary
+              }
               className="inline-flex min-w-0 max-w-[45%] shrink items-center gap-1 whitespace-nowrap rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-ring"
             />
           }
         >
           <Link2Icon aria-hidden className="size-3.5 shrink-0" />
-          <span className="truncate">{peerTitle}</span>
+          <span className="truncate">{linkedSummary}</span>
         </TooltipTrigger>
         <TooltipPopup side="top">
-          Linked with “{peerTitle}”. Click to open it beside this chat.
+          {firstLink.kind === "local"
+            ? `Linked with “${firstLinkName}”. Click to open it beside this chat.`
+            : linkedSummary}
           {direction && <div>{direction}</div>}
         </TooltipPopup>
       </Tooltip>
@@ -340,6 +402,17 @@ export const ChatHeader = memo(function ChatHeader({
         onClose={() => setLinkDialogFor(null)}
       />
     ) : null;
+  const linkSettingsDialog = remoteSupported ? (
+    <RemoteLinkSettingsDialog
+      environmentId={activeThreadEnvironmentId}
+      threadId={activeThreadId}
+      linkId={settingsLinkId}
+      open={settingsLinkId !== null}
+      onOpenChange={(open) => {
+        if (!open) setSettingsLinkId(null);
+      }}
+    />
+  ) : null;
   const titleButtonRef = useRef<HTMLButtonElement | null>(null);
   const titleMenuTimerRef = useRef<number | null>(null);
   const cancelPendingTitleMenu = useCallback(() => {
@@ -464,6 +537,10 @@ export const ChatHeader = memo(function ChatHeader({
             onFocus={(event) => event.currentTarget.select()}
             className="min-w-0 flex-1 bg-transparent outline-none"
           />
+        ) : movedAway ? (
+          <div className="dc-chat-title">
+            <h2>{displayThreadTitle}</h2>
+          </div>
         ) : (
           <button
             type="button"
@@ -479,6 +556,7 @@ export const ChatHeader = memo(function ChatHeader({
         )}
         {linkedChatControl}
         {linkDialog}
+        {linkSettingsDialog}
         {activeProject ? (
           <Tooltip>
             <TooltipTrigger
@@ -734,7 +812,7 @@ export const ChatHeader = memo(function ChatHeader({
               onFocus={(event) => event.currentTarget.select()}
               onKeyDown={handleRenameKeyDown}
             />
-          ) : isServerThread ? (
+          ) : isServerThread && !movedAway ? (
             <Tooltip>
               <TooltipTrigger
                 render={

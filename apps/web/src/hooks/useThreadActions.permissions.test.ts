@@ -298,6 +298,17 @@ describe("thread action permissions", () => {
     expect(state.localEffects).toEqual([]);
   });
 
+  it("uses the archive row's title in the destructive confirmation", async () => {
+    state.scopes.get(secondary)!.add(AuthOrchestrationOperateScope);
+    state.confirm.mockResolvedValue(false);
+    await useThreadActions().confirmAndDeleteThread(target, "Preserved conversation");
+    expect(state.confirm).toHaveBeenCalledWith(
+      expect.stringContaining('Delete chat "Preserved conversation"?'),
+      { variant: "destructive" },
+    );
+    expect(state.requests).toEqual([]);
+  });
+
   it("deletes an archived thread only with its own environment's grant", async () => {
     state.threads = [];
     const actions = useThreadActions();

@@ -1,3 +1,5 @@
+import * as RemoteLinkService from "./orchestration-v2/RemoteLinkService.ts";
+import * as LinkServices from "./link/LinkServices.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -1841,6 +1843,9 @@ export const layerWsRpc = (
       const notes = yield* NotesService.NotesService;
       const subagentRankings = yield* SubagentRankings;
       const teamBoard = yield* Effect.serviceOption(TeamBoard.TeamBoard);
+      // Present when the server layer provides Link (off until the owner's switch is on).
+      const remoteLinks = yield* Effect.serviceOption(RemoteLinkService.RemoteLinkService);
+      const remoteLinkInvites = yield* Effect.serviceOption(LinkServices.RemoteLinkInvites);
       const needsYou = yield* NeedsYou.make;
       const sharedSkills = yield* SharedSkills.SharedSkills;
       const workflows = yield* WorkflowsService.WorkflowsService;
@@ -2203,7 +2208,22 @@ export const layerWsRpc = (
           const settings = ServerSettings.redactServerSettingsForClient(
             yield* serverSettings.getSettings,
           );
-          const environment = yield* serverEnvironment.getDescriptor;
+          const descriptor = yield* serverEnvironment.getDescriptor;
+          // Links to other computers run here; the screens also show why invites can't be made.
+          const linkCapabilities = LinkServices.remoteLinkCapabilities({
+            servicesPresent: Option.isSome(remoteLinks) && Option.isSome(remoteLinkInvites),
+            switchedOn: settings.remoteLinks === true,
+            invites: Option.isSome(remoteLinkInvites)
+              ? yield* remoteLinkInvites.value.status
+              : "no-guest-address",
+          });
+          const environment =
+            linkCapabilities.threadLinksRemote === true
+              ? {
+                  ...descriptor,
+                  capabilities: { ...descriptor.capabilities, ...linkCapabilities },
+                }
+              : descriptor;
           const auth = yield* serverAuth.getDescriptor();
           // Each discovery may spawn a CLI. They are independent, and every
           // client connect waits for all of them before its snapshot.
@@ -2299,7 +2319,7 @@ export const layerWsRpc = (
           schemaVersion: threads.schemaVersion,
           snapshotSequence,
           projects,
-          threads: threads.archivedThreads,
+          threads: threads.archivedThreads.filter((thread) => thread.moveImport === undefined),
         } as const;
       }).pipe(
         Effect.flatMap((snapshot) =>
@@ -2351,13 +2371,14 @@ export const layerWsRpc = (
               Effect.forEach(
                 coalesceStoredThreadEvents(Array.from(events)),
                 (stored) =>
-                  threadManagement
-                    .getThreadShell(stored.event.threadId)
-                    .pipe(
-                      Effect.map((shell) =>
-                        archivedShellStreamItemFromThreadShell({ stored, shell }),
-                      ),
+                  threadManagement.getThreadShell(stored.event.threadId).pipe(
+                    Effect.map((shell) =>
+                      archivedShellStreamItemFromThreadShell({
+                        stored,
+                        shell: shell?.moveImport === undefined ? shell : null,
+                      }),
                     ),
+                  ),
                 { concurrency: 8 },
               ),
             ),
@@ -2942,6 +2963,10 @@ export const layerWsRpc = (
             : Effect.fail(new TeamBoardError({ message: "Team board is unavailable." })),
         [WS_METHODS.overviewNeedsYou]: (input) => needsYou.list(input),
         [WS_METHODS.threadLinksCommand]: (input) => eventSink.commandThreadLink(input),
+        [WS_METHODS.threadLinksRemote]: (input) =>
+          Option.isSome(remoteLinks)
+            ? remoteLinks.value.command(input, { sessionId: currentSessionId })
+            : Effect.fail(RemoteLinkService.unavailable),
         [WS_METHODS.sharedSkillsList]: () => sharedSkills.list,
         [WS_METHODS.sharedSkillsCommand]: (input) => sharedSkills.command(input),
         [WS_METHODS.casualVoice]: (input) => casualVoice.request(input),
@@ -3682,8 +3707,48 @@ export const layerWsRpc = (
                       })),
                     )
                   : Stream.empty;
+              // Invite availability changes rarely (guest address setup, encryption require):
+              // a fresh snapshot carries it.
+              // So does the owner's switch: the capability comes and goes with it.
+              const remoteLinkInviteUpdates = Option.isSome(remoteLinkInvites)
+                ? Stream.concat(
+                    Stream.make(
+                      `${config.environment.capabilities.threadLinksRemote === true}:${config.environment.capabilities.threadLinksRemoteInvites}`,
+                    ),
+                    Stream.merge(
+                      remoteLinkInvites.value.changes,
+                      serverSettings.streamChanges.pipe(
+                        Stream.map((value) => value.remoteLinks === true),
+                        Stream.changes,
+                      ),
+                    ).pipe(
+                      Stream.mapEffect(() =>
+                        Effect.all([
+                          serverSettings.getSettings.pipe(
+                            Effect.map((value) => value.remoteLinks === true),
+                            Effect.orElseSucceed(() => false),
+                          ),
+                          remoteLinkInvites.value.status,
+                        ]),
+                      ),
+                      Stream.map(([on, status]) => `${on}:${on ? status : undefined}`),
+                    ),
+                  ).pipe(
+                    Stream.changes,
+                    Stream.drop(1),
+                    Stream.mapEffect(() => loadServerConfig({ usageLimitsCommand })),
+                    Stream.map((next) => ({
+                      version: 1 as const,
+                      type: "snapshot" as const,
+                      config: next,
+                    })),
+                  )
+                : Stream.empty;
               const liveUpdates = Stream.merge(
-                Stream.merge(keybindingsUpdates, chatTabUpdates),
+                Stream.merge(
+                  Stream.merge(keybindingsUpdates, remoteLinkInviteUpdates),
+                  chatTabUpdates,
+                ),
                 Stream.merge(
                   providerStatuses,
                   Stream.merge(

@@ -61,7 +61,7 @@ describe("model favorites across computers", () => {
     selection: { instanceId: towerAccount, model: "shared-model" },
   };
 
-  function config(favorites: ReadonlyArray<ModelFavorite>) {
+  function config(favorites: ReadonlyArray<ModelFavorite> | null) {
     return {
       providers: [],
       settings: {
@@ -95,6 +95,47 @@ describe("model favorites across computers", () => {
     ]);
   });
 
+  it("lists stars in the saved order, the picker's computer first, not the catalog's", () => {
+    const named = (model: string, instanceId = towerAccount) => ({
+      ...modelOption(model),
+      key: `${instanceId}:${model}`,
+      selection: { instanceId, model },
+    });
+    // The catalog lists by maker and account; the user dragged "c" to the front on the Mac.
+    const catalog = [named("a"), named("b"), named("c"), named("c", macAccount), named("d")];
+    const macOrder = ["c", "a", "d"].map((model) => ({ provider: macAccount, model }));
+    const keys = (starred: ReadonlyArray<ModelOption>) => starred.map((model) => model.key);
+
+    // On the other computer, which has no list of its own yet.
+    expect(
+      keys(
+        favoriteModelOptions(
+          catalog,
+          new Map([
+            [tower, config(null)],
+            [mac, config(macOrder)],
+          ]),
+          tower,
+          [],
+        ),
+      ),
+    ).toEqual(["codex_work:c", "codex_personal:c", "codex_work:a", "codex_work:d"]);
+    // Its own list leads in its own order; the Mac's other stars follow.
+    expect(
+      keys(
+        favoriteModelOptions(
+          catalog,
+          new Map([
+            [mac, config(macOrder)],
+            [tower, config([{ provider: towerAccount, model: "b" }, ...macOrder.toReversed()])],
+          ]),
+          tower,
+          [],
+        ),
+      ),
+    ).toEqual(["codex_work:b", "codex_work:d", "codex_work:a", "codex_work:c", "codex_personal:c"]);
+  });
+
   it("writes a new star only to the computer whose picker is open", () => {
     expect([
       ...planModelFavoriteToggle({
@@ -124,6 +165,7 @@ describe("model favorites across computers", () => {
         legacyFavorites: [],
       }),
     ]).toEqual([
+      [tower, { setModelFavorites: [{ ...towerFavorite, favorite: false }] }],
       [
         mac,
         {
@@ -133,7 +175,6 @@ describe("model favorites across computers", () => {
           })),
         },
       ],
-      [tower, { setModelFavorites: [{ ...towerFavorite, favorite: false }] }],
     ]);
   });
 });

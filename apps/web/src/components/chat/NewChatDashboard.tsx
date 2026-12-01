@@ -3,7 +3,14 @@ import { Link, useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { ActivityIcon, ArrowUpRightIcon, CalendarClockIcon, GaugeIcon, PlugIcon, RadioIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArrowUpRightIcon,
+  CalendarClockIcon,
+  GaugeIcon,
+  PlugIcon,
+  RadioIcon,
+} from "lucide-react";
 import type {
   EnvironmentId,
   ExecutionEnvironmentPlatformOs,
@@ -524,7 +531,7 @@ export function NewChatDashboard({
   const threads = useThreadShells();
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const activity = useMemo(
-    () => buildNewChatActivity(threads, environmentId, now),
+    () => buildNewChatActivity(threads, environmentId, now, "all"),
     [threads, environmentId, now],
   );
   const windows = useMemo(
@@ -556,7 +563,7 @@ export function NewChatDashboard({
         <section
           className={styles.card + " " + styles.activity}
           aria-labelledby={`${headingId}-activity`}
-          aria-description="From loaded chats on this machine"
+          aria-description="From loaded chats on every connected computer"
         >
           <div className={styles["card-heading"]}>
             <h2 id={`${headingId}-activity`}>

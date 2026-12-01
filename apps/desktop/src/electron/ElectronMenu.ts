@@ -77,6 +77,7 @@ function normalizeContextMenuItems(source: readonly ContextMenuItem[]): ContextM
     const normalizedItem: ContextMenuItem = {
       id: sourceItem.id,
       label: sourceItem.label,
+      ...(sourceItem.sublabel === undefined ? {} : { sublabel: sourceItem.sublabel }),
       destructive: sourceItem.destructive === true,
       disabled: sourceItem.disabled === true,
       ...(sourceItem.separatorBefore === true ? { separatorBefore: true } : {}),
@@ -167,7 +168,13 @@ export const make = Effect.gen(function* () {
       }
 
       const itemOption: Electron.MenuItemConstructorOptions = {
-        label: item.label,
+        label:
+          item.sublabel !== undefined && platform !== "darwin"
+            ? `${item.label} · ${item.sublabel}`
+            : item.label,
+        ...(item.sublabel !== undefined && platform === "darwin"
+          ? { sublabel: item.sublabel }
+          : {}),
         enabled: !item.disabled,
         ...(typeof item.checked === "boolean" ? { type: "checkbox", checked: item.checked } : {}),
       };

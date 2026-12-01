@@ -34,6 +34,7 @@ export type T3McpToolSummaryAction =
   | "thread-send"
   | "thread-wait"
   | "thread-interrupt"
+  | "link-files"
   | "workflow-stop"
   | "thread-configuration"
   | "thread-configure"
@@ -202,6 +203,7 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_thread_read: tool(["Read", "Reading", "Read", "a chat"], "thread-read"),
   t3_thread_send: tool(["Send", "Sending", "Sent", "to a chat"], "thread-send"),
   t3_thread_wait: tool(["Wait", "Waiting", "Waited", "for a chat"], "thread-wait"),
+  t3_link_files: tool(["Read", "Reading", "Read", "a linked chat's folder"], "link-files"),
   t3_workflow_stop: tool(
     ["Stop", "Stopping", "Requested a stop for", "a workflow"],
     "workflow-stop",

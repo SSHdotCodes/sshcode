@@ -9,6 +9,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -63,12 +64,30 @@ const make = Effect.gen(function* () {
   );
   const state = yield* SubscriptionRef.make<HarnessDefaultsState>(initial);
   const lock = yield* Semaphore.make(1);
+  // The file as last read or written. Another writer (a copy from another computer) can change it under
+  // a running server; an update starts from that file, never writes the older state over it.
+  const version = fs.stat(filePath).pipe(
+    Effect.map((info) => `${Option.getOrUndefined(info.mtime)?.getTime()}:${info.size}`),
+    Effect.orElseSucceed(() => null),
+  );
+  let seen = yield* version;
+  const reload = Effect.gen(function* () {
+    const current = yield* version;
+    if (current === seen || current === null) return;
+    const stored = yield* fs.readFileString(filePath).pipe(
+      Effect.flatMap((contents) => decodeDefaults(contents)),
+      Effect.option,
+    );
+    if (Option.isSome(stored)) yield* SubscriptionRef.set(state, stored.value);
+    seen = current;
+  });
 
   const update = Effect.fn("HarnessDefaultsService.update")(function* (
     operation: HarnessDefaultsPatch,
   ) {
     yield* lock.withPermits(1)(
       Effect.gen(function* () {
+        yield* reload;
         const current = yield* SubscriptionRef.get(state);
         const next = patchHarnessDefaults(current, operation);
         if (Equal.equals(next, current)) return;
@@ -82,6 +101,13 @@ const make = Effect.gen(function* () {
           Effect.provideService(Path.Path, path),
           Effect.mapError((cause) => new HarnessDefaultsError({ operation: "write", cause })),
           Effect.andThen(SubscriptionRef.set(state, next)),
+          Effect.andThen(
+            version.pipe(
+              Effect.map((current) => {
+                seen = current;
+              }),
+            ),
+          ),
           Effect.uninterruptible,
         );
       }),

@@ -6,9 +6,10 @@ import {
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { v2ThreadShell, v2ShellSnapshot } from "./orchestrationV2TestFixtures.ts";
-import { expect, it } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 
 import {
+  archiveLoadNotice,
   createArchivedThreadSnapshotsAtomFamily,
   makeArchivedThreadsEnvironmentKey,
   parseArchivedThreadsEnvironmentKey,
@@ -38,6 +39,7 @@ it("does not expose an archived snapshot failure message", () => {
   expect(registry.get(snapshotsAtom(makeArchivedThreadsEnvironmentKey([environmentId])))).toEqual({
     snapshots: [],
     error: "Failed to load archived threads.",
+    failedEnvironmentIds: [environmentId],
     isLoading: false,
   });
 
@@ -64,4 +66,47 @@ it("keeps helpers out of web and phone archived chat snapshots", () => {
     v2ThreadShell.id,
   ]);
   registry.dispose();
+});
+
+describe("archiveLoadNotice", () => {
+  const mac = EnvironmentId.make("environment-mac");
+  const box = EnvironmentId.make("environment-box");
+  const third = EnvironmentId.make("environment-third");
+  const labels = { [mac]: "MacBook", [box]: "Workstation", [third]: "Server" };
+
+  it("says nothing when every archive loaded", () => {
+    expect(
+      archiveLoadNotice({
+        failedEnvironmentIds: [],
+        connectedEnvironmentIds: new Set([mac]),
+        labels,
+      }),
+    ).toEqual({ offline: null, error: null });
+  });
+
+  it("gives a computer that is not connected a quiet line, not an error", () => {
+    expect(
+      archiveLoadNotice({
+        failedEnvironmentIds: [box],
+        connectedEnvironmentIds: new Set([mac]),
+        labels,
+      }),
+    ).toEqual({
+      offline: "Workstation isn't connected. Its archived chats show when it is.",
+      error: null,
+    });
+  });
+
+  it("keeps the error for a connected computer and names several that are away", () => {
+    expect(
+      archiveLoadNotice({
+        failedEnvironmentIds: [mac, box, third],
+        connectedEnvironmentIds: new Set([mac]),
+        labels,
+      }),
+    ).toEqual({
+      offline: "Workstation and Server aren't connected. Their archived chats show when they are.",
+      error: "Could not load archived chats from MacBook.",
+    });
+  });
 });

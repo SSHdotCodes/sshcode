@@ -154,6 +154,17 @@ function accountKey(
     : null;
 }
 
+/**
+ * A login that reports neither an email nor a credential (Muse, a Google plan) cannot say
+ * which account it is. A person's computers carry the same instances, so the same instance
+ * on the same plan is counted as one account across them rather than shown once per
+ * computer with the same numbers. Without a plan name it stays local to its computer.
+ */
+function unnamedAccountKey(provider: ServerProvider): string | null {
+  const plan = provider.auth.label?.trim().toLowerCase();
+  return plan ? `${provider.driver}:unnamed:${provider.instanceId}:${plan}` : null;
+}
+
 interface AccountReport {
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
@@ -448,25 +459,30 @@ export function collectLimitAccounts(
       ) {
         continue;
       }
-      merge(resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`, {
-        key: `${environmentId}:${provider.instanceId}`,
-        sourceKeys: [`${environmentId}:${provider.instanceId}`],
-        driver: provider.driver,
-        displayName: provider.displayName?.trim() || null,
-        primary: provider.instanceId === primaryByDriver.get(provider.driver),
-        email: provider.auth.email,
-        plan: provider.auth.label,
-        accentColor: provider.accentColor,
-        ...(provider.iconUrl ? { iconUrl: provider.iconUrl } : {}),
-        hideRing: provider.hideLimitRing === true,
-        environments: [{ environmentId, label }],
-        sourceLabel: null,
-        redeem: { environmentId, input: { instanceId: provider.instanceId } },
-        ...(provider.incident === undefined ? {} : { incident: provider.incident }),
-        limits: provider.usageLimits,
-        ...(asOf === null ? {} : { asOf }),
-        ...(notice === null ? {} : { notice }),
-      });
+      merge(
+        resolveKey(nativeReport(provider)) ??
+          unnamedAccountKey(provider) ??
+          `${environmentId}:${provider.instanceId}`,
+        {
+          key: `${environmentId}:${provider.instanceId}`,
+          sourceKeys: [`${environmentId}:${provider.instanceId}`],
+          driver: provider.driver,
+          displayName: provider.displayName?.trim() || null,
+          primary: provider.instanceId === primaryByDriver.get(provider.driver),
+          email: provider.auth.email,
+          plan: provider.auth.label,
+          accentColor: provider.accentColor,
+          ...(provider.iconUrl ? { iconUrl: provider.iconUrl } : {}),
+          hideRing: provider.hideLimitRing === true,
+          environments: [{ environmentId, label }],
+          sourceLabel: null,
+          redeem: { environmentId, input: { instanceId: provider.instanceId } },
+          ...(provider.incident === undefined ? {} : { incident: provider.incident }),
+          limits: provider.usageLimits,
+          ...(asOf === null ? {} : { asOf }),
+          ...(notice === null ? {} : { notice }),
+        },
+      );
     }
   }
   // Every hub account, including those a native instance also knows: the hub

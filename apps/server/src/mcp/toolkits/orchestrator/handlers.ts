@@ -1,13 +1,31 @@
 import * as MonitorMcpService from "../../MonitorMcpService.ts";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- one id for a link send without a clientRequestId.
+import * as NodeCrypto from "node:crypto";
 import {
+  type CommandId,
+  MessageId,
   NodeId,
   OrchestratorMcpFailure,
   type OrchestratorMcpDelegateTaskResult,
+  type OrchestratorMcpThreadSendInput,
+  type OrchestratorMcpThreadSendResult,
+  ThreadId,
 } from "@t3tools/contracts";
+import * as RemoteLinkService from "../../../orchestration-v2/RemoteLinkService.ts";
+import {
+  formatLinkFileResult,
+  formatLocalLinkFolderPointer,
+  linkFileErrorMessage,
+  validateLinkFilesInput,
+} from "../../../link/LinkFiles.ts";
 import {
   LINK_PEER_REPLY_NOTICE,
   LINK_PEER_RESTART_DENIED,
   LINK_PEER_TEXT_ONLY,
+  LINK_SUBAGENT_DENIED,
+  linkById,
+  linksOf,
+  remoteLinkIdOf,
 } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
@@ -27,6 +45,48 @@ import * as MergeTaskMcpService from "../../MergeTaskMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 import * as TeamBoard from "../../../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../../../teamBoard/model.ts";
+
+/**
+ * `t3_thread_send link:<uuid>`: text to a linked chat on another computer. The access check has
+ * already confirmed the caller is the chat holding that link.
+ */
+const sendToRemoteLink = (
+  scope: McpInvocationContext.McpInvocationScope,
+  linkId: CommandId,
+  input: Omit<OrchestratorMcpThreadSendInput, "grades">,
+) =>
+  Effect.gen(function* () {
+    const fail = (code: OrchestratorMcpFailure["code"], message: string) =>
+      Effect.fail(new OrchestratorMcpFailure({ code, message }));
+    if (input.attachmentPaths?.length) return yield* fail("capability_denied", LINK_PEER_TEXT_ONLY);
+    if (input.mode === "restart") return yield* fail("capability_denied", LINK_PEER_RESTART_DENIED);
+    const threadScope = (yield* requireThreadScope(scope, "Sending to a linked chat")).thread;
+    const remote = yield* Effect.serviceOption(RemoteLinkService.RemoteLinkService);
+    if (Option.isNone(remote))
+      return yield* fail("thread_not_sendable", RemoteLinkService.unavailable.message);
+    const key = `${scope.requestNamespace}:${input.clientRequestId ?? NodeCrypto.randomUUID()}`;
+    const sent = yield* remote.value
+      .send({ threadId: threadScope.threadId, linkId, text: input.message, key })
+      .pipe(
+        Effect.mapError(
+          (error) =>
+            new OrchestratorMcpFailure({
+              code: "thread_not_sendable",
+              message: error.message,
+            }),
+        ),
+      );
+    return {
+      threadId: ThreadId.make(input.threadId),
+      messageId: MessageId.make(`link-out:${sent.frameId}`),
+      status: null,
+      delivery: "queued",
+      notice:
+        sent.delivery === "sent"
+          ? LINK_PEER_REPLY_NOTICE
+          : `The other computer is offline; it gets this when back. ${LINK_PEER_REPLY_NOTICE}`,
+    } satisfies OrchestratorMcpThreadSendResult;
+  });
 
 const withBoardCompletion = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -379,7 +439,11 @@ const handlers = {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const feedback = yield* service.gradeTasks(scope, grades);
-        const result = yield* service.sendToThread(scope, input);
+        const remoteLinkId = remoteLinkIdOf(input.threadId);
+        const result =
+          remoteLinkId === undefined
+            ? yield* service.sendToThread(scope, input)
+            : yield* sendToRemoteLink(scope, remoteLinkId, input);
         return feedback.skipped.length ? { ...result, grades: feedback } : result;
       }),
     { linkedPeerSend: true },
@@ -399,6 +463,126 @@ const handlers = {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.interruptThread(scope, input);
       }),
+  ),
+  t3_link_files: McpToolAccess.readsLinkedFolder((input, caller) =>
+    Effect.gen(function* () {
+      const validated = validateLinkFilesInput(input);
+      if (!validated.ok) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: validated.message,
+        });
+      }
+      const links = linksOf(caller.caller);
+      let selected: (typeof links)[number] | undefined;
+      if (input.link === undefined) {
+        if (links.length !== 1) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "This chat has more than one link; pass `link`.",
+          });
+        }
+        selected = links[0];
+      } else {
+        const stripped = remoteLinkIdOf(input.link) ?? input.link;
+        selected = links.find(
+          (entry) =>
+            entry.id === stripped ||
+            (entry.remote === undefined &&
+              input.link !== caller.caller.id &&
+              entry.memberIds.includes(input.link as ThreadId)),
+        );
+      }
+      if (selected === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: LINK_SUBAGENT_DENIED,
+        });
+      }
+      // Local link: do not read anything; return the one-line folder pointer.
+      if (selected.remote === undefined) {
+        const peerId = selected.memberIds.find((id) => id !== caller.caller.id);
+        if (peerId === undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: "This link has changed.",
+          });
+        }
+        const peer = yield* caller.threads
+          .getThreadShell(peerId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (peer === null || peer.deletedAt !== null || linkById(peer, selected.id) === undefined) {
+          return yield* new OrchestratorMcpFailure({
+            code: "thread_not_found",
+            message: "This link has changed.",
+          });
+        }
+        let folder: string | null = peer.worktreePath;
+        if (folder === null) {
+          const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
+          if (Option.isSome(projects)) {
+            const project = yield* projects.value
+              .getById(peer.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()));
+            folder = Option.isSome(project) ? project.value.workspaceRoot : null;
+          }
+        }
+        return { text: formatLocalLinkFolderPointer(peer.title, folder) };
+      }
+      // Remote link: send over L5/L4; never open a second connection.
+      const remote = yield* Effect.serviceOption(RemoteLinkService.RemoteLinkService);
+      if (Option.isNone(remote)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: RemoteLinkService.unavailable.message,
+        });
+      }
+      const answer = yield* remote.value
+        .readFiles({
+          threadId: caller.caller.id,
+          linkId: selected.id,
+          request: validated.request,
+        })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({
+                code:
+                  error.reason === "encryption-required"
+                    ? "capability_denied"
+                    : "orchestration_error",
+                message: error.message,
+              }),
+          ),
+        );
+      if (!answer.response.ok) {
+        const errorCode = answer.response.error;
+        return yield* new OrchestratorMcpFailure({
+          code:
+            errorCode === "invalid"
+              ? "invalid_request"
+              : errorCode === "denied" ||
+                  errorCode === "not_found" ||
+                  errorCode === "policy" ||
+                  errorCode === "conflict"
+                ? "capability_denied"
+                : "orchestration_error",
+          message: linkFileErrorMessage(errorCode),
+        });
+      }
+      const formatted = formatLinkFileResult({
+        peerName: answer.peerName,
+        request: validated.request,
+        result: answer.response.result,
+      });
+      if (!formatted.ok) {
+        return yield* new OrchestratorMcpFailure({
+          code: "orchestration_error",
+          message: linkFileErrorMessage(formatted.error),
+        });
+      }
+      return { text: formatted.text };
+    }),
   ),
 } satisfies McpToolAccess.Handlers<typeof OrchestratorToolkit.tools>;
 

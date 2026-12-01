@@ -249,3 +249,25 @@ describe("buildDraftActionMenuItems", () => {
     expect(items.at(-1)).toMatchObject({ label: "Discard draft", destructive: true });
   });
 });
+
+it("adds the move item to chat actions, with a disabled reason on its own line", () => {
+  expect(ids(baseState)).not.toContain("move-chat");
+  const items = buildThreadActionMenuItems({
+    ...baseState,
+    move: { label: "Move to Tower", reason: null },
+  });
+  const moveIndex = items.findIndex((item) => item.id === "move-chat");
+  const ready = items[moveIndex];
+  expect(items[moveIndex + 1]?.id).toBe("archive");
+  expect(ready).toMatchObject({ label: "Move to Tower" });
+  expect(ready?.disabled).not.toBe(true);
+  const blocked = buildThreadActionMenuItems({
+    ...baseState,
+    move: { label: "Move to Tower", reason: "Wait for the agent to finish" },
+  }).find((item) => item.id === "move-chat");
+  expect(blocked).toMatchObject({
+    label: "Move to Tower",
+    sublabel: "Wait for the agent to finish",
+    disabled: true,
+  });
+});

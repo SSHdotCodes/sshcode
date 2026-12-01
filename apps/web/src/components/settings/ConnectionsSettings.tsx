@@ -1,4 +1,5 @@
 import { formatSettingsTime } from "./settingsTime";
+import { RemoteLinksSwitchSetting } from "./RemoteLinksSwitchSetting";
 import { SessionPermissions } from "./SessionPermissions";
 import { AUTH_SCOPE_OPTIONS as PAIRING_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
 import { serverDownloadsUnavailable, serverUpdateUnavailable } from "@t3tools/shared/cliRelease";
@@ -3734,6 +3735,9 @@ export function ConnectionsSettings() {
             ) : null}
           </SettingsSection>
 
+          {primaryEnvironmentId && canWriteAccess ? (
+            <RemoteLinksSwitchSetting environmentId={primaryEnvironmentId} />
+          ) : null}
           {primaryEnvironmentId && canWriteAccess ? (
             <OutsideAgentsSettings
               environmentId={primaryEnvironmentId}

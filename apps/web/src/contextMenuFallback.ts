@@ -456,6 +456,12 @@ export function showContextMenuFallback<T extends string>(
         const label = document.createElement("span");
         label.className = "min-w-0 flex-1 truncate";
         label.textContent = item.label;
+        if (item.sublabel !== undefined) {
+          const detail = document.createElement("span");
+          detail.className = "block text-xs text-muted-foreground";
+          detail.textContent = item.sublabel;
+          label.appendChild(detail);
+        }
         button.appendChild(label);
 
         if (hasChildren) {

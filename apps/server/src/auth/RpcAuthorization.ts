@@ -190,6 +190,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.sharedSkillsList]: AuthOrchestrationReadScope,
   [WS_METHODS.overviewNeedsYou]: AuthOrchestrationReadScope,
   [WS_METHODS.threadLinksCommand]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLinksRemote]: AuthOrchestrationOperateScope,
   [WS_METHODS.sharedSkillsCommand]: AuthSettingsWriteScope,
   [WS_METHODS.workflowsSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.botsSubscribe]: AuthOrchestrationReadScope,
@@ -287,7 +288,7 @@ const requiredScopesForSettingsUpdate = (payload: unknown) => {
 
 const decodeProjectMutation = Schema.decodeUnknownSync(ProjectMutation);
 
-const requiredScopesForRpcCall = (
+export const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
 ): ReadonlyArray<AuthEnvironmentScope> => {

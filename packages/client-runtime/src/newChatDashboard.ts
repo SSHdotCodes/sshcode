@@ -55,11 +55,16 @@ type DashboardThread = Pick<
   "id" | "environmentId" | "createdAt" | "deletedAt" | "visibleItemCount" | "lineage"
 >;
 
-/** A bounded, read-only summary of loaded chats on the selected machine. */
+/**
+ * A bounded, read-only summary of loaded chats. `scope: "all"` counts every connected
+ * computer: the activity is the person's, wherever a chat ran, so the card does not empty
+ * out when a new chat is pointed at another computer.
+ */
 export function buildNewChatActivity(
   threads: readonly DashboardThread[],
   environmentId: string | null,
   now: number,
+  scope: "computer" | "all" = "computer",
 ) {
   const today = dayOrdinal(now);
   const date = DateTime.toPartsUtc(DateTime.makeUnsafe(today * DAY));
@@ -70,7 +75,7 @@ export function buildNewChatActivity(
   const seen = new Set<string>();
   for (const thread of threads) {
     if (
-      thread.environmentId !== environmentId ||
+      (scope === "computer" && thread.environmentId !== environmentId) ||
       thread.deletedAt !== null ||
       thread.visibleItemCount === 0 ||
       thread.lineage.relationshipToParent === "subagent"

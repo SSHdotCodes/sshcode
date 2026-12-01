@@ -1,9 +1,13 @@
 import { LinkedChatGlyph } from "./chat/LinkedChatGlyph";
 import { LinkChatDialogFor, useUnlinkChat } from "./chat/LinkChatDialog";
+import { RemoteLinkSettingsDialog } from "./chat/RemoteLinkSettingsDialog";
 import {
   linkedPeerIds,
-  threadLinkMenuItems,
-  threadLinkWith,
+  parseThreadLinkActionId,
+  supportsRemoteThreadLinks,
+  threadLinkActionMenuItems,
+  threadLinkEntries,
+  threadLinkEntryById,
   type LinkMenuItemId,
 } from "@t3tools/client-runtime/thread-links";
 import { useOpenChatBeside, isSplittableChat } from "../hooks/useOpenChatBeside";
@@ -111,6 +115,7 @@ import {
   CLAUDE_RC_TAB,
   cleanChatTabName,
   type ChatTabsCommand,
+  type CommandId,
   type ContextMenuItem,
   EnvironmentId,
   type EnvironmentMachineKind,
@@ -2237,7 +2242,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
       </span>
     );
   const title =
-    linkedPeerIds(thread).length === 0 ? (
+    threadLinkEntries(thread).length === 0 ? (
       titleContent
     ) : (
       <span className="flex min-w-0 flex-1 items-center gap-1">
@@ -3403,6 +3408,10 @@ export default memo(function Sidebar() {
   const openBeside = useOpenChatBeside();
   const unlinkChat = useUnlinkChat();
   const [linkDialogFor, setLinkDialogFor] = useState<ScopedThreadRef | null>(null);
+  const [linkSettingsFor, setLinkSettingsFor] = useState<{
+    readonly threadRef: ScopedThreadRef;
+    readonly linkId: CommandId;
+  } | null>(null);
   const { isMobile, setOpenMobile, open, openMobile } = useSidebar();
   const sidebarVisible = isMobile ? openMobile : open;
   useEffect(() => {
@@ -6436,17 +6445,26 @@ export default memo(function Sidebar() {
               ? [...actionItems, tabItem]
               : [...actionItems.slice(0, renameAt), tabItem, ...actionItems.slice(renameAt)];
         const archiveAt = menuItems.findIndex((item) => item.id === "archive");
-        const supportsLink =
-          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadLinks === true;
-        const linkItems = threadLinkMenuItems({
+        // Link sits above Archive, with the header menu's words and conditions.
+        const capabilities = serverConfigs.get(thread.environmentId)?.environment.capabilities;
+        const supportsLink = capabilities?.threadLinks === true;
+        const linkItems = threadLinkActionMenuItems({
           thread,
           supported: supportsLink,
+          remoteSupported: supportsRemoteThreadLinks(capabilities ?? {}),
           permitted:
             supportsLink &&
             appAtomRegistry.get(
               serverEnvironment.threadLinksCommand.permissionAtom(thread.environmentId),
             ),
-        });
+          localPeerLabel: (peerThreadId) => {
+            const peer =
+              threadByKeyRef.current.get(
+                scopedThreadKey(scopeThreadRef(thread.environmentId, peerThreadId)),
+              ) ?? null;
+            return peer === null ? null : privateLabel("Chat", peer.id, peer.title);
+          },
+        }) as unknown as ReadonlyArray<ContextMenuItem<LinkMenuItemId>>;
         const clicked = await settlePromise(() =>
           api.contextMenu.show<ThreadActionMenuId | ChatTabMenuId | LinkMenuItemId | "open-beside">(
             [
@@ -6456,7 +6474,9 @@ export default memo(function Sidebar() {
               scopedThreadKey(routeThreadRef) !== threadKey
                 ? [{ id: "open-beside" as const, label: "Open beside", icon: "columns-2" }]
                 : []),
-              ...menuItems,
+              ...(archiveAt === -1
+                ? [...menuItems, ...linkItems]
+                : [...menuItems.slice(0, archiveAt), ...linkItems, ...menuItems.slice(archiveAt)]),
             ],
             position,
           ),
@@ -6466,17 +6486,21 @@ export default memo(function Sidebar() {
           await openBeside(threadRef);
           return;
         }
-        if (clicked.value === "open-linked-chat") {
-          const peerId = linkedPeerIds(thread)[0];
-          if (peerId === undefined) return;
-          const peerRef = { environmentId: thread.environmentId, threadId: peerId };
+        const linkAction = parseThreadLinkActionId(clicked.value);
+        if (linkAction?.action === "open") {
+          const entry =
+            linkAction.linkId === ""
+              ? threadLinkEntries(thread).find((candidate) => candidate.kind === "local")
+              : threadLinkEntryById(thread, linkAction.linkId);
+          if (entry?.kind !== "local") return;
+          const peerRef = { environmentId: thread.environmentId, threadId: entry.peerThreadId };
           // Side by side with this chat when both can split, otherwise just go to it.
           if (isSplittableChat(threadRef) && isSplittableChat(peerRef))
             await openBeside(peerRef, threadRef);
           else await navigateToThread(peerRef);
           return;
         }
-        if (clicked.value === "link-chat" || clicked.value === "unlink-chat") {
+        if (linkAction !== null) {
           // The grant can change while the native menu is open.
           if (
             !appAtomRegistry.get(
@@ -6484,11 +6508,15 @@ export default memo(function Sidebar() {
             )
           )
             return;
-          if (clicked.value === "link-chat") setLinkDialogFor(threadRef);
+          if (linkAction.action === "link-chat") setLinkDialogFor(threadRef);
+          else if (linkAction.action === "settings")
+            setLinkSettingsFor({ threadRef, linkId: linkAction.linkId as CommandId });
           else {
-            const peerId = linkedPeerIds(thread)[0];
-            const link = peerId === undefined ? undefined : threadLinkWith(thread, peerId);
-            if (link !== undefined) unlinkChat(threadRef, link.id);
+            const entry =
+              linkAction.linkId === ""
+                ? threadLinkEntries(thread)[0]
+                : threadLinkEntryById(thread, linkAction.linkId);
+            if (entry !== undefined) unlinkChat(threadRef, entry.link.id);
           }
           return;
         }
@@ -6498,7 +6526,11 @@ export default memo(function Sidebar() {
           }
           return;
         }
-        if (threadActionRequiresOperate(clicked.value) && !checkThreadOperations([thread])) return;
+        if (
+          threadActionRequiresOperate(clicked.value as ThreadActionMenuId) &&
+          !checkThreadOperations([thread])
+        )
+          return;
         if (clicked.value?.startsWith("snooze:")) {
           const preset =
             clicked.value === "snooze:custom"
@@ -6970,6 +7002,17 @@ export default memo(function Sidebar() {
         <ThreadContextDragGhost />
         {linkDialogFor ? (
           <LinkChatDialogFor threadRef={linkDialogFor} onClose={() => setLinkDialogFor(null)} />
+        ) : null}
+        {linkSettingsFor ? (
+          <RemoteLinkSettingsDialog
+            environmentId={linkSettingsFor.threadRef.environmentId}
+            threadId={linkSettingsFor.threadRef.threadId}
+            linkId={linkSettingsFor.linkId}
+            open
+            onOpenChange={(open) => {
+              if (!open) setLinkSettingsFor(null);
+            }}
+          />
         ) : null}
         {discordMode ? (
           <DiscordMachineHeader

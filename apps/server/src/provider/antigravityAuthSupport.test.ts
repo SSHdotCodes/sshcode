@@ -31,6 +31,7 @@ import {
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   antigravityAuthConfigIssue,
+  antigravityLinuxCpuList,
   type AntigravityProfile,
   antigravityProfileSettings,
   buildAntigravityAcpSpawnInput,
@@ -53,6 +54,20 @@ const encodeUnknownJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.
 
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+describe("Antigravity's Linux CPU affinity", () => {
+  it("uses only valid numbered CPUs from the container's allowed set", () => {
+    const status = "Name:\tsshcode\nCpus_allowed_list:\t1,3,6-7,9,11-12,15-16,20,23-25,27-28,30\n";
+    expect(antigravityLinuxCpuList(status)).toBe("1,3,6,7,9,11,12,15");
+  });
+
+  it("does not restrict contiguous, unusable or unavailable lists", () => {
+    expect(antigravityLinuxCpuList("Cpus_allowed_list:\t0-15\n")).toBeUndefined();
+    expect(antigravityLinuxCpuList("Cpus_allowed_list:\t16-31\n")).toBeUndefined();
+    expect(antigravityLinuxCpuList("Name:\tsshcode\n")).toBeUndefined();
+    expect(antigravityLinuxCpuList(undefined)).toBeUndefined();
+  });
+});
+
 describe("Antigravity process environment", () => {
   const profile: AntigravityProfile = {
     platform: "linux",
@@ -61,6 +76,31 @@ describe("Antigravity process environment", () => {
     tempDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp/tmp",
     browserCommand: "managed-browser-helper",
   };
+
+  it("wraps the managed Linux command and preserves its arguments and environment", () => {
+    const installation = {
+      executablePath: "/release path/acp",
+      harnessPath: "/release path/harness",
+    };
+    const input = { installation, profile, cwd: "/project", baseEnv: { PATH: "/usr/bin" } };
+    const original = buildAntigravityAcpSpawnInput(input);
+    const linuxCpuAffinity = { taskset: "/usr/bin/taskset", list: "1,3,6,7,9,11,12,15" };
+    const wrapped = buildAntigravityAcpSpawnInput({
+      ...input,
+      installation: { ...installation, linuxCpuAffinity },
+    });
+    expect(wrapped).toEqual({
+      ...original,
+      command: linuxCpuAffinity.taskset,
+      args: ["-c", linuxCpuAffinity.list, original.command, ...original.args],
+    });
+    const cli = buildAntigravityAcpSpawnInput({
+      ...input,
+      installation: { ...installation, harnessPath: null, linuxCpuAffinity },
+    });
+    expect(cli.command).toBe(original.command);
+    expect(cli.args).toEqual(["acp"]);
+  });
 
   it("isolates the profile and harness after merging overrides without changing the base environment", () => {
     const baseEnv = {

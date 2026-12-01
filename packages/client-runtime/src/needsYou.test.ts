@@ -559,3 +559,43 @@ describe("Link pause row actions", () => {
     expect(needsYouDetailText({ kind: "plan", item: null, text: "Ready" })).toBe("Plan · Ready");
   });
 });
+
+describe("remote link rows", () => {
+  const remoteLink = {
+    id: CommandId.make("remote"),
+    anchorThreadId: ThreadId.make("a"),
+    memberIds: [ThreadId.make("a")],
+    remote: {
+      role: "host" as const,
+      audience: "other" as const,
+      peerName: "Workstation",
+      peerWorking: false,
+      policy: { incoming: "hold" as const, folder: "read" as const, showModel: false },
+      state: "pending" as const,
+      matchCode: "4821",
+      heldCount: 2,
+    },
+  };
+  const remoteShell = shell("a", { threadLink: remoteLink, threadLinks: [remoteLink] });
+
+  it("is hidden entirely unless the remote capability is included", () => {
+    expect(needsYouEnvironmentRows(env({ shells: [remoteShell] }), now)).toEqual([]);
+    const rows = needsYouEnvironmentRows(
+      env({ shells: [remoteShell], includeRemoteLinks: true }),
+      now,
+    );
+    expect(rows.map((row) => row.kind).sort()).toEqual(["remote-held", "remote-link-request"]);
+  });
+
+  it("keeps the exact held row text and inline approve/review actions", () => {
+    const rows = needsYouEnvironmentRows(
+      env({ shells: [remoteShell], includeRemoteLinks: true }),
+      now,
+    );
+    const request = rows.find((row) => row.kind === "remote-link-request")!;
+    const held = rows.find((row) => row.kind === "remote-held")!;
+    expect(request.actions.map((action) => action.label)).toEqual(["Approve", "Decline", "Open"]);
+    expect(held.text).toBe("2 messages from “Workstation” to review");
+    expect(held.actions.map((action) => action.label)).toEqual(["Deliver", "Discard", "Open"]);
+  });
+});

@@ -186,6 +186,12 @@ const LinkChatSheet = deferredScreen(
       require("./features/threads/LinkChatSheet") as typeof import("./features/threads/LinkChatSheet")
     ).LinkChatSheet,
 );
+const LinkSettingsSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/LinkSettingsSheet") as typeof import("./features/threads/LinkSettingsSheet")
+    ).LinkSettingsSheet,
+);
 const BotSendSheet = deferredScreen(
   () =>
     (require("./features/bots/BotSendSheet") as typeof import("./features/bots/BotSendSheet"))
@@ -1260,6 +1266,15 @@ const RootStackConfig = createWorkspaceStackNavigator({
     }),
     LinkChat: createNativeStackScreen({
       screen: LinkChatSheet,
+      options: {
+        ...FORM_SHEET_PRESENTATION_OPTIONS,
+        headerShown: false,
+        sheetAllowedDetents: [0.6, 0.92],
+        sheetGrabberVisible: true,
+      },
+    }),
+    LinkSettings: createNativeStackScreen({
+      screen: LinkSettingsSheet,
       options: {
         ...FORM_SHEET_PRESENTATION_OPTIONS,
         headerShown: false,

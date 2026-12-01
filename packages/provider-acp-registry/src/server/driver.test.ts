@@ -309,14 +309,20 @@ describe("acpRegistrySnapshotReadiness", () => {
     ]);
   });
 
-  it("leaves out models whose id starts with a hidden prefix", () => {
+  it("keeps the registry icon and applies hidden model prefixes for a local command", () => {
+    const iconUrl = "https://cdn.agentclientprotocol.com/registry/v1/latest/test-agent.svg";
     const models = [
       { id: "anthropic:claude-opus", name: "Claude Opus", description: null },
       { id: "custom:openrouter:glm", name: "GLM", description: null },
     ];
     const probed = buildCheckedAcpRegistrySnapshot({
       ...identity,
-      settings: decodeSettings({ agentId: "test-agent", hiddenModelPrefixes: ["anthropic:", ""] }),
+      settings: decodeSettings({
+        source: "local",
+        agentId: "test-agent",
+        registryIconUrl: iconUrl,
+        hiddenModelPrefixes: ["anthropic:", ""],
+      }),
       checkedAt: "2026-08-13T10:00:00.000Z",
       inspection: { status: "ready", agentId: "test-agent", version: "1.0.0", distribution: "npx" },
       probe: {
@@ -341,6 +347,7 @@ describe("acpRegistrySnapshotReadiness", () => {
         skills: [],
       },
     });
+    expect(probed.iconUrl).toBe(iconUrl);
     expect(probed.models.map((model) => model.slug)).toEqual(["custom:openrouter:glm"]);
     // A session that reports the full list again does not bring them back.
     expect(

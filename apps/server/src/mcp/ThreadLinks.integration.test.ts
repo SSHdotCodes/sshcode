@@ -1,4 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as RemoteLinkService from "../orchestration-v2/RemoteLinkService.ts";
+import { layerFixed as layerRemoteLinksFixed } from "../link/RemoteLinksSwitch.ts";
+import { makeMemoryRemoteLinkTransport } from "../orchestration-v2/testkit/RemoteLinkTransport.testkit.ts";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
@@ -1110,5 +1113,153 @@ describe("SSHCode Link (MCP)", () => {
         }).pipe(Effect.provide(harness.layerToolkits));
       }),
     ),
+  );
+
+  // L5: `t3_thread_send link:<uuid>` reaches a chat on another computer, only from the chat itself.
+  it.live(
+    "sends to a remote link only from the linked chat itself, never a subagent or outside client",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({ holdTurns: true });
+          const transport = yield* makeMemoryRemoteLinkTransport;
+          const layer = RemoteLinkService.layer().pipe(
+            Layer.provide(transport.layer),
+            // A missing switch means remote links are off; this test wants them on.
+            Layer.provide(layerRemoteLinksFixed("on")),
+            Layer.provideMerge(harness.layerToolkits),
+          );
+          yield* Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const remote = yield* RemoteLinkService.RemoteLinkService;
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`create:${leftId}`),
+              threadId: leftId,
+              title: "Left",
+              projectId,
+              modelSelection: selection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdBy: "user",
+              creationSource: "web",
+              branch: null,
+              worktreePath: harness.cwd,
+            });
+            const pasted = yield* remote.command({
+              action: "paste-invite",
+              commandId: CommandId.make("remote-mcp-paste"),
+              threadId: leftId,
+              inviteUrl: "https://host.example.test/link#v=1&s=x",
+              audience: "own",
+            });
+            const remoteId = pasted.linkId!;
+            yield* remote.approved(remoteId);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make("remote-mcp-active"),
+              messageId: MessageId.make("remote-mcp-active"),
+              threadId: leftId,
+              text: "Stay active.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* Deferred.await(harness.holdFirstTurn!);
+            const invoke = (
+              scope: McpInvocationContext.McpInvocationScope,
+              args: Record<string, unknown>,
+            ) =>
+              server
+                .callTool({ name: "t3_thread_send", arguments: args })
+                .pipe(
+                  Effect.provideService(McpSchema.McpServerClient, client),
+                  Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+                );
+            const address = `link:${remoteId}`;
+            const sent = yield* invoke(scopeFor(leftId), {
+              threadId: address,
+              message: "Can you check the build?",
+              clientRequestId: "remote-1",
+            });
+            expect(sent.isError).not.toBe(true);
+            expect(sent.structuredContent).toMatchObject({
+              threadId: address,
+              delivery: "queued",
+              notice: "Replies come through explicit peer sends.",
+            });
+            // Restart, attachments-free oversize text and a link the chat does not hold.
+            expect(
+              declaredFailure(
+                yield* invoke(scopeFor(leftId), {
+                  threadId: address,
+                  message: "x",
+                  mode: "restart",
+                }),
+              ),
+            ).toMatchObject({ code: "capability_denied" });
+            expect(
+              (yield* invoke(scopeFor(leftId), {
+                threadId: address,
+                message: "x".repeat(16 * 1024 + 1),
+              })).isError,
+            ).toBe(true);
+            expect(
+              declaredFailure(
+                yield* invoke(scopeFor(leftId), {
+                  threadId: "link:00000000-0000-4000-8000-000000000000",
+                  message: "Not my link.",
+                }),
+              ),
+            ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
+            // Attack: the linked chat's subagent speaks across the link.
+            yield* decodeDelegateResult(
+              (yield* server
+                .callTool({
+                  name: "delegate_task",
+                  arguments: { task: "Act for left.", clientRequestId: "remote-sub" },
+                })
+                .pipe(
+                  Effect.provideService(McpSchema.McpServerClient, client),
+                  Effect.provideService(
+                    McpInvocationContext.McpInvocationContext,
+                    scopeFor(leftId),
+                  ),
+                )).structuredContent,
+            );
+            const childId = (yield* orchestrator.getThreadProjection(leftId)).subagents.find(
+              (s) => s.childThreadId !== null,
+            )?.childThreadId;
+            if (childId == null) return expect.unreachable("no subagent thread");
+            expect(
+              declaredFailure(
+                yield* invoke(scopeFor(childId), {
+                  threadId: address,
+                  message: "From the subagent.",
+                }),
+              ),
+            ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
+            // Attack: an outside MCP client speaks across the link.
+            const outside = {
+              ...scopeFor(leftId),
+              requestNamespace: "client:outside",
+              thread: undefined,
+              client: { sessionId: "outside", label: "outside", access: "full-access" as const },
+            };
+            expect(
+              declaredFailure(
+                yield* invoke(outside, { threadId: address, message: "From outside." }),
+              ),
+            ).toMatchObject({ code: "capability_denied", message: LINK_SUBAGENT_DENIED });
+            const frames = yield* transport.framesFor(remoteId, "msg");
+            expect(frames.map((entry) => entry.frame.t === "msg" && entry.frame.text)).toEqual([
+              "Can you check the build?",
+            ]);
+            yield* Deferred.succeed(harness.releaseFirstTurn!, undefined);
+          }).pipe(Effect.provide(layer));
+        }),
+      ),
   );
 });

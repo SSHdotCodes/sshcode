@@ -203,6 +203,7 @@ interface AntigravityProviderOptions {
   }) => Effect.Effect<ProviderMaintenanceCapabilities>;
   /** Auth type and label published once a session authenticates. */
   readonly auth?: { readonly type: string; readonly label: string };
+  readonly onUncheckedGoogleSignIn?: Effect.Effect<void>;
   /** Reads Google subscription limits; without it a Google sign-in shows they are not shared. */
   readonly usageLimits?: {
     readonly probe: Effect.Effect<{ readonly read: AgyUsageRead; readonly checkedAt: string }>;
@@ -293,6 +294,16 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   const getSnapshot = SubscriptionRef.get(metadata).pipe(
     Effect.flatMap((state) => options.stampIdentity(state.draft)),
   );
+  const isUncheckedGoogleSignIn = (draft: ServerProviderDraft) =>
+    !usesCredentials &&
+    draft.enabled &&
+    draft.installed &&
+    draft.status === "warning" &&
+    draft.auth.status === "unknown" &&
+    draft.message === AUTH_UNCHECKED_MESSAGE;
+  const hasUncheckedGoogleSignIn = SubscriptionRef.get(metadata).pipe(
+    Effect.map(({ draft }) => isUncheckedGoogleSignIn(draft)),
+  );
 
   const checkProvider = Effect.fn("checkAntigravityProvider")(function* () {
     if (!settings.enabled) return yield* getSnapshot;
@@ -362,7 +373,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         },
       } satisfies AntigravityProviderState;
     });
-    return yield* options.stampIdentity(next.draft);
+    const snapshot = yield* options.stampIdentity(next.draft);
+    if (options.onUncheckedGoogleSignIn && isUncheckedGoogleSignIn(next.draft))
+      yield* options.onUncheckedGoogleSignIn;
+    return snapshot;
   });
 
   const maintenanceCapabilities =
@@ -607,6 +621,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
 
   return {
     snapshot: { ...managed, getSnapshot },
+    checkAvailability: checkProvider(),
+    hasUncheckedGoogleSignIn,
     onSessionStarted,
     onConfigOptionsUpdated,
     onAvailableCommands,

@@ -11,9 +11,7 @@ import {
   ModelSelection,
   type OrchestrationV2AppThread,
   OrchestrationV2AppThreadJson,
-  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -32,6 +30,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as EventSink from "../EventSink.ts";
+import { chunks, importedMessageEvents } from "../ImportedThreadHistory.ts";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 
 const IMPORT_EVENT_PREFIX = "migration:v1";
@@ -256,82 +255,20 @@ function messageEvents(row: LegacyMessageRow): ReadonlyArray<OrchestrationV2Doma
   const updatedAt = dateTime(row.updated_at);
   const attachments = attachmentsFor(row);
   const context = contextFor(row);
-  const message: OrchestrationV2ConversationMessage = {
-    createdBy: row.role === "user" ? "user" : "agent",
-    creationSource: "server",
-    id: messageId,
+  return importedMessageEvents({
     threadId,
-    runId: null,
-    nodeId: null,
+    id: messageId,
+    turnItemId: TurnItemId.make(`${IMPORT_EVENT_PREFIX}:turn-item:${row.message_id}`),
     role: row.role,
     text: row.text,
-    ...(context !== undefined ? { context } : {}),
+    ...(context === undefined ? {} : { context }),
     attachments,
-    streaming: false,
     createdAt,
     updatedAt,
-  };
-  const baseTurnItem = {
-    id: TurnItemId.make(`${IMPORT_EVENT_PREFIX}:turn-item:${row.message_id}`),
-    threadId,
-    runId: null,
-    nodeId: null,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
     ordinal: row.ordinal,
-    status: row.is_streaming === 1 ? ("interrupted" as const) : ("completed" as const),
-    title: null,
-    startedAt: createdAt,
-    completedAt: updatedAt,
-    updatedAt,
-  };
-  const turnItem: OrchestrationV2TurnItem =
-    row.role === "user"
-      ? {
-          ...baseTurnItem,
-          createdBy: "user",
-          creationSource: "server",
-          type: "user_message",
-          messageId,
-          inputIntent: "turn_start",
-          text: row.text,
-          ...(context !== undefined ? { context } : {}),
-          attachments,
-        }
-      : {
-          ...baseTurnItem,
-          type: "assistant_message",
-          messageId,
-          text: row.text,
-          ...(context !== undefined ? { context } : {}),
-          streaming: false,
-        };
-  return [
-    {
-      id: EventId.make(`${IMPORT_EVENT_PREFIX}:message:${row.message_id}`),
-      type: "message.updated",
-      threadId,
-      occurredAt: updatedAt,
-      payload: message,
-    },
-    {
-      id: EventId.make(`${IMPORT_EVENT_PREFIX}:turn-item:${row.message_id}`),
-      type: "turn-item.updated",
-      threadId,
-      occurredAt: updatedAt,
-      payload: turnItem,
-    },
-  ];
-}
-
-function chunks<A>(items: ReadonlyArray<A>, size: number): Array<ReadonlyArray<A>> {
-  const result: Array<ReadonlyArray<A>> = [];
-  for (let index = 0; index < items.length; index += size) {
-    result.push(items.slice(index, index + size));
-  }
-  return result;
+    interrupted: row.is_streaming === 1,
+    eventPrefix: IMPORT_EVENT_PREFIX,
+  });
 }
 
 const make = Effect.gen(function* () {

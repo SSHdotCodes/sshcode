@@ -1003,14 +1003,14 @@ export function useThreadActions() {
   );
 
   const confirmAndDeleteThread = useCallback(
-    async (target: ScopedThreadRef) => {
+    async (target: ScopedThreadRef, knownTitle?: string) => {
       const permissionFailure = threadOperationFailure(target);
       if (permissionFailure) return permissionFailure;
       const localApi = readLocalApi();
       const resolved = resolveThreadTarget(target);
 
       if (confirmThreadDelete && localApi) {
-        const title = resolved?.thread.title ?? "this chat";
+        const title = knownTitle ?? resolved?.thread.title ?? "this chat";
         const confirmationResult = await settlePromise(() =>
           localApi.dialogs.confirm(
             [

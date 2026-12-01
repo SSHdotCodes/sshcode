@@ -18,6 +18,8 @@ export function AppSheet(props: {
   readonly title: string;
   readonly children: ReactNode;
   readonly onClose: () => void;
+  readonly hideHeaderAction?: boolean;
+  readonly preventNativeDismiss?: boolean;
 }) {
   const containerStyle = useResolveClassNames("bg-sheet");
   const screenId = useId();
@@ -29,6 +31,7 @@ export function AppSheet(props: {
       isOpen={isOpen}
       detents={[0.5, 0.9]}
       prefersGrabberVisible
+      preventNativeDismiss={props.preventNativeDismiss}
       nativeContainerStyle={containerStyle}
       onDismiss={props.onClose}
       onNativeDismiss={props.onClose}
@@ -55,22 +58,29 @@ export function AppSheet(props: {
                 titleFontSize={18}
                 titleFontWeight="800"
                 translucent
-                headerRightBarButtonItems={[
-                  {
-                    type: "button",
-                    title: "Done",
-                    variant: "done",
-                    accessibilityLabel: `Close ${props.title}`,
-                    identifier: `app-sheet-done-${screenId}`,
-                    onPress: close,
-                  },
-                ]}
+                headerRightBarButtonItems={
+                  props.hideHeaderAction
+                    ? []
+                    : [
+                        {
+                          type: "button",
+                          title: "Done",
+                          variant: "done",
+                          accessibilityLabel: `Close ${props.title}`,
+                          identifier: `app-sheet-done-${screenId}`,
+                          onPress: close,
+                        },
+                      ]
+                }
               />
             </NativeScreen>
           </ScreenStack>
         ) : (
           <>
-            <AndroidSheetHeader title={props.title} onBack={close} />
+            <AndroidSheetHeader
+              title={props.title}
+              {...(props.hideHeaderAction ? {} : { onBack: close })}
+            />
             {props.children}
           </>
         )}

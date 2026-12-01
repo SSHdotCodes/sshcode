@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { presentThreadShell, type EnvironmentThreadShell } from "./state/models.ts";
 import { v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 import {
+  linkedChatsSummary,
   canLinkChat,
   linkCandidates,
   linkDirectionNote,
@@ -12,6 +13,13 @@ import {
   linkShortFolder,
   linkWorkspaceThreadId,
   matchesLinkSearch,
+  parseThreadLinkActionId,
+  remoteLinkEndedReasonText,
+  remoteLinkErrorText,
+  remoteHeldNeedsYouText,
+  supportsRemoteThreadLinks,
+  threadLinkActionMenuItems,
+  threadLinkEntries,
   threadLinkMenuItems,
 } from "./threadLinks.ts";
 
@@ -189,6 +197,177 @@ it("explains who can send when the mode ceiling makes a link one-directional", (
       "B",
     ),
   ).toBe("These chats’ modes block sends in both directions.");
+});
+
+const remoteLink = (id: string, peerName = "Workstation") => ({
+  id: CommandId.make(id),
+  anchorThreadId: ThreadId.make("a"),
+  memberIds: [ThreadId.make("a")],
+  remote: {
+    role: "host" as const,
+    audience: "other" as const,
+    peerName,
+    peerWorking: false,
+    policy: { incoming: "hold" as const, folder: "read" as const, showModel: false },
+    state: "active" as const,
+  },
+});
+
+describe("linkedChatsSummary", () => {
+  it("names the peer for one link and only counts two or more", () => {
+    expect(linkedChatsSummary("API work", 1)).toBe("Linked with “API work”");
+    // A long first title used to hide "and 1 more" in the header.
+    expect(linkedChatsSummary("A very long linked chat title", 2)).toBe("2 linked chats");
+    expect(linkedChatsSummary(null, 3)).toBe("3 linked chats");
+    expect(linkedChatsSummary(null, 1)).toBeNull();
+    expect(linkedChatsSummary("API work", 0)).toBeNull();
+  });
+});
+
+describe("remote thread link helpers", () => {
+  it("keeps a remote peer out of linkedPeerIds while exposing it as a remote entry", () => {
+    const remote = remoteLink("remote-1");
+    const thread = shell("a", { threadLink: remote, threadLinks: [remote] });
+    // Attack covered: a remote link has no local peer id; treating memberIds as a peer would open
+    // this chat as though it were the other computer.
+    expect(linkedPeerIds(thread)).toEqual([]);
+    expect(threadLinkEntries(thread)).toMatchObject([
+      { kind: "remote", link: { id: "remote-1" }, remote: { peerName: "Workstation" } },
+    ]);
+  });
+
+  it("requires both the link capability and the remote-link capability", () => {
+    // Bug covered: a pre-remote server must render exactly the old UI even when it can do local links.
+    expect(supportsRemoteThreadLinks({ threadLinks: true })).toBe(false);
+    expect(supportsRemoteThreadLinks({ threadLinksRemote: true })).toBe(false);
+    expect(supportsRemoteThreadLinks({ threadLinks: true, threadLinksRemote: true })).toBe(true);
+  });
+
+  it.each([
+    ["declined", "The other side declined"],
+    ["peer-unlinked", "The other side ended this link"],
+    ["encryption", "Ended: this computer requires end-to-end encryption"],
+    ["peer-encryption", "Ended: the other computer requires end-to-end encryption"],
+    ["silent", "Ended after 30 days without contact"],
+    ["expired", "The invite expired"],
+  ] as const)("uses the ended-copy for %s", (reason, text) => {
+    expect(remoteLinkEndedReasonText(reason)).toBe(text);
+  });
+
+  it.each([
+    [
+      "no-guest-address",
+      "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.",
+    ],
+    [
+      "encryption-required",
+      "Links to other computers are off while this computer requires end-to-end encryption.",
+    ],
+    ["invite-invalid", "This is not a valid SSHCode link invite, or it has expired."],
+    ["peer-too-old", "The other SSHCode is too old for linking."],
+    ["link-limit", "This chat already has four links."],
+  ] as const)("uses the error copy for %s", (reason, text) => {
+    expect(remoteLinkErrorText({ reason, message: "server words" })).toBe(text);
+  });
+  it("uses the server's message for any other failure", () => {
+    expect(remoteLinkErrorText({ message: "Approval is stale." })).toBe("Approval is stale.");
+  });
+
+  it("pluralizes the held-message Needs You row", () => {
+    expect(remoteHeldNeedsYouText(1, "Workstation")).toBe("1 message from “Workstation” to review");
+    expect(remoteHeldNeedsYouText(2, "Workstation")).toBe(
+      "2 messages from “Workstation” to review",
+    );
+  });
+});
+
+describe("threadLinkActionMenuItems", () => {
+  const local = link("a", "b");
+  const remote = remoteLink("remote-1");
+  const thread = shell("a", { threadLink: local, threadLinks: [local, remote] });
+  const input = {
+    thread,
+    supported: true,
+    remoteSupported: true,
+    permitted: true,
+    localPeerLabel: () => "B",
+  };
+
+  it("hides every new menu shape when the remote capability is absent", () => {
+    // Bug covered: version skew must leave the old flat one-link menu untouched.
+    expect(threadLinkActionMenuItems({ ...input, remoteSupported: false })).toEqual([
+      { id: "open-linked-chat", label: "Open linked chat" },
+      { id: "unlink-chat", label: "Unlink" },
+    ]);
+  });
+
+  it("offers no way to start a link without the remote capability, and keeps Unlink on a linked chat", () => {
+    // Owner's rule: with links to other computers off, the app does not offer linking at all.
+    const unlinked = shell("c");
+    expect(
+      threadLinkActionMenuItems({ ...input, thread: unlinked, remoteSupported: false }),
+    ).toEqual([]);
+    expect(
+      threadLinkActionMenuItems({ ...input, thread: unlinked, remoteSupported: true }),
+    ).toEqual([{ id: "link-chat", label: "Link to another chat…" }]);
+    // A chat that already has a link can still see and end it.
+    const items = threadLinkActionMenuItems({ ...input, remoteSupported: false });
+    expect(items.some((item) => item.id === "unlink-chat")).toBe(true);
+    expect(items.some((item) => item.id === "link-chat")).toBe(false);
+  });
+
+  it("nests Open, Link settings and Unlink per link when a chat has several links", () => {
+    expect(threadLinkActionMenuItems(input)).toEqual([
+      {
+        id: "linked-chats",
+        label: "Linked chats",
+        children: [
+          {
+            id: `linked-chat:${local.id}`,
+            label: "B",
+            children: [
+              { id: `open-linked-chat:${local.id}`, label: "Open" },
+              { id: `unlink-chat:${local.id}`, label: "Unlink", destructive: true },
+            ],
+          },
+          {
+            id: `linked-chat:${remote.id}`,
+            label: "Workstation",
+            children: [
+              { id: `link-settings:${remote.id}`, label: "Link settings…" },
+              { id: `unlink-chat:${remote.id}`, label: "Unlink", destructive: true },
+            ],
+          },
+        ],
+      },
+      { id: "link-chat", label: "Link to another chat…" },
+    ]);
+  });
+
+  it("keeps Link to another chat available until four links and removes it at four", () => {
+    expect(parseThreadLinkActionId("link-chat")).toEqual({ action: "link-chat" });
+    expect(threadLinkActionMenuItems(input).some((item) => item.id === "link-chat")).toBe(true);
+    const links = [link("a", "b"), link("a", "c"), link("a", "d"), remoteLink("remote-4")];
+    const full = shell("a", { threadLink: links[0]!, threadLinks: links });
+    expect(
+      threadLinkActionMenuItems({ ...input, thread: full }).some((item) => item.id === "link-chat"),
+    ).toBe(false);
+  });
+
+  it("parses remote menu actions with their link id", () => {
+    expect(parseThreadLinkActionId(`link-settings:${remote.id}`)).toEqual({
+      action: "settings",
+      linkId: remote.id,
+    });
+    expect(parseThreadLinkActionId(`unlink-chat:${remote.id}`)).toEqual({
+      action: "unlink",
+      linkId: remote.id,
+    });
+    expect(parseThreadLinkActionId(`open-linked-chat:${local.id}`)).toEqual({
+      action: "open",
+      linkId: local.id,
+    });
+  });
 });
 
 describe("linkModelDisplayName", () => {

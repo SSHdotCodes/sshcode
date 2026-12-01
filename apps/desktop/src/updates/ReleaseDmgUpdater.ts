@@ -212,6 +212,36 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
     return parsed;
   };
 
+  /**
+   * The latest release without GitHub's API: its "latest" page redirects to the tag, and the
+   * release workflow names the image and its checksum after the version. A release that lacks
+   * them fails at download with its own sentence, as an API answer without a checksum would.
+   */
+  const candidateFromReleasePage = async (
+    owner: string,
+    repo: string,
+  ): Promise<ReleaseCandidate | null> => {
+    const page = await deps
+      .fetch(`https://github.com/${owner}/${repo}/releases/latest`, {
+        redirect: "manual",
+        headers: { "User-Agent": USER_AGENT },
+      })
+      .catch(() => null);
+    const tag = /\/releases\/tag\/([^/?#]+)$/.exec(page?.headers.get("location") ?? "")?.[1];
+    if (!tag) return null;
+    const version = tag.replace(/^v/, "");
+    if (compareReleaseVersions(version, version) === null) return null;
+    const dmgUrl = `https://github.com/${owner}/${repo}/releases/download/${tag}/SSHCode-${version}-${deps.arch}.dmg`;
+    return {
+      version,
+      notes: null,
+      publishedAt: null,
+      dmgUrl,
+      dmgSize: null,
+      sha256Url: `${dmgUrl}.sha256`,
+    };
+  };
+
   const checkForUpdates = async () => {
     emit("checking-for-update");
     const { owner, repo } = await feed();
@@ -227,13 +257,27 @@ export function createReleaseDmgUpdater(deps: ReleaseDmgUpdaterDeps) {
       emit("update-not-available", { version: deps.currentVersion() });
       return;
     }
-    if (!response.ok) {
-      throw new ReleaseUpdateError(`GitHub answered ${response.status} when checking for updates.`);
+    let candidate: ReleaseCandidate | null;
+    if (response.status === 403 || response.status === 429) {
+      // GitHub allows 60 anonymous API calls an hour per network address, which a shared
+      // office, VPN or cloud address uses up. The release page itself has no such limit.
+      candidate = await candidateFromReleasePage(owner, repo);
+      if (candidate === null) {
+        throw new ReleaseUpdateError(
+          "GitHub is limiting update checks from this network right now. Try again in an hour.",
+        );
+      }
+    } else {
+      if (!response.ok) {
+        throw new ReleaseUpdateError(
+          `GitHub answered ${response.status} when checking for updates.`,
+        );
+      }
+      const payload = await response.json().catch((cause) => {
+        throw new ReleaseUpdateError("GitHub returned an unreadable update response.", { cause });
+      });
+      candidate = releaseCandidate(payload, deps.arch);
     }
-    const payload = await response.json().catch((cause) => {
-      throw new ReleaseUpdateError("GitHub returned an unreadable update response.", { cause });
-    });
-    const candidate = releaseCandidate(payload, deps.arch);
     const newer =
       candidate !== null &&
       (compareReleaseVersions(candidate.version, deps.currentVersion()) ?? 0) > 0;

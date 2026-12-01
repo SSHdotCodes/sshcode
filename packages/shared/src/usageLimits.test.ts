@@ -296,6 +296,57 @@ describe("pools", () => {
     expect(accounts[0]?.limits.windows[0]?.usedPercent).toBe(55);
   });
 
+  it("shows a login with no email or credential once across a person's computers", () => {
+    const muse = provider({
+      driver: ProviderDriverKind.make("muse"),
+      instanceId: ProviderInstanceId.make("muse"),
+      auth: { status: "authenticated", label: "Muse Code Power Usage" },
+      usageLimits: { checkedAt, windows: [{ ...window, usedPercent: 0 }] },
+    });
+    const onTwo = (other: ServerProvider) =>
+      new Map([
+        [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [muse] } }],
+        [
+          EnvironmentId.make("env-b"),
+          { entry: { target: { label: "Desktop" } }, serverConfig: { providers: [other] } },
+        ],
+      ]);
+    const same = collectLimitAccounts(
+      onTwo({
+        ...muse,
+        usageLimits: { checkedAt: "2026-09-03T11:30:00.000Z", windows: [window] },
+      }),
+    );
+    expect(same).toHaveLength(1);
+    expect(same[0]?.environments.map((environment) => environment.label)).toEqual([
+      "Laptop",
+      "Desktop",
+    ]);
+    // The fresher read is the one on show.
+    expect(same[0]?.limits.windows[0]?.usedPercent).toBe(40);
+    // Another plan, another instance, or no plan name at all stays its own account.
+    expect(
+      collectLimitAccounts(
+        onTwo({ ...muse, auth: { status: "authenticated", label: "Muse Code" } }),
+      ),
+    ).toHaveLength(2);
+    expect(
+      collectLimitAccounts(onTwo({ ...muse, instanceId: ProviderInstanceId.make("muse_2") })),
+    ).toHaveLength(2);
+    const unnamed = { ...muse, auth: { status: "authenticated" as const } };
+    expect(
+      collectLimitAccounts(
+        new Map([
+          [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [unnamed] } }],
+          [
+            EnvironmentId.make("env-b"),
+            { entry: { target: { label: "Desktop" } }, serverConfig: { providers: [unnamed] } },
+          ],
+        ]),
+      ),
+    ).toHaveLength(2);
+  });
+
   it("merges OpenCode Go limits from machines with the same API key", () => {
     const go = provider({
       driver: ProviderDriverKind.make("opencode"),

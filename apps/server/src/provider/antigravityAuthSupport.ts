@@ -691,11 +691,37 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   return profile;
 });
 
+export function antigravityLinuxCpuList(status: string | undefined): string | undefined {
+  const list = status?.match(/^Cpus_allowed_list:[ \t]*([\d,-]+)[ \t]*$/m)?.[1];
+  if (!list) return undefined;
+  const allowed = new Set<number>();
+  for (const range of list.split(",")) {
+    if (!/^\d+(?:-\d+)?$/.test(range)) return undefined;
+    const [start, end = start] = range.split("-").map(Number);
+    if (start === undefined || end === undefined || !Number.isSafeInteger(end) || end < start)
+      return undefined;
+    for (let cpu = start; cpu <= end; cpu++) allowed.add(cpu);
+  }
+  if (!Array.from(allowed).some((cpu) => cpu >= allowed.size)) return undefined;
+  return (
+    Array.from(allowed)
+      .filter((cpu) => cpu < allowed.size)
+      .sort((a, b) => a - b)
+      .join(",") || undefined
+  );
+}
+
+export interface AntigravityLinuxCpuAffinity {
+  readonly taskset: string;
+  readonly list: string;
+}
+
 /** Applies the same subscription-only launch settings to every ACP process. */
 export function buildAntigravityAcpSpawnInput(input: {
   readonly installation: {
     readonly executablePath: string;
     readonly harnessPath: string | null;
+    readonly linuxCpuAffinity?: AntigravityLinuxCpuAffinity;
   };
   readonly profile: AntigravityProfile;
   readonly cwd: string;
@@ -703,7 +729,7 @@ export function buildAntigravityAcpSpawnInput(input: {
   readonly auth?: AntigravityAuthConfig;
   /** Per-process temp directory. Defaults to the profile's shared temp directory. */
   readonly runtimeTempDirectory?: string;
-}): AcpSessionRuntime.AcpSpawnInput {
+}): AcpSessionRuntime.AcpSpawnInput & { cwd: string; env: NodeJS.ProcessEnv } {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   // The agy CLI signs in to Agent Platform from these two variables, not from
   // the profile's settings.json the managed runtime reads.
@@ -714,15 +740,21 @@ export function buildAntigravityAcpSpawnInput(input: {
           ...(auth.gcpLocation ? { GOOGLE_CLOUD_LOCATION: auth.gcpLocation } : {}),
         }
       : {};
+  const executable = input.installation.executablePath;
+  const args =
+    input.installation.harnessPath === null
+      ? ["acp"]
+      : input.profile.platform === "linux"
+        ? ["--uid="]
+        : [];
+  // The bundled runtime can SIGILL when a Linux container schedules its worker on a CPU ID outside the reported CPU count.
+  const affinity =
+    input.profile.platform === "linux" && input.installation.harnessPath !== null
+      ? input.installation.linuxCpuAffinity
+      : undefined;
   return {
-    command: input.installation.executablePath,
-    // The agy CLI has no harness sibling and serves ACP through its `acp` subcommand.
-    args:
-      input.installation.harnessPath === null
-        ? ["acp"]
-        : input.profile.platform === "linux"
-          ? ["--uid="]
-          : [],
+    command: affinity?.taskset ?? executable,
+    args: affinity ? ["-c", affinity.list, executable, ...args] : args,
     cwd: input.cwd,
     env: {
       ...antigravityEnvironment(
@@ -738,6 +770,14 @@ export function buildAntigravityAcpSpawnInput(input: {
     },
     extendEnv: false,
   };
+}
+
+export function buildAntigravityCliLoginCommand(
+  spawn: ReturnType<typeof buildAntigravityAcpSpawnInput>,
+) {
+  const env = { ...spawn.env };
+  delete env.BROWSER;
+  return { command: spawn.command, args: [...spawn.args, "--login"], cwd: spawn.cwd, env };
 }
 
 /** Reads only the public authorization request, never an OAuth token file. */

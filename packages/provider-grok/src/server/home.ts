@@ -34,7 +34,7 @@ export const makeGrokEnvironment = Effect.fn("makeGrokEnvironment")(function* (
 // Grok 1.0.77's sandbox requires real hooks/, hooks-paths, bundled/ and bundles/;
 // memory-v2 also rejects a symlinked root. Keep those private. Runtime registries,
 // locks, credentials, downloads, diagnostic logs and account caches stay private too.
-const GROK_SHARED_ENTRIES = [
+export const GROK_SHARED_ENTRIES = [
   "sessions",
   "config.toml",
   "skills",

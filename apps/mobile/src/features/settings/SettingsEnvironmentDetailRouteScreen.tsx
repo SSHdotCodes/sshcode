@@ -25,6 +25,7 @@ import { useRemoteConnections } from "../../state/use-remote-environment-registr
 import { ConnectionDoctor } from "../connection/ConnectionDoctor";
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
 import { EnvironmentRoutesSection } from "./EnvironmentRoutesSection";
+import { RemoteLinksSwitchRow } from "./RemoteLinksSwitchRow";
 import { SettingsActionRow } from "./components/SettingsActionRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
@@ -194,7 +195,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
           </Text>
         ) : (
           <>
-            <SettingsSection title="Connection">
+            <SettingsSection title="Connection" separated>
               <ConnectionEnvironmentRow
                 environment={environment}
                 expanded={connectionExpanded}
@@ -204,6 +205,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 onSetEnabled={connections.onSetEnvironmentEnabled}
                 onUpdate={connections.onUpdateEnvironment}
               />
+              {config?.settings.remoteLinks !== undefined ? (
+                <RemoteLinksSwitchRow environmentId={environmentId} connected={connected} />
+              ) : null}
             </SettingsSection>
             <ConnectionDoctor environmentId={environmentId} />
             <EnvironmentRoutesSection

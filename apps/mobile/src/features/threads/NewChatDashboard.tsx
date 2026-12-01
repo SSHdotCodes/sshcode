@@ -66,7 +66,7 @@ export function NewChatDashboard({
     return () => clearInterval(interval);
   }, []);
   const activity = useMemo(
-    () => buildNewChatActivity(threads, environmentId, now),
+    () => buildNewChatActivity(threads, environmentId, now, "all"),
     [threads, environmentId, now],
   );
   // Neutral ink: only the horizon carries the harness colour.

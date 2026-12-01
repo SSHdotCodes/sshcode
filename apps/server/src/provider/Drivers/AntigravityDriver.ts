@@ -13,6 +13,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -25,7 +26,11 @@ import {
   isAntigravityTextGenerationAvailable,
   makeAntigravityTextGeneration,
 } from "../../textGeneration/AntigravityTextGeneration.ts";
-import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
+import {
+  makeAntigravityAuth,
+  type AntigravityAuth,
+  type AntigravityAuthRuntime,
+} from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import * as AntigravityUsage from "./AntigravityUsage.ts";
 import {
@@ -33,6 +38,7 @@ import {
   antigravityAuthLabel,
   antigravityAuthUsesBrowser,
   buildAntigravityAcpSpawnInput,
+  buildAntigravityCliLoginCommand,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
@@ -219,8 +225,9 @@ export const AntigravityDriver: ProviderDriver<
 
       const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
         input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner">,
+        disposable = false,
       ): Effect.fn.Return<
-        AcpSessionRuntime.AcpSessionRuntime["Service"],
+        AcpSessionRuntime.AcpSessionRuntime["Service"] & AntigravityAuthRuntime,
         AcpErrors.AcpError | ProviderSetupError,
         Scope.Scope
       > {
@@ -319,26 +326,43 @@ export const AntigravityDriver: ProviderDriver<
           (environment.some((variable) => variable.name === "TMPDIR")
             ? processEnvironment.TMPDIR
             : undefined);
-        const runtime = yield* makeAntigravityAcpRuntime({
+        const configuredSpawn =
+          tempDirectory === undefined
+            ? spawn
+            : {
+                ...spawn,
+                env: {
+                  ...spawn.env,
+                  TMPDIR: tempDirectory,
+                  TMP: tempDirectory,
+                  TEMP: tempDirectory,
+                },
+              };
+        const startRuntime = makeAntigravityAcpRuntime({
           runtimeVersion: executable.version,
           ...input,
           authMethod: auth.authMethod,
           childProcessSpawner: spawner,
-          spawn:
-            tempDirectory === undefined
-              ? spawn
-              : {
-                  ...spawn,
-                  env: {
-                    ...spawn.env,
-                    TMPDIR: tempDirectory,
-                    TMP: tempDirectory,
-                    TEMP: tempDirectory,
-                  },
-                },
+          spawn: configuredSpawn,
         }).pipe(Effect.provideService(Crypto.Crypto, crypto));
+        // Terminal login reuses the workspace and launch environment after ACP stops.
+        const processScope =
+          disposable && input.onAuthorizationUrl !== undefined && executable.harnessPath === null
+            ? yield* Scope.fork(yield* Scope.Scope)
+            : undefined;
+        const runtime = yield* processScope
+          ? startRuntime.pipe(Effect.provideService(Scope.Scope, processScope))
+          : startRuntime;
         return {
           ...runtime,
+          ...(processScope
+            ? {
+                terminalLogin: {
+                  ...buildAntigravityCliLoginCommand(configuredSpawn),
+                  stopAcp: Scope.close(processScope, Exit.void),
+                },
+              }
+            : {}),
           ...(executable.harnessPath === null
             ? { setMode: (modeId: string) => runtime.setMode(antigravityCliSessionMode(modeId)) }
             : {}),
@@ -347,7 +371,7 @@ export const AntigravityDriver: ProviderDriver<
               .start()
               .pipe(
                 Effect.tapError((cause): Effect.Effect<void> =>
-                  input.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
+                  !disposable && isAntigravitySignInRequiredError(cause)
                     ? provider.onAuthRequired
                     : Effect.void,
                 ),
@@ -391,11 +415,14 @@ export const AntigravityDriver: ProviderDriver<
             Effect.provideService(Path.Path, path),
           ),
         );
-        const runtime = yield* makeRuntime({
-          cwd,
-          mcpServers: [],
-          ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
-        });
+        const runtime = yield* makeRuntime(
+          {
+            cwd,
+            mcpServers: [],
+            ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
+          },
+          true,
+        );
         return {
           ...runtime,
           start: () =>
@@ -551,11 +578,13 @@ export const AntigravityDriver: ProviderDriver<
         ]).pipe(Effect.map(([generic, instance]) => generic || instance)),
       });
 
+      let confirmSavedSignIn = Effect.void;
       const provider = yield* makeAntigravityProvider(settings, {
         stampIdentity: classifyModels,
         resolveMaintenance,
         probe,
         auth: { type: auth.authMethod, label: antigravityAuthLabel(auth.authMethod) },
+        onUncheckedGoogleSignIn: Effect.suspend(() => confirmSavedSignIn),
         // The bundled runtime keeps its notice from the first snapshot, so a restart never
         // restores windows to it. Resolving on disk launches nothing.
         ...(enabled &&
@@ -582,6 +611,33 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
+      if (enabled && antigravityAuthUsesBrowser(auth.authMethod)) {
+        const attemptedVersions = new Map<string, number>();
+        confirmSavedSignIn = authFlow.confirmSavedSignIn(
+          Effect.gen(function* () {
+            if (!(yield* provider.hasUncheckedGoogleSignIn)) return;
+            const executable = yield* installation.resolve(settings.binaryPath, processEnvironment);
+            const savedFile =
+              executable.harnessPath === null
+                ? path.join(cliDataDirectory, "antigravity-oauth-token")
+                : path.join(profileDirectory, "antigravity-acp", "acp_token.json");
+            const info = yield* fileSystem.stat(savedFile).pipe(Effect.option);
+            if (
+              Option.isNone(info) ||
+              info.value.type !== "File" ||
+              Option.isNone(info.value.mtime)
+            )
+              return;
+            const version = info.value.mtime.value.getTime();
+            if (attemptedVersions.get(savedFile) === version) return;
+            attemptedVersions.set(savedFile, version);
+            const runtime = yield* makeDisposableRuntime({});
+            const started = yield* runtime.start();
+            yield* publishCatalog(started, runtime);
+          }),
+        );
+        yield* provider.checkAvailability.pipe(Effect.delay("1 second"), Effect.forkScoped);
+      }
       const defaultModel = currentCatalog.pipe(Effect.map((catalog) => catalog?.defaultChatModel));
       const orchestrationAdapter = yield* makeAntigravityAdapterV2({
         mediaSpawner: spawner,

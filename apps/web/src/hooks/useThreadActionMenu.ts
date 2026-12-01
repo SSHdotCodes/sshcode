@@ -1,5 +1,9 @@
 import { serverEnvironment } from "../state/server";
-import { threadLinkMenuItems } from "@t3tools/client-runtime/thread-links";
+import {
+  parseThreadLinkActionId,
+  supportsRemoteThreadLinks,
+  threadLinkActionMenuItems,
+} from "@t3tools/client-runtime/thread-links";
 import { useUiMode } from "./useTheme";
 import { useTerminalHandoff } from "../state/terminalHandoff";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -56,6 +60,7 @@ import {
 import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
+import { usePrivacyLabel } from "./usePrivacyMode";
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { useClientSettings } from "./useSettings";
 import { useThreadActions } from "./useThreadActions";
@@ -88,11 +93,19 @@ export function useThreadActionMenu(input: {
   readonly projectCwd: string | null;
   readonly onStartRename: () => void;
   readonly onLinkChat?: () => void;
-  readonly onOpenLinkedChat?: () => void;
-  readonly onUnlinkChat?: () => void;
+  readonly onOpenLinkedChat?: ((linkId?: string) => void) | undefined;
+  readonly onUnlinkChat?: ((linkId?: string) => void) | undefined;
+  readonly onLinkSettings?: ((linkId: string) => void) | undefined;
 }) {
-  const { threadRef, projectCwd, onStartRename, onLinkChat, onOpenLinkedChat, onUnlinkChat } =
-    input;
+  const {
+    threadRef,
+    projectCwd,
+    onStartRename,
+    onLinkChat,
+    onOpenLinkedChat,
+    onUnlinkChat,
+    onLinkSettings,
+  } = input;
   const [uiMode] = useUiMode();
   const terminalHandoff = useTerminalHandoff(threadRef);
   const router = useRouter();
@@ -128,6 +141,7 @@ export function useThreadActionMenu(input: {
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
   const timestampFormat = useClientSettings((s) => s.timestampFormat);
+  const privateLabel = usePrivacyLabel();
   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
     onCopy: ({ path }) => {
       toastManager.add({ type: "success", title: "Path copied", description: path });
@@ -212,23 +226,35 @@ export function useThreadActionMenu(input: {
             terminalHandoff.unavailableReason !== null ||
             terminalHandoff.status?.phase !== "here",
         };
-        const handlers = {
-          "link-chat": onLinkChat,
-          "open-linked-chat": onOpenLinkedChat,
-          "unlink-chat": onUnlinkChat,
-        };
-        const supportsLink =
-          serverConfigs.get(threadRef.environmentId)?.environment.capabilities.threadLinks === true;
-        const linkItems = threadLinkMenuItems({
+        const capabilities = serverConfigs.get(threadRef.environmentId)?.environment.capabilities;
+        const supportsLink = capabilities?.threadLinks === true;
+        const remoteSupported = supportsRemoteThreadLinks(capabilities ?? {});
+        const linkItems = threadLinkActionMenuItems({
           thread,
           supported: supportsLink,
+          remoteSupported,
           // Read the grant only where the server has Link.
           permitted:
             supportsLink &&
             appAtomRegistry.get(
               serverEnvironment.threadLinksCommand.permissionAtom(threadRef.environmentId),
             ),
-        }).filter((item) => handlers[item.id] !== undefined);
+          localPeerLabel: (peerThreadId) => {
+            const peer = readThreadShell({
+              environmentId: threadRef.environmentId,
+              threadId: peerThreadId,
+            });
+            return peer === null ? null : privateLabel("Chat", peer.id, peer.title);
+          },
+        }).filter((item) => {
+          if (item.id === "link-chat") return onLinkChat !== undefined;
+          if (item.id === "linked-chats") return true;
+          const action = parseThreadLinkActionId(item.id);
+          if (action?.action === "open") return onOpenLinkedChat !== undefined;
+          if (action?.action === "unlink") return onUnlinkChat !== undefined;
+          if (action?.action === "settings") return onLinkSettings !== undefined;
+          return false;
+        });
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
@@ -253,15 +279,20 @@ export function useThreadActionMenu(input: {
           ),
         );
         if (clicked._tag === "Failure" || clicked.value === null) return;
-        if (clicked.value === "open-linked-chat") return onOpenLinkedChat?.();
-        if (clicked.value === "link-chat" || clicked.value === "unlink-chat") {
+        const linkAction = parseThreadLinkActionId(clicked.value);
+        if (linkAction?.action === "open") {
+          return onOpenLinkedChat?.(linkAction.linkId || undefined);
+        }
+        if (linkAction !== null) {
           if (
             !appAtomRegistry.get(
               serverEnvironment.threadLinksCommand.permissionAtom(threadRef.environmentId),
             )
           )
             return;
-          return clicked.value === "link-chat" ? onLinkChat?.() : onUnlinkChat?.();
+          if (linkAction.action === "link-chat") return onLinkChat?.();
+          if (linkAction.action === "unlink") return onUnlinkChat?.(linkAction.linkId || undefined);
+          return onLinkSettings?.(linkAction.linkId);
         }
         if (clicked.value === "team-board") {
           openTeamBoardHistory(threadRef);
@@ -472,8 +503,10 @@ export function useThreadActionMenu(input: {
       onLinkChat,
       onOpenLinkedChat,
       onUnlinkChat,
+      onLinkSettings,
       pinThread,
       projectCwd,
+      privateLabel,
       projectGroupingSettings,
       projects,
       router,

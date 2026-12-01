@@ -1,3 +1,4 @@
+import { MovedChatImportState, ThreadMovedFrom, ThreadMovedTo } from "./threadMove.ts";
 import { ProviderCredentialRecovery } from "./providerCredential.ts";
 import { ApiKeyRequest } from "./apiKey.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
@@ -452,6 +453,9 @@ export const OrchestrationV2AppThread = Schema.Struct({
   pinnedMessages: Schema.optional(Schema.Array(ThreadPinnedMessage)),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
+  movedFrom: Schema.optional(ThreadMovedFrom),
+  movedTo: Schema.optional(ThreadMovedTo),
+  moveImport: Schema.optional(MovedChatImportState),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
     Schema.Union([
@@ -2485,6 +2489,9 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   forkedFrom: Schema.NullOr(OrchestrationV2AppThread.fields.forkedFrom),
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
+  movedFrom: Schema.optional(ThreadMovedFrom),
+  movedTo: Schema.optional(ThreadMovedTo),
+  moveImport: Schema.optional(MovedChatImportState),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3460,6 +3467,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    move: Schema.optional(Schema.Struct({ destination: ThreadMovedTo, revision: NonNegativeInt })),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unarchive"),

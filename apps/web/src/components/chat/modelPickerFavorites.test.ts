@@ -84,6 +84,7 @@ describe("remote picker favorites", () => {
       [offline, config([macStar])],
     ]);
     expect([...planModelFavoriteToggle({ ...toggle, configs })]).toEqual([
+      [tower, { setModelFavorites: [{ ...towerStar, favorite: false }] }],
       [
         mac,
         {
@@ -93,7 +94,6 @@ describe("remote picker favorites", () => {
           ],
         },
       ],
-      [tower, { setModelFavorites: [{ ...towerStar, favorite: false }] }],
     ]);
   });
   it("removes a connected star even when the open picker's own computer disconnected", () => {

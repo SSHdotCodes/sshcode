@@ -20,6 +20,27 @@ import { useThreadShell } from "../../state/entities";
 import type { ScreenHeaderMenu, ScreenHeaderMenuItem } from "../../components/ScreenHeader.types";
 import { useWorkspaceListNavigation } from "../workspace/useAndroidWorkspaceNavigation";
 
+function androidLinkMenuItems(
+  items: ReadonlyArray<import("./useThreadLinkMenu").ThreadLinkMenuItem>,
+  handle: (id: string) => boolean,
+): ScreenHeaderMenu["items"] {
+  return items.map((item) =>
+    item.items
+      ? {
+          id: item.id,
+          title: item.label,
+          icon: item.icon,
+          items: androidLinkMenuItems(item.items, handle),
+        }
+      : {
+          id: item.id,
+          title: item.label,
+          icon: item.icon,
+          onPress: () => void handle(item.id),
+        },
+  );
+}
+
 export function ThreadHeader(
   props: Omit<Parameters<typeof useThreadHeaderOptions>[0], "headerColor"> & {
     readonly hasThreadCwd: boolean;
@@ -52,22 +73,30 @@ export function ThreadHeader(
   const linkState = useThreadHeaderLink(headerThread);
   const { linkPeer, linkMenu, openThread } = linkState;
   const linkLine =
-    linkPeer === null ? null : `Linked with “${privateLabel("Chat", linkPeer.id, linkPeer.title)}”`;
-  const openLinked = () => {
-    if (linkPeer !== null) openThread(linkPeer);
-  };
+    linkState.linkLine ??
+    (linkPeer === null
+      ? null
+      : `Linked with “${privateLabel("Chat", linkPeer.id, linkPeer.title)}”`);
+  const openLinked =
+    linkState.openLinked ??
+    (() => {
+      if (linkPeer !== null) openThread(linkPeer);
+    });
+  const archiveChat = props.onArchiveChat;
   // Android's chat menu; iOS puts the same items in its native More menu.
   const androidMenus = useMemo<ReadonlyArray<ScreenHeaderMenu>>(() => {
     const items: ScreenHeaderMenuItem[] = [
-      ...linkMenu.items.map((item) => ({
-        id: item.id,
-        title: item.label,
-        icon: item.icon,
-        onPress: () => void linkMenu.handle(item.id),
-      })),
+      ...androidLinkMenuItems(linkMenu.items, linkMenu.handle),
     ];
+    if (archiveChat !== undefined)
+      items.push({
+        id: "archive-chat",
+        title: "Archive chat",
+        icon: "archivebox",
+        onPress: archiveChat,
+      });
     return items.length === 0 ? [] : [{ title: "More", icon: "ellipsis.circle", items }];
-  }, [linkMenu]);
+  }, [linkMenu, archiveChat]);
   const native = useThreadHeaderOptions({
     ...props,
     headerColor: themeVariables["--color-header"],
@@ -189,11 +218,11 @@ export function ThreadHeader(
             <LinkedChatHeaderTitle
               title={privateLabel("Chat", props.gitControls.threadId, props.title)}
               linkedLabel={linkLine}
-              onOpenPeer={openLinked}
+              onOpenLinked={openLinked}
             />
           )
         }
-        subtitle={linkPeer !== null ? undefined : privacy ? "Details hidden" : props.subtitle}
+        subtitle={linkLine !== null ? undefined : privacy ? "Details hidden" : props.subtitle}
         menus={Platform.OS === "android" ? androidMenus : undefined}
         sidebar={native.sidebar}
         options={{

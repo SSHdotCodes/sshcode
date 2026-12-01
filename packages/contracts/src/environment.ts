@@ -211,6 +211,12 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server persists a pull request reference on thread.meta.update. */
   threadPullRequestLinking: Schema.optionalKey(Schema.Boolean),
   threadLinks: Schema.optionalKey(Schema.Boolean),
+  /** Server accepts threadLinks.remote and projects remote link state on thread shells. */
+  threadLinksRemote: Schema.optionalKey(Schema.Boolean),
+  /** Whether this server can make link invites now; read beside `threadLinksRemote`. */
+  threadLinksRemoteInvites: Schema.optionalKey(
+    Schema.Literals(["ok", "no-guest-address", "encryption-required"]),
+  ),
   /** Server resolves message delivery and model-selection context and validates
       identified rollback readiness. Clients retain projection-based command
       shaping and validation when this is absent. */

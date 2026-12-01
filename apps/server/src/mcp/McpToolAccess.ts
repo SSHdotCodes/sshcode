@@ -15,7 +15,12 @@ import {
   DispatchModeLimit,
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
-import { LINK_PEER_WRITE_DENIED, LINK_SUBAGENT_DENIED } from "../orchestration-v2/ThreadLinks.ts";
+import {
+  LINK_PEER_WRITE_DENIED,
+  LINK_SUBAGENT_DENIED,
+  linkById,
+  remoteLinkIdOf,
+} from "../orchestration-v2/ThreadLinks.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegationModes.ts";
 import {
@@ -157,6 +162,42 @@ export const readsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A
   declare((params: P) => requireThreadCaller.pipe(Effect.flatMap(() => handle(params))));
 
 /**
+ * Reads a linked chat's shared folder (`t3_link_files`, §5.3, §8.1). Only the live top-level
+ * linked chat itself may call it; subagents, outside MCP clients and chats without a link are
+ * refused with `LINK_SUBAGENT_DENIED`.
+ */
+export const readsLinkedFolder = <P, A, E, R>(
+  handle: (
+    params: P,
+    caller: Caller & { readonly caller: NonNullable<Caller["caller"]> },
+  ) => Effect.Effect<A, E, R>,
+) =>
+  declare((params: P) =>
+    Effect.gen(function* () {
+      const caller = yield* loadCaller();
+      yield* assertLiveCaller(caller);
+      if (
+        caller.caller === undefined ||
+        !caller.scope.capabilities.has("orchestration") ||
+        caller.caller.lineage.relationshipToParent === "subagent"
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: LINK_SUBAGENT_DENIED,
+        });
+      }
+      const owner = yield* linkOwner(caller.threads, caller.caller);
+      if (owner === undefined || owner.id !== caller.caller.id) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: LINK_SUBAGENT_DENIED,
+        });
+      }
+      return yield* handle(params, { ...caller, caller: caller.caller });
+    }),
+  );
+
+/**
  * Acts as the calling SSHCode thread (its subagents, preview tabs, devices,
  * worktree) while that thread's run is live. Only an agent running inside a
  * SSHCode thread has one.
@@ -222,6 +263,21 @@ export const writesThreads = <P, A, E, R>(
       for (const threadReference of threads(params)) {
         if (threadReference === undefined || threadReference === caller.scope.thread?.threadId)
           continue;
+        // A chat on another computer (`link:<uuid>`): only a send, by the chat holding that link.
+        const remoteLinkId = remoteLinkIdOf(threadReference);
+        if (remoteLinkId !== undefined) {
+          const holder = caller.caller !== undefined && owner?.id === caller.caller.id;
+          if (
+            options?.linkedPeerSend !== true ||
+            !holder ||
+            linkById(owner, remoteLinkId)?.remote === undefined
+          )
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: LINK_SUBAGENT_DENIED,
+            });
+          continue;
+        }
         const threadId = yield* resolveTaskThreadReference(
           caller.threads,
           caller.caller?.id,

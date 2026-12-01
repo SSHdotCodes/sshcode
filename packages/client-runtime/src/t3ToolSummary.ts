@@ -188,6 +188,9 @@ export function summarizeT3ToolCalls(
     case "thread-list":
       label = phrase("Listed", "list", `threads ${times}`);
       break;
+    case "link-files":
+      label = phrase("Read", "read", `a linked chat's folder ${times}`);
+      break;
     case "thread-interrupt":
       label = phrase(
         "Requested interrupts for",

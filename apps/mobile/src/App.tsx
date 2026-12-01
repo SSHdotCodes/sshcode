@@ -6,7 +6,7 @@ import { StatusBar } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import { createStaticNavigation } from "@react-navigation/native";
+import { createNavigationContainerRef, createStaticNavigation } from "@react-navigation/native";
 
 import { RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
@@ -49,6 +49,7 @@ const appLinking = {
 };
 
 const Navigation = createStaticNavigation(RootStack);
+const navigation = createNavigationContainerRef<ReactNavigation.RootParamList>();
 
 export default function App() {
   useUiRuntimeMemoryWarningGc();
@@ -87,7 +88,7 @@ function AppContent() {
                 <NativeLayoutMetricsProvider>
                   <IncomingShareProvider>
                     <NavigationStartup appearanceReady={isReady}>
-                      <Navigation linking={appLinking} theme={navigationTheme} />
+                      <Navigation ref={navigation} linking={appLinking} theme={navigationTheme} />
                     </NavigationStartup>
                   </IncomingShareProvider>
                   <ConfirmDialogHost />

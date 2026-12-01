@@ -20,7 +20,7 @@ export interface CodexHomeLayout {
   readonly continuationKey: string;
 }
 
-const KNOWN_SHARED_DIRECTORIES = [
+export const CODEX_KNOWN_SHARED_DIRECTORIES = [
   "sessions",
   "archived_sessions",
   "sqlite",
@@ -33,8 +33,19 @@ const KNOWN_SHARED_DIRECTORIES = [
   "mcp-oauth-locks",
 ] as const;
 
-const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "models_cache.json"]);
-const SHADOW_LOCAL_ENTRY_NAMES = new Set(["log", "memories", "tmp"]);
+const KNOWN_SHARED_DIRECTORIES = CODEX_KNOWN_SHARED_DIRECTORIES;
+/** Entries a shadow home keeps as its own; every other entry links to the shared home. */
+export const CODEX_PRIVATE_ENTRY_NAMES: ReadonlySet<string> = new Set([
+  "auth.json",
+  "models_cache.json",
+]);
+const PRIVATE_ENTRY_NAMES = CODEX_PRIVATE_ENTRY_NAMES;
+export const CODEX_SHADOW_LOCAL_ENTRY_NAMES: ReadonlySet<string> = new Set([
+  "log",
+  "memories",
+  "tmp",
+]);
+const SHADOW_LOCAL_ENTRY_NAMES = CODEX_SHADOW_LOCAL_ENTRY_NAMES;
 const SQLITE_ENTRY_NAME = /\.sqlite(?:-(?:wal|shm|journal))?$/iu;
 
 export const mergeCodexEnvironment = Effect.fn("mergeCodexEnvironment")(function* (

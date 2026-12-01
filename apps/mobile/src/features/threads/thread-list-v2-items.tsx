@@ -50,7 +50,7 @@ import {
 } from "@t3tools/client-runtime/state/session-boxes";
 import type { SessionBoxIconId } from "@t3tools/shared/sessionBoxes";
 import { SessionBoxPainting } from "../sessionBoxes/SessionBoxTile";
-import { linkedPeerIds } from "@t3tools/client-runtime/thread-links";
+import { supportsRemoteThreadLinks, threadLinksOf } from "@t3tools/client-runtime/thread-links";
 import { useThreadLinkMenu } from "./useThreadLinkMenu";
 
 /** The chat's painting at the start of a list row: big enough to read, unlike in the boxes. */
@@ -215,7 +215,11 @@ const STATUS_LABEL_BY_STATUS: Partial<
 };
 
 // Settlement keeps history reachable; Archive remains a separate action.
-const ARCHIVE_MENU_ACTION: MenuAction = { id: "archive", title: "Archive", image: "archivebox" };
+const ARCHIVE_MENU_ACTION: MenuAction = {
+  id: "archive",
+  title: "Archive chat",
+  image: "archivebox",
+};
 const DELETE_MENU_ACTION: MenuAction = {
   id: "delete",
   title: "Delete",
@@ -445,6 +449,18 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
 /** The minute snooze presets are computed for; a row refreshes them when this moves. */
 function currentSnoozePresetMinute(): string {
   return new Date().toISOString().slice(0, 16);
+}
+
+function linkMenuActions(
+  items: ReadonlyArray<import("./useThreadLinkMenu").ThreadLinkMenuItem>,
+): MenuAction[] {
+  return items.map((item) => ({
+    id: item.id,
+    title: item.label,
+    image: item.icon,
+    attributes: item.destructive ? { destructive: true } : undefined,
+    ...(item.items ? { subactions: linkMenuActions(item.items) } : {}),
+  }));
 }
 
 export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
@@ -769,8 +785,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const chatTabMenu = useChatTabRowMenu(thread);
   const linkMenu = useThreadLinkMenu(thread, onSelectThread);
-  const linkMenuActions = useMemo<MenuAction[]>(
-    () => linkMenu.items.map((item) => ({ id: item.id, title: item.label, image: item.icon })),
+  const linkMenuActionList = useMemo<MenuAction[]>(
+    () => linkMenuActions(linkMenu.items),
     [linkMenu.items],
   );
   const menuActions = useMemo<MenuAction[]>(
@@ -786,7 +802,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ]
         : []),
       { id: "copy-thread-id", title: "Copy chat ID", image: "doc.on.doc" },
-      ...linkMenuActions,
+      ...linkMenuActionList,
       ...(snoozedRow
         ? [WAKE_MENU_ACTION]
         : [
@@ -799,7 +815,11 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                   },
                 ]
               : []),
-            ARCHIVE_MENU_ACTION,
+          ]),
+      ...(!snoozedRow ? [ARCHIVE_MENU_ACTION] : []),
+      ...(snoozedRow
+        ? []
+        : [
             ...(swipeActions.secondary === "snooze"
               ? [
                   {
@@ -818,7 +838,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [
       readMenuAction,
-      linkMenuActions,
+      linkMenuActionList,
       chatTabMenu.action,
       arrangementMenuItems,
       props.settlementSupported,
@@ -965,7 +985,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   // state. Sidebar rows use navigation foregrounds on their active and idle
   // surfaces.
   const child = thread.lineage.relationshipToParent === "subagent";
-  const linked = linkedPeerIds(thread).length > 0;
+  const remoteLinksSupported = supportsRemoteThreadLinks(
+    connection?.serverConfig?.environment.capabilities ?? {},
+  );
+  const linkedCount = threadLinksOf(thread).filter(
+    (link) => remoteLinksSupported || link.remote === undefined,
+  ).length;
+  const linked = linkedCount > 0;
   const needsCount =
     Number(thread.hasPendingApprovals) + Number(thread.hasPendingUserInput) ||
     (thread.pendingSubagentRequest != null || status === "failed" || status === "limited" ? 1 : 0);
@@ -1098,8 +1124,15 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         </View>
       ) : null}
       {linked ? (
-        <View accessible accessibilityLabel="Linked chat">
+        <View
+          accessible
+          accessibilityLabel={linkedCount > 1 ? `${linkedCount} linked chats` : "Linked chat"}
+          className="flex-row items-center gap-0.5"
+        >
           <SymbolView name="link" size={12} tintColorClassName="accent-foreground-muted" />
+          {linkedCount > 1 ? (
+            <Text className="text-[10px] font-t3-bold text-foreground-muted">{linkedCount}</Text>
+          ) : null}
         </View>
       ) : null}
       {props.searchMatch && !privacy ? (
@@ -1131,6 +1164,25 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                 {thread.source.comparison.threadIds.length}{" "}
                 {thread.source.comparison.threadIds.length === 1 ? "model" : "models"}
               </Text>
+            ) : null}
+            {linked ? (
+              <View
+                accessible
+                accessibilityLabel={linkedCount > 1 ? `${linkedCount} linked chats` : "Linked chat"}
+                className="flex-row items-center gap-0.5"
+              >
+                <SymbolView
+                  name="link"
+                  size={11}
+                  tintColorClassName={rowAppearance.mutedIconTintClassName}
+                  type="monochrome"
+                />
+                {linkedCount > 1 ? (
+                  <Text className="text-[10px] font-t3-bold text-foreground-muted">
+                    {linkedCount}
+                  </Text>
+                ) : null}
+              </View>
             ) : null}
             {props.hasQueuedMessages ? <QueuedMessageIcon selected={selected} /> : null}
             {pinnedRow ? (

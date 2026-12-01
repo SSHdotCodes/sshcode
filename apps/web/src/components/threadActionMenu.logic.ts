@@ -21,6 +21,7 @@ export type ThreadActionMenuId =
   | "snooze"
   | `snooze:${string}`
   | "unsnooze"
+  | "move-chat"
   | "rename"
   | "regenerate-title"
   | "mark-unread"
@@ -90,6 +91,7 @@ export interface ThreadActionMenuState {
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
   readonly canSnoozeNow: boolean;
+  readonly move?: { readonly label: string; readonly reason: string | null };
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects a thread with an attached provider, so disable it here rather than let the action fail. */
   readonly isRunning: boolean;
@@ -240,12 +242,22 @@ export function buildThreadActionMenuItems(
     // (stays visible in the Settled shelf) and Delete (clears history for
     // good), so it sits beside Delete without borrowing its destructive
     // styling.
+    ...(state.move === undefined
+      ? []
+      : [
+          {
+            id: "move-chat" as const,
+            label: state.move.label,
+            separatorBefore: true,
+            ...(state.move.reason === null ? {} : { sublabel: state.move.reason, disabled: true }),
+          },
+        ]),
     {
       id: "archive",
       label: "Archive chat",
       icon: "archive",
       disabled: state.isRunning,
-      separatorBefore: true,
+      separatorBefore: state.move === undefined,
     },
     {
       id: "delete",

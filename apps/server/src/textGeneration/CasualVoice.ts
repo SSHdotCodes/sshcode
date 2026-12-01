@@ -491,34 +491,51 @@ export const layer = Layer.effect(
     const mutex = yield* Semaphore.make(1);
     const workers = yield* Semaphore.make(2);
     let document: typeof Document.Type = { version: 1, backend: null, chats: {}, entries: [] };
-    const stored = yield* fs.stat(file).pipe(
-      Effect.flatMap((stat) =>
-        Number(stat.size) > CACHE_BYTES + 256_000 ? Effect.succeed(null) : fs.readFileString(file),
-      ),
-      Effect.flatMap((text) => (text === null ? Effect.succeed(null) : decodeDocument(text))),
-      Effect.catch(() => Effect.succeed(null)),
+    // The file as last read or written. A copy from another computer can replace its choices under a
+    // running server; every save first takes that file, never writes older choices over it.
+    const version = fs.stat(file).pipe(
+      Effect.map((info) => `${Option.getOrUndefined(info.mtime)?.getTime()}:${info.size}`),
+      Effect.orElseSucceed(() => null),
     );
-    if (stored)
-      document = {
-        ...stored,
-        entries: boundedEntries(stored.entries, yield* Clock.currentTimeMillis),
-      };
+    let seen: string | null = null;
+    const load = Effect.gen(function* () {
+      const current = yield* version;
+      if (current === seen || current === null) return;
+      const stored = yield* fs.stat(file).pipe(
+        Effect.flatMap((stat) =>
+          Number(stat.size) > CACHE_BYTES + 256_000
+            ? Effect.succeed(null)
+            : fs.readFileString(file),
+        ),
+        Effect.flatMap((text) => (text === null ? Effect.succeed(null) : decodeDocument(text))),
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      if (stored)
+        document = {
+          ...stored,
+          entries: boundedEntries(stored.entries, yield* Clock.currentTimeMillis),
+        };
+      seen = current;
+    });
+    yield* load;
     const writeDataset = (record: unknown) =>
       appendCasualDataset(config.stateDir, record).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, path),
       );
     const save = () =>
-      fs
-        .makeDirectory(config.stateDir, { recursive: true })
-        .pipe(
-          Effect.andThen(
-            encodeDocument(persistDocument(document)).pipe(
-              Effect.flatMap((text) => fs.writeFileString(`${file}.tmp`, text, { mode: 0o600 })),
-            ),
+      fs.makeDirectory(config.stateDir, { recursive: true }).pipe(
+        Effect.andThen(
+          encodeDocument(persistDocument(document)).pipe(
+            Effect.flatMap((text) => fs.writeFileString(`${file}.tmp`, text, { mode: 0o600 })),
           ),
-          Effect.andThen(fs.rename(`${file}.tmp`, file)),
-        );
+        ),
+        Effect.andThen(fs.rename(`${file}.tmp`, file)),
+        Effect.andThen(version),
+        Effect.map((current) => {
+          seen = current;
+        }),
+      );
     const pending = new Map<
       string,
       Effect.Effect<{
@@ -558,6 +575,7 @@ export const layer = Layer.effect(
         if (input.action === "configure") {
           yield* mutex.withPermit(
             Effect.gen(function* () {
+              yield* load;
               if (!listed(input.backend) || !listed(input.cloudBackend))
                 return yield* new CasualVoiceError({ message: "Choose an available model." });
               if (input.cloudBackend?.kind === "local")
@@ -773,6 +791,7 @@ export const layer = Layer.effect(
             Effect.tap((result) =>
               mutex.withPermit(
                 Effect.gen(function* () {
+                  yield* load;
                   if (backend.kind === "provider" && document.saveTraining !== false && result)
                     yield* writeDataset({
                       kind: "rewrite",

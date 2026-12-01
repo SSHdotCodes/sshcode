@@ -216,6 +216,13 @@ const SEPARATE_LISTENERS: Readonly<
       reason: "text of a port-probe script run on a remote device host, not code of this server",
     },
   ],
+  "link/fakeLinkHost.test-utils.ts": [
+    {
+      site: "NodeHttps.createServer({ key: TEST_HOST_KEY, cert: TEST_HOST_CERT })",
+      reason:
+        "test-only fake link host for the dialer tests: loopback, never imported by the server",
+    },
+  ],
   "packages/shared/src/Net.ts": [
     { site: "NodeNet.createServer();", reason: "port probe: listens and closes" },
     { site: "NodeNet.createServer();", reason: "port probe: listens and closes" },

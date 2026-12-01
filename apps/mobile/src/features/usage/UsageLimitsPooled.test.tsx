@@ -1,15 +1,29 @@
 // @vitest-environment jsdom
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { formatAsOf, type LimitAccount } from "@t3tools/shared/usageLimits";
-import { EnvironmentId, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  collectLimitAccounts,
+  collectLimitPools,
+  formatAsOf,
+  type LimitAccount,
+  type LimitPresentations,
+} from "@t3tools/shared/usageLimits";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
+import { statusRowRings, statusRowVisibleRings, summarizeProviderLimits } from "./limitsGlance";
+
 const state = vi.hoisted(() => ({
-  accounts: [] as LimitAccount[],
+  accounts: [] as LimitAccount[] | null,
+  presentations: new Map() as LimitPresentations,
   navigate: vi.fn(),
   openUrl: vi.fn(),
 }));
-vi.mock("@effect/atom-react", () => ({ useAtomValue: () => new Map() }));
+vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.presentations }));
 vi.mock("@react-navigation/native", () => ({
   useNavigation: () => ({ navigate: state.navigate }),
 }));
@@ -32,10 +46,14 @@ vi.mock("../../state/environment-labels", () => ({
 vi.mock("../../state/presentation", () => ({
   environmentPresentations: { presentationsAtom: null },
 }));
-vi.mock("@t3tools/shared/usageLimits", async (original) => ({
-  ...(await original<typeof import("@t3tools/shared/usageLimits")>()),
-  collectLimitAccounts: () => state.accounts,
-}));
+vi.mock("@t3tools/shared/usageLimits", async (original) => {
+  const actual = await original<typeof import("@t3tools/shared/usageLimits")>();
+  return {
+    ...actual,
+    collectLimitAccounts: (...args: Parameters<typeof actual.collectLimitAccounts>) =>
+      state.accounts ?? actual.collectLimitAccounts(...args),
+  };
+});
 vi.mock("react-native", () => ({
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -47,6 +65,65 @@ vi.mock("react-native", () => ({
   },
 }));
 import { UsageLimitsSection } from "./UsageLimitsPooled";
+
+it("renders the Step Code subscription's monthly credits from provider status", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const checkedAt = "2026-11-30T12:00:00.000Z";
+  const now = Date.parse(checkedAt);
+  const step: ServerProvider = {
+    instanceId: ProviderInstanceId.make("stepCode"),
+    driver: ProviderDriverKind.make("stepCode"),
+    displayName: "Step Code",
+    enabled: true,
+    installed: true,
+    version: "0.1.8",
+    status: "ready",
+    auth: { status: "authenticated", canLogout: false, label: "Step Plan" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      windows: [
+        { id: "subscription", kind: "monthly", label: "Monthly credits", usedPercent: 16.3 },
+      ],
+    },
+  };
+  state.accounts = null;
+  state.presentations = new Map([
+    [
+      EnvironmentId.make("mac"),
+      {
+        entry: { target: { label: "Mac" } },
+        serverConfig: { providers: [step] },
+      },
+    ],
+  ]);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+    expect(host.textContent).toContain("Step Code");
+    expect(host.textContent).toContain("Monthly credits");
+    expect(host.textContent).toContain("16% used");
+    const pools = collectLimitPools(collectLimitAccounts(state.presentations), now);
+    const rings = statusRowRings(summarizeProviderLimits(pools), undefined, undefined);
+    expect(
+      statusRowVisibleRings(rings).shown.map(({ limits }) => ({
+        driver: limits.driver,
+        window: limits.tightest.id,
+        usedPercent: limits.tightest.usedPercent,
+      })),
+    ).toEqual([{ driver: "stepCode", window: "subscription", usedPercent: 16.3 }]);
+  } finally {
+    act(() => root.unmount());
+    state.presentations = new Map();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("shows the recent run-out sentence in the phone's pooled limits", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

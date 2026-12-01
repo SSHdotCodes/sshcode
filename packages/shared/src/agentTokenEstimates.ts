@@ -16,6 +16,7 @@ export type AgentTokenHarness =
   | "opencode"
   | "muse"
   | "pi"
+  | "stepCode"
   | "cursor";
 
 export interface AgentTokenEstimate {
@@ -85,6 +86,7 @@ export function agentTokenHarness(
     case "opencode":
     case "muse":
     case "pi":
+    case "stepCode":
     case "cursor":
       return driver;
     case "acpRegistry":

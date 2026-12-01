@@ -78,11 +78,11 @@ export function deferredMcpHarness(
     Record<string, { readonly driver: string; readonly config?: unknown } | undefined>
   >,
   id: string | undefined,
-): "devin" | "muse" | undefined {
+): "devin" | "muse" | "stepCode" | undefined {
   if (id === undefined) return undefined;
   const instance = instances[id];
   const driver = instance?.driver ?? id;
-  if (driver === "muse") return "muse";
+  if (driver === "muse" || driver === "stepCode") return driver;
   if (driver !== "acpRegistry") return undefined;
   const config = instance?.config;
   if (typeof config !== "object" || config === null) return undefined;

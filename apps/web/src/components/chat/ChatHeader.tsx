@@ -2,7 +2,9 @@ import { linkedChatRef, LinkChatDialog, useUnlinkChat } from "./LinkChatDialog";
 import {
   linkedChatsSummary,
   linkDirectionNote,
+  remoteLinkFolderAccess,
   remoteLinkPeerName,
+  remoteLinkRowLabel,
   supportsRemoteThreadLinks,
   threadLinkEntries,
   threadLinkEntryById,
@@ -255,6 +257,7 @@ export const ChatHeader = memo(function ChatHeader({
       document.fonts.removeEventListener("loadingdone", measure);
       stopObserving();
     };
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Text, font and rename changes can alter the measured content without resizing the list.
   }, [activeProjectName, activeThreadTitle, parentThreadLink, interfaceFont, isRenamingTitle]);
   const renameCommittedRef = useRef(false);
   const startRename = useCallback(() => {
@@ -361,7 +364,7 @@ export const ChatHeader = memo(function ChatHeader({
       : `“${firstLinkName}” · offline since ${new Date(firstRemote.offlineSince).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true })}`;
   const linkedSummary =
     linkEntries.length === 1 && firstLink?.kind === "remote"
-      ? (remoteOfflineText ?? `Linked with “${firstLinkName}” · another computer`)
+      ? `${firstRemote === undefined ? null : remoteLinkRowLabel(firstRemote, remoteOfflineText)}${firstRemote?.state === "active" ? ` · Their folder: ${remoteLinkFolderAccess(firstRemote.peerFolder)}` : ""}`
       : linkedChatsSummary(firstLinkName, linkEntries.length);
   const linkedChatControl =
     linkedSummary === null || firstLink === undefined ? null : (
@@ -426,6 +429,7 @@ export const ChatHeader = memo(function ChatHeader({
     () => () => {
       cancelPendingTitleMenu();
     },
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Each thread change must run the cleanup even if the header stays mounted.
     [activeThreadEnvironmentId, activeThreadId, cancelPendingTitleMenu],
   );
   const openTitleMenuNow = useCallback(() => {

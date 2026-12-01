@@ -105,3 +105,40 @@ it("reads failures and interrupts of browser spans from their OTLP status", () =
   const [render] = summarizer.finish().spans;
   assert.deepStrictEqual([render?.count, render?.interrupted, render?.failures], [4, 2, 1]);
 });
+
+it("ignores log and unknown record types while reading spans", () => {
+  const summarizer = makeTraceSpanSummary();
+  const orphanLog = JSON.stringify({
+    type: "log",
+    name: "orphan warning",
+    level: "Warn",
+    traceId: "1".repeat(32),
+    spanId: "2".repeat(16),
+    sampled: true,
+    kind: "internal",
+    startTimeUnixNano: "1000000",
+    endTimeUnixNano: "1000000",
+    durationMs: 0,
+    attributes: {},
+    events: [],
+    links: [],
+  });
+  [
+    orphanLog,
+    JSON.stringify({
+      type: "future-record",
+      name: "future",
+      durationMs: 1,
+      endTimeUnixNano: "1000000",
+    }),
+    span("server-span", 3, 2 * MINUTE_MS),
+  ].forEach(summarizer.addLine);
+
+  const summary = summarizer.finish();
+  assert.strictEqual(summary.spanCount, 1);
+  assert.strictEqual(summary.skippedLineCount, 2);
+  assert.deepStrictEqual(
+    summary.spans.map((entry) => entry.name),
+    ["server-span"],
+  );
+});

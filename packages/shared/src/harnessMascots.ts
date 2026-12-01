@@ -159,6 +159,14 @@ export const HARNESS_MASCOTS = {
     agentIds: ["devin"],
     tint: "#3969ca",
   },
+  // Step Code's bird on a bicycle, square for square from its terminal banner. The hue is its
+  // beak and feet: the body's purple sits too close to Capy's and Muse's.
+  step: {
+    name: "Pedal",
+    pixelArt: true,
+    driver: "stepCode",
+    tint: "#f2d36b",
+  },
 } as const satisfies Record<HarnessMascotId, HarnessMascotDefinition>;
 
 /** The harness's identity hue, for the horizon on both clients. */
@@ -183,6 +191,8 @@ const MODEL_FAMILY_PETS: ReadonlyArray<readonly [RegExp, string, string | null]>
   [/minimax/iu, "acpRegistry", "minimax"],
   // Cognition's SWE models (`swe-2`, `swe-1.6-fast`) run in Devin.
   [/\bswe[-.]?\d/iu, "acpRegistry", "devin"],
+  // StepFun's models (`step-5`, `step-3.7-flash`) run in Step Code.
+  [/\bstep[-.]?\d/iu, "stepCode", null],
   [/\bmuse\b/iu, "muse", null],
   // Only the full name: a bare "opus" or "sonnet" can be an alias for another maker's model.
   [/claude/iu, "claudeAgent", null],

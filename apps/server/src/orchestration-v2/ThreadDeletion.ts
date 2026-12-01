@@ -187,7 +187,11 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     id: `effect:${command.commandId}:delegated-tasks.stop`,
     commandId: command.commandId,
     threadId: command.threadId,
-    request: { type: "delegated-tasks.stop", reason: "Parent thread deleted." },
+    request: {
+      type: "delegated-tasks.stop",
+      reason: "Parent thread deleted.",
+      deleteSubagentThreads: true,
+    },
   });
 
   for (const session of projection.providerSessions) {

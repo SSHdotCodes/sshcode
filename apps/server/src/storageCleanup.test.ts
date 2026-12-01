@@ -5,7 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import type * as Path from "effect/Path";
+import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
@@ -21,7 +21,11 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
-import { WARM_WORKTREES_DIRECTORY, warmWorktreeRecordName } from "./worktreesDirectory.ts";
+import {
+  recycledWorktreeRecordName,
+  WARM_WORKTREES_DIRECTORY,
+  warmWorktreeRecordName,
+} from "./worktreesDirectory.ts";
 import * as ExecutionResources from "./execution/ExecutionResources.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -732,7 +736,8 @@ describe("subagent worktree ownership", () => {
           const fixture = yield* cleanupFixture().pipe(
             Effect.provideService(WarmWorktreePool.WarmWorktreePool, {
               claim: () => Effect.succeed(null),
-              recordSetup: () => Effect.void,
+              noteWorktreeStart: () => Effect.void,
+              reserveForegroundSetup: Effect.void,
               recycle: (input) =>
                 Effect.sync(() => {
                   received.push(input.path);
@@ -983,6 +988,32 @@ describe("orphan worktree reports", () => {
         yield* fixture.command(fixture.repo, ["worktree", "add", "--detach", checkout]);
         yield* fixture.fs.utimes(checkout, 1, 1);
         expect((yield* fixture.service.runNow).entries).toEqual([]);
+        yield* fixture.fs.remove(marker);
+        expect((yield* fixture.service.runNow).entries).toEqual([
+          expect.objectContaining({ path: checkout, reason: "No thread uses this worktree" }),
+        ]);
+      }),
+    ),
+  );
+
+  it.live("keeps unclaimed spares and the pool's own files out of storage review", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        fixture.setThreads([]);
+        const worktreesDir = yield* fixture.fs.realPath(fixture.config.worktreesDir);
+        const poolDir = `${worktreesDir}/${WARM_WORKTREES_DIRECTORY}`;
+        const checkout = `${worktreesDir}/repo/t3-11111111-1111-4111-8111-111111111111`;
+        const path = yield* Path.Path;
+        const marker = `${poolDir}/${recycledWorktreeRecordName(checkout, worktreesDir, path)}`;
+        yield* fixture.fs.makeDirectory(`${poolDir}/owner.lock`, { recursive: true });
+        yield* fixture.fs.writeFileString(`${poolDir}/recent.json`, "[]");
+        yield* fixture.fs.writeFileString(marker, "{}");
+        yield* fixture.command(fixture.repo, ["worktree", "add", "--detach", checkout]);
+        for (const stale of [checkout, `${worktreesDir}/repo`, `${poolDir}/owner.lock`, poolDir])
+          yield* fixture.fs.utimes(stale, 1, 1);
+        expect((yield* fixture.service.runNow).entries).toEqual([]);
+        // A published claim drops the record; the checkout is then an ordinary worktree.
         yield* fixture.fs.remove(marker);
         expect((yield* fixture.service.runNow).entries).toEqual([
           expect.objectContaining({ path: checkout, reason: "No thread uses this worktree" }),

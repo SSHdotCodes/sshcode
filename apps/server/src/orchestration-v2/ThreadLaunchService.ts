@@ -527,6 +527,9 @@ const make = Effect.gen(function* () {
       });
     }
     yield* Effect.gen(function* () {
+      if (tracked) {
+        yield* warmWorktrees.reserveForegroundSetup;
+      }
       const initialMessage = input.initialMessage;
       const generateBranchNameFor = (cwd: string, message: ThreadLaunchInitialMessage) =>
         Effect.gen(function* () {
@@ -641,20 +644,19 @@ const make = Effect.gen(function* () {
           branch = flattenTemporaryWorktreeBranchName(branch);
         }
         yield* setupTracker.stageStatus(threadId, "checkout", "running");
-        const warm =
-          input.holdForSetup === true && input.workspaceStrategy.parentSnapshot === undefined
-            ? yield* warmWorktrees.claim({
-                threadId,
-                projectId: input.projectId,
-                cwd: sourceCwd,
-                ref: startRef,
-                baseRef: input.workspaceStrategy.baseRef,
-                branch: branch!,
-                onClaimed: (lease) => {
-                  warmLease = lease;
-                },
-              })
-            : null;
+        const warm = yield* warmWorktrees.claim({
+          threadId,
+          projectId: input.projectId,
+          cwd: sourceCwd,
+          ref: startRef,
+          baseRef: input.workspaceStrategy.baseRef,
+          branch: branch!,
+          requiresSetup: input.workspaceStrategy.parentSnapshot !== undefined,
+          subagentWorktree: input.holdForSetup === true,
+          onClaimed: (lease) => {
+            warmLease = lease;
+          },
+        });
         const worktree =
           warm !== null
             ? { worktree: { path: warm.path, refName: branch! } }
@@ -814,7 +816,7 @@ const make = Effect.gen(function* () {
       // waits for setup and is told plainly when setup did not complete.
       const holdForSetup = input.holdForSetup === true && tracked;
       let setupNotice: string | undefined;
-      if (holdForSetup && warmLease === undefined) {
+      if (holdForSetup && warmLease?.setupReady !== true) {
         const gate = subagentSetupGate(sourceCwd);
         // Only the wait for a free slot can be interrupted. Taking the slot and
         // arming its release happen in one uninterruptible step, so a
@@ -846,7 +848,7 @@ const make = Effect.gen(function* () {
         if (waited) yield* setupTracker.stageStatus(threadId, "setup-script", "running", null);
       }
       const started =
-        warmLease !== undefined
+        warmLease?.setupReady === true
           ? Exit.succeed({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -898,8 +900,6 @@ const make = Effect.gen(function* () {
             yield* setupTracker.stageStatus(threadId, "setup-script", "failed", "still running");
             setupNotice = setupFailureNotice(`was still running after ${SUBAGENT_SETUP_TIMEOUT}`);
           } else {
-            // The script has exited. Recording its warm-worktree receipt must
-            // finish before this agent starts, but another setup can run now.
             yield* releaseSetupGate;
             const { exitCode } = completion.value;
             yield* setupTracker.stage(threadId, "setup-script", {
@@ -913,16 +913,6 @@ const make = Effect.gen(function* () {
               setupNotice = setupFailureNotice(
                 `failed (exit ${exitCode ?? "unknown"}${lastLine ? `: ${lastLine}` : ""})`,
               );
-            } else if (
-              input.workspaceStrategy.type === "worktree" &&
-              input.workspaceStrategy.parentSnapshot === undefined
-            ) {
-              yield* warmWorktrees.recordSetup({
-                projectId: input.projectId,
-                cwd: sourceCwd,
-                worktreePath: cwd,
-                command: setup.scriptCommand,
-              });
             }
           }
         } else if (setup.completion) {
@@ -959,7 +949,7 @@ const make = Effect.gen(function* () {
           threadId,
           "setup-script",
           "skipped",
-          warmLease ? "Dependencies ready" : undefined,
+          warmLease?.setupReady ? "Dependencies ready" : undefined,
         );
       }
       yield* releaseSetupGate;
@@ -985,6 +975,11 @@ const make = Effect.gen(function* () {
           );
       }
       yield* setupTracker.stageStatus(threadId, "agent", "done");
+      if (input.workspaceStrategy.type === "worktree") {
+        yield* warmWorktrees
+          .noteWorktreeStart({ projectId: input.projectId, cwd: sourceCwd })
+          .pipe(Effect.forkIn(preparationScope));
+      }
       yield* awaitAsyncSetup;
       yield* setupTracker.finish(threadId, "done");
     }).pipe(
@@ -1043,6 +1038,7 @@ const make = Effect.gen(function* () {
           }
         }),
       ),
+      Effect.scoped,
     );
   });
 

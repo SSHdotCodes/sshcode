@@ -15,5 +15,6 @@ export const harnessMascotLoaders = {
   gemini: () => import("./harnessMascotData/gemini.ts"),
   glm: () => import("./harnessMascotData/glm.ts"),
   minimax: () => import("./harnessMascotData/minimax.ts"),
+  step: () => import("./harnessMascotData/step.ts"),
   devin: () => import("./harnessMascotData/devin.ts"),
 };

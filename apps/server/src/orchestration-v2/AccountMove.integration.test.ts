@@ -493,12 +493,13 @@ it.live.each(cases)("moves an account through the replay harness · %s", (scenar
       const native = before.providerThreads.find((p) => p.id === run.providerThreadId)!;
       if (scenario === "waiting" || scenario === "completed-awaiting")
         yield* recordAwaitedMonitor(before, scenario === "waiting" ? "waiting" : "completed");
-      const move = (modelSelection: ModelSelection, id: string) =>
+      const move = (modelSelection: ModelSelection, id: string, switchNow?: CommandId) =>
         o.dispatch({
           type: scenario === "queue" ? "provider.switch" : "thread.model-selection.set",
           commandId: CommandId.make(id),
           threadId,
           modelSelection,
+          ...(switchNow === undefined ? {} : { switchNow }),
         });
       if (scenario === "other-model") {
         yield* move({ ...old, model: "other-model" }, "change-model");
@@ -533,7 +534,9 @@ it.live.each(cases)("moves an account through the replay harness · %s", (scenar
           )
         : undefined;
 
-      const decision = yield* move(target, "switch-account");
+      const selection = yield* move(target, "switch-account");
+      const pending = (yield* o.getThreadProjection(threadId)).thread.pendingAccountMove;
+      const decision = pending ? yield* move(target, "switch-now", pending.requestId) : selection;
       assert.isTrue(
         decision.storedEvents.some(
           (e) =>

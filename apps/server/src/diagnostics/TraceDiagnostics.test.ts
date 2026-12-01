@@ -145,6 +145,52 @@ describe("TraceDiagnostics", () => {
     }),
   );
 
+  it.effect("ignores log and unknown record types without counting them as parse errors", () =>
+    Effect.sync(() => {
+      const orphanLog = JSON.stringify({
+        type: "log",
+        name: "orphan warning",
+        level: "Warn",
+        traceId: "1".repeat(32),
+        spanId: "2".repeat(16),
+        sampled: true,
+        kind: "internal",
+        startTimeUnixNano: ns(500),
+        endTimeUnixNano: ns(500),
+        durationMs: 0,
+        attributes: {},
+        events: [],
+        links: [],
+      });
+      const diagnostics = aggregateLines([
+        orphanLog,
+        JSON.stringify({
+          type: "future-record",
+          name: "future",
+          traceId: "trace",
+          spanId: "span",
+          startTimeUnixNano: ns(500),
+          endTimeUnixNano: ns(500),
+          durationMs: 0,
+        }),
+        record({
+          name: "server.getConfig",
+          traceId: "trace-a",
+          spanId: "span-a",
+          startMs: 1_000,
+          durationMs: 50,
+        }),
+      ]);
+
+      assert.equal(diagnostics.recordCount, 1);
+      assert.equal(diagnostics.parseErrorCount, 0);
+      assert.deepEqual(
+        diagnostics.topSpansByCount.map((span) => span.name),
+        ["server.getConfig"],
+      );
+    }),
+  );
+
   it.effect("returns a not-found diagnostic when no files are available", () =>
     Effect.gen(function* () {
       const diagnostics = yield* readTraces({});

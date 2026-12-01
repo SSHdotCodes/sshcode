@@ -180,7 +180,7 @@ describe("orchestration V2 wire projection", () => {
         projectId: ProjectId.make("project-shell-budget"),
         title: "Shell payload budget",
         providerInstanceId: ProviderInstanceId.make("codex"),
-        modelSelection: null,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -197,15 +197,31 @@ describe("orchestration V2 wire projection", () => {
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        lastVisitedAt: null,
         deletedAt: null,
       },
       runs: [],
       attempts: [],
+      nodes: [],
+      subagents: [],
+      providerTurns: [],
+      checkpointScopes: [],
+      checkpoints: [],
+      contextHandoffs: [],
+      contextTransfers: [],
       runtimeRequests: [],
       messages: [
         {
           id: MessageId.make("message-shell-budget"),
+          threadId,
+          runId: null,
+          nodeId: null,
           role: "assistant",
+          createdBy: "agent",
+          creationSource: "provider",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
           text: "x".repeat(1_000_000),
           updatedAt: now,
         },
@@ -216,7 +232,7 @@ describe("orchestration V2 wire projection", () => {
       visibleTurnItems: [],
       plans: [],
       updatedAt: now,
-    } as unknown as OrchestrationV2ThreadProjection;
+    } satisfies OrchestrationV2ThreadProjection;
 
     const shell = threadShellFromProjection(projection);
 

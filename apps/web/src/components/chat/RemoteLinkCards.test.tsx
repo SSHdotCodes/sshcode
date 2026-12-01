@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 import { Cause } from "effect";
@@ -17,12 +17,34 @@ vi.mock("~/state/entities", () => ({
   useThreadShell: () => state.thread,
   useServerConfigs: () => state.configs,
 }));
+vi.mock("../ui/select", () => ({
+  Select: ({
+    children,
+    value,
+    onValueChange,
+  }: {
+    children: ReactNode;
+    value: string;
+    onValueChange: (value: string) => void;
+  }) => (
+    <select value={value} onChange={(event) => onValueChange(event.currentTarget.value)}>
+      {children}
+    </select>
+  ),
+  SelectTrigger: () => null,
+  SelectValue: () => null,
+  SelectPopup: ({ children }: { children: ReactNode }) => children,
+  SelectItem: ({ children, value }: { children: ReactNode; value: string }) => (
+    <option value={value}>{children}</option>
+  ),
+}));
 
 import {
   RemoteLinkHeldMessageCard,
   RemoteLinkRequestCard,
   RemoteLinkComposerCards,
 } from "./RemoteLinkCards";
+import { RemoteLinkSettingsDialog } from "./RemoteLinkSettingsDialog";
 
 const environmentId = EnvironmentId.make("mac");
 const threadId = ThreadId.make("chat");
@@ -99,7 +121,7 @@ it("shows the approval warning and match code exactly before approval", () => {
   );
   expect(container.textContent).toContain("Link request");
   expect(container.textContent).toContain("Studio · GPT-5");
-  expect(container.textContent).toContain("Their folder: “paper-plans” (readable)");
+  expect(container.textContent).toContain("Their folder: “paper-plans” (Read)");
   expect(container.textContent).toContain("4 8 2 1");
   expect(container.textContent).toContain(
     "Compare this code with the other person by phone or message. Links to other computers go through Cloudflare and are not end-to-end encrypted; the code shows the right person pasted your invite, not that nobody can read the traffic.",
@@ -127,6 +149,68 @@ it("keeps a stale approve refusal visible instead of reviving the request", asyn
   });
   expect(container.querySelector('[role="alert"]')?.textContent).toBe("Approval is stale.");
   expect(container.querySelector("[data-remote-link-request]")).not.toBeNull();
+});
+
+it("shows the write warning before approval and acknowledges the grant", async () => {
+  state.command.mockResolvedValue(AsyncResult.success({}));
+  const request = remote();
+  act(() =>
+    root.render(
+      <RemoteLinkRequestCard
+        environmentId={environmentId}
+        threadId={threadId}
+        linkId={linkId}
+        remote={{ ...request, policy: { ...request.policy, folderWrite: true } }}
+      />,
+    ),
+  );
+  expect(container.textContent).toContain(
+    "blocks hidden files, agent settings, secrets, and ignored files",
+  );
+  expect(container.textContent).toContain("Source and build files can be changed");
+  await act(async () => button(container, "Approve").click());
+  expect(state.command).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ action: "approve", folderWrite: true }),
+    }),
+  );
+});
+
+it("requires a separate confirmation when settings raises a link to Read and write", async () => {
+  state.configs.set(environmentId, { environment: { capabilities: { threadLinksWrite: true } } });
+  state.thread = { id: threadId, threadLinks: [shellLink(linkId, remote({ state: "active" }))] };
+  state.command.mockResolvedValue(AsyncResult.success({}));
+  act(() =>
+    root.render(
+      <RemoteLinkSettingsDialog
+        environmentId={environmentId}
+        threadId={threadId}
+        linkId={linkId}
+        open
+        onOpenChange={() => {}}
+      />,
+    ),
+  );
+  const folder = [...document.querySelectorAll("select")].find((select) =>
+    select.textContent?.includes("Read and write"),
+  )!;
+  const selectWrite = () =>
+    act(() => {
+      folder.value = "write";
+      folder.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  selectWrite();
+  expect(document.body.textContent).toContain("trust as collaborators");
+  expect(state.command).not.toHaveBeenCalled();
+  act(() => button(document, "Cancel").click());
+  expect(state.command).not.toHaveBeenCalled();
+  selectWrite();
+  await act(async () => button(document, "Allow writing").click());
+  expect(state.command).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ action: "set-policy", folder: "read", folderWrite: true }),
+    }),
+  );
 });
 
 it("keeps a vanished pending request visible in its disabled ended state", () => {

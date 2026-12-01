@@ -772,6 +772,7 @@ function ThreadSettingsSessionProvider(
       null,
     [allProviderGroups, isApplied, pendingModel],
   );
+  const runtimeDriver = displayedOption?.providerDriver;
   const displayedMakerModel = useMemo(() => {
     const selection = pendingModel?.selection ?? props.selectedModel;
     return selection
@@ -779,13 +780,16 @@ function ThreadSettingsSessionProvider(
       : null;
   }, [makerGroups, pendingModel, props.selectedModel]);
   const runtimeModeChoices = useMemo(() => {
-    const supported = runtimeModeChoicesForSupportedModes(displayedModel?.supportedRuntimeModes);
+    const supported = runtimeModeChoicesForSupportedModes(
+      displayedModel?.supportedRuntimeModes,
+      runtimeDriver,
+    );
     if (!approvalModes) return supported;
     return supported.flatMap((choice) => {
       const native = approvalModes.approvals[choice.mode];
       return native ? [{ ...choice, description: native.description ?? choice.description }] : [];
     });
-  }, [approvalModes, displayedModel?.supportedRuntimeModes]);
+  }, [approvalModes, displayedModel?.supportedRuntimeModes, runtimeDriver]);
   const compatibleRuntimeMode = compatibleRuntimeModeForChoices(
     draft.runtimeMode,
     runtimeModeChoices,
@@ -1589,7 +1593,9 @@ function ThreadSettingsChoiceContent(props: {
           rows: session.runtimeModeChoices.map((choice) => ({
             id: choice.mode,
             label: choice.label,
-            description: choice.description,
+            description: choice.description
+              ? `${choice.description}\n${choice.enforcement}`
+              : choice.enforcement,
             trailingText: null,
             selected: choice.mode === session.runtimeMode,
             onPress: () => {

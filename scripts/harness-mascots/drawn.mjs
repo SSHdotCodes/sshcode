@@ -11,6 +11,8 @@
 // Capy is Qwen's capybara as its own banners draw it: tan, round ears, a tuft of
 // hair, half-shut deadpan eyes, a white T-shirt with the purple mark.
 //
+// Pedal is Step Code's bird on a bicycle from its terminal banner: 18 x 16 squares.
+//
 // Each pet returns { frames: [svg], durations: [ms], pixelSize? } per state and variant.
 
 export const svg = (content, size = 96, extra = "") =>
@@ -1798,6 +1800,399 @@ export const twins = rigPet(twinsFrame);
 export const zippy = rigPet(zippyFrame);
 export const wavy = rigPet(wavyFrame);
 
+// ---------------------------------------------------------------- Pedal
+//
+// Step Code's bird on a bicycle, square for square, from the banner its terminal app opens
+// with: 18 x 16 squares in two colours and an eye. It rides the way pixel art moves, a square
+// at a time: the wheels turn by a spoke, the feet trade places on the pedals, the bird bobs.
+
+// The bird (rows 0-8) as drawn. p body, e eye, w its glint, y beak.
+const BIRD = [
+  ".....pppp.........",
+  "....pppppp........",
+  "...pppppppp.......",
+  "...ppeepppp.......",
+  "...ppewpppyyyyyyy.",
+  ".pppppppppyyyyyy..",
+  ".pppppppppyyyy....",
+  "..ppppppppyy......",
+  "...ppppppp........",
+];
+// The bicycle (rows 9-15) without legs or spokes: saddle line, two wheels, the bar between hubs.
+const BIKE = [
+  "..pppppppppp.ppp..",
+  ".p..........p...p.",
+  "p..........p.....p",
+  "p..ppppp..pppppp.p",
+  "p.....p....p.....p",
+  ".p...p......p...p.",
+  "..ppp........ppp..",
+];
+const PEDAL_COLORS = {
+  p: "#a78ff0",
+  y: "#f2d36b",
+  e: "#211e30",
+  w: "#fff6dc",
+  g: "#fff1b8",
+};
+// Legs as [column, row, colour] in bicycle rows: the drawn pose, and the feet traded.
+const LEGS = [
+  [
+    [5, 10],
+    [5, 11],
+    [6, 11],
+    [8, 10],
+    [8, 11],
+    [8, 12],
+    [9, 12],
+  ],
+  [
+    [5, 10],
+    [5, 11],
+    [5, 12],
+    [6, 12],
+    [8, 10],
+    [8, 11],
+    [9, 11],
+  ],
+];
+// A foot on the ground, for standing still.
+const LEG_DOWN = [
+  [5, 10],
+  [5, 11],
+  [5, 12],
+  [5, 13],
+  [5, 14],
+  [4, 15],
+  [5, 15],
+  [8, 10],
+  [8, 11],
+  [8, 12],
+  [9, 12],
+];
+// One spoke per wheel, at four turns. Hubs sit at (3, 12) and (14, 12).
+const SPOKES = [
+  [
+    [2, 11],
+    [13, 11],
+  ],
+  [
+    [4, 11],
+    [15, 11],
+  ],
+  [
+    [4, 13],
+    [15, 13],
+  ],
+  [
+    [2, 13],
+    [13, 13],
+  ],
+];
+// Marks in the free corner above the beak.
+const PEDAL_GLYPHS = {
+  bang: [
+    [14, 0],
+    [14, 1],
+    [14, 3],
+  ],
+  ask: [
+    [13, 0],
+    [14, 0],
+    [15, 1],
+    [14, 2],
+  ],
+  bulb: [
+    [14, 0],
+    [13, 1],
+    [14, 1],
+    [15, 1],
+    [14, 2],
+  ],
+  zed: [
+    [13, 0],
+    [14, 0],
+    [14, 1],
+    [13, 2],
+    [14, 2],
+  ],
+  note: [
+    [14, 0],
+    [15, 0],
+    [14, 1],
+    [13, 2],
+    [14, 2],
+  ],
+  drop: [
+    [13, 1],
+    [13, 2],
+  ],
+};
+const PEDAL_SPARKS = [
+  [12, 1],
+  [16, 2],
+  [0, 3],
+  [1, 0],
+  [17, 6],
+  [0, 7],
+];
+const PEDAL_TOP = 12;
+
+/**
+ * One pose. turn: spoke position 0-3, or null for none; legs: 0, 1 or "down"; bob: squares
+ * the bird rises off the saddle; lift: squares the whole thing leaves the ground; shut: eye
+ * closed; beak: "shut", "open" or "low"; cross: the eye as a cross.
+ */
+function pedalFrame({
+  turn = 0,
+  legs = 0,
+  bob = 0,
+  lift = 0,
+  lean = 0,
+  shut = false,
+  cross = false,
+  beak = "shut",
+  glyph = null,
+  lit = false,
+  sparks = [],
+}) {
+  const cells = new Map();
+  const put = (column, row, color) => {
+    if (column < 0 || column > 17 || row < -1 || row > 16) return;
+    cells.set(`${column},${row}`, color);
+  };
+  BIKE.forEach((line, index) => {
+    [...line].forEach((color, column) => {
+      if (color !== ".") put(column, index + 9 - lift, color);
+    });
+  });
+  if (turn !== null) for (const [column, row] of SPOKES[turn]) put(column, row - lift, "p");
+  for (const [column, row] of legs === "down" ? LEG_DOWN : LEGS[legs]) {
+    // A planted foot stays on the ground when the bicycle leaves it.
+    put(column, legs === "down" ? row : row - lift, "y");
+  }
+  BIRD.forEach((line, row) => {
+    [...line].forEach((color, column) => {
+      if (color === ".") return;
+      let paint = color;
+      if (color === "y") {
+        if (beak === "open" && row === 5) return;
+        if (beak === "low" && row === 4) return;
+      }
+      if (color === "e" || color === "w") {
+        if (shut) paint = row === 4 ? "e" : "p";
+        else if (cross) paint = (column + row) % 2 === 0 ? "e" : "p";
+      }
+      put(column + lean, row - bob - lift, paint);
+    });
+  });
+  if (beak === "open")
+    for (let column = 10; column <= 15; column++) put(column + lean, 3 - bob - lift, "y");
+  if (beak === "low")
+    for (let column = 10; column <= 11; column++) put(column + lean, 8 - bob - lift, "y");
+  for (const [column, row] of glyph ? PEDAL_GLYPHS[glyph] : []) put(column, row, lit ? "g" : "y");
+  for (const index of sparks) put(PEDAL_SPARKS[index][0], PEDAL_SPARKS[index][1], "y");
+  // One path per colour, each row merged into runs, so no seams show between squares.
+  const paths = {};
+  for (let row = -1; row <= 16; row++) {
+    for (let column = 0; column <= 17;) {
+      const color = cells.get(`${column},${row}`);
+      if (!color) {
+        column++;
+        continue;
+      }
+      let end = column + 1;
+      while (end <= 17 && cells.get(`${end},${row}`) === color) end++;
+      paths[color] =
+        (paths[color] ?? "") +
+        `M${column * UNIT} ${PEDAL_TOP + row * UNIT}h${(end - column) * UNIT}v${UNIT}h-${(end - column) * UNIT}z`;
+      column = end;
+    }
+  }
+  return svg(
+    Object.entries(paths)
+      .map(([color, d]) => `<path d="${d}" fill="${PEDAL_COLORS[color]}"/>`)
+      .join(""),
+    216,
+    'shape-rendering="crispEdges"',
+  );
+}
+
+// A stretch of riding: `turns` quarter turns of the wheels, the feet trading every other one.
+const ride = (turns, ms, extra = {}, from = 0) =>
+  Array.from({ length: turns }, (_, index) => [
+    {
+      turn: (from + index) % 4,
+      legs: Math.floor((from + index) / 2) % 2,
+      bob: (from + index) % 4 === 1 ? 1 : 0,
+      ...extra,
+    },
+    ms,
+  ]);
+const still = { turn: 0, legs: "down" };
+
+const PEDAL_MOVES = {
+  idle: {
+    // Rolling along at an easy pace, with a blink.
+    default: [...ride(8, 230), [{ turn: 0, legs: 0, shut: true }, 130], ...ride(7, 230, {}, 1)],
+    // Coasting: wheels turn, feet rest.
+    coast: [
+      [{ turn: 0 }, 260],
+      [{ turn: 1 }, 260],
+      [{ turn: 2 }, 260],
+      [{ turn: 3, shut: true }, 140],
+      [{ turn: 3 }, 180],
+      [{ turn: 0 }, 260],
+      [{ turn: 1 }, 260],
+      [{ turn: 2 }, 260],
+      [{ turn: 3 }, 320],
+    ],
+    // Stopped with a foot down, a look around and a chirp.
+    stop: [
+      [still, 900],
+      [{ ...still, shut: true }, 130],
+      [still, 700],
+      [{ ...still, beak: "open" }, 180],
+      [still, 160],
+      [{ ...still, beak: "open" }, 180],
+      [still, 1100],
+    ],
+    nap: [
+      [still, 500],
+      [{ ...still, shut: true }, 1300],
+      [{ ...still, shut: true, glyph: "zed" }, 1100],
+      [{ ...still, shut: true }, 500],
+      [{ ...still, shut: true, glyph: "zed" }, 1300],
+      [{ ...still, shut: true }, 500],
+      [still, 700],
+    ],
+  },
+  greet: {
+    // Pulls up, rings out two chirps.
+    default: [
+      ...ride(2, 150),
+      [{ ...still, beak: "open", glyph: "note" }, 220],
+      [{ ...still, glyph: "note" }, 160],
+      [{ ...still, beak: "open", glyph: "note", lit: true }, 220],
+      [{ ...still }, 500],
+      [{ ...still, shut: true }, 130],
+      [{ ...still }, 500],
+    ],
+    hop: [
+      [{ turn: 0, lift: 1, beak: "open" }, 130],
+      [{ turn: 1, lift: 1, beak: "open", glyph: "note" }, 160],
+      [{ turn: 2, lift: 1, glyph: "note" }, 130],
+      [{ turn: 3, glyph: "note", lit: true }, 400],
+      [{ turn: 3 }, 500],
+    ],
+  },
+  working: {
+    // Head down, pedalling hard.
+    default: ride(8, 90),
+    // A sprint with a glance up.
+    focus: [
+      ...ride(6, 80),
+      [{ turn: 2, legs: 1, shut: true }, 100],
+      ...ride(6, 80, {}, 3),
+      [{ turn: 1, legs: 0, bob: 1, beak: "open" }, 120],
+    ],
+  },
+  waiting: {
+    // Foot down, asking.
+    default: [
+      [still, 500],
+      [{ ...still, glyph: "ask" }, 700],
+      [{ ...still, glyph: "ask", lit: true }, 300],
+      [{ ...still, glyph: "ask" }, 500],
+      [{ ...still, shut: true, glyph: "ask" }, 130],
+      [{ ...still, glyph: "ask" }, 700],
+    ],
+    // Rings for attention.
+    ring: [
+      [still, 400],
+      [{ ...still, glyph: "bang", beak: "open" }, 200],
+      [{ ...still, glyph: "bang", lit: true }, 200],
+      [{ ...still, glyph: "bang", beak: "open" }, 200],
+      [{ ...still, glyph: "bang" }, 900],
+    ],
+  },
+  done: {
+    // A wheelie of joy.
+    default: [
+      [{ turn: 0, lift: 1, beak: "open" }, 110],
+      [{ turn: 1, lift: 1, beak: "open", sparks: [0, 2] }, 150],
+      [{ turn: 2, lift: 1, sparks: [1, 3] }, 110],
+      [{ turn: 3, sparks: [0, 4] }, 140],
+      [{ turn: 0, lift: 1, beak: "open", sparks: [2, 5] }, 110],
+      [{ turn: 1, sparks: [1] }, 140],
+      [{ turn: 2 }, 500],
+    ],
+    // A victory lap.
+    lap: [
+      ...ride(6, 100, { sparks: [0, 4] }),
+      ...ride(6, 100, { sparks: [1, 3] }, 2),
+      [{ turn: 0, beak: "open", sparks: [2, 5] }, 400],
+    ],
+    chirp: [
+      [{ ...still, beak: "open", glyph: "note" }, 200],
+      [{ ...still, glyph: "note", lit: true }, 160],
+      [{ ...still, beak: "open", glyph: "note" }, 200],
+      [{ ...still, sparks: [0, 3] }, 300],
+      [{ ...still }, 500],
+    ],
+  },
+  failed: {
+    // Stopped, beak down, a drop of sweat.
+    default: [
+      [{ ...still, turn: null }, 200],
+      [{ ...still, turn: null, beak: "low" }, 300],
+      [{ ...still, turn: null, beak: "low", cross: true }, 700],
+      [{ ...still, turn: null, beak: "low", cross: true, glyph: "drop" }, 600],
+      [{ ...still, turn: null, beak: "low", shut: true }, 500],
+      [{ ...still, turn: null, beak: "low" }, 700],
+    ],
+    // A wobble that almost tips.
+    wobble: [
+      [{ turn: 0, lean: -1 }, 140],
+      [{ turn: 1, lean: 1 }, 140],
+      [{ turn: 1, lean: -1, cross: true }, 140],
+      [{ ...still, turn: null, cross: true, beak: "low" }, 700],
+      [{ ...still, turn: null, beak: "low", glyph: "drop" }, 700],
+    ],
+  },
+  idea: {
+    default: [
+      [{ ...still }, 200],
+      [{ ...still, glyph: "bulb" }, 160],
+      [{ ...still, glyph: "bulb", lit: true, beak: "open" }, 160],
+      [{ ...still, glyph: "bulb" }, 160],
+      [{ ...still, glyph: "bulb", lit: true }, 800],
+      [{ ...still, glyph: "bulb", shut: true }, 130],
+      [{ ...still, glyph: "bulb", lit: true }, 500],
+    ],
+    // Off like a shot with the idea.
+    dash: [
+      [{ turn: 0, lift: 1, glyph: "bulb", lit: true }, 120],
+      [{ turn: 1, glyph: "bulb", sparks: [0] }, 120],
+      ...ride(6, 80, { glyph: "bulb", lit: true }),
+      [{ turn: 2, glyph: "bulb" }, 400],
+    ],
+  },
+};
+const PEDAL_POSTER = { working: 180, waiting: 700, done: 200, failed: 900, idea: 700 };
+
+export function pedal(state, variant) {
+  const moves =
+    PEDAL_MOVES[state]?.[variant] ?? PEDAL_MOVES[state]?.default ?? PEDAL_MOVES.idle.default;
+  return {
+    frames: moves.map(([pose]) => pedalFrame(pose)),
+    durations: moves.map(([, ms]) => ms),
+    // 216 px across at 12 px a square: 18 squares, so clients can keep them sharp.
+    pixelSize: 216 / UNIT,
+    ...poster(PEDAL_POSTER, state, variant),
+  };
+}
+
 export const drawnVariants = {
   grok: {
     idle: [
@@ -1888,6 +2283,39 @@ export const drawnVariants = {
   gemini: rigVariants,
   glm: rigVariants,
   minimax: rigVariants,
+  step: {
+    idle: [
+      ["default", 4],
+      ["coast", 2],
+      ["stop", 2],
+      ["nap", 1],
+    ],
+    greet: [
+      ["default", 3],
+      ["hop", 1],
+    ],
+    working: [
+      ["default", 3],
+      ["focus", 2],
+    ],
+    waiting: [
+      ["default", 3],
+      ["ring", 1],
+    ],
+    done: [
+      ["default", 3],
+      ["lap", 1],
+      ["chirp", 1],
+    ],
+    failed: [
+      ["default", 3],
+      ["wobble", 1],
+    ],
+    idea: [
+      ["default", 3],
+      ["dash", 1],
+    ],
+  },
 };
 
 /** id -> (state, variant, dark) => art. A pet with `dark` art gets a second set of sheets. */
@@ -1900,4 +2328,5 @@ export const drawnPets = {
   gemini: { draw: twins, dark: false },
   glm: { draw: zippy, dark: false },
   minimax: { draw: wavy, dark: false },
+  step: { draw: pedal, dark: false },
 };

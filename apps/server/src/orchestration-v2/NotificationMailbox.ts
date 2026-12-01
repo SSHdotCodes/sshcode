@@ -109,7 +109,10 @@ export function delegatedCompletionWakeDetail(
 
 /** A wake attaches to output held in provider memory, which Stop or process loss discards. */
 export function isBufferedProviderNotification(
-  message: OrchestrationV2ConversationMessage,
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "creationSource" | "notification" | "delegatedCompletion"
+  >,
 ): boolean {
   return (
     message.createdBy === "agent" &&

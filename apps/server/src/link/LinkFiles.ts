@@ -12,12 +12,16 @@ import {
   type LinkFileReadResult,
   type LinkFileSearchArgs,
   type LinkFileSearchResult,
+  LinkFileWriteArgs,
+  type LinkFileWriteResult,
   type ThreadId,
   type ThreadLinkWorkspace,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import { linkPeerTitle } from "@t3tools/provider-core/server/linkedPeerText";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 
 import type { LinkFileRequestInput, LinkFileSeam } from "./LinkRuntime.ts";
 import type { LinkFileResponsePayload } from "./LinkSocketSession.ts";
@@ -35,7 +39,7 @@ import type { LinkFolderError, LinkFolderReaderShape } from "../workspace/LinkFo
 export const LINK_FILE_DENIED_MESSAGE = "That file cannot be read over this link.";
 
 export interface LinkFilesToolInput {
-  readonly op: "list" | "read" | "search";
+  readonly op: "list" | "read" | "search" | "write" | "delete";
   readonly link?: string | undefined;
   readonly path?: string | undefined;
   readonly depth?: number | undefined;
@@ -43,6 +47,8 @@ export interface LinkFilesToolInput {
   readonly lineCount?: number | undefined;
   readonly query?: string | undefined;
   readonly caseSensitive?: boolean | undefined;
+  readonly baseVersion?: string | null | undefined;
+  readonly content?: string | undefined;
 }
 
 const DEFAULT_READ_START_LINE = 1;
@@ -50,6 +56,7 @@ const DEFAULT_READ_LINE_COUNT = 300;
 const DEFAULT_LIST_DEPTH = 1;
 
 const encoder = new TextEncoder();
+const decodeWrite = Schema.decodeUnknownExit(LinkFileWriteArgs);
 
 /**
  * Resolves a thread's folder candidate (`worktreePath ?? workspaceRoot`) to its real directory
@@ -117,6 +124,18 @@ function extractAllowlistedFileRequest(frame: LinkFileFrame): LinkFileRequestInp
       };
       return { op: "search", args };
     }
+    case "write": {
+      let input = raw;
+      if (typeof raw.contentBase64 === "string") {
+        const bytes = Buffer.from(raw.contentBase64, "base64");
+        const content = bytes.toString("utf8");
+        if (bytes.toString("base64") !== raw.contentBase64 || !Buffer.from(content).equals(bytes))
+          return undefined;
+        input = { path: raw.path, baseVersion: raw.baseVersion, content };
+      }
+      const args = decodeWrite(input);
+      return Exit.isSuccess(args) ? { op: "write", args: args.value } : undefined;
+    }
     default:
       return undefined;
   }
@@ -129,10 +148,14 @@ function extractAllowlistedFileRequest(frame: LinkFileFrame): LinkFileRequestInp
  * fixed at approval (§8.2).
  */
 export const makeLinkFileSeam = (input: {
-  readonly reader: LinkFolderReaderShape;
+  readonly reader: Pick<LinkFolderReaderShape, "list" | "read" | "search">;
   readonly resolveFolder: (
     linkId: CommandId,
   ) => Effect.Effect<{ readonly folder: string } | undefined>;
+  readonly write?: (
+    linkId: CommandId,
+    args: LinkFileWriteArgs,
+  ) => Effect.Effect<LinkFileResponsePayload>;
 }): LinkFileSeam => ({
   onFileRequest: (linkId, frame): Effect.Effect<LinkFileResponsePayload> =>
     Effect.gen(function* () {
@@ -144,6 +167,12 @@ export const makeLinkFileSeam = (input: {
       const request = extractAllowlistedFileRequest(frame);
       if (request === undefined) {
         return { ok: false as const, error: "invalid" as const };
+      }
+      if (request.op === "write") {
+        return yield* (
+          input.write?.(id, request.args) ??
+            Effect.succeed({ ok: false as const, error: "policy" as const })
+        );
       }
       const run: Effect.Effect<
         LinkFileListResult | LinkFileReadResult | LinkFileSearchResult,
@@ -233,11 +262,39 @@ export function validateLinkFilesInput(
       };
       return { ok: true, request: { op: "search", args } };
     }
+    case "write":
+    case "delete": {
+      const args = decodeWrite({
+        path: input.path,
+        baseVersion: input.baseVersion,
+        ...(input.content === undefined ? {} : { content: input.content }),
+        ...(input.op === "delete" ? { delete: true } : {}),
+      });
+      if (!Exit.isSuccess(args))
+        return {
+          ok: false,
+          message:
+            input.op === "write"
+              ? "Write needs path, content and baseVersion (null to create)."
+              : "Delete needs path and the current baseVersion.",
+        };
+      return { ok: true, request: { op: "write", args: args.value } };
+    }
   }
 }
 
 /** One plain sentence for every §7 closed error code; denials never explain why or leak paths. */
-export function linkFileErrorMessage(code: LinkFileErrorCode): string {
+export function linkFileErrorMessage(code: LinkFileErrorCode, writing = false): string {
+  if (writing) {
+    if (code === "conflict") return "The file changed. Read it for the current version.";
+    if (code === "policy") return "Writing is off on this link.";
+    if (code === "denied" || code === "not_found")
+      return "That file cannot be changed over this link.";
+    if (code === "too_large") return "That edit exceeds the file size limit.";
+    // Also a full undo history, which can last until its edits age out (14 days).
+    if (code === "rate_limited")
+      return "This link's edit limit is reached, or its undo history on the other side is full.";
+  }
   switch (code) {
     case "denied":
     case "not_found":
@@ -326,12 +383,25 @@ function isSearchResult(value: unknown): value is LinkFileSearchResult {
 export function formatLinkFileResult(input: {
   readonly peerName: string;
   readonly request: LinkFileRequestInput;
-  readonly result: LinkFileListResult | LinkFileReadResult | LinkFileSearchResult;
+  readonly result:
+    | LinkFileListResult
+    | LinkFileReadResult
+    | LinkFileSearchResult
+    | LinkFileWriteResult;
 }):
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly error: LinkFileErrorCode } {
   const { request, result } = input;
   switch (request.op) {
+    case "write": {
+      if (!("version" in result)) return { ok: false, error: "invalid" };
+      if (request.args.delete === true && result.version === null)
+        return { ok: true, text: "Deleted." };
+      if (typeof result.version !== "string" || !/^[0-9a-f]{32}$/u.test(result.version)) {
+        return { ok: false, error: "invalid" };
+      }
+      return { ok: true, text: `Written. Version ${result.version}` };
+    }
     case "read": {
       if (!isReadResult(result)) return { ok: false, error: "invalid" };
       const sanitized = result.text.replaceAll("\u0000", "");

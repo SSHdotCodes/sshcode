@@ -5,7 +5,10 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  linkWriteWarning,
   remoteLinkEndedReasonText,
+  remoteLinkFolderAccess,
+  remoteLinkPeerName,
   supportsRemoteThreadLinks,
   threadLinkEntryById,
 } from "@t3tools/client-runtime/thread-links";
@@ -39,9 +42,8 @@ export function LinkSettingsSheet({ route }: StaticScreenProps<LinkSettingsParam
   const threadId = ThreadId.make(route.params.threadId);
   const linkId = CommandId.make(route.params.linkId);
   const thread = useThreadShell(scopeThreadRef(environmentId, threadId));
-  const supported = supportsRemoteThreadLinks(
-    useEnvironmentServerConfig(environmentId)?.environment.capabilities ?? {},
-  );
+  const capabilities = useEnvironmentServerConfig(environmentId)?.environment.capabilities;
+  const supported = supportsRemoteThreadLinks(capabilities ?? {});
   const entry = thread === null ? undefined : threadLinkEntryById(thread, linkId);
   const link = entry?.link;
   const remote = entry?.kind === "remote" ? entry.remote : undefined;
@@ -64,7 +66,10 @@ export function LinkSettingsSheet({ route }: StaticScreenProps<LinkSettingsParam
   }
 
   const setPolicy = async (
-    patch: { incoming: "deliver" | "hold" } | { folder: "off" | "read" } | { showModel: boolean },
+    patch:
+      | { incoming: "deliver" | "hold" }
+      | { folder: "off" | "read"; folderWrite?: boolean }
+      | { showModel: boolean },
   ) => {
     if (busy) return;
     setBusy(true);
@@ -148,10 +153,31 @@ export function LinkSettingsSheet({ route }: StaticScreenProps<LinkSettingsParam
                 ? "This chat's folder"
                 : linkShortFolder(thread.worktreePath)
             }
-            selected={remote.policy.folder === "read"}
+            selected={remote.policy.folder === "read" && remote.policy.folderWrite !== true}
             disabled={busy || ended}
             onPress={() => void setPolicy({ folder: "read" })}
           />
+          {capabilities?.threadLinksWrite === true ? (
+            <ListChoiceRow
+              label="Read and write"
+              selected={remote.policy.folder === "read" && remote.policy.folderWrite === true}
+              disabled={busy || ended}
+              onPress={() => {
+                if (remote.policy.folderWrite === true) return;
+                Alert.alert(
+                  "Allow writing?",
+                  linkWriteWarning(`Linked chat “${remoteLinkPeerName(remote)}”`),
+                  [
+                    { text: "Cancel", style: "cancel" },
+                    {
+                      text: "Allow writing",
+                      onPress: () => void setPolicy({ folder: "read", folderWrite: true }),
+                    },
+                  ],
+                );
+              }}
+            />
+          ) : null}
         </ListSection>
         <ListSection>
           <ListRowLayout
@@ -178,7 +204,7 @@ export function LinkSettingsSheet({ route }: StaticScreenProps<LinkSettingsParam
             </Text>
             <Text className="text-sm text-foreground-muted">
               {remote.peerFolder
-                ? `Their folder: “${remote.peerFolder.label}” (readable)`
+                ? `Their folder: “${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
                 : "Their folder: not shared"}
             </Text>
           </View>

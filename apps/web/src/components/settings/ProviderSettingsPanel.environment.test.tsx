@@ -249,7 +249,7 @@ describe("EnvironmentProviderSettings routing", () => {
         ),
       ).not.toBeNull();
     }
-    for (const driver of ["cursor", "grok", "pi", "opencode", "antigravity"] as const) {
+    for (const driver of ["cursor", "grok", "pi", "opencode", "antigravity", "stepCode"] as const) {
       expect(
         visitElements(
           panel,
@@ -257,6 +257,30 @@ describe("EnvironmentProviderSettings routing", () => {
         ),
       ).toBeNull();
     }
+  });
+
+  it("shows the detected Step Code default in provider settings", () => {
+    const stepCode = ProviderInstanceId.make("stepCode");
+    atoms.providers = [
+      {
+        ...provider(),
+        instanceId: stepCode,
+        driver: ProviderDriverKind.make("stepCode"),
+        displayName: "Step Code",
+        enabled: true,
+        installed: true,
+        trainsOnContent: true,
+      },
+    ];
+    const row = visitElements(
+      renderPanel(),
+      (element) => element.props.instanceId === stepCode && element.props.mode === "list",
+    );
+    expect(row?.props.instance).toMatchObject({
+      driver: "stepCode",
+      enabled: true,
+      trainsOnContent: true,
+    });
   });
 
   it("keeps explicitly configured providers visible when disabled", () => {

@@ -1,4 +1,5 @@
-import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import type { ProviderDriverKind, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 import { memo, type ReactNode } from "react";
 import { EllipsisIcon } from "lucide-react";
 import {
@@ -16,6 +17,7 @@ import { useComposerMenuState } from "./useComposerMenuState";
 export const CompactComposerControlsMenu = memo(function CompactComposerControlsMenu(props: {
   interactionMode: ProviderInteractionMode;
   runtimeMode: RuntimeMode;
+  providerDriver: ProviderDriverKind;
   runtimeModeOptions: ReadonlyArray<{
     readonly mode: RuntimeMode;
     readonly label: string;
@@ -106,6 +108,9 @@ export const CompactComposerControlsMenu = memo(function CompactComposerControls
                         {option.description}
                       </span>
                     ) : null}
+                    <span className="max-w-56 text-pretty text-muted-foreground text-xs">
+                      {runtimeModeEnforcementLabel(props.providerDriver, option.mode)}
+                    </span>
                   </span>
                 </MenuRadioItem>
               ))}

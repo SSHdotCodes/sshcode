@@ -287,6 +287,7 @@ export const AGENT_TOKEN_HARNESS_LABELS: { readonly [H in AgentTokenHarness]: st
   opencode: "OpenCode",
   muse: "Muse",
   pi: "Pi",
+  stepCode: "Step Code",
   cursor: "Cursor",
 };
 

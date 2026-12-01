@@ -3,6 +3,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { STEP_CODE_FLAVOR } from "./flavor.ts";
 
 import {
   PI_T3_MCP_EXTENSION_FILENAME,
@@ -172,4 +173,32 @@ describe("pi T3 MCP injection", () => {
       assert.include(mcpSource, "mcp__t3_code__");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+});
+
+describe("Step Code launch policy", () => {
+  it("leaves Full access to the native preset and maps supervised edits explicitly", () => {
+    const build = (
+      runtimeMode: "full-access" | "auto" | "auto-accept-edits" | "approval-required",
+    ) =>
+      buildPiRpcLaunch({
+        flavor: STEP_CODE_FLAVOR,
+        launchArgs: [],
+        environment: { STEP_APPROVAL_MODE: "confirm" },
+        mcpSession,
+        extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+        runtimeMode,
+      });
+    const full = build("full-access");
+    assert.equal(full.env.STEP_PERMISSION_PRESET, "full-access");
+    assert.isUndefined(full.env.STEP_APPROVAL_MODE);
+    assert.notInclude(full.args, "--approval-mode");
+
+    const edits = build("auto-accept-edits");
+    assert.equal(edits.env.STEP_PERMISSION_PRESET, "ask");
+    assert.includeMembers([...edits.args], ["confirm", "write_file=allow", "edit_file=allow"]);
+    const supervised = build("approval-required");
+    assert.notInclude(supervised.args, "write_file=allow");
+    assert.include(supervised.args, "confirm");
+    assert.include(build("auto").args, "auto");
+  });
 });

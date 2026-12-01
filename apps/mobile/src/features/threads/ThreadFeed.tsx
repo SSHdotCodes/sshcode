@@ -54,6 +54,7 @@ import {
   resolveAnsweredQuestionPresentation,
 } from "./agentMessagePresentation";
 import { QuestionAnswerHistory } from "./QuestionAnswerHistory";
+import { LinkedEditRow } from "./LinkedEditRow";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
@@ -1808,6 +1809,20 @@ function renderFeedEntry(
         iconColor={iconSubtleColor}
       />
     );
+  }
+
+  if (entry.type === "activity-group" && entry.activities.length === 1) {
+    const projected = entry.activities[0]!.projectedItem;
+    const item = projected.item;
+    if (item.type === "file_change" && item.linkedEdit !== undefined) {
+      return (
+        <LinkedEditRow
+          item={{ ...item, linkedEdit: item.linkedEdit }}
+          projected={projected}
+          environmentId={props.environmentId}
+        />
+      );
+    }
   }
 
   if (entry.type === "activity-group" && isSecretRequestActivityGroup(entry)) {

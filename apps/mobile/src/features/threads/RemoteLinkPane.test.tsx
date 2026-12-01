@@ -1,10 +1,21 @@
 // @vitest-environment jsdom
 import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const harness = vi.hoisted(() => ({
+  writing: false,
+  thread: null as object | null,
+  alert:
+    vi.fn<
+      (
+        title: string,
+        warning: string,
+        choices?: ReadonlyArray<{ text: string; onPress?: () => void }>,
+      ) => void
+    >(),
   guestSharing: true as boolean | undefined,
   invites: "ok" as "ok" | "no-guest-address" | "encryption-required" | undefined,
   remote: vi.fn(async (value: { input: { action: string } }) => ({
@@ -28,6 +39,9 @@ vi.mock("expo-haptics", () => ({
   NotificationFeedbackType: { Success: "success" },
 }));
 vi.mock("react-native", () => ({
+  Alert: { alert: harness.alert },
+  ScrollView: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Switch: () => null,
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Pressable: ({
     children,
@@ -43,6 +57,13 @@ vi.mock("react-native", () => ({
     </button>
   ),
   Share: { share: vi.fn(async () => ({})) },
+}));
+vi.mock("@react-navigation/native", () => ({ useNavigation: () => ({ goBack: vi.fn() }) }));
+vi.mock("../bots/BotSheetFrame", () => ({
+  BotSheetFrame: ({ children }: { children?: ReactNode }) => children,
+}));
+vi.mock("../../components/ListRowLayout", () => ({
+  ListRowLayout: ({ label }: { label: string }) => <span>{label}</span>,
 }));
 vi.mock("react-native-svg", () => ({
   default: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
@@ -83,12 +104,15 @@ vi.mock("../../components/ListSection", () => ({
 vi.mock("../../lib/copyTextWithHaptic", () => ({ copyTextWithHaptic: vi.fn() }));
 vi.mock("../../lib/uuid", () => ({ uuidv4: () => "command-id" }));
 vi.mock("../../state/entities", () => ({
+  useThreadShell: () => harness.thread,
   useEnvironmentServerConfig: () => ({
     environment: {
       capabilities: {
         ...(harness.guestSharing === undefined ? {} : { guestSharing: harness.guestSharing }),
         threadLinksRemote: true,
         ...(harness.invites === undefined ? {} : { threadLinksRemoteInvites: harness.invites }),
+        threadLinks: true,
+        threadLinksWrite: harness.writing,
       },
     },
   }),
@@ -96,6 +120,7 @@ vi.mock("../../state/entities", () => ({
 vi.mock("../../state/server", () => ({
   serverEnvironment: {
     threadLinksRemote: { permissionAtom: () => ({}), tag: "remote" },
+    threadLinksCommand: { permissionAtom: () => ({}), tag: "link" },
   },
 }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => harness.remote }));
@@ -116,11 +141,12 @@ vi.mock("./RequestActionButton", () => ({
 }));
 
 import { RemoteLinkPane } from "./RemoteLinkPane";
+import { LinkSettingsSheet } from "./LinkSettingsSheet";
 
 const source = {
   environmentId: EnvironmentId.make("mac"),
   id: ThreadId.make("chat"),
-} as never;
+} as unknown as EnvironmentThreadShell;
 let host: HTMLDivElement;
 let root: Root;
 beforeEach(() => {
@@ -130,6 +156,9 @@ beforeEach(() => {
 });
 afterEach(() => {
   act(() => root.unmount());
+  harness.writing = false;
+  harness.thread = null;
+  harness.alert.mockClear();
   harness.guestSharing = true;
   harness.invites = "ok";
   harness.remote.mockClear();
@@ -145,6 +174,73 @@ it("hides invite creation without a guest address and explains what to do", () =
   expect(
     [...host.querySelectorAll("button")].some((button) => button.textContent === "Create invite"),
   ).toBe(false);
+});
+
+it("shows the write warning before creating an invite on phone", async () => {
+  harness.writing = true;
+  act(() => root.render(<RemoteLinkPane source={source} />));
+  expect(host.textContent).toContain("Source and build files can be changed");
+  expect(host.textContent).toContain("trust as collaborators");
+  const create = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "Create invite",
+  )!;
+  await act(async () => create.click());
+  expect(harness.remote).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ action: "create-invite", folderWrite: true }),
+    }),
+  );
+});
+
+it("waits for the phone confirmation before enabling writing in link settings", async () => {
+  harness.writing = true;
+  const linkId = CommandId.make("remote-link");
+  harness.thread = {
+    ...source,
+    worktreePath: null,
+    threadLinks: [
+      {
+        id: linkId,
+        anchorThreadId: source.id,
+        memberIds: [source.id],
+        remote: {
+          role: "host",
+          audience: "other",
+          peerName: "Studio",
+          peerWorking: false,
+          state: "active",
+          policy: { folder: "read", incoming: "deliver", showModel: true },
+        },
+      },
+    ],
+  };
+  act(() =>
+    root.render(
+      <LinkSettingsSheet
+        route={{
+          params: {
+            environmentId: source.environmentId,
+            threadId: source.id,
+            linkId,
+          },
+        }}
+      />,
+    ),
+  );
+  const write = [...host.querySelectorAll("button")].find(
+    (button) => button.textContent === "Read and write",
+  )!;
+  act(() => write.click());
+  expect(harness.alert.mock.calls[0]?.[1]).toContain("trust as collaborators");
+  expect(harness.remote).not.toHaveBeenCalled();
+  await act(async () =>
+    harness.alert.mock.calls[0]?.[2]?.find(({ text }) => text === "Allow writing")?.onPress?.(),
+  );
+  expect(harness.remote).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ action: "set-policy", folder: "read", folderWrite: true }),
+    }),
+  );
 });
 
 it("shows the public-address line without Create invite on a dialer-only server and keeps paste", () => {

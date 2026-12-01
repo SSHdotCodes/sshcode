@@ -1,5 +1,10 @@
 import * as EventSink from "./EventSink.ts";
-import { linkById, linkedPeerPrompt, prepareThreadLinkAwareness } from "./ThreadLinks.ts";
+import {
+  linkedEditPrompt,
+  linkedPeerPrompt,
+  liveLinkById,
+  prepareThreadLinkAwareness,
+} from "./ThreadLinks.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
   MessageId,
@@ -365,7 +370,7 @@ export const layer: Layer.Layer<
               : yield* projections.getThread(input.threadId);
           if (
             message.linkedPeer !== undefined &&
-            linkById(linkedThread, message.linkedPeer.linkId) === undefined
+            liveLinkById(linkedThread, message.linkedPeer.linkId) === undefined
           )
             return;
           if (linkedThread !== undefined) {
@@ -394,6 +399,9 @@ export const layer: Layer.Layer<
                   projections,
                   loaded.providerThread.id,
                 );
+          const editNote = !message.text.trimStart().startsWith("/")
+            ? (linkedThread ?? (yield* projections.getThread(input.threadId)))?.linkedEditNote
+            : undefined;
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -404,6 +412,7 @@ export const layer: Layer.Layer<
                 messageId: message.id,
                 text:
                   awareness.map((note) => note.text).join("") +
+                  (editNote === undefined ? "" : linkedEditPrompt(editNote)) +
                   linkedPeerPrompt(
                     message.linkedPeer,
                     projectComposerContextForProvider({
@@ -425,13 +434,14 @@ export const layer: Layer.Layer<
             })
             .pipe(
               Effect.tap(() =>
-                awareness.length === 0 || Option.isNone(eventSink)
+                (awareness.length === 0 && editNote === undefined) || Option.isNone(eventSink)
                   ? Effect.void
                   : eventSink.value
                       .acknowledgeThreadLink({
                         threadId: input.threadId,
                         receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
                         messageId: message.id,
+                        ...(editNote === undefined ? {} : { linkedEditNoteId: editNote.editId }),
                       })
                       .pipe(Effect.ignore),
               ),

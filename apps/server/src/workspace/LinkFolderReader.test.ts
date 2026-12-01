@@ -70,6 +70,456 @@ const exitBase = { operation: "x", command: "git", cwd: "/secret/host/path" };
 
 describe("LinkFolderReader", () => {
   it.layer(layerTest)((it) => {
+    describe("strict writes (§9.1–9.4)", () => {
+      it.effect("leaves no parents when writing fails after preparation", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          let allowed = true;
+          const failure = yield* errorCode(
+            reader.write({
+              folder,
+              linkId: "peer",
+              args: { path: "empty/child/fixture.txt", content: "test", baseVersion: null },
+              authorize: Effect.sync(() => allowed),
+              beforeCommit: () =>
+                Effect.sync(() => {
+                  allowed = false;
+                }),
+            }),
+          );
+          expect(failure).toBe("policy");
+          expect(yield* Effect.promise(() => NodeFSP.readdir(folder))).toEqual([]);
+        }),
+      );
+
+      it.effect("refuses BiDi format controls and rechecks extra exclusions on undo", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          expect(
+            yield* errorCode(
+              reader.write({
+                folder,
+                linkId: "peer",
+                args: { path: "fixture\u202E.txt", content: "test", baseVersion: null },
+              }),
+            ),
+          ).toBe("denied");
+          const rules: string[] = [];
+          const edits = [];
+          for (const path of ["one.txt", "two.txt"]) {
+            const edit = yield* reader.write({
+              folder,
+              linkId: "peer",
+              args: { path, content: "fixture", baseVersion: null },
+            });
+            edits.push({ path, before: null, afterVersion: edit.version });
+          }
+          expect(
+            yield* errorCode(
+              reader.restore({
+                folder,
+                edits,
+                extraSecretPatterns: rules,
+                afterCommit: () =>
+                  Effect.sync(() => {
+                    rules.push("two.txt");
+                  }),
+              }),
+            ),
+          ).toBe("denied");
+          expect(
+            yield* Effect.promise(() => NodeFSP.readFile(NodePath.join(folder, "two.txt"), "utf8")),
+          ).toBe("fixture");
+        }),
+      );
+
+      it.effect("charges saved preimages for deletes and shrinking replacements", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          const old = "x".repeat(LINK_LIMITS.writeFileBytes);
+          const version = NodeCrypto.createHash("sha256").update(old).digest("hex").slice(0, 32);
+          const path = "fixture.txt";
+          const cap = LINK_LIMITS.writtenBytesPerDay / LINK_LIMITS.writeFileBytes;
+          for (let index = 0; index < cap; index++) {
+            if (index === LINK_LIMITS.writesPerHour) yield* TestClock.adjust("1 hour");
+            yield* write(folder, path, old);
+            yield* reader.write({
+              folder,
+              linkId: "peer",
+              args:
+                index % 2 === 0
+                  ? { path, baseVersion: version, content: "small" }
+                  : { path, baseVersion: version, delete: true },
+            });
+          }
+          yield* write(folder, path, old);
+          expect(
+            yield* errorCode(
+              reader.write({
+                folder,
+                linkId: "peer",
+                args: { path, baseVersion: version, delete: true },
+              }),
+            ),
+          ).toBe("rate_limited");
+        }),
+      );
+
+      it.effect("protects checked-in project commands, repository commands and mise config", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          const create = (path: string) =>
+            reader.write({
+              folder,
+              linkId: "peer",
+              args: { path, content: "fixture", baseVersion: null },
+            });
+          yield* gitInit(folder);
+          yield* write(
+            folder,
+            "t3.json",
+            JSON.stringify({
+              scripts: [
+                {
+                  name: "Fixture",
+                  command: "node 'scripts/setup file.ts'",
+                  runOnSettle: true,
+                },
+                { name: "Alias fixture", command: "node scripts/alias.mjs" },
+              ],
+            }),
+          );
+          yield* write(folder, "tools/actual.mjs", "fixture");
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.join(folder, "scripts"));
+            await NodeFSP.symlink(
+              "../tools/actual.mjs",
+              NodePath.join(folder, "scripts/alias.mjs"),
+            );
+          });
+          yield* git(folder, ["config", "--local", "core.hooksPath", "githooks"]);
+          yield* git(folder, [
+            "config",
+            "--local",
+            "filter.fixture.clean",
+            "node ./commands/filter.mjs",
+          ]);
+          yield* git(folder, ["config", "--local", "filter.fixture.smudge", "commands/smudge.mjs"]);
+          yield* git(folder, [
+            "config",
+            "--local",
+            "filter.fixture.process",
+            "node commands/process.mjs",
+          ]);
+          yield* git(folder, [
+            "config",
+            "--local",
+            "diff.fixture.textconv",
+            "node commands/text.mjs",
+          ]);
+          yield* git(folder, [
+            "config",
+            "--local",
+            "merge.fixture.driver",
+            "node commands/merge.mjs %O %A %B",
+          ]);
+          for (const path of [
+            "scripts/setup file.ts",
+            "githooks/pre-commit",
+            "commands/filter.mjs",
+            "commands/smudge.mjs",
+            "commands/process.mjs",
+            "commands/text.mjs",
+            "commands/merge.mjs",
+            "mise.toml",
+            "MISE.LOCAL.TOML",
+          ]) {
+            expect(yield* errorCode(create(path)), path).toBe("denied");
+          }
+          const { version } = yield* reader.read({ folder, args: { path: "tools/actual.mjs" } });
+          expect(
+            yield* errorCode(
+              reader.write({
+                folder,
+                linkId: "peer",
+                args: {
+                  path: "tools/actual.mjs",
+                  baseVersion: version,
+                  content: "replacement fixture",
+                },
+              }),
+            ),
+          ).toBe("denied");
+          yield* create("src/application.ts");
+          yield* write(
+            folder,
+            "t3.json",
+            '{"scripts":[{"name":"New fixture","command":"node src/future.ts"}]}',
+          );
+          expect(yield* errorCode(create("src/future.ts"))).toBe("denied");
+        }),
+      );
+      it.effect("creates parents, refuses stale or occupied versions, and keeps file modes", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          const path = "src/lib/entry.ts";
+          const target = NodePath.join(folder, path);
+          const edit = (args: Parameters<typeof reader.write>[0]["args"]) =>
+            reader.write({ folder, linkId: "peer", args });
+          const created = yield* edit({ path, baseVersion: null, content: "first" });
+          expect(created.before).toBeNull();
+          expect((yield* Effect.promise(() => NodeFSP.stat(target))).mode & 0o777).toBe(0o644);
+          expect(yield* errorCode(edit({ path, baseVersion: null, content: "occupied" }))).toBe(
+            "conflict",
+          );
+          yield* Effect.promise(() => NodeFSP.chmod(target, 0o1751));
+          const replaced = yield* edit({ path, baseVersion: created.version!, content: "second" });
+          expect(replaced.before).toBe("first");
+          expect(replaced.beforeMode).toBe(0o751);
+          expect((yield* Effect.promise(() => NodeFSP.stat(target))).mode & 0o7777).toBe(0o751);
+          expect(
+            yield* errorCode(edit({ path, baseVersion: created.version!, delete: true })),
+          ).toBe("conflict");
+          expect(
+            yield* errorCode(
+              edit({ path: "src/lib", baseVersion: created.version!, delete: true }),
+            ),
+          ).toBe("denied");
+          expect(yield* edit({ path, baseVersion: replaced.version!, delete: true })).toMatchObject(
+            {
+              before: "second",
+              after: null,
+              version: null,
+            },
+          );
+          expect(yield* Effect.promise(() => NodeFSP.readdir(NodePath.dirname(target)))).toEqual(
+            [],
+          );
+        }),
+      );
+
+      it.effect(
+        "rejects protected paths for all three mutations, in either spelling and through links",
+        () =>
+          Effect.gen(function* () {
+            const folder = yield* makeFolder();
+            const reader = yield* makeReader();
+            const aliases = [
+              ".git",
+              ".gitignore",
+              ".gitmodules",
+              ".gitattributes",
+              ".claude/settings.json",
+              ".claude/settings.local.json",
+              ".claude/skills/x",
+              ".claude/commands/x",
+              ".claude/agents/x",
+              ".codex/x",
+              ".cursor/mcp.json",
+              ".cursor/sandbox.json",
+              ".cursorrules",
+              ".vscode/x",
+              ".idea/x",
+              ".github/x",
+              ".mcp.json",
+              ".envrc",
+              ".t3/x",
+              ".agents/x",
+              ".gemini/x",
+              ".opencode/x",
+              ".pi/x",
+              ".grok/x",
+              ".husky/x",
+              ".githooks/x",
+              ".pre-commit-config.yaml",
+              ".lefthook.yml",
+              ".yarnrc.yml",
+              ".pnpmfile.cjs",
+              ".npmrc",
+              ".cargo/x",
+              "t3.json",
+              "AGENTS.md",
+              "CLAUDE.md",
+              "GEMINI.md",
+              "opencode.json",
+              "opencode.jsonc",
+              "mcp.json",
+              "SYSTEM.md",
+              "SKILL.md",
+              "CLAUDE.local.md",
+              "AGENTS.override.md",
+              "APPEND_SYSTEM.md",
+              "lefthook.yml",
+              "lefthook.yaml",
+              "lefthook-local.yml",
+              "lefthook-local.yaml",
+              "prod.env",
+              "credentials.json",
+            ];
+            yield* Effect.promise(async () => {
+              await NodeFSP.mkdir(NodePath.join(folder, "réal"));
+              await NodeFSP.symlink("réal", NodePath.join(folder, "alias"), "dir");
+            });
+            const baseVersion = NodeCrypto.createHash("sha256")
+              .update("fixture")
+              .digest("hex")
+              .slice(0, 32);
+            for (const name of [...aliases, "token-café.json"]) {
+              const relative = `re\u0301al/${name.normalize("NFD")}`;
+              yield* write(folder, relative, "fixture");
+              for (const path of [
+                relative,
+                relative.toUpperCase().normalize("NFC"),
+                `alias/${name}`,
+              ]) {
+                for (const args of [
+                  { path, baseVersion: null, content: "create" },
+                  { path, baseVersion, content: "replace" },
+                  { path, baseVersion, delete: true },
+                ] as const) {
+                  expect(
+                    yield* errorCode(reader.write({ folder, linkId: "peer", args })),
+                    path,
+                  ).toBe("denied");
+                }
+              }
+            }
+            yield* write(folder, "réal/source.txt", "fixture");
+            for (const args of [
+              { path: "alias/new.txt", baseVersion: null, content: "create" },
+              { path: "alias/source.txt", baseVersion, content: "replace" },
+              { path: "alias/source.txt", baseVersion, delete: true },
+            ] as const) {
+              expect(yield* errorCode(reader.write({ folder, linkId: "peer", args }))).toBe(
+                "denied",
+              );
+            }
+          }),
+      );
+
+      it.effect("denies ignored files and invalidates the listing after a successful write", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          yield* gitInit(folder);
+          yield* write(folder, ".gitignore", "local.yaml\nignored-dir/\n");
+          const reader = yield* makeReader();
+          const edit = (args: Parameters<typeof reader.write>[0]["args"]) =>
+            reader.write({ folder, linkId: "peer", args });
+          expect(
+            yield* errorCode(edit({ path: "local.yaml", baseVersion: null, content: "new" })),
+          ).toBe("denied");
+          expect(
+            yield* errorCode(
+              edit({ path: "ignored-dir/new.txt", baseVersion: null, content: "new" }),
+            ),
+          ).toBe("denied");
+          yield* write(folder, "local.yaml", "fixture");
+          const baseVersion = NodeCrypto.createHash("sha256")
+            .update("fixture")
+            .digest("hex")
+            .slice(0, 32);
+          expect(yield* errorCode(edit({ path: "local.yaml", baseVersion, content: "new" }))).toBe(
+            "denied",
+          );
+          expect(yield* errorCode(edit({ path: "local.yaml", baseVersion, delete: true }))).toBe(
+            "denied",
+          );
+          const created = yield* edit({ path: "src/new.ts", baseVersion: null, content: "new" });
+          expect((yield* reader.read({ folder, args: { path: "src/new.ts" } })).version).toBe(
+            created.version,
+          );
+        }),
+      );
+
+      it.effect("refuses a delete or replacement that cannot be journaled", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          const path = "large.ts";
+          yield* write(folder, path, "a".repeat(LINK_LIMITS.journalEntryBytes + 1));
+          const { version } = yield* reader.read({ folder, args: { path } });
+          for (const args of [
+            { path, baseVersion: version, delete: true },
+            { path, baseVersion: version, content: "small" },
+          ] as const) {
+            expect(yield* errorCode(reader.write({ folder, linkId: "peer", args }))).toBe(
+              "too_large",
+            );
+          }
+          const badContent = {
+            path: "big.ts",
+            baseVersion: null,
+            content: "é".repeat(LINK_LIMITS.writeFileBytes / 2 + 1),
+          } as const;
+          expect(yield* errorCode(reader.write({ folder, linkId: "peer", args: badContent }))).toBe(
+            "too_large",
+          );
+        }),
+      );
+
+      it.effect(
+        "checks the version again after preparation and serializes writes to a folder",
+        () =>
+          Effect.gen(function* () {
+            const folder = yield* makeFolder();
+            const reader = yield* makeReader();
+            const path = "source.ts";
+            const create = (content: string) =>
+              reader.write({ folder, linkId: content, args: { path, baseVersion: null, content } });
+            const results = yield* Effect.all(
+              [Effect.result(create("one")), Effect.result(create("two"))],
+              { concurrency: 2 },
+            );
+            expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+            const { version } = yield* reader.read({ folder, args: { path } });
+            expect(
+              yield* errorCode(
+                reader.write({
+                  folder,
+                  linkId: "peer",
+                  args: { path, baseVersion: version, content: "replace" },
+                  beforeCommit: () => write(folder, path, "changed by owner"),
+                }),
+              ),
+            ).toBe("conflict");
+            expect((yield* reader.read({ folder, args: { path } })).text).toBe("changed by owner");
+          }),
+      );
+
+      it.effect("enforces the hour and day write limits independently for each link", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          const reader = yield* makeReader();
+          const create = (index: number, linkId = "peer", content = "") =>
+            reader.write({
+              folder,
+              linkId,
+              args: { path: `${linkId}-${index}.ts`, baseVersion: null, content },
+            });
+          const maxText = "x".repeat(LINK_LIMITS.writeFileBytes);
+          for (let index = 0; index < LINK_LIMITS.writesPerHour; index++)
+            yield* create(index, "peer", maxText);
+          expect(yield* errorCode(create(LINK_LIMITS.writesPerHour))).toBe("rate_limited");
+          yield* create(0, "other");
+          yield* TestClock.adjust("1 hour");
+          const byteLimit = LINK_LIMITS.writtenBytesPerDay / LINK_LIMITS.writeFileBytes;
+          for (let index = LINK_LIMITS.writesPerHour; index < byteLimit; index++)
+            yield* create(index, "peer", maxText);
+          expect(yield* errorCode(create(byteLimit, "peer", "x"))).toBe("rate_limited");
+          for (let index = byteLimit; index < LINK_LIMITS.createsAndDeletesPerDay; index++)
+            yield* create(index);
+          expect(yield* errorCode(create(LINK_LIMITS.createsAndDeletesPerDay))).toBe(
+            "rate_limited",
+          );
+        }),
+      );
+    });
+
     describe("confinement (§8.3)", () => {
       it.effect("reads an admitted file with its version and line count", () =>
         Effect.gen(function* () {

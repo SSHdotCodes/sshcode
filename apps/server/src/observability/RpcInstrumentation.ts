@@ -199,6 +199,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.teamBoardPost]: "orchestration",
   [WS_METHODS.threadLinksCommand]: "orchestration",
   [WS_METHODS.threadLinksRemote]: "orchestration",
+  [WS_METHODS.threadLinksEdits]: "orchestration",
   [WS_METHODS.sharedSkillsList]: "settings",
   [WS_METHODS.overviewNeedsYou]: "orchestration",
   [WS_METHODS.sharedSkillsCommand]: "settings",

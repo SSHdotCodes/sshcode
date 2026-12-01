@@ -39,6 +39,7 @@ const AccountMove = Schema.Struct({
   accountName: Schema.String,
   retainedQueueRunIds: Schema.optional(Schema.Array(RunId)),
   settled: Schema.Boolean,
+  quiet: Schema.optional(Schema.Boolean),
 });
 export type AccountMoveRequest = typeof AccountMove.Type;
 
@@ -170,6 +171,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated-tasks.stop"),
     reason: Schema.optional(Schema.String),
+    /** Delete the stopped threads as well as stopping them; set only by thread.delete. */
+    deleteSubagentThreads: Schema.optionalKey(Schema.Literal(true)),
   }),
 ]);
 export type OrchestrationEffectRequestV2 = typeof OrchestrationEffectRequestV2.Type;
@@ -334,9 +337,22 @@ export const accountMoveHoldsQueue = (outbox: EffectOutboxV2Shape, run: Orchestr
       (move) =>
         move !== undefined &&
         (move.settled ||
+          (move.quiet === true && run.status === "failed") ||
           ["preparing", "starting", "running", "interrupted", "cancelled"].includes(run.status)),
     ),
   );
+
+export function isAccountMoveContinuationSource(
+  source: Pick<OrchestrationV2Run, "status">,
+  move: AccountMoveRequest,
+): boolean {
+  return (
+    source.status === "interrupted" ||
+    source.status === "cancelled" ||
+    (move.quiet === true &&
+      (source.status === "failed" || (source.status === "completed" && move.settled)))
+  );
+}
 
 export class EffectOutboxV2 extends Context.Service<EffectOutboxV2, EffectOutboxV2Shape>()(
   "t3/orchestration-v2/EffectOutbox/EffectOutboxV2",

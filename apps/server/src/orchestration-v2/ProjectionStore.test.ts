@@ -1026,6 +1026,14 @@ const threadWorktreePathsReadActiveThreads = Effect.gen(function* () {
       { threadId: ThreadId.make("thread:archived"), worktreePath: "/worktrees/archived" },
     ],
   );
+  assert.sameDeepMembers(
+    [...(yield* store.getThreadWorktreePaths({ includeArchived: true, includeDeleted: true }))],
+    [
+      { threadId: ThreadId.make("thread:active"), worktreePath: "/worktrees/active" },
+      { threadId: ThreadId.make("thread:archived"), worktreePath: "/worktrees/archived" },
+      { threadId: ThreadId.make("thread:deleted"), worktreePath: "/worktrees/deleted" },
+    ],
+  );
 });
 
 const liveThreadModelsReadOnlyChatsInFlight = Effect.gen(function* () {

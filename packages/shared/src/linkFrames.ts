@@ -122,19 +122,22 @@ const decodeChecked = (raw: string): LinkFrameVerdict => {
 const isSpokenVersion = (version: number) =>
   (LINK_PROTOCOL_VERSIONS as ReadonlyArray<number>).includes(version);
 
-/** Highest folder access this build implements. Stage 2 raises it to `write`. */
-export const LINK_FOLDER_ACCESS_IMPLEMENTED: LinkFolderAccessLevel = "read";
+/** Highest folder access this build implements. */
+export const LINK_FOLDER_ACCESS_IMPLEMENTED: LinkFolderAccessLevel = "write";
 
 /**
  * The folder access a peer's facts grant, as this build understands it: a level above what this
  * build implements reads as the highest implemented level (a stage 1 build reads `write` as
  * `read`); a level that is not on the ladder, or no folder at all, reads as `off`.
  */
-export const readLinkFolderAccess = (facts: LinkFactsFrame): LinkFolderAccessLevel => {
+export const readLinkFolderAccess = (
+  facts: LinkFactsFrame,
+  implemented: LinkFolderAccessLevel = LINK_FOLDER_ACCESS_IMPLEMENTED,
+): LinkFolderAccessLevel => {
   const access = facts.folder?.access;
   const rank = LINK_FOLDER_ACCESS_LADDER.findIndex((level) => level === access);
   if (rank < 0) return "off";
-  const implementedRank = LINK_FOLDER_ACCESS_LADDER.indexOf(LINK_FOLDER_ACCESS_IMPLEMENTED);
+  const implementedRank = LINK_FOLDER_ACCESS_LADDER.indexOf(implemented);
   return LINK_FOLDER_ACCESS_LADDER[Math.min(rank, implementedRank)] ?? "off";
 };
 
@@ -142,6 +145,7 @@ const FILE_OP_MIN_ACCESS: Record<LinkFileOp, LinkFolderAccessLevel> = {
   list: "read",
   read: "read",
   search: "read",
+  write: "write",
 };
 
 /**

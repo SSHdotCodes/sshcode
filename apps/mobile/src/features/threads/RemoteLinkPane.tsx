@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
+import { linkWriteWarning, remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
 import {
   CommandId,
   type ThreadLinkErrorReason,
@@ -124,6 +124,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   // Read via an optional shape so builds whose capabilities omit guestSharing still typecheck.
   const canHost =
     (capabilities as { readonly guestSharing?: boolean } | undefined)?.guestSharing === true;
+  const writing = capabilities?.threadLinksWrite === true;
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote, {
     reportFailure: false,
     reportDefect: false,
@@ -132,8 +133,13 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   const run = async (
     key: string,
     input:
-      | { action: "create-invite"; audience: "own" | "other" }
-      | { action: "paste-invite"; inviteUrl: string; audience: "own" | "other" }
+      | { action: "create-invite"; audience: "own" | "other"; folderWrite?: boolean }
+      | {
+          action: "paste-invite";
+          inviteUrl: string;
+          audience: "own" | "other";
+          folderWrite?: boolean;
+        }
       | { action: "revoke-invite"; linkId: CommandId },
   ): Promise<ThreadRemoteLinkResult | null> => {
     if (busy !== null) return null;
@@ -152,7 +158,11 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   };
 
   const createInvite = async () => {
-    const result = await run("create", { action: "create-invite", audience });
+    const result = await run("create", {
+      action: "create-invite",
+      audience,
+      ...(writing ? { folderWrite: true } : {}),
+    });
     if (result?.linkId && result.inviteUrl) {
       setInvite({
         linkId: result.linkId,
@@ -168,6 +178,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       action: "paste-invite",
       inviteUrl: inviteText.trim(),
       audience,
+      ...(writing ? { folderWrite: true } : {}),
     });
     if (result !== null) {
       setMatchCode(result.matchCode ?? "");
@@ -189,17 +200,20 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       <ListSection footer="You can change this later in Link settings." separated>
         <ListChoiceRow
           label="Another of my computers"
-          description="Messages are delivered, your folder can be read, your model name is shown."
+          description={`Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown.`}
           selected={audience === "own"}
           onPress={() => setAudience("own")}
         />
         <ListChoiceRow
           label="Someone else's computer"
-          description="Messages are delivered, your folder can be read, your model name is shown. Link only with people you trust."
+          description={`Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown. Link only with people you trust.`}
           selected={audience === "other"}
           onPress={() => setAudience("other")}
         />
       </ListSection>
+      {writing ? (
+        <Text className="px-2 text-sm text-foreground-muted">{linkWriteWarning()}</Text>
+      ) : null}
 
       <ListSection title="Invite the other computer">
         <View className="gap-3 px-4 py-4">

@@ -1,5 +1,6 @@
 import {
   LINK_BUILD_CAPABILITIES,
+  LINK_CAPABILITIES,
   LINK_LIMITS,
   LINK_PROTOCOL_NAME,
   LINK_PROTOCOL_VERSIONS,
@@ -8,6 +9,8 @@ import {
   type LinkFileListArgs,
   type LinkFileReadArgs,
   type LinkFileSearchArgs,
+  type LinkFileWriteArgs,
+  LinkFrame as LinkFrameSchema,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -54,6 +57,8 @@ import {
   type LinkMsgFrame,
   type LinkRefusedReason,
 } from "./LinkSocketSession.ts";
+
+const encodeFileFrame = Schema.encodeEffect(Schema.fromJsonString(LinkFrameSchema));
 
 export type LinkRequireState = "on" | "off" | "locked";
 
@@ -166,9 +171,11 @@ export interface LinkRuntimeOptions {
 export type LinkFileRequestInput =
   | { readonly op: "list"; readonly args: LinkFileListArgs }
   | { readonly op: "read"; readonly args: LinkFileReadArgs }
-  | { readonly op: "search"; readonly args: LinkFileSearchArgs };
+  | { readonly op: "search"; readonly args: LinkFileSearchArgs }
+  | { readonly op: "write"; readonly args: LinkFileWriteArgs };
 
 export interface LinkRuntimeService {
+  readonly stateDir: string;
   readonly acceptInvite: (input: {
     readonly linkId: string;
     readonly inviteUrl: string;
@@ -835,7 +842,10 @@ export const makeLinkRuntime = (
             ...(options.fileSeam
               ? {
                   onFileRequest: (frame: LinkFileFrame) =>
-                    options.fileSeam!.onFileRequest(input.linkId, frame),
+                    frame.op === "write" &&
+                    !linksCache.get(input.linkId)?.peerCaps?.includes(LINK_CAPABILITIES.filesWrite)
+                      ? Effect.succeed({ ok: false as const, error: "policy" as const })
+                      : options.fileSeam!.onFileRequest(input.linkId, frame),
                 }
               : {}),
             onFileResponse: (requestId, response) =>
@@ -1223,6 +1233,13 @@ export const makeLinkRuntime = (
         if (!current || current.state !== "active" || !handle || !handle.isOpen()) {
           return { ok: false as const, error: "offline" as const };
         }
+        if (request.op === "write" && !current.peerCaps?.includes(LINK_CAPABILITIES.filesWrite)) {
+          return { ok: false as const, error: "policy" as const };
+        }
+        const content = request.op === "write" ? request.args.content : undefined;
+        if (content !== undefined && Buffer.byteLength(content) > LINK_LIMITS.writeFileBytes) {
+          return { ok: false as const, error: "too_large" as const };
+        }
         const uuid = yield* crypto
           .randomUUIDv4()
           .pipe(Effect.orElseSucceed(() => String(nowFallbackId++)));
@@ -1235,12 +1252,31 @@ export const makeLinkRuntime = (
         }
         linkMap.set(id, deferred);
 
-        const frame: LinkFileFrame =
-          request.op === "list"
-            ? { t: "file", id, op: "list", args: request.args }
-            : request.op === "read"
-              ? { t: "file", id, op: "read", args: request.args }
-              : { t: "file", id, op: "search", args: request.args };
+        let frame: LinkFileFrame = { t: "file", id, ...request };
+        if (request.op === "write" && content !== undefined) {
+          const encoded = yield* encodeFileFrame(frame).pipe(Effect.result);
+          if (encoded._tag === "Failure") {
+            linkMap.delete(id);
+            return { ok: false as const, error: "invalid" as const };
+          }
+          if (Buffer.byteLength(encoded.success) > LINK_LIMITS.frameBytes) {
+            const bytes = Buffer.from(content, "utf8");
+            if (bytes.toString("utf8") !== content) {
+              linkMap.delete(id);
+              return { ok: false as const, error: "invalid" as const };
+            }
+            frame = {
+              t: "file",
+              id,
+              op: "write",
+              args: {
+                path: request.args.path,
+                baseVersion: request.args.baseVersion,
+                contentBase64: bytes.toString("base64"),
+              },
+            };
+          }
+        }
 
         const sendOk = yield* handle.sendFrame(frame).pipe(
           Effect.as(true),
@@ -1478,6 +1514,7 @@ export const makeLinkRuntime = (
       isConnected: (linkId) => Effect.sync(() => registry.get(linkId)?.isOpen() === true),
       attachHostSocket,
       notifyHostApproved,
+      stateDir: options.stateDir,
       flushStore: store.flush,
       // One facts revision per link from the first facts ever kept, early (before the dialer's
       // first socket made a record) or not: the counter never falls behind facts already sent (M1).

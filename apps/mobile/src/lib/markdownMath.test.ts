@@ -31,6 +31,7 @@ describe("mobile markdown math", () => {
     "It costs $5 and $10.",
     "Budget $5-$10 or $20,000-$30,000.",
     "Set $HOME then $PATH before running $deploy.",
+    'hostname; echo "rc=$?"; type -a hostname; uname -n; echo "rc2=$?"',
     "`$x$` and a code fence:\n\n```sh\necho $HOME\n```",
     "unfinished $x",
     "unfinished $$\\frac{1}",

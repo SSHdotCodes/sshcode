@@ -6,11 +6,14 @@ import {
   isHelperThreadId,
   LINK_LIMITS,
   type LinkFrame,
+  type LinkFileWriteArgs,
   MessageId,
   type OrchestrationV2AppThread,
   type ThreadId,
   ThreadLinkError,
   type ThreadLinkHeldMessage,
+  type ThreadLinkEditsCommand,
+  type ThreadLinkEditsResult,
   type ThreadLinkRemote,
   type ThreadLinkRemoteAudience,
   type ThreadLinkRemoteEndedReason,
@@ -32,6 +35,7 @@ import * as Stream from "effect/Stream";
 import { peerModelLooksPrivate as guestModelLooksPrivate } from "../link/peerModelName.ts";
 import { RemoteLinksSwitch } from "../link/RemoteLinksSwitch.ts";
 import { resolveFolderRealPath } from "../link/LinkFiles.ts";
+import type { LinkEditJournal } from "../link/LinkEditJournal.ts";
 import type { LinkFileRequestInput } from "../link/LinkRuntime.ts";
 import type { LinkFileResponsePayload } from "../link/LinkSocketSession.ts";
 import * as EventSink from "./EventSink.ts";
@@ -41,6 +45,9 @@ import * as ProjectService from "../project/ProjectService.ts";
 import {
   defaultRemotePolicy,
   isRemoteLink,
+  REMOTE_LINK_APPROVED_NOTICE,
+  REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
+  REMOTE_LINK_PENDING_NOTICE,
   remoteEndedNotice,
   remoteMessageProblem,
   remoteLinkPeer,
@@ -198,6 +205,13 @@ export interface RemoteLinkServiceShape {
   readonly resolveSharedFolder: (
     linkId: CommandId,
   ) => Effect.Effect<{ readonly folder: string } | undefined>;
+  readonly writeSharedFolder: (
+    linkId: CommandId,
+    args: LinkFileWriteArgs,
+  ) => Effect.Effect<LinkFileResponsePayload>;
+  readonly edits: (
+    input: ThreadLinkEditsCommand,
+  ) => Effect.Effect<ThreadLinkEditsResult, ThreadLinkError>;
 }
 
 export class RemoteLinkService extends Context.Service<RemoteLinkService, RemoteLinkServiceShape>()(
@@ -210,6 +224,7 @@ const REPLY_CACHE_ENTRIES = 64;
 const REPLY_CACHE_MS = 10 * 60 * 1000;
 
 export interface RemoteLinkServiceOptions {
+  readonly journal?: LinkEditJournal;
   /** Model ids and names a peer may see (`guestModelNames`); anything else is not shared. */
   readonly modelNames?: Effect.Effect<ReadonlyMap<string, string>>;
   /** A fixed redactor for the name, folder label and model name. */
@@ -377,7 +392,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           link.remote.policy.folder === "read" && directory !== null && directory !== undefined
             ? {
                 label: linkPeerTitle(redact(directory.split(/[\\/]/u).findLast(Boolean) ?? "")),
-                access: "read",
+                access: link.remote.policy.folderWrite === true ? "write" : "read",
               }
             : undefined;
         return {
@@ -547,7 +562,12 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
       reason: "link-limit",
     });
 
-    const addLink = (key: string, threadId: ThreadId, link: RemoteThreadLink) =>
+    const addLink = (
+      key: string,
+      threadId: ThreadId,
+      link: RemoteThreadLink,
+      notices?: ReadonlyArray<string>,
+    ) =>
       Effect.gen(function* () {
         chatOfLink.set(link.id, threadId);
         const thread = yield* sink.changeRemoteLink({
@@ -556,7 +576,10 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           change: (stored) =>
             linksOf(stored).length >= THREAD_LINKS_LIMIT
               ? Effect.fail(linkLimit)
-              : Effect.succeed({ thread: withThreadLinks(stored, [...linksOf(stored), link]) }),
+              : Effect.succeed({
+                  thread: withThreadLinks(stored, [...linksOf(stored), link]),
+                  ...(notices === undefined ? {} : { notices }),
+                }),
         });
         if (thread !== undefined) remember(thread);
         // The command id was used before: the chat kept the first link, not this one.
@@ -835,7 +858,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 audience: input.audience,
                 peerName: "",
                 peerWorking: false,
-                policy: defaultRemotePolicy(input.audience),
+                policy: defaultRemotePolicy(input.audience, input.folderWrite),
                 state: "invited",
               });
               const invite = yield* transport.createInvite({
@@ -864,7 +887,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 audience: input.audience,
                 peerName: "",
                 peerWorking: false,
-                policy: defaultRemotePolicy(input.audience),
+                policy: defaultRemotePolicy(input.audience, input.folderWrite),
                 state: "active",
               });
               const facts = yield* ownFacts(thread, draft, 1);
@@ -881,7 +904,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 origin: dialed.origin,
                 ...(dialed.matchCode === undefined ? {} : { matchCode: dialed.matchCode }),
               });
-              yield* addLink(input.commandId, thread.id, link).pipe(
+              yield* addLink(input.commandId, thread.id, link, [REMOTE_LINK_PENDING_NOTICE]).pipe(
                 Effect.tapError(() => transport.end({ linkId: link.id, reason: "unlinked" })),
               );
               return {
@@ -915,6 +938,12 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 link: {
                   ...withRemote(without(current, "matchCode", "inviteExpiresAt"), {
                     state: "active",
+                    policy: {
+                      ...current.remote.policy,
+                      ...(current.remote.policy.folderWrite === true && input.folderWrite !== true
+                        ? { folderWrite: false }
+                        : {}),
+                    },
                   }),
                   workspace,
                 },
@@ -932,6 +961,11 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                   policy: {
                     incoming: input.incoming ?? current.remote.policy.incoming,
                     folder: input.folder ?? current.remote.policy.folder,
+                    ...((input.folder ?? current.remote.policy.folder) === "read" &&
+                    (input.folderWrite ??
+                      (input.folder === undefined && current.remote.policy.folderWrite === true))
+                      ? { folderWrite: true }
+                      : {}),
                     showModel: input.showModel ?? current.remote.policy.showModel,
                   },
                 }),
@@ -986,7 +1020,9 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
               message:
                 link.remote.state === "ended"
                   ? "This link has ended."
-                  : "The other side has not approved this link yet.",
+                  : link.remote.state === "pending" && link.remote.role === "dialer"
+                    ? REMOTE_LINK_PENDING_APPROVAL_MESSAGE
+                    : "The other side has not approved this link yet.",
             });
           if (remoteMessageProblem(input.text) !== undefined)
             return yield* new ThreadLinkError({
@@ -1097,9 +1133,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                     ...withRemote(without(link, "matchCode"), { state: "active" }),
                     ...(workspace === undefined ? {} : { workspace }),
                   },
-                  notices: [
-                    `Linked with “${linkPeerTitle(link.remote.peerName)}” (on another computer)`,
-                  ],
+                  notices: [REMOTE_LINK_APPROVED_NOTICE],
                 };
               }).pipe(Effect.ignore);
               if (approvedNow) yield* sendFacts(linkId);
@@ -1148,7 +1182,15 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
               if (!(yield* switchedOn)) return yield* unavailable;
               if (yield* enforceRequire) return yield* encryptionRequired;
               const link = yield* ownLink(input.threadId, input.linkId);
-              if (link.remote.state !== "active" || link.remote.peerFolder?.access !== "read") {
+              if (link.remote.state === "pending" && link.remote.role === "dialer")
+                return yield* new ThreadLinkError({
+                  message: REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
+                });
+              if (
+                link.remote.state !== "active" ||
+                link.remote.peerFolder?.access !== "read" ||
+                (input.request.op === "write" && link.remote.peerFolder.write !== true)
+              ) {
                 return {
                   peerName: link.remote.peerName,
                   denied: true as const,
@@ -1180,32 +1222,65 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
           }
           return { peerName: checked.peerName, response };
         }),
-      resolveSharedFolder: (linkId) =>
+      writeSharedFolder: (linkId, args) =>
         Effect.gen(function* () {
-          if (!(yield* switchedOn)) return undefined;
-          if (yield* requireBlocks) {
-            yield* serial(enforceRequire);
-            return undefined;
-          }
-          const threadId = chatOfLink.get(linkId);
-          if (threadId === undefined) return undefined;
-          const thread = yield* readThread(threadId);
-          if (thread === undefined || thread.archivedAt !== null || thread.deletedAt !== null) {
-            return undefined;
-          }
-          const link = linkById(thread, linkId);
-          if (
-            !isRemoteLink(link) ||
-            link.remote.state !== "active" ||
-            link.remote.policy.folder !== "read" ||
-            link.workspace.ownerThreadId !== thread.id ||
-            link.workspace.directory === null
-          ) {
-            return undefined;
-          }
-          return { folder: link.workspace.directory };
+          const journal = options.journal;
+          if (journal === undefined) return { ok: false as const, error: "policy" as const };
+          const grant = yield* sharedFolder(linkId, true);
+          if (grant === undefined) return { ok: false as const, error: "policy" as const };
+          return yield* journal
+            .write({
+              ...grant,
+              linkId,
+              args,
+              authorize: sharedFolder(linkId, true).pipe(
+                Effect.map((current) => current?.folder === grant.folder),
+              ),
+            })
+            .pipe(
+              Effect.map(({ version }): LinkFileResponsePayload => ({
+                ok: true,
+                result: { version },
+              })),
+              Effect.catchTags({
+                LinkFolderError: ({ code }) => Effect.succeed({ ok: false as const, error: code }),
+              }),
+            );
         }),
+      edits: (input) => options.journal?.edits(input) ?? Effect.succeed({ available: false }),
+      resolveSharedFolder: (linkId) =>
+        sharedFolder(linkId, false).pipe(
+          Effect.map((grant) => (grant === undefined ? undefined : { folder: grant.folder })),
+        ),
     });
+
+    function sharedFolder(linkId: CommandId, writing: boolean) {
+      return Effect.gen(function* () {
+        if (!(yield* switchedOn)) return undefined;
+        if (yield* requireBlocks) {
+          if (!writing) yield* serial(enforceRequire);
+          return undefined;
+        }
+        const threadId = chatOfLink.get(linkId);
+        if (threadId === undefined) return undefined;
+        const thread = yield* readThread(threadId);
+        if (thread === undefined || thread.archivedAt !== null || thread.deletedAt !== null) {
+          return undefined;
+        }
+        const link = linkById(thread, linkId);
+        if (
+          !isRemoteLink(link) ||
+          link.remote.state !== "active" ||
+          link.remote.policy.folder !== "read" ||
+          (writing && link.remote.policy.folderWrite !== true) ||
+          link.workspace.ownerThreadId !== thread.id ||
+          link.workspace.directory === null
+        ) {
+          return undefined;
+        }
+        return { folder: link.workspace.directory, threadId, peer: link.remote.peerName };
+      });
+    }
   });
 
 /**

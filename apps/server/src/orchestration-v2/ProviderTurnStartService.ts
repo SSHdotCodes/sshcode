@@ -1,4 +1,5 @@
 import {
+  linkedEditPrompt,
   linkedPeerPrompt,
   liveLinkById,
   linksOf,
@@ -1854,6 +1855,9 @@ export const layer: Layer.Layer<
             ? session
             : makeDeliverySession(session, startWithHandoffs);
         const linked = linksOf(projection.thread).length > 0;
+        const editNote = !providerMessage.text.trimStart().startsWith("/")
+          ? projection.thread.linkedEditNote
+          : undefined;
         const acceptsLinkContext =
           linked &&
           // A linked chat's message is never a slash command, so it gets the note too.
@@ -1871,7 +1875,7 @@ export const layer: Layer.Layer<
             : [];
         const quietPrompt = quiet.length === 0 ? undefined : quietPeerPrompt(quiet);
         const linkSession =
-          !linked || (awareness.length === 0 && !quietPrompt?.count)
+          awareness.length === 0 && !quietPrompt?.count && editNote === undefined
             ? deliverySession
             : {
                 ...deliverySession,
@@ -1883,6 +1887,7 @@ export const layer: Layer.Layer<
                         ...turnInput.message,
                         text:
                           awareness.map((note) => note.text).join("") +
+                          (editNote === undefined ? "" : linkedEditPrompt(editNote)) +
                           (quietPrompt?.count ? quietHistoryFrame(quietPrompt.text) : "") +
                           turnInput.message.text,
                       },
@@ -1894,6 +1899,9 @@ export const layer: Layer.Layer<
                             threadId: projection.thread.id,
                             messageId: turnInput.message.messageId,
                             receipts: awareness.map(({ linkId, key }) => ({ linkId, key })),
+                            ...(editNote === undefined
+                              ? {}
+                              : { linkedEditNoteId: editNote.editId }),
                             ...(quietPrompt?.count
                               ? {
                                   quietRunIds: quiet

@@ -7,6 +7,7 @@
  * @module TerminalManager
  */
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { resolveDeepestRealPath } from "../workspace/WorkspaceScope.ts";
 import {
   DEFAULT_TERMINAL_ID,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
@@ -3490,15 +3491,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     subscribeMetadata,
     hasOpenInWorkspace: (directory) =>
       Effect.gen(function* () {
+        // Canonical on-disk names on both sides, a missing tail resolved through its deepest
+        // existing folder. A path that cannot be resolved might be inside: answer yes.
+        const workspace = yield* resolveDeepestRealPath(directory, path);
+        if (workspace === null) return true;
         const state = yield* SynchronizedRef.get(managerStateRef);
         for (const session of state.sessions.values()) {
           if (session.status !== "starting" && session.status !== "running") continue;
           for (const candidate of [session.cwd, session.worktreePath]) {
             if (candidate === null) continue;
-            const canonical = yield* fileSystem
-              .realPath(candidate)
-              .pipe(Effect.orElseSucceed(() => path.resolve(candidate)));
-            const relative = path.relative(directory, canonical);
+            const canonical = yield* resolveDeepestRealPath(candidate, path);
+            if (canonical === null) return true;
+            const relative = path.relative(workspace, canonical);
             if (
               relative !== ".." &&
               !relative.startsWith(`..${path.sep}`) &&

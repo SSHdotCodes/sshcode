@@ -26,13 +26,26 @@ import { linkNoticeItemId } from "./ThreadLinks.ts";
 
 // Pure rules for a link whose peer is a chat on another computer (design §6.3, §6.4, §11).
 
+export const REMOTE_LINK_PENDING_APPROVAL_MESSAGE =
+  "The other computer has not approved this link yet.";
+export const REMOTE_LINK_PENDING_NOTICE = "Waiting for approval on the other computer";
+export const REMOTE_LINK_APPROVED_NOTICE = "The other computer approved this link";
+
 /**
  * Defaults: each side sets and enforces its own, and can lower any of them per link. Another
  * person's computer starts as open as one's own (owner's choice, 2026-11-30): messages are
  * delivered without a review step and the model name is shown.
  */
-export function defaultRemotePolicy(_audience: ThreadLinkRemoteAudience): ThreadLinkRemotePolicy {
-  return { incoming: "deliver", folder: "read", showModel: true };
+export function defaultRemotePolicy(
+  _audience: ThreadLinkRemoteAudience,
+  folderWrite = false,
+): ThreadLinkRemotePolicy {
+  return {
+    incoming: "deliver",
+    folder: "read",
+    showModel: true,
+    ...(folderWrite ? { folderWrite } : {}),
+  };
 }
 
 const encoder = new TextEncoder();
@@ -68,7 +81,13 @@ export function withPeerFacts(
     ...(model === "" ? {} : { peerModel: model }),
     ...(access === "off" || facts.folder === undefined
       ? {}
-      : { peerFolder: { label, access: "read" as const } }),
+      : {
+          peerFolder: {
+            label,
+            access: "read" as const,
+            ...(access === "write" ? { write: true } : {}),
+          },
+        }),
   };
 }
 

@@ -9,27 +9,18 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import { configureWorktreeHooks } from "./configure-worktree-hooks.ts";
 
 const ENV_FILES = [".env", NodePath.join("infra", "relay", ".env")];
 const worktree = NodePath.dirname(import.meta.dirname);
 const cachePhase = process.env.T3CODE_WORKTREE_SETUP_CACHE;
-
-function configureHooks() {
-  return (
-    NodeChildProcess.spawnSync(
-      process.execPath,
-      [NodePath.join(worktree, "node_modules", "vite-plus", "bin", "vp"), "config", "--no-agent"],
-      { cwd: worktree, stdio: "inherit" },
-    ).status ?? 1
-  );
-}
 
 const projectRoot = process.env.T3CODE_PROJECT_ROOT;
 if (!projectRoot) {
   throw new Error("T3CODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
 }
 if (cachePhase === "reuse") {
-  const hooks = configureHooks();
+  const hooks = await configureWorktreeHooks();
   if (hooks !== 0) process.exit(hooks);
 }
 

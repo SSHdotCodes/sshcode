@@ -86,6 +86,15 @@ describe("ProviderSettingsForm helpers", () => {
     ]);
   });
 
+  it("exposes the Step Code executable and launch parameters", () => {
+    const stepCode = providerClients.get(ProviderDriverKind.make("stepCode"));
+    expect(stepCode?.label).toBe("Step Code");
+    expect(deriveProviderSettingsFields(stepCode!).map((field) => field.key)).toEqual([
+      "binaryPath",
+      "launchArgs",
+    ]);
+  });
+
   it("exposes ACP Registry as an instance-only configurable driver", () => {
     const acpRegistry = providerClients.get(ProviderDriverKind.make("acpRegistry"));
 

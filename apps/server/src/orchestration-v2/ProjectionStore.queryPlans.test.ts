@@ -93,6 +93,8 @@ interface QueryPlanGuard {
   readonly selectStatement: (query: string) => boolean;
   /** Patterns that must appear in the combined EXPLAIN QUERY PLAN output of matched statements. */
   readonly requiredPlans: ReadonlyArray<RegExp>;
+  /** A specific partial-index scan that enumerates this guard's candidates. */
+  readonly allowedCandidateScan?: string;
   /** Additional plan patterns forbidden for this guard (on top of the global table-SCAN guard). */
   readonly forbiddenPlans?: ReadonlyArray<RegExp>;
 }
@@ -422,10 +424,13 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
   },
   {
     name: "recovery: getLimitRecoveryCandidates uses failed_error_idx",
+    allowedCandidateScan:
+      "SCAN orchestration_v2_projection_turn_items USING COVERING INDEX orchestration_v2_projection_turn_items_failed_error_idx",
     capture: ({ store, now }) =>
       store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: true }),
     selectStatement: (q) => q.includes("failure_payload_json"),
     requiredPlans: [
+      /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
       /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
       /SEARCH failed USING COVERING INDEX orchestration_v2_projection_runs_thread_status_idx/,
     ],
@@ -602,7 +607,13 @@ const allowedScans = [
     reason: "A settlement sweep checks every eligible chat for inactivity.",
   },
   {
-    scenario: /^recovery\.(?:limits|sign-in)$/,
+    scenario: /^recovery\.limits$/,
+    scan: "orchestration_v2_projection_turn_items_failed_error_idx",
+    statement: /SELECT DISTINCT thread_id FROM orchestration_v2_projection_turn_items/,
+    reason: "Only threads in the partial failed-error index can have a recoverable root error.",
+  },
+  {
+    scenario: /^recovery\.sign-in$/,
     scan: "sqlite_autoindex_orchestration_v2_projection_threads_1",
     statement: /(?:AS failure_payload_json|r\.run_id, r\.completed_at)/,
     reason: "Recovery enumerates eligible chats and seeks only each latest run and root error.",
@@ -630,6 +641,13 @@ const allowedScans = [
     scan: "orchestration_v2_projection_subagents_thread_idx",
     statement: /(?:pending_provider_threads|delegatedCompletion\.delivery)/,
     reason: "Startup inspects persisted assignment state and completion policy across owners.",
+  },
+  {
+    scenario: /^recovery\.boot\.runtime$/,
+    scan: "sqlite_autoindex_orchestration_v2_projection_threads_1",
+    statement: /json_type\(payload_json, '\$\.pendingAccountMove'\)/,
+    reason:
+      "A pending account move is stored only on the thread and can outlive its last active run and session.",
   },
   {
     scenario: /^recovery\.boot\.runtime$/,
@@ -1535,9 +1553,13 @@ it.effect(
           const planText = planRows.map((row) => row.detail).join("\n");
           allPlans.push(planText);
 
+          const guardedPlan = planRows
+            .map((row) => row.detail)
+            .filter((detail) => detail !== guard.allowedCandidateScan)
+            .join("\n");
           for (const forbidden of [...GLOBAL_FORBIDDEN_PLANS, ...(guard.forbiddenPlans ?? [])]) {
             assert.isFalse(
-              forbidden.test(planText) || forbidden.test(statement),
+              forbidden.test(guardedPlan) || forbidden.test(statement),
               `[${guard.name}] forbidden pattern ${forbidden} matched.\nSQL: ${statement}\nPLAN:\n${planText}`,
             );
           }

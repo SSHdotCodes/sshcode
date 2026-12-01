@@ -280,6 +280,7 @@ const FAMILY_LABELS: Readonly<Record<string, string>> = {
   minimax: "MiniMax",
   mistral: "Mistral",
   muse: "Muse",
+  step: "StepFun",
 };
 const ADDITIONAL_FAMILY_LABELS: Readonly<Record<string, string>> = {
   swe: "Devin SWE",
@@ -343,6 +344,7 @@ const FAMILY_PATTERNS = [
 ] as const;
 
 const ADDITIONAL_FAMILY_PATTERNS = [
+  ["step", /(?:^|[/. _-])(?:step[- ]?(?:fun|code)(?:[/. _-]|$)|step[- ]?\d)/],
   ["swe", /(?:^|[/. :_-])swe(?:[/. :_-]|\d|$)/],
   ["inkling", /(?:^|[/. :_-])inkling(?:[/. :_-]|\d|$)/],
   ["mistral", /(?:^|[/. :_-])(?:devstral|codestral|ministral)(?:[/. :_-]|\d|$)/],
@@ -412,7 +414,8 @@ function previousRankingFamily(
       family !== "swe" &&
       family !== "inkling" &&
       family !== "hy" &&
-      family !== "mistral")
+      family !== "mistral" &&
+      family !== "step")
   )
     return undefined;
   const previous = resolveModelFamily(model, provider, true);

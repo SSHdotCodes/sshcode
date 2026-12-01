@@ -14,7 +14,8 @@
       "**/vite.config.*",
       "**/*.tgz",
       "patches/**",
-      "scripts/setup-worktree.ts"
+      "scripts/setup-worktree.ts",
+      "scripts/configure-worktree-hooks.ts"
     ]
   },
   "scripts": [

@@ -473,6 +473,16 @@ const handlers = {
           message: validated.message,
         });
       }
+      // Writes follow the calling chat's own mode, like its local edits.
+      if (validated.request.op === "write") {
+        const { interactionMode, runtimeMode } = caller.limits;
+        if (interactionMode === "plan" || runtimeMode === "approval-required") {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: `Edits are off in ${interactionMode === "plan" ? "plan" : "read-only"} mode.`,
+          });
+        }
+      }
       const links = linksOf(caller.caller);
       let selected: (typeof links)[number] | undefined;
       if (input.link === undefined) {
@@ -501,6 +511,12 @@ const handlers = {
       }
       // Local link: do not read anything; return the one-line folder pointer.
       if (selected.remote === undefined) {
+        if (validated.request.op === "write") {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Use the local folder for edits on this computer.",
+          });
+        }
         const peerId = selected.memberIds.find((id) => id !== caller.caller.id);
         if (peerId === undefined) {
           return yield* new OrchestratorMcpFailure({
@@ -567,7 +583,7 @@ const handlers = {
                   errorCode === "conflict"
                 ? "capability_denied"
                 : "orchestration_error",
-          message: linkFileErrorMessage(errorCode),
+          message: linkFileErrorMessage(errorCode, validated.request.op === "write"),
         });
       }
       const formatted = formatLinkFileResult({

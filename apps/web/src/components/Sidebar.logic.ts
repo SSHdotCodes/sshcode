@@ -1622,8 +1622,38 @@ export function resolveProjectStatusIndicator(
   return highestPriorityStatus;
 }
 
+type FallbackThreadLineage = Pick<
+  Thread["lineage"],
+  "parentThreadId" | "relationshipToParent" | "rootThreadId"
+>;
+
+function isSubagentDescendantOfDeletedThread<
+  T extends Pick<Thread, "id"> & { readonly lineage: FallbackThreadLineage },
+>(input: {
+  readonly thread: T;
+  readonly threads: readonly T[];
+  readonly deletedThreadId: T["id"];
+}): boolean {
+  const { thread, threads, deletedThreadId } = input;
+  if (thread.lineage.relationshipToParent !== "subagent") return false;
+  // Every descendant of a deleted root shares that root, even when an idle middle row is
+  // omitted from the shell. For a deleted intermediate subagent, walk the visible parent chain.
+  if (thread.lineage.rootThreadId === deletedThreadId) return true;
+  const threadsById = new Map(threads.map((candidate) => [candidate.id, candidate]));
+  const seen = new Set<T["id"]>([thread.id]);
+  let parentThreadId = thread.lineage.parentThreadId;
+  while (parentThreadId !== null) {
+    if (parentThreadId === deletedThreadId) return true;
+    if (seen.has(parentThreadId)) return false;
+    seen.add(parentThreadId);
+    parentThreadId = threadsById.get(parentThreadId)?.lineage.parentThreadId ?? null;
+  }
+  return false;
+}
+
 export function getFallbackThreadIdAfterDelete<
-  T extends Pick<Thread, "id" | "projectId" | "createdAt" | "updatedAt"> & ThreadSortInput,
+  T extends Pick<Thread, "id" | "projectId" | "createdAt" | "updatedAt" | "lineage"> &
+    ThreadSortInput,
 >(input: {
   threads: readonly T[];
   deletedThreadId: T["id"];
@@ -1642,7 +1672,8 @@ export function getFallbackThreadIdAfterDelete<
         (thread) =>
           thread.projectId === deletedThread.projectId &&
           thread.id !== deletedThreadId &&
-          !deletedThreadIds?.has(thread.id),
+          !deletedThreadIds?.has(thread.id) &&
+          !isSubagentDescendantOfDeletedThread({ thread, threads, deletedThreadId }),
       ),
       sortOrder,
     )[0]?.id ?? null

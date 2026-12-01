@@ -124,7 +124,7 @@ function summarizeDeltaItem(item: OrchestrationV2TurnItem): string | null {
     case "command_execution":
       return `- Command: ${compactText(item.input)}`;
     case "file_change":
-      return `- File change: ${item.fileName}`;
+      return item.linkedEdit === undefined ? `- File change: ${item.fileName}` : null;
     case "checkpoint":
       return `- Checkpoint: ${item.files.length} files`;
     case "handoff":

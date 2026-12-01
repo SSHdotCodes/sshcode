@@ -20,6 +20,8 @@ export type ThreadLinkRemoteAudience = typeof ThreadLinkRemoteAudience.Type;
 export const ThreadLinkRemotePolicy = Schema.Struct({
   incoming: Schema.Literals(["deliver", "hold"]),
   folder: Schema.Literals(["off", "read"]),
+  /** Effective only when the folder is shared. Absent on links made before writes shipped. */
+  folderWrite: Schema.optional(Schema.Boolean),
   showModel: Schema.Boolean,
 });
 export type ThreadLinkRemotePolicy = typeof ThreadLinkRemotePolicy.Type;
@@ -27,6 +29,7 @@ export type ThreadLinkRemotePolicy = typeof ThreadLinkRemotePolicy.Type;
 export const ThreadLinkRemoteFolder = Schema.Struct({
   label: Schema.String,
   access: Schema.Literals(["read"]),
+  write: Schema.optional(Schema.Boolean),
 });
 export type ThreadLinkRemoteFolder = typeof ThreadLinkRemoteFolder.Type;
 
@@ -169,6 +172,7 @@ export const ThreadRemoteLinkCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     audience: ThreadLinkRemoteAudience,
+    folderWrite: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     action: Schema.Literal("paste-invite"),
@@ -176,12 +180,14 @@ export const ThreadRemoteLinkCommand = Schema.Union([
     threadId: ThreadId,
     inviteUrl: Schema.String.check(Schema.isMaxLength(2048)),
     audience: ThreadLinkRemoteAudience,
+    folderWrite: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     action: Schema.Literals(["revoke-invite", "approve", "decline", "list-held"]),
     commandId: CommandId,
     threadId: ThreadId,
     linkId: CommandId,
+    folderWrite: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     action: Schema.Literal("set-policy"),
@@ -190,6 +196,7 @@ export const ThreadRemoteLinkCommand = Schema.Union([
     linkId: CommandId,
     incoming: Schema.optional(Schema.Literals(["deliver", "hold"])),
     folder: Schema.optional(Schema.Literals(["off", "read"])),
+    folderWrite: Schema.optional(Schema.Boolean),
     showModel: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
@@ -201,6 +208,21 @@ export const ThreadRemoteLinkCommand = Schema.Union([
   }),
 ]);
 export type ThreadRemoteLinkCommand = typeof ThreadRemoteLinkCommand.Type;
+
+export const ThreadLinkEditsCommand = Schema.Struct({
+  action: Schema.Literals(["status", "undo", "undo-all"]),
+  threadId: ThreadId,
+  linkId: CommandId,
+  editId: Schema.optional(Schema.String.check(Schema.isPattern(/^[0-9a-f-]{36}$/u))),
+});
+export type ThreadLinkEditsCommand = typeof ThreadLinkEditsCommand.Type;
+
+export const ThreadLinkEditsResult = Schema.Struct({
+  available: Schema.Boolean,
+  conflicts: Schema.optional(Schema.Array(Schema.String)),
+  undone: Schema.optional(NonNegativeInt),
+});
+export type ThreadLinkEditsResult = typeof ThreadLinkEditsResult.Type;
 
 /** An incoming message waiting for review; clients show it through `visibleGuestPrompt`. */
 export const ThreadLinkHeldMessage = Schema.Struct({

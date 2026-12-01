@@ -2221,7 +2221,11 @@ export const layerWsRpc = (
             linkCapabilities.threadLinksRemote === true
               ? {
                   ...descriptor,
-                  capabilities: { ...descriptor.capabilities, ...linkCapabilities },
+                  capabilities: {
+                    ...descriptor.capabilities,
+                    ...linkCapabilities,
+                    threadLinksWrite: true,
+                  },
                 }
               : descriptor;
           const auth = yield* serverAuth.getDescriptor();
@@ -2966,6 +2970,10 @@ export const layerWsRpc = (
         [WS_METHODS.threadLinksRemote]: (input) =>
           Option.isSome(remoteLinks)
             ? remoteLinks.value.command(input, { sessionId: currentSessionId })
+            : Effect.fail(RemoteLinkService.unavailable),
+        [WS_METHODS.threadLinksEdits]: (input) =>
+          Option.isSome(remoteLinks)
+            ? remoteLinks.value.edits(input)
             : Effect.fail(RemoteLinkService.unavailable),
         [WS_METHODS.sharedSkillsList]: () => sharedSkills.list,
         [WS_METHODS.sharedSkillsCommand]: (input) => sharedSkills.command(input),

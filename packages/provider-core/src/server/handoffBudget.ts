@@ -200,6 +200,7 @@ export function historicalMessage(
       text = item.message;
       break;
     case "file_change":
+      if (item.linkedEdit !== undefined) return null;
       text = `File change: ${item.fileName}`;
       break;
     case "proposed_plan":
@@ -634,7 +635,12 @@ export function handoffChangedFiles(items: ReadonlyArray<OrchestrationV2TurnItem
   const files = new Set<string>();
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;
-    if (item.type !== "file_change" || item.fileName.trim().length === 0) continue;
+    if (
+      item.type !== "file_change" ||
+      item.linkedEdit !== undefined ||
+      item.fileName.trim().length === 0
+    )
+      continue;
     files.add(item.fileName);
     if (files.size >= MAX_STORED_CHANGED_FILES) break;
   }

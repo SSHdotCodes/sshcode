@@ -764,6 +764,27 @@ describe("buildModelPicks", () => {
       expect(picks.candidates.map((candidate) => candidate.route.model)).toEqual(["apex-3"]);
     });
 
+    it("borrows the older one's scores while its own row has none yet", () => {
+      // The table lists the new release (its price, its speed) before anyone has scored it.
+      const picks = build({
+        balanceAccounts: () => false,
+        table: {
+          ...benchmarks,
+          models: [
+            ...benchmarks.models,
+            { id: "apex-3", label: "Apex 3", scores: {}, outputTokensPerSecond: 77 },
+          ],
+        },
+      });
+      const apex = picks.candidates.find((candidate) => candidate.key === "apex-3")!;
+      const older = benchmarks.models.find((model) => model.id === "apex-2")!;
+      expect(apex.figuresFrom).toBe("Apex 2");
+      expect(apex.benchmarkQuality).toBeDefined();
+      expect(apex.headlineBenchmark?.value).toBe(Object.values(older.scores)[0]);
+      expect(picks.picks.quality.winner?.label).toBe("Apex 3");
+      expect(picks.candidates.filter((candidate) => candidate.key === "apex-3")).toHaveLength(1);
+    });
+
     it("keeps its own row once the table has one", () => {
       const picks = build({
         table: {

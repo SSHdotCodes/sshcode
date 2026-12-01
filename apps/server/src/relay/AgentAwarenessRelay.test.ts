@@ -225,6 +225,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     stopWorkflow: () => Effect.die("unused stopWorkflow"),
     backgroundToolCall: () => Effect.die("unused backgroundToolCall"),
     stopDelegatedTasks: unused,
+    deleteDelegatedTasks: unused,
     getThreadEventSequence: unused,
     recoverDelegatedTask: unused,
     delegatedTaskResultPending: unused,

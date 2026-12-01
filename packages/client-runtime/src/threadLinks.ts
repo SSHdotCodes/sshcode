@@ -255,6 +255,25 @@ export function remoteLinkPeerName(remote: Pick<ThreadLinkRemoteShell, "peerName
   return remote.peerName.trim() || "The other computer";
 }
 
+/** The one-line remote-link row in the chat header. */
+export function remoteLinkRowLabel(
+  remote: Pick<ThreadLinkRemoteShell, "peerName" | "role" | "state">,
+  fallbackLabel?: string | null,
+): string {
+  if (remote.state === "pending" && remote.role === "dialer") {
+    return "Waiting for approval on the other computer";
+  }
+  return fallbackLabel ?? `Linked with “${remoteLinkPeerName(remote)}” · another computer`;
+}
+
+export function linkWriteWarning(peer = "The linked chat"): string {
+  return `${peer} can create, change, and delete files in your chat’s folder. SSHCode blocks hidden files, agent settings, secrets, and ignored files. Source and build files can be changed, including code that runs when you or your agent install, build, test, or commit. Allow writing only for people you trust as collaborators.`;
+}
+
+export function remoteLinkFolderAccess(folder: ThreadLinkRemoteShell["peerFolder"]): string {
+  return folder === undefined ? "Not shared" : folder.write === true ? "Read and write" : "Read";
+}
+
 /**
  * A compact linked-with label for the glyph and the chat header (phone and Mac/web). With two or
  * more links it names no peer: a long first title would hide the count.

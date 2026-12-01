@@ -25,6 +25,7 @@ import {
   decodeOtlpTraceRecords,
   errorTag,
   makeLocalFileTracer,
+  makeTraceLogLogger,
   makeTraceSink,
   type EffectTraceRecord,
   type TraceRecord,
@@ -56,8 +57,16 @@ describe("causeErrorTag", () => {
 });
 
 const TraceRecordLine = Schema.Struct({
+  type: Schema.optional(Schema.String),
+  level: Schema.optional(Schema.String),
   name: Schema.String,
+  traceId: Schema.optional(Schema.String),
   spanId: Schema.String,
+  kind: Schema.optional(Schema.String),
+  sampled: Schema.optional(Schema.Boolean),
+  startTimeUnixNano: Schema.optional(Schema.String),
+  endTimeUnixNano: Schema.optional(Schema.String),
+  durationMs: Schema.optional(Schema.Finite),
   parentSpanId: Schema.optional(Schema.String),
   attributes: Schema.Record(Schema.String, Schema.Unknown),
   events: Schema.Array(
@@ -117,6 +126,32 @@ const layerTest = (tracePath: string) =>
     ),
     Logger.layer([Logger.tracerLogger], { mergeWithExisting: false }),
     Layer.succeed(References.MinimumLogLevel, "Info"),
+  );
+
+const layerLogTest = (tracePath: string) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const sink = yield* makeTraceSink({
+        filePath: tracePath,
+        maxBytes: 1024 * 1024,
+        maxFiles: 2,
+        batchWindowMs: 10_000,
+      });
+      const tracer = yield* makeLocalFileTracer({
+        filePath: tracePath,
+        maxBytes: 1024 * 1024,
+        maxFiles: 2,
+        batchWindowMs: 10_000,
+        sink,
+      });
+      return Layer.mergeAll(
+        Layer.succeed(Tracer.Tracer, tracer),
+        Logger.layer([Logger.tracerLogger, makeTraceLogLogger(sink)], {
+          mergeWithExisting: false,
+        }),
+        Layer.succeed(References.MinimumLogLevel, "Info"),
+      );
+    }),
   );
 
 const nodeServicesIt = it.layer(NodeServices.layer);
@@ -833,6 +868,123 @@ describe("observability", () => {
         ),
       );
     });
+
+    it.effect("writes a warning without an active span as exactly one log record", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-log-" });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+          const longMessage = "m".repeat(700);
+
+          yield* Effect.scoped(
+            Effect.logWarning(longMessage).pipe(
+              Effect.annotateLogs({
+                signedUrl: "https://example.com/file?token=annotation-secret&width=100",
+                count: 3,
+                details: { nested: "value" },
+              }),
+              Effect.provide(layerLogTest(tracePath)),
+            ),
+          );
+
+          const records = yield* readTraceRecords(tracePath);
+          assert.lengthOf(records, 1);
+          const record = records[0]!;
+          assert.equal(record.type, "log");
+          assert.equal(record.level, "Warn");
+          assert.equal(record.name.length, 500);
+          assert.isTrue(record.name.endsWith("…[truncated]"));
+          assert.match(record.traceId ?? "", /^[0-9a-f]{32}$/);
+          assert.match(record.spanId, /^[0-9a-f]{16}$/);
+          assert.equal(record.kind, "internal");
+          assert.equal(record.sampled, true);
+          assert.equal(record.startTimeUnixNano, record.endTimeUnixNano);
+          assert.equal(record.durationMs, 0);
+          assert.deepEqual(record.events, []);
+          assert.equal(record.attributes["count"], 3);
+          assert.equal(record.attributes["details"], '{"nested":"value"}');
+          assert.equal(
+            record.attributes["signedUrl"],
+            "https://example.com/file?token=[REDACTED]&width=100",
+          );
+          assert.notInclude(JSON.stringify(record), "annotation-secret");
+        }),
+      ),
+    );
+
+    it.effect("adds a bounded redacted cause attribute to an orphan error log", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-log-" });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+
+          yield* Effect.scoped(
+            Effect.logError(
+              "failed",
+              Cause.fail(new Error("https://example.com/file?token=cause-secret")),
+            ).pipe(Effect.provide(layerLogTest(tracePath))),
+          );
+
+          const records = yield* readTraceRecords(tracePath);
+          assert.lengthOf(records, 1);
+          const cause = records[0]?.attributes["cause"];
+          assert.equal(records[0]?.type, "log");
+          assert.equal(records[0]?.level, "Error");
+          assert.isString(cause);
+          assert.isAtMost((cause as string).length, 2_000);
+          assert.include(cause, "token=[REDACTED]");
+          assert.notInclude(cause, "cause-secret");
+        }),
+      ),
+    );
+
+    it.effect("keeps a warning inside a span as only a span event", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-log-" });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+
+          yield* Effect.scoped(
+            Effect.logWarning("inside the span").pipe(
+              Effect.withSpan("log-inside-span"),
+              Effect.provide(layerLogTest(tracePath)),
+            ),
+          );
+
+          const records = yield* readTraceRecords(tracePath);
+          assert.lengthOf(records, 1);
+          assert.equal(records[0]?.type, "effect-span");
+          assert.equal(records[0]?.name, "log-inside-span");
+          assert.deepEqual(
+            records[0]?.events.map((event) => event.name),
+            ["inside the span"],
+          );
+        }),
+      ),
+    );
+
+    it.effect("does not write messages below warning", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-trace-log-" });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+
+          yield* Effect.scoped(
+            Effect.logInfo("info stays console-only").pipe(Effect.provide(layerLogTest(tracePath))),
+          );
+
+          assert.isFalse(yield* fileSystem.exists(tracePath));
+        }),
+      ),
+    );
 
     it.effect("writes nested spans to disk and captures log messages as span events", () =>
       Effect.scoped(

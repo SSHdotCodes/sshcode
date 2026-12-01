@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 interface TraceRecordLike {
+  readonly type?: unknown;
   readonly name?: unknown;
   readonly traceId?: unknown;
   readonly spanId?: unknown;
@@ -239,6 +240,11 @@ export function makeTraceDiagnosticsAggregator(
 
     if (!isRecordObject(parsed)) {
       parseErrorCount += 1;
+      return;
+    }
+
+    const recordType = toStringValue(parsed.type);
+    if (recordType !== null && recordType !== "effect-span" && recordType !== "otlp-span") {
       return;
     }
 

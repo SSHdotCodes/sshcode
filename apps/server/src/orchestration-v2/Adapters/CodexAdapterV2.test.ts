@@ -31,6 +31,7 @@ import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   RunAttemptId,
   RunId,
+  RuntimeMode,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
@@ -50,6 +51,7 @@ import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as FileSystem from "effect/FileSystem";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
+import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 import { MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH } from "@t3tools/shared/toolOutput";
 import { projectTurnItemForDetail, projectTurnItemForWire } from "../WireProjection.ts";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
@@ -410,6 +412,36 @@ describe("CodexAdapterV2 assistant message streaming", () => {
 });
 
 describe("CodexAdapterV2 runtime policy", () => {
+  it.effect("keeps the Codex picker labels aligned with the turn sandbox", () =>
+    Effect.gen(function* () {
+      const labelBySandboxType = {
+        readOnly: "Codex sandbox: commands can read, not write.",
+        workspaceWrite: "Codex sandbox: writes only in this chat's folders, no network.",
+        dangerFullAccess: "No sandbox.",
+        externalSandbox: undefined,
+      };
+
+      for (const runtimeMode of RuntimeMode.literals) {
+        const { sandboxPolicy } = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-sandbox-label",
+          codexInput: [{ type: "text", text: "test" }],
+          runtimePolicy: { runtimeMode, interactionMode: "default", cwd: null },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          chatTempDir: "/tmp/test-chat",
+        });
+        assert.equal(
+          runtimeModeEnforcementLabel("codex", runtimeMode),
+          sandboxPolicy && labelBySandboxType[sandboxPolicy.type],
+          runtimeMode,
+        );
+        if (sandboxPolicy?.type === "workspaceWrite") {
+          assert.isTrue(sandboxPolicy.writableRoots?.includes("/tmp/test-chat"));
+          assert.notEqual(sandboxPolicy.networkAccess, true);
+        }
+      }
+    }),
+  );
+
   it.effect("derives concrete Codex turn policies from every SSHCode runtime mode", () =>
     Effect.gen(function* () {
       const build = (

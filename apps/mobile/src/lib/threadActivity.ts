@@ -563,6 +563,7 @@ function itemIsProminent(item: OrchestrationV2TurnItem): boolean {
     item.type === "fork" ||
     item.type === "thread_created" ||
     item.type === "system_notice" ||
+    (item.type === "file_change" && item.linkedEdit !== undefined) ||
     item.type === "todo_list" ||
     // An answerable card: it must stand alone and never fold away with the run.
     item.type === "secret_request"

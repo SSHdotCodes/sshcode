@@ -22,6 +22,7 @@ import {
 } from "../link/LinkRuntime.ts";
 import type { LinkEndedReason } from "../link/LinkRemoteStore.ts";
 import { LinkFolderReader, type LinkFolderReaderShape } from "../workspace/LinkFolderReader.ts";
+import * as LinkEditJournal from "../link/LinkEditJournal.ts";
 import * as EventSink from "./EventSink.ts";
 import {
   makeRemoteLinkService,
@@ -313,6 +314,10 @@ export function makeRemoteLinkFileSeam(
 ): LinkFileSeam {
   const seam = makeLinkFileSeam({
     reader,
+    write: (linkId, args) =>
+      Deferred.await(service).pipe(
+        Effect.flatMap((ready) => ready.writeSharedFolder(linkId, args)),
+      ),
     resolveFolder: (linkId) =>
       Effect.gen(function* () {
         const ready = yield* Deferred.await(service);
@@ -351,14 +356,18 @@ export const layerFromLinkRuntime = <E, R>(input: {
         ? makeRemoteLinkFileSeam(ready, events, reader.value)
         : undefined;
       const runtime = yield* input.makeRuntime(seam, fileSeam);
+      const journal = Option.isSome(reader)
+        ? yield* LinkEditJournal.make(runtime.stateDir, reader.value)
+        : undefined;
       const transport = makeRuntimeTransport({
         runtime,
         requireGate: input.requireGate,
         ...(input.host === undefined ? {} : { host: input.host }),
       });
-      const service = yield* makeRemoteLinkService(input.options ?? {}).pipe(
-        Effect.provideService(RemoteLinkTransport, transport),
-      );
+      const service = yield* makeRemoteLinkService({
+        ...input.options,
+        ...(journal === undefined ? {} : { journal }),
+      }).pipe(Effect.provideService(RemoteLinkTransport, transport));
       yield* Deferred.succeed(ready, service);
       // Startup: a require already on ends every link (§11), and the chats catch up with what
       // `link-remote.json` recorded before a crash the queue did not survive.

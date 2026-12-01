@@ -191,6 +191,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.overviewNeedsYou]: AuthOrchestrationReadScope,
   [WS_METHODS.threadLinksCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadLinksRemote]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLinksEdits]: AuthOrchestrationOperateScope,
   [WS_METHODS.sharedSkillsCommand]: AuthSettingsWriteScope,
   [WS_METHODS.workflowsSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.botsSubscribe]: AuthOrchestrationReadScope,

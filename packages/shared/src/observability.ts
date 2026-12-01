@@ -1,4 +1,5 @@
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
@@ -10,7 +11,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Inspectable from "effect/Inspectable";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as Tracer from "effect/Tracer";
+import { Hex } from "effect/encoding";
 import { OtlpResource, OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import { redactHttpAttribute, redactHttpUrl } from "./httpObservability.ts";
@@ -103,7 +108,12 @@ export interface OtlpTraceRecord extends BaseTraceRecord {
     | undefined;
 }
 
-export type TraceRecord = EffectTraceRecord | OtlpTraceRecord;
+export interface LogTraceRecord extends BaseTraceRecord {
+  readonly type: "log";
+  readonly level: string;
+}
+
+export type TraceRecord = EffectTraceRecord | OtlpTraceRecord | LogTraceRecord;
 
 function isStructuralTag(value: unknown): value is string {
   return (
@@ -346,6 +356,87 @@ export function truncateTraceAttributes(attributes: TraceAttributes): TraceAttri
   }
   return truncated ?? attributes;
 }
+
+const TRACE_LOG_TEXT_MAX_LENGTH = 500;
+const TRACE_LOG_CAUSE_MAX_LENGTH = 2_000;
+
+/**
+ * Unlike `truncateTraceString`, the returned string includes the suffix inside
+ * the requested length. Log records promise a hard cap because they are the
+ * only copy of warnings that never joined a span.
+ */
+function truncateTraceLogString(value: string, length: number): string {
+  if (value.length <= length) return value;
+  const keep = length - TRACE_ATTRIBUTE_TRUNCATION_SUFFIX.length;
+  const last = value.charCodeAt(keep - 1);
+  const end = keep - (last >= 0xd800 && last <= 0xdbff ? 1 : 0);
+  return `${value.slice(0, end)}${TRACE_ATTRIBUTE_TRUNCATION_SUFFIX}`;
+}
+
+function traceLogMessageText(message: unknown): string {
+  const value = Array.isArray(message) && message.length === 1 ? message[0] : message;
+  return truncateTraceLogString(
+    redactHttpUrl(Inspectable.toStringUnknown(value)),
+    TRACE_LOG_TEXT_MAX_LENGTH,
+  );
+}
+
+function traceLogAttributeValue(key: string, value: unknown): unknown {
+  const normalized = normalizeJsonValue(redactHttpAttribute(key, value));
+  if (
+    normalized === null ||
+    typeof normalized === "boolean" ||
+    (typeof normalized === "number" && Number.isFinite(normalized))
+  ) {
+    return normalized;
+  }
+  const text =
+    typeof normalized === "string"
+      ? normalized
+      : typeof normalized === "number"
+        ? String(normalized)
+        : (JSON.stringify(normalized) ?? String(normalized));
+  return truncateTraceLogString(text, TRACE_LOG_TEXT_MAX_LENGTH);
+}
+
+/**
+ * Writes warning-or-higher log messages that have no active span to the local
+ * trace sink. In-span messages are left to `Logger.tracerLogger`, so they stay
+ * span events and are never duplicated as standalone records.
+ */
+export const makeTraceLogLogger = (sink: TraceSink): Logger.Logger<unknown, void> =>
+  Logger.make(({ cause, fiber, logLevel, message }) => {
+    if (logLevel !== "Warn" && logLevel !== "Error" && logLevel !== "Fatal") return;
+    if (fiber.cache.span !== undefined) return;
+
+    const timeUnixNano = fiber.getRef(Clock.Clock).currentTimeNanosUnsafe().toString();
+    const attributes: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(fiber.getRef(References.CurrentLogAnnotations))) {
+      attributes[key] = traceLogAttributeValue(key, value);
+    }
+    if (cause.reasons.length > 0) {
+      attributes.cause = truncateTraceLogString(
+        redactHttpUrl(Cause.pretty(cause)),
+        TRACE_LOG_CAUSE_MAX_LENGTH,
+      );
+    }
+
+    sink.push({
+      type: "log",
+      name: traceLogMessageText(message),
+      level: logLevel,
+      traceId: Hex.random(32),
+      spanId: Hex.random(16),
+      sampled: true,
+      kind: "internal",
+      startTimeUnixNano: timeUnixNano,
+      endTimeUnixNano: timeUnixNano,
+      durationMs: 0,
+      attributes,
+      events: [],
+      links: [],
+    });
+  });
 
 function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
   const status = span.status as Extract<Tracer.SpanStatus, { _tag: "Ended" }>;

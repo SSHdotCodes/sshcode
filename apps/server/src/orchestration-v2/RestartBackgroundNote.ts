@@ -356,6 +356,7 @@ export function mergeRestartCancelledBackgroundWork(
 }
 
 /** The prompt of a restart continuation that only resumes the cut turn. */
+export const QUIET_ACCOUNT_MOVE_PROMPT = "Continue.";
 export const RESTART_CONTINUE_PROMPT = "Continue where you left off.";
 
 /** Told to a continued turn whose question or approval card the restart closed. */

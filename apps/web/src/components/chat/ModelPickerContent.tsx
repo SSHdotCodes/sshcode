@@ -96,6 +96,7 @@ import {
   listMakerRoutesFirst,
   makerNamedByQuery,
   makerRoutesBestFirst,
+  modelPickerExactName,
   rankModelPickerSearch,
 } from "@t3tools/client-runtime/model-search";
 import { ModelManagerPanel, modelManagerHarnesses } from "./ModelManagerPanel";
@@ -930,13 +931,17 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         providerDisplayName: `${model.instanceDisplayName} ${model.rowLabel} ${model.makerLabel ?? ""}`,
         isFavorite: isFavoriteItem(model),
       }));
-      // A maker's name ("meta") lists that maker as its own list does: each model on its
-      // best route (the plan's) first, then the other ways to run them.
+      // A maker or exact model search uses the same route order as browsing.
       const maker = makerNamedByQuery(makerGroups, rankingQuery);
-      if (maker === null) return ranked;
+      const models =
+        maker?.models ??
+        makerGroups.flatMap((group) =>
+          group.models.filter((model) => modelPickerExactName(model.name, rankingQuery)),
+        );
+      if (models.length === 0) return ranked;
       return listMakerRoutesFirst(
         ranked,
-        makerRoutesBestFirst(maker.models).map((route) =>
+        makerRoutesBestFirst(models).map((route) =>
           providerModelKey(route.source.instanceId, route.source.slug),
         ),
         (item) => providerModelKey(item.instanceId, item.slug),

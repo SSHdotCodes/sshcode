@@ -18,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/thread-media";
 import { useAtomValue } from "@effect/atom-react";
 import { markLoad } from "@t3tools/client-runtime/load-marks";
+import { PendingAccountMoveNotice } from "./PendingAccountMoveNotice";
 import { PendingSendNotice } from "../connection/PendingSendNotice";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { generationsByRun } from "@t3tools/shared/generationRate";
@@ -499,6 +500,8 @@ function ThreadRouteContent(
   );
 
   const composer = useThreadComposerState();
+  const switchPendingAccount = useAtomCommand(threadEnvironment.updateMetadata);
+  const pendingAccountMove = selectedThreadDetail?.thread.pendingAccountMove;
   const selectedThreadGitTarget = useMemo(
     () => ({
       environmentId: selectedThread?.environmentId ?? null,
@@ -1426,6 +1429,24 @@ function ThreadRouteContent(
           canOperateThread={canOperateThread}
           selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
           selectedThreadDetailRef={selectedThreadDetailRef}
+          pendingAccountMoveNotice={
+            pendingAccountMove ? (
+              <PendingAccountMoveNotice
+                move={pendingAccountMove}
+                canSwitch={canOperateThread}
+                onSwitch={() =>
+                  void switchPendingAccount({
+                    environmentId,
+                    input: {
+                      threadId: selectedThread.id,
+                      modelSelection: pendingAccountMove.modelSelection,
+                      switchNow: pendingAccountMove.requestId,
+                    },
+                  })
+                }
+              />
+            ) : undefined
+          }
           movedTo={selectedThreadDetail?.thread.movedTo}
           movedFrom={selectedThreadDetail?.thread.movedFrom}
           mediaJump={

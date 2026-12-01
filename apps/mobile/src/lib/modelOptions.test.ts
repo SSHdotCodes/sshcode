@@ -27,6 +27,10 @@ import {
 } from "./modelOptions";
 
 describe("moving a new chat to another computer", () => {
+  it("labels Step Code choices through the provider registry", () => {
+    expect(providerDisplayLabel({ driver: "stepCode", instanceId: "stepCode" })).toBe("Step Code");
+  });
+
   const codex = ProviderInstanceId.make("codex");
   const otherAccount = ProviderInstanceId.make("codex_work");
   const project = ProjectId.make("tower-scratch");

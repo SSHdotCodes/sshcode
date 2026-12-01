@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -116,11 +117,15 @@ it.effect("resolves setup scripts through the standalone project service", () =>
     const refill = Effect.sync(() => {
       refillRan = true;
     });
-    yield* runner.whenIdle(refill);
+    yield* runner.whenIdle(refill, 90_000);
     assert.isFalse(refillRan, "an unobserved setup still has priority");
     yield* listeners[0]!({ type: "closed", threadId: "thread-1", terminalId: "setup-setup" });
     yield* Effect.yieldNow;
-    yield* runner.whenIdle(refill);
+    yield* TestClock.adjust("89 seconds");
+    yield* runner.whenIdle(refill, 90_000);
+    assert.isFalse(refillRan, "an ended setup starts a new quiet period");
+    yield* TestClock.adjust("1 second");
+    yield* runner.whenIdle(refill, 90_000);
     assert.isTrue(refillRan);
     const refillStarted = yield* Deferred.make<void>();
     const refillInterrupted = yield* Deferred.make<void>();
@@ -130,6 +135,7 @@ it.effect("resolves setup scripts through the standalone project service", () =>
           Effect.andThen(Effect.never),
           Effect.onInterrupt(() => Deferred.succeed(refillInterrupted, undefined)),
         ),
+        90_000,
       ),
     );
     yield* Deferred.await(refillStarted);

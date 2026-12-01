@@ -20,7 +20,14 @@ import {
   ThreadManagementProviderInstanceDisabledError,
 } from "./ProviderInstancePolicy.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
-import { AccountMoveUnavailableError, makeAccountMove } from "./AccountMove.ts";
+import {
+  ACCOUNT_MOVE_COMMAND_WAIT_MS,
+  AccountMoveUnavailableError,
+  accountMoveHasDeadline,
+  accountMoveItemBoundary,
+  makeAccountMove,
+  type AccountMoveBoundary,
+} from "./AccountMove.ts";
 import {
   advanceConditionalQuestionChain,
   combineRecoveredConditionalStepAnswers,
@@ -120,6 +127,7 @@ import {
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -361,7 +369,8 @@ export function messageAnswerText(answer: unknown): string {
 }
 
 export const OrchestratorV2Error = Schema.Union([
-  AccountMoveUnavailableError,
+  // AccountMove also reads restart eligibility through ThreadManagementService.
+  Schema.suspend(() => AccountMoveUnavailableError),
   ThreadManagementProviderInstanceDisabledError,
   TerminalHandoffError,
   OrchestratorDispatchError,
@@ -1049,6 +1058,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const accountMoves = yield* makeAccountMove;
+  const accountMoveScope = yield* Effect.scope;
+  const pendingAccountMoveThreads = new Set<ThreadId>();
+  const accountMoveDeadlines = new Map<ThreadId, Deferred.Deferred<void>>();
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -1683,10 +1695,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (left, right) =>
               DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
           )[0]?.lastError ?? null;
-      if (usageLimitBlockedRun(projection.runs, projection.turnItems, sessionError) !== null) {
+      if (
+        usageLimitBlockedRun(projection.runs, projection.turnItems, sessionError)
+          ?.providerInstanceId === projection.thread.providerInstanceId
+      ) {
         return;
       }
-      const queuedRun = yield* nextDeliverableQueuedRun(projection);
+      // An adapter wake must consume its buffered output on the live account.
+      // Ordinary messages stay queued until the account move completes.
+      const queuedRun =
+        projection.thread.pendingAccountMove === undefined
+          ? yield* nextDeliverableQueuedRun(projection)
+          : queuedRunsInDeliveryOrder(projection).find(
+              (run) =>
+                run.providerInstanceId === projection.thread.providerInstanceId &&
+                run.providerThreadId === projection.thread.activeProviderThreadId &&
+                projection.messages.some(
+                  (message) =>
+                    message.id === run.userMessageId && isBufferedProviderNotification(message),
+                ),
+            );
       if (queuedRun === undefined) return;
       // A provider that just failed will likely fail the next message too.
       // Hold the queue so the user decides when to resume it. Validation
@@ -3063,6 +3091,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     onCommit?: Array<() => void>,
+    accountMoveBoundary?: AccountMoveBoundary,
   ) {
     const thread = yield* projectionStore.getThread(command.threadId).pipe(
       Effect.mapError(
@@ -3073,6 +3102,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
+    const changingSelection =
+      command.type === "thread.model-selection.set" || command.type === "provider.switch";
+    if (
+      changingSelection &&
+      command.switchNow !== undefined &&
+      (command.switchNow !== thread.pendingAccountMove?.requestId ||
+        !modelSelectionsEqual(command.modelSelection, thread.pendingAccountMove.modelSelection))
+    )
+      return;
     if (
       command.type === "thread.unarchive" &&
       (thread.movedTo !== undefined || thread.moveImport !== undefined)
@@ -3082,38 +3120,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         reason: "A moved chat can't be restored here.",
       });
-    }
-    if (command.type === "thread.archive" && command.move !== undefined) {
-      const control = yield* loadProjectionForCommand(
-        command,
-        ["runs", "runtimeRequests", "subagents", "turnItems"],
-        {
-          activeRunsOnly: true,
-          pendingRuntimeRequestsOnly: true,
-          turnItemTypes: ["secret_request"],
-        },
-      );
-      if (
-        thread.archivedAt !== null ||
-        thread.movedTo !== undefined ||
-        thread.moveImport !== undefined ||
-        thread.lineage.relationshipToParent === "subagent" ||
-        control.runs.length > 0 ||
-        control.runtimeRequests.some((request) => request.status === "pending") ||
-        control.subagents.some(
-          (task) =>
-            task.status === "pending" || task.status === "running" || task.status === "waiting",
-        ) ||
-        control.turnItems.some(
-          (item) => item.type === "secret_request" && item.secretStatus === "pending",
-        )
-      ) {
-        return yield* new OrchestratorCommandRejectedError({
-          commandId: command.commandId,
-          commandType: command.type,
-          reason: "This chat changed. Try moving it again.",
-        });
-      }
     }
     if (thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -3465,6 +3471,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !Number.isFinite(resetMs) ||
         thread.archivedAt !== null ||
         run?.id !== command.limitRecovery.runId ||
+        run.providerInstanceId !== thread.providerInstanceId ||
         failure?.class !== "usage_limit" ||
         failure.resetAt !== command.limitRecovery.resetAt ||
         resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
@@ -3540,13 +3547,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
     }
+    const prepared =
+      changingSelection &&
+      providerSwitchPlan !== null &&
+      (thread.pendingAccountMove !== undefined ||
+        providerSwitchPlan.instanceChanged ||
+        !modelSelectionsEqual(thread.modelSelection, command.modelSelection))
+        ? yield* accountMoves
+            .prepare(
+              command.threadId,
+              command.commandId,
+              command.modelSelection,
+              providerSwitchPlan,
+              now,
+              {
+                force: command.switchNow !== undefined && accountMoveBoundary === undefined,
+                ...(accountMoveBoundary === undefined ? {} : { boundary: accountMoveBoundary }),
+              },
+            )
+            .pipe(
+              Effect.mapError((cause) =>
+                cause._tag === "AccountMoveUnavailableError" ||
+                cause._tag === "ThreadManagementProviderInstanceDisabledError"
+                  ? cause
+                  : new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+              ),
+            )
+        : undefined;
+    if (prepared?.deferred !== undefined) {
+      if (
+        prepared.deferred.requestId === thread.pendingAccountMove?.requestId &&
+        prepared.deferred.sourceRunId === thread.pendingAccountMove.sourceRunId &&
+        prepared.deferred.waitingForCommand === thread.pendingAccountMove.waitingForCommand &&
+        prepared.deferred.waitingForAgentWake === thread.pendingAccountMove.waitingForAgentWake
+      )
+        return;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "thread.metadata-updated",
+        threadId: thread.id,
+        occurredAt: now,
+        payload: { ...thread, pendingAccountMove: prepared.deferred, updatedAt: now },
+      });
+      return;
+    }
+    const { pendingAccountMove: _pendingAccountMove, ...threadWithoutAccountMove } = thread;
     const updatedThread: OrchestrationV2AppThread = (() => {
       switch (command.type) {
         case "thread.archive":
           // An archived thread takes no wakes, so its watches end like a settled thread's.
           return {
-            ...thread,
-            ...(command.move === undefined ? {} : { movedTo: command.move.destination }),
+            ...threadWithoutAccountMove,
             archivedAt: now,
             titleRegeneration: null,
             pullRequests: thread.pullRequests?.map((link) => withPullRequestWatch(link, undefined)),
@@ -3561,7 +3614,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const alreadySettled =
             thread.settledOverride === "settled" && thread.settledAt !== null && !wasPinned;
           return {
-            ...thread,
+            ...threadWithoutAccountMove,
             settledOverride: "settled",
             settledAt: alreadySettled ? thread.settledAt : (command.settledAt ?? now),
             // Settled threads refuse recovery, so an armed resume would stay hidden until un-settled.
@@ -3958,9 +4011,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.model-selection.set":
         case "provider.switch":
           return {
-            ...thread,
+            ...threadWithoutAccountMove,
             providerInstanceId: command.modelSelection.instanceId,
             modelSelection: command.modelSelection,
+            ...(prepared?.clearsUsageLimit
+              ? {
+                  limitRecovery: null,
+                  ...(thread.limitRecovery?.snooze &&
+                  thread.snoozedUntil != null &&
+                  DateTime.toEpochMillis(thread.snoozedUntil) ===
+                    Date.parse(thread.limitRecovery.resetAt)
+                    ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: now }
+                    : {}),
+                }
+              : {}),
             updatedAt: now,
           };
       }
@@ -4134,54 +4198,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // decided serially against the projection, so a turn start that
     // re-engages the thread cannot race this detach.
     // The continuation releases the source session after its interrupt settles.
-    if (
-      (command.type === "provider.switch" || command.type === "thread.model-selection.set") &&
-      providerSwitchPlan !== null &&
-      (providerSwitchPlan.instanceChanged ||
-        !modelSelectionsEqual(thread.modelSelection, command.modelSelection))
-    ) {
-      const prepared = yield* accountMoves
-        .prepare(
-          command.threadId,
-          command.commandId,
-          command.modelSelection,
-          providerSwitchPlan,
-          now,
-        )
-        .pipe(
-          Effect.mapError((cause) =>
-            cause._tag === "AccountMoveUnavailableError" ||
-            cause._tag === "ThreadManagementProviderInstanceDisabledError"
-              ? cause
-              : new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-          ),
-        );
-      const move = prepared?.move;
-      if (move === undefined) {
-        // Runs queued under the replaced selection take the new one, so promoting them
-        // never switches the thread back.
-        for (const event of prepared?.events ?? [])
-          yield* emit(events, command)<OrchestrationV2DomainEvent>(event);
-        if (prepared?.inFlight) return;
-      } else {
-        const cancelled = yield* dispatchRunInterrupt(
-          {
-            type: "run.interrupt",
-            commandId: command.commandId,
-            threadId: command.threadId,
-            runId: move.source.id,
-            keepHelpers: true,
-          },
-          events,
-          effects,
-          true,
-        );
-        for (const event of prepared?.events ?? [])
-          yield* emit(events, command)<OrchestrationV2DomainEvent>(event);
-        yield* Ref.update(effects, (current) => [...current, move.continuation]);
-        return cancelled;
-      }
+    const move = prepared?.move;
+    if (move !== undefined) {
+      const cancelled =
+        move.source.status === "failed"
+          ? undefined
+          : yield* dispatchRunInterrupt(
+              {
+                type: "run.interrupt",
+                commandId: command.commandId,
+                threadId: command.threadId,
+                runId: move.source.id,
+                keepHelpers: true,
+              },
+              events,
+              effects,
+              true,
+              accountMoveBoundary !== undefined,
+            );
+      for (const event of prepared?.events ?? [])
+        yield* emit(events, command)<OrchestrationV2DomainEvent>(event);
+      yield* Ref.update(effects, (current) => [...current, move.continuation]);
+      return cancelled;
     }
+    for (const event of prepared?.events ?? [])
+      yield* emit(events, command)<OrchestrationV2DomainEvent>(event);
+    if (prepared?.inFlight) return;
     if (command.type === "thread.runtime-mode.set" && command.runtimeMode !== thread.runtimeMode) {
       const providerThread = providerContext?.providerThreads.find(
         (candidate) => candidate.id === thread.activeProviderThreadId,
@@ -4963,6 +5005,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           forceRestart: input.forceRestart,
         }),
       );
+      const { pendingAccountMove: _pendingMove, ...threadWithoutPendingMove } =
+        input.projection.thread;
 
       if (steeringPolicy === "active_steering") {
         // The steer's selection becomes the saved next-turn choice, even when it
@@ -4983,7 +5027,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerInstanceId: input.modelSelection.instanceId,
             occurredAt: now,
             payload: {
-              ...input.projection.thread,
+              ...threadWithoutPendingMove,
               providerInstanceId: input.modelSelection.instanceId,
               modelSelection: input.modelSelection,
               updatedAt: now,
@@ -5351,7 +5395,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: input.modelSelection.instanceId,
           occurredAt: now,
           payload: {
-            ...input.projection.thread,
+            ...(modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
+              ? input.projection.thread
+              : threadWithoutPendingMove),
             providerInstanceId: input.modelSelection.instanceId,
             modelSelection: input.modelSelection,
             updatedAt: now,
@@ -5741,7 +5787,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           !source ||
           (accountMove === undefined
             ? !isRestartContinuationSource(source, projection.providerTurns)
-            : source.status !== "interrupted" && source.status !== "cancelled") ||
+            : !EffectOutbox.isAccountMoveContinuationSource(source, accountMove)) ||
           projection.thread.archivedAt !== null ||
           projection.thread.deletedAt !== null ||
           (accountMove === undefined &&
@@ -5872,7 +5918,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ]);
         projection = applyToProjection(projection, event);
       }
-      const modelSelection = command.modelSelection ?? projection.thread.modelSelection;
+      const pendingSelection = projection.thread.pendingAccountMove?.modelSelection;
+      const modelSelection =
+        command.modelSelection === undefined ||
+        (pendingSelection !== undefined &&
+          modelSelectionsEqual(command.modelSelection, pendingSelection))
+          ? projection.thread.modelSelection
+          : command.modelSelection;
+      const supersedesPendingAccountMove =
+        pendingSelection !== undefined &&
+        command.createdBy === "user" &&
+        command.scheduledTaskId === undefined &&
+        !modelSelectionsEqual(projection.thread.modelSelection, modelSelection);
       if ((yield* ProjectAdmissionCommandId) === command.commandId) {
         yield* assertProviderInstanceEnabled(
           yield* serverSettings.getProviderPolicy.pipe(Effect.orDie),
@@ -6254,7 +6311,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ))
           ? latestRun
           : undefined;
-      const queueBehindRun = activeRun ?? movingRun ?? worktreeMissingRun;
+      const queueBehindRun =
+        activeRun ??
+        movingRun ??
+        worktreeMissingRun ??
+        (pendingSelection !== undefined &&
+        !supersedesPendingAccountMove &&
+        command.restartContinuationOfRunId === undefined &&
+        !isBufferedProviderNotification(command)
+          ? (latestRun ?? undefined)
+          : undefined);
       const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
       const startsOrQueuesRun =
         dispatchMode.type === "defer_start" ||
@@ -6299,6 +6365,35 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: held.providerInstanceId,
           occurredAt: releasedAt,
           payload: { ...held, queueHeld: false },
+        });
+      }
+      const selectionChanged =
+        !modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
+        projection.thread.providerInstanceId !== modelSelection.instanceId;
+      if (
+        accountMove === undefined &&
+        selectionChanged &&
+        (!shouldQueue || supersedesPendingAccountMove)
+      ) {
+        const { pendingAccountMove: _pendingMove, ...thread } = projection.thread;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type:
+            thread.providerInstanceId === modelSelection.instanceId
+              ? "thread.model-selection-updated"
+              : "thread.provider-switched",
+          threadId: command.threadId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            updatedAt: now,
+          },
         });
       }
       if (shouldQueue) {
@@ -6616,30 +6711,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (transfer) => transfer.id !== pendingMergeBackTransfer?.id,
       );
       const now = yield* DateTime.now;
-      if (
-        accountMove === undefined &&
-        (!modelSelectionsEqual(projection.thread.modelSelection, modelSelection) ||
-          projection.thread.providerInstanceId !== modelSelection.instanceId)
-      ) {
-        yield* emit(
-          events,
-          command,
-        )({
-          type:
-            projection.thread.providerInstanceId === modelSelection.instanceId
-              ? "thread.model-selection-updated"
-              : "thread.provider-switched",
-          threadId: command.threadId,
-          providerInstanceId: modelSelection.instanceId,
-          occurredAt: now,
-          payload: {
-            ...projection.thread,
-            providerInstanceId: modelSelection.instanceId,
-            modelSelection,
-            updatedAt: now,
-          },
-        });
-      }
       const ordinal = nextRunOrdinal(projection);
       const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
       const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
@@ -10468,6 +10539,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       { readonly type: "run.interrupt" | "thread.background-work.settle" }
     >;
     readonly forAccountMove?: boolean;
+    readonly quietAccountMove?: boolean;
     readonly projection: Pick<
       OrchestrationV2ThreadProjection,
       | "runs"
@@ -10624,7 +10696,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         });
       }
-      if (providerThread !== undefined) {
+      if (providerThread !== undefined && !input.quietAccountMove) {
         yield* emitEvent({
           ...base,
           type: "turn-item.updated",
@@ -10998,6 +11070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           providerTurn: stopped.providerTurn,
           forAccountMove: moving,
+          quietAccountMove: move?.quiet === true,
           events,
           effects,
           now,
@@ -11112,6 +11185,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     forAccountMove = false,
+    quietAccountMove = false,
   ) =>
     Effect.gen(function* () {
       const threadRecords = yield* loadProjectionForCommand(
@@ -11491,15 +11565,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: interruptRequestItem,
         });
-        yield* emitEvent({
-          type: "turn-item.updated",
-          threadId: command.threadId,
-          runId: run.id,
-          nodeId: rootNode.id,
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: now,
-          payload: interruptResultItem,
-        });
+        if (!quietAccountMove)
+          yield* emitEvent({
+            type: "turn-item.updated",
+            threadId: command.threadId,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: interruptResultItem,
+          });
         const preparationItem = projection.turnItems.find(
           (
             candidate,
@@ -11648,6 +11723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           effects,
           now,
           forAccountMove,
+          quietAccountMove,
         });
         yield* settleBackgroundWork({
           command,
@@ -13398,6 +13474,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const dispatchOnce = Effect.fn("orchestrationV2.dispatch.once")(function* (
     command: OrchestrationV2ServerCommand,
+    accountMoveBoundary?: AccountMoveBoundary,
   ): Effect.fn.Return<
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
@@ -13426,6 +13503,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     if (
+      !(
+        (command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
+        command.switchNow !== undefined &&
+        accountMoveBoundary === undefined
+      ) &&
       [
         "thread.archive",
         "thread.delete",
@@ -13562,7 +13644,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.interaction-mode.set":
       case "thread.model-selection.set":
       case "provider.switch":
-        cancelUnsettledEffects = yield* dispatchThreadMutation(command, events, effects, onCommit);
+        cancelUnsettledEffects = yield* dispatchThreadMutation(
+          command,
+          events,
+          effects,
+          onCommit,
+          accountMoveBoundary,
+        );
         break;
       case "thread.pull-request-watch.sync":
         yield* dispatchPullRequestWatchSync(command, events, effects);
@@ -13797,7 +13885,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (left, right) =>
                 DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
             )[0]?.lastError ?? null;
-        if (usageLimitBlockedRun(projection.runs, projection.turnItems, sessionError) !== null) {
+        if (
+          usageLimitBlockedRun(projection.runs, projection.turnItems, sessionError)
+            ?.providerInstanceId === projection.thread.providerInstanceId
+        ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
@@ -13970,6 +14061,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
       readonly queuedRunId: RunId;
     },
+    accountMoveBoundary?: AccountMoveBoundary,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
     yield* Effect.annotateCurrentSpan({
       "orchestration_v2.command_id": command.commandId,
@@ -14082,12 +14174,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    const plan = yield* dispatchOnce(command).pipe(
+    const plan = yield* dispatchOnce(command, accountMoveBoundary).pipe(
       Effect.flatMap((planned) =>
         // A settle that finds the provider already ended everything, or a
         // stop that finds nothing running, has nothing to record. That is
         // its expected outcome, not a failure.
         planned.events.length > 0 ||
+        ((command.type === "thread.model-selection.set" || command.type === "provider.switch") &&
+          command.switchNow !== undefined) ||
         isUnobservedAcknowledgement(command) ||
         (command.type === "message.dispatch" && command.threadSendCompletion === true) ||
         command.type === "thread.background-work.settle" ||
@@ -14197,9 +14291,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: commandThreadId(command),
         commandType: command.type,
         acceptedAt,
-        ...(command.type === "thread.archive" && command.move !== undefined
-          ? { moveRevision: command.move.revision }
-          : {}),
         ...(linkActor === undefined ? {} : { linkActor }),
         ...(steerGuard === undefined ? {} : { steerGuard }),
         events: plan.events,
@@ -14297,6 +14388,100 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } satisfies OrchestratorV2DispatchResult;
   });
 
+  const syncPendingAccountMove = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    before: OrchestrationV2AppThread["pendingAccountMove"],
+    endedRunId?: RunId,
+  ) {
+    const thread = yield* projectionStore
+      .getThread(threadId)
+      .pipe(Effect.orElseSucceed(() => null));
+    const pending =
+      thread?.archivedAt === null && thread.deletedAt === null
+        ? thread.pendingAccountMove
+        : undefined;
+    const hasDeadline = accountMoveHasDeadline(pending);
+    if (pending?.requestId !== before?.requestId || !hasDeadline) {
+      const deadline = accountMoveDeadlines.get(threadId);
+      if (deadline) {
+        accountMoveDeadlines.delete(threadId);
+        yield* Deferred.succeed(deadline, undefined);
+      }
+    }
+    if (!pending) {
+      pendingAccountMoveThreads.delete(threadId);
+      if (before)
+        yield* startNextQueuedRun(
+          threadId,
+          endedRunId === undefined ? undefined : { endedRunId, failedRunId: endedRunId },
+        ).pipe(Effect.ignore);
+      return;
+    }
+    if (
+      hasDeadline &&
+      (before?.requestId !== pending.requestId || !accountMoveHasDeadline(before))
+    ) {
+      const now = yield* Clock.currentTimeMillis;
+      const cancelled = yield* Deferred.make<void>();
+      accountMoveDeadlines.set(threadId, cancelled);
+      yield* Effect.raceFirst(
+        Effect.sleep(Math.max(0, pending.requestedAtMs + ACCOUNT_MOVE_COMMAND_WAIT_MS - now)).pipe(
+          Effect.as(true),
+        ),
+        Deferred.await(cancelled).pipe(Effect.as(false)),
+      ).pipe(
+        Effect.flatMap((expired) =>
+          expired
+            ? checkPendingAccountMove(threadId, { type: "deadline" }, "deadline", pending.requestId)
+            : Effect.void,
+        ),
+        Effect.catchCause(() =>
+          Effect.logWarning("Failed to apply account move at its deadline", { threadId }),
+        ),
+        Effect.forkIn(accountMoveScope),
+      );
+    }
+  });
+
+  const checkPendingAccountMove = (
+    threadId: ThreadId,
+    boundary: AccountMoveBoundary,
+    triggerId: string,
+    requestId?: CommandId,
+  ): Effect.Effect<void, OrchestratorV2Error> =>
+    threadDispatch.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const thread = yield* projectionStore
+          .getThread(threadId)
+          .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+        const pending = thread.pendingAccountMove;
+        if (
+          !pending ||
+          thread.archivedAt !== null ||
+          thread.deletedAt !== null ||
+          (requestId !== undefined && pending.requestId !== requestId)
+        )
+          return;
+        yield* dispatchWithReceiptEffect(
+          {
+            type: "thread.model-selection.set",
+            threadId,
+            commandId: CommandId.make(`command:account-move:${pending.requestId}:${triggerId}`),
+            modelSelection: pending.modelSelection,
+            switchNow: pending.requestId,
+          },
+          undefined,
+          boundary,
+        );
+        yield* syncPendingAccountMove(
+          threadId,
+          pending,
+          boundary.type === "turn" ? boundary.runId : undefined,
+        );
+      }),
+    );
+
   // Typed: a Stop settles through finalizeAppOwnedSubagent, which dispatches in turn.
   const dispatchWithReceipt: OrchestratorV2Shape["dispatch"] = (command) =>
     Effect.gen(function* () {
@@ -14315,7 +14500,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return { sequence: 0, storedEvents: [] } satisfies OrchestratorV2DispatchResult;
           }
-          const result = yield* dispatchWithReceiptEffect(command);
+          const choosingAccount =
+            command.type === "thread.model-selection.set" || command.type === "provider.switch";
+          const threadId = commandThreadId(command);
+          const result =
+            choosingAccount ||
+            ((command.type === "message.dispatch" ||
+              command.type === "queued-message.promote-to-steer" ||
+              command.type === "thread.archive" ||
+              command.type === "thread.delete" ||
+              command.type === "thread.settle") &&
+              pendingAccountMoveThreads.has(threadId))
+              ? yield* Effect.gen(function* () {
+                  if (choosingAccount) pendingAccountMoveThreads.add(threadId);
+                  const before = (yield* projectionStore
+                    .getThread(threadId)
+                    .pipe(Effect.orElseSucceed(() => null)))?.pendingAccountMove;
+                  return yield* dispatchWithReceiptEffect(command).pipe(
+                    Effect.ensuring(syncPendingAccountMove(threadId, before)),
+                  );
+                })
+              : yield* dispatchWithReceiptEffect(command);
           if (
             command.type === "thread.stop" ||
             command.type === "thread.archive" ||
@@ -14696,6 +14901,56 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // below. Replaying the full event table on every server start delays live
   // queue promotion in proportion to the lifetime size of the database.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);
+  const checkAccountMoveStep = (
+    stored: OrchestrationV2StoredEvent,
+    boundary: AccountMoveBoundary,
+  ) =>
+    checkPendingAccountMove(stored.event.threadId, boundary, String(stored.sequence)).pipe(
+      Effect.catchCause(() =>
+        Effect.logWarning("Failed to advance pending account move", {
+          threadId: stored.event.threadId,
+        }),
+      ),
+    );
+
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "turn-item.updated" })
+    .pipe(
+      Stream.runForEach((stored) => {
+        const event = stored.event;
+        if (event.type !== "turn-item.updated" || !pendingAccountMoveThreads.has(event.threadId))
+          return Effect.void;
+        const boundary = accountMoveItemBoundary(event.payload, event.occurredAt);
+        return boundary === undefined
+          ? Effect.void
+          : reactInThreadOrder(event.threadId, checkAccountMoveStep(stored, boundary));
+      }),
+      Effect.forkIn(accountMoveScope),
+    );
+
+  for (const eventType of ["provider-session.updated", "provider-session.detached"] as const) {
+    yield* eventSink.stream({ afterSequence: terminalEventsAfterSequence, eventType }).pipe(
+      Stream.runForEach((stored) => {
+        const event = stored.event;
+        if (!pendingAccountMoveThreads.has(event.threadId)) return Effect.void;
+        const sessionId =
+          event.type === "provider-session.detached"
+            ? event.payload.providerSessionId
+            : event.type === "provider-session.updated" &&
+                (event.payload.status === "stopped" || event.payload.status === "error")
+              ? event.payload.id
+              : undefined;
+        return sessionId === undefined
+          ? Effect.void
+          : reactInThreadOrder(
+              event.threadId,
+              checkAccountMoveStep(stored, { type: "session-ended", providerSessionId: sessionId }),
+            );
+      }),
+      Effect.forkIn(accountMoveScope),
+    );
+  }
+
   // Queue promotion can wait on a provider or a thread lock. Subscribe to run
   // updates before buffering so that wait never retains unrelated tool bodies.
   yield* eventSink
@@ -14706,6 +14961,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           stored.event.type === "run.updated" &&
           !String(stored.commandId).startsWith("command:runtime-reconcile:") &&
           (stored.event.payload.status === "queued" ||
+            (stored.event.payload.status === "waiting" &&
+              pendingAccountMoveThreads.has(stored.event.threadId)) ||
             (stored.event.payload.status === "starting" &&
               pendingSteerThreads.has(stored.event.threadId)) ||
             stored.event.payload.status === "completed" ||
@@ -14724,7 +14981,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               yield* threadDispatch.withLock(threadId, refreshPendingSteerThread(threadId));
             }
             if (stored.event.payload.status === "queued") yield* refreshQueuedChildParent(threadId);
-            else if (stored.event.payload.status !== "starting") yield* handleTerminalRun(stored);
+            else if (stored.event.payload.status !== "starting") {
+              if (pendingAccountMoveThreads.has(threadId))
+                yield* checkAccountMoveStep(stored, {
+                  type: "turn",
+                  runId: stored.event.payload.id,
+                });
+              if (stored.event.payload.status !== "waiting") yield* handleTerminalRun(stored);
+            }
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Failed to react to V2 run update", {
@@ -14841,12 +15105,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         if (stored.event.type !== "provider-thread.updated") return Effect.void;
         const providerThread = stored.event.payload;
         const roster = providerThread.pendingBackgroundTasks ?? [];
+        const previousRoster = rosteredProviderThreads.get(providerThread.id);
+        const endedCommands = pendingAccountMoveThreads.has(stored.event.threadId)
+          ? previousRoster?.filter(
+              (task) =>
+                task.kind === "command" &&
+                !roster.some((remaining) => remaining.taskId === task.taskId),
+            )
+          : undefined;
+        const moveCheck = endedCommands?.length
+          ? reactInThreadOrder(
+              stored.event.threadId,
+              checkAccountMoveStep(stored, {
+                type: "command",
+                runId: null,
+                providerThreadId: providerThread.id,
+                at: stored.event.occurredAt,
+                wakesAgent: endedCommands.some((task) =>
+                  rosterTaskWakesAgent(task, providerThread.driver),
+                ),
+              }),
+            )
+          : Effect.void;
         if (roster.length > 0) {
           rosteredProviderThreads.set(providerThread.id, roster);
-          return Effect.void;
+          return moveCheck;
         }
         const ended = rosteredProviderThreads.get(providerThread.id);
-        if (ended === undefined) return Effect.void;
+        if (ended === undefined) return moveCheck;
         rosteredProviderThreads.delete(providerThread.id);
         const threadId = stored.event.threadId;
         const hold = ended.some((task) => rosterTaskWakesAgent(task, providerThread.driver))
@@ -14859,14 +15145,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
             )
           : Effect.void;
-        return reactInThreadOrder(
-          threadId,
-          Effect.andThen(hold, settleAppOwnedSubagent(threadId)).pipe(
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Failed to settle a task whose background work ended", {
-                threadId,
-                cause,
-              }),
+        return Effect.andThen(
+          moveCheck,
+          reactInThreadOrder(
+            threadId,
+            Effect.andThen(hold, settleAppOwnedSubagent(threadId)).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to settle a task whose background work ended", {
+                  threadId,
+                  cause,
+                }),
+              ),
             ),
           ),
         );

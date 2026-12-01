@@ -20,6 +20,7 @@ const loaders = {
   gemini: () => import("./harnessMascotAssets/gemini"),
   glm: () => import("./harnessMascotAssets/glm"),
   minimax: () => import("./harnessMascotAssets/minimax"),
+  step: () => import("./harnessMascotAssets/step"),
   devin: () => import("./harnessMascotAssets/devin"),
 };
 export function loadHarnessMascotAssets(id: HarnessMascotId): Promise<HarnessMascotAssetData> {

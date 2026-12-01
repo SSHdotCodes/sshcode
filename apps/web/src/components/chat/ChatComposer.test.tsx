@@ -2,6 +2,7 @@
 import {
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
+  ProviderDriverKind,
   RuntimeRequestId,
   ThreadId,
   type WorkflowDefinition,
@@ -47,6 +48,7 @@ vi.mock("../workflows/useWorkflows", async (importOriginal) => {
 
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { ChatComposer, ComposerFooterModeControls, type ChatComposerProps } from "./ChatComposer";
+import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { runtimeModeConfig } from "./runtimeModeConfig";
 import { KeptChatPane } from "./KeptChatPane";
 
@@ -261,6 +263,7 @@ it("names the permission mode only when the chat is not in the default mode", as
           showInteractionModeToggle={false}
           interactionMode="default"
           runtimeMode={runtimeMode}
+          providerDriver={ProviderDriverKind.make("codex")}
           defaultRuntimeMode="full-access"
           runtimeModeOptions={modes}
           onToggleInteractionMode={() => undefined}
@@ -277,6 +280,47 @@ it("names the permission mode only when the chat is not in the default mode", as
 
   await render("approval-required");
   expect(label()?.textContent).toBe(runtimeModeConfig["approval-required"].label);
+});
+
+it.each([
+  [
+    "Codex inline picker",
+    ComposerFooterModeControls,
+    "codex",
+    "Codex sandbox: commands can read, not write.",
+  ],
+  [
+    "Claude overflow picker",
+    CompactComposerControlsMenu,
+    "claudeAgent",
+    "Approvals only; SSHCode adds no OS sandbox.",
+  ],
+] as const)("shows the enforcement line in the %s", async (_, Picker, driver, line) => {
+  await act(async () =>
+    root.render(
+      <Picker
+        showInteractionModeToggle={false}
+        interactionMode="default"
+        runtimeMode="approval-required"
+        providerDriver={ProviderDriverKind.make(driver)}
+        runtimeModeOptions={[
+          { mode: "approval-required", ...runtimeModeConfig["approval-required"] },
+          { mode: "full-access", ...runtimeModeConfig["full-access"] },
+        ]}
+        onToggleInteractionMode={noop}
+        onRuntimeModeChange={noop}
+      />,
+    ),
+  );
+
+  const trigger = host.querySelector<HTMLButtonElement>('[data-composer-shortcut="composer.mode"]');
+  expect(trigger).not.toBeNull();
+  await act(async () => trigger?.click());
+
+  const options = [...document.querySelectorAll('[role="option"], [role="menuitemradio"]')];
+  const supervised = options.find((option) => option.textContent?.includes("Supervised"));
+  expect(supervised?.textContent).toContain(runtimeModeConfig["approval-required"].description);
+  expect(supervised?.textContent).toContain(line);
 });
 
 it("opens for a live question without replaying the entrance when switching back", async () => {

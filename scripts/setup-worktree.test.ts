@@ -38,6 +38,10 @@ it.each([
       NodePath.join(import.meta.dirname, "setup-worktree.ts"),
       NodePath.join(scripts, "setup-worktree.mts"),
     );
+    NodeFS.copyFileSync(
+      NodePath.join(import.meta.dirname, "configure-worktree-hooks.ts"),
+      NodePath.join(scripts, "configure-worktree-hooks.ts"),
+    );
     NodeFS.writeFileSync(
       NodePath.join(bin, "vp"),
       '#!/bin/sh\n[ "$1" = --version ] || touch installed\n',

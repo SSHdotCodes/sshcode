@@ -533,6 +533,25 @@ describe("family inventories and late metadata", () => {
   });
   const model = (slug: string) => ({ slug, name: slug, isCustom: false, capabilities: null });
 
+  it("recognizes StepFun while retaining the family used by existing Step model rankings", async () => {
+    const { modelRankingCatalog } = await import("./modelRankings.ts");
+    const gateway = snapshot("opencode", [
+      { ...model("openrouter/stepfun/step-5"), subProvider: "OpenRouter" },
+    ]);
+    const step = {
+      ...snapshot("stepCode", [{ ...model("step/step-5"), subProvider: "step" }]),
+      driver: ProviderDriverKind.make("stepCode"),
+    };
+    expect(
+      modelRankingCatalog(DEFAULT_SERVER_SETTINGS, [gateway, step]).map(
+        ({ family, previousFamily }) => [family, previousFamily],
+      ),
+    ).toEqual([
+      ["step", "provider:OpenRouter"],
+      ["step", "provider:step"],
+    ]);
+  });
+
   it("files registry and Claude-compatible models by maker and retires older releases", async () => {
     const {
       modelRankingFamily,

@@ -1,4 +1,5 @@
 import type { ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts";
+import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 
 export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
   readonly mode: RuntimeMode;
@@ -29,10 +30,16 @@ export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
 
 export function runtimeModeChoicesForSupportedModes(
   supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined,
+  driver: string | undefined,
 ) {
-  return supportedRuntimeModes && supportedRuntimeModes.length > 0
-    ? RUNTIME_MODE_CHOICES.filter((choice) => supportedRuntimeModes.includes(choice.mode))
-    : RUNTIME_MODE_CHOICES;
+  const choices =
+    supportedRuntimeModes && supportedRuntimeModes.length > 0
+      ? RUNTIME_MODE_CHOICES.filter((choice) => supportedRuntimeModes.includes(choice.mode))
+      : RUNTIME_MODE_CHOICES;
+  return choices.map((choice) => ({
+    ...choice,
+    enforcement: runtimeModeEnforcementLabel(driver, choice.mode),
+  }));
 }
 
 export function compatibleRuntimeModeForChoices(

@@ -34,26 +34,28 @@ SSH-managed launch persistence stay unchanged either way.
 
 ### Traces
 
-Completed spans are written as NDJSON records to `serverTracePath`. The default depends on how the
+Completed spans, and warning-or-higher server logs made outside a span, are written as NDJSON records to `serverTracePath`. The default depends on how the
 server starts: production and explicitly configured homes use
 `<home>/userdata/logs/server.trace.ndjson` (so `~/.t3/userdata/...` by default, or
 `/custom/path/userdata/...` with `--home-dir /custom/path`), a linked worktree dev run uses
 `<worktree>/.t3/userdata/logs/server.trace.ndjson`, and an implicit dev run outside a linked
 worktree uses `~/.t3/dev/logs/server.trace.ndjson`.
 
-Important fields common to both record types:
+Important fields:
 
-- `type`: `effect-span` or `otlp-span`
-- `name`: span name
-- `traceId`, `spanId`, `parentSpanId`: correlation
-- `durationMs`: elapsed time
+- `type`: `effect-span`, `otlp-span`, or `log`
+- `name`: span name or log message
+- `traceId`, `spanId`, `parentSpanId`: correlation (`log` records have no parent)
+- `durationMs`: elapsed time (`0` for logs)
 - `attributes`: structured context
-- `events`: embedded logs and custom events
+- `events`: embedded logs and custom events (always empty on `log` records)
 
 `effect-span` records also contain `exit` with `Success`, `Failure`, or `Interrupted`. `otlp-span`
-records instead carry OTLP resource, scope, and optional status fields.
+records instead carry OTLP resource, scope, and optional status fields. A `log` record is a
+warning-or-higher server message logged without an active span; messages inside a span remain span
+events and are not duplicated.
 
-The `TraceRecord`, `EffectTraceRecord`, and `OtlpTraceRecord` schemas live in
+The `TraceRecord`, `EffectTraceRecord`, `OtlpTraceRecord`, and `LogTraceRecord` schemas live in
 `packages/shared/src/observability.ts`.
 
 SQL statement spans (named `sqlite`) and `sql.transaction` spans carry `db.connection` and

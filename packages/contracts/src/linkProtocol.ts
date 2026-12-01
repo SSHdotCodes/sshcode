@@ -20,8 +20,9 @@ export const LINK_CAPABILITIES = {
   msg: "msg/1",
   facts: "facts/1",
   filesRead: "files.read/1",
+  filesWrite: "files.write/1",
 } as const;
-/** Capabilities a stage 1 build lists in `hello` and `welcome`. */
+/** Capabilities this build lists in `hello` and `welcome`. */
 export const LINK_BUILD_CAPABILITIES: ReadonlyArray<string> = Object.values(LINK_CAPABILITIES);
 
 /**
@@ -152,6 +153,42 @@ export const LinkFileSearchArgs = Schema.Struct({
 });
 export type LinkFileSearchArgs = typeof LinkFileSearchArgs.Type;
 
+const LinkFileVersion = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/u));
+
+export const LinkFileWriteArgs = Schema.Union([
+  Schema.Struct({
+    path: LinkFilePath,
+    baseVersion: Schema.NullOr(LinkFileVersion),
+    content: Schema.String,
+    delete: Schema.optionalKey(Schema.Never),
+  }),
+  Schema.Struct({
+    path: LinkFilePath,
+    baseVersion: LinkFileVersion,
+    delete: Schema.Literal(true),
+    content: Schema.optionalKey(Schema.Never),
+  }),
+]);
+export type LinkFileWriteArgs = typeof LinkFileWriteArgs.Type;
+
+// JSON escapes can exceed the frame limit for legal UTF-8 content. A base64 representation
+// carries the same bytes when that would happen.
+const LinkFileWriteWireArgs = Schema.Union([
+  LinkFileWriteArgs,
+  Schema.Struct({
+    path: LinkFilePath,
+    baseVersion: Schema.NullOr(LinkFileVersion),
+    contentBase64: Schema.String.check(
+      Schema.isMaxLength(Math.ceil(LINK_LIMITS.writeFileBytes / 3) * 4),
+    ),
+    content: Schema.optionalKey(Schema.Never),
+    delete: Schema.optionalKey(Schema.Never),
+  }),
+]);
+
+export const LinkFileWriteResult = Schema.Struct({ version: Schema.NullOr(LinkFileVersion) });
+export type LinkFileWriteResult = typeof LinkFileWriteResult.Type;
+
 export const LinkFileFrame = Schema.Union([
   Schema.Struct({
     t: frameType("file"),
@@ -170,6 +207,12 @@ export const LinkFileFrame = Schema.Union([
     id: LinkFrameId,
     op: Schema.Literal("search"),
     args: LinkFileSearchArgs,
+  }),
+  Schema.Struct({
+    t: frameType("file"),
+    id: LinkFrameId,
+    op: Schema.Literal("write"),
+    args: LinkFileWriteWireArgs,
   }),
 ]);
 
@@ -218,7 +261,12 @@ export const LinkFileResFrame = Schema.Union([
     t: frameType("file-res"),
     id: LinkFrameId,
     ok: Schema.Literal(true),
-    result: Schema.Union([LinkFileListResult, LinkFileReadResult, LinkFileSearchResult]),
+    result: Schema.Union([
+      LinkFileListResult,
+      LinkFileReadResult,
+      LinkFileSearchResult,
+      LinkFileWriteResult,
+    ]),
   }),
   Schema.Struct({
     t: frameType("file-res"),
@@ -277,4 +325,5 @@ export const LINK_FILE_OP_CAPABILITY: Record<LinkFileOp, string> = {
   list: LINK_CAPABILITIES.filesRead,
   read: LINK_CAPABILITIES.filesRead,
   search: LINK_CAPABILITIES.filesRead,
+  write: LINK_CAPABILITIES.filesWrite,
 };

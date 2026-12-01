@@ -24,6 +24,7 @@ import { baseDirFlag, DurationFromString, traceFileConfig, traceMaxFilesConfig }
 const decodeTraceSpanLine = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
+      type: Schema.optional(Schema.String),
       name: Schema.String,
       durationMs: Schema.Finite,
       endTimeUnixNano: Schema.FiniteFromString,
@@ -65,7 +66,10 @@ export function makeTraceSpanSummary(sinceMs = -Infinity) {
   const addLine = (line: string) => {
     if (line.trim().length === 0) return;
     const span = Option.getOrUndefined(decodeTraceSpanLine(line));
-    if (span === undefined) {
+    if (
+      span === undefined ||
+      (span.type !== undefined && span.type !== "effect-span" && span.type !== "otlp-span")
+    ) {
       skippedLineCount += 1;
       return;
     }

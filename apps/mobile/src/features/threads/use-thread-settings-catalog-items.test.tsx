@@ -1,14 +1,20 @@
 // @vitest-environment jsdom
 import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerConfig,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("expo-sqlite/kv-store", () => ({
   default: { getItemSync: vi.fn(() => null), setItemSync: vi.fn() },
 }));
 
-import type { ModelOption } from "../../lib/modelOptions";
+import { buildModelOptions, groupByProvider, type ModelOption } from "../../lib/modelOptions";
 import { buildModelOptionMakerCatalog } from "./modelMakerCatalog";
 import {
   useThreadSettingsCatalogItems,
@@ -88,6 +94,120 @@ afterEach(() => {
 });
 
 describe("useThreadSettingsCatalogItems", () => {
+  it("offers every detected Step Code model and stages Step 5 on the Step Plan", () => {
+    const provider = (
+      id: string,
+      displayName: string,
+      models: ServerProvider["models"],
+    ): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      driver: ProviderDriverKind.make(id),
+      displayName,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-11-30T00:00:00.000Z",
+      models,
+      slashCommands: [],
+      skills: [],
+    });
+    const model = (slug: string, name: string, subProvider?: string) => ({
+      slug,
+      name,
+      subProvider,
+      isCustom: false,
+      capabilities: null,
+    });
+    const gateway = provider("opencode", "OpenCode", [
+      model("opencode-go/step-5", "Step 5", "OpenCode Go"),
+      model("openrouter/stepfun/step-5", "Step 5", "OpenRouter"),
+    ]);
+    const step = provider("stepCode", "Step Code", [
+      model("default", "Step Code default"),
+      ...[
+        "step-3.7-flash",
+        "step-3.5-flash-2603",
+        "step-3.5-flash",
+        "step-5",
+        "step-5-preview",
+      ].map((id) => model(`step/${id}`, id, "step")),
+    ]);
+    const providers = [gateway, step];
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [gateway.instanceId]: { driver: gateway.driver, config: { enabled: true } },
+      },
+    };
+    const options = buildModelOptions(
+      { settings, providers } as unknown as ServerConfig,
+      null,
+      undefined,
+      null,
+    );
+    const catalog = buildModelOptionMakerCatalog(options, {
+      providers,
+      providerInstances: settings.providerInstances,
+    });
+    const step5 = catalog.groups
+      .flatMap(({ models }) => models)
+      .find(({ name }) => name === "Step 5");
+    const session: ThreadSettingsCatalogSession = {
+      providers,
+      accountSession: { now: NOW, instanceId: null, balance: true, selection: null },
+      makerGroups: catalog.groups,
+      providerGroups: groupByProvider(options),
+      displayedOption: null,
+      routeMemory: step5
+        ? {
+            [step5.key]: { instanceId: gateway.instanceId, slug: "opencode-go/step-5" },
+          }
+        : {},
+      favoriteKeys: new Set(),
+      isApplied: () => false,
+      isDisplayed: () => false,
+      manageHidden: false,
+      providerExpansionOverrides: new Set(),
+      providerFilter: "maker:stepfun",
+      searchQuery: "",
+      showLegacy: false,
+    };
+    act(() => root.render(<Probe session={session} />));
+    expect(latestItems.find((item) => item.kind === "provider")).toMatchObject({
+      provider: { label: "StepFun", driver: "stepCode", modelCount: 6 },
+    });
+    const rows = latestItems.filter((item) => item.kind === "model");
+    expect(rows.map(({ option }) => option.label)).toEqual(
+      expect.arrayContaining([
+        "Step Code default",
+        "Step 5",
+        "Step 5 Preview",
+        "Step 3.7 Flash",
+        "Step 3.5 Flash",
+        "Step 3.5 Flash 2603",
+      ]),
+    );
+    const selection = { instanceId: step.instanceId, model: "step/step-5" };
+    const step5Row = rows.find(({ option }) => option.label === "Step 5");
+    expect(step5Row?.option.selection).toEqual(selection);
+    expect(step5Row?.routes?.map((route) => route.selection)).toEqual([
+      selection,
+      { instanceId: gateway.instanceId, model: "opencode-go/step-5" },
+      { instanceId: gateway.instanceId, model: "openrouter/stepfun/step-5" },
+    ]);
+    act(() =>
+      root.render(<Probe session={{ ...session, providerFilter: null, searchQuery: "step-5" }} />),
+    );
+    expect(
+      latestItems.find((item) => item.kind === "model" && item.option.label === "Step 5"),
+    ).toMatchObject({
+      option: { selection },
+    });
+  });
+
   it("updates model rows when account limits or the staged account/route change", () => {
     const first = makeAccount("claudeAgent", "Max 1", 90);
     const second = makeAccount("claudeAgent_max2", "Max 2", 10);

@@ -64,7 +64,7 @@ it("shows the exact request-card facts, match code and Cloudflare warning", () =
   );
   expect(host.textContent).toContain("Link request");
   expect(host.textContent).toContain("Studio Mac · GPT-5.2");
-  expect(host.textContent).toContain("Their folder: “sshcode” (readable)");
+  expect(host.textContent).toContain("Their folder: “sshcode” (Read)");
   expect(host.textContent).toContain("4821");
   expect(host.textContent).toContain(
     "Compare this code with the other person by phone or message. Links to other computers go through Cloudflare and are not end-to-end encrypted; the code shows the right person pasted your invite, not that nobody can read the traffic.",
@@ -73,6 +73,22 @@ it("shows the exact request-card facts, match code and Cloudflare warning", () =
     "Decline",
     "Approve",
   ]);
+});
+
+it("shows the write warning on the phone approval card", () => {
+  act(() =>
+    root.render(
+      <RemoteLinkRequestCard
+        remote={{ ...remote, policy: { ...remote.policy, folderWrite: true } }}
+        onApprove={() => {}}
+        onDecline={() => {}}
+      />,
+    ),
+  );
+  expect(host.textContent).toContain(
+    "blocks hidden files, agent settings, secrets, and ignored files",
+  );
+  expect(host.textContent).toContain("Source and build files can be changed");
 });
 
 it("marks control characters in held text with visibleGuestPrompt and keeps the exact warning", () => {

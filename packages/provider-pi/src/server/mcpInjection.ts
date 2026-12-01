@@ -1,3 +1,4 @@
+import { PI_FLAVOR, STEP_CODE_FLAVOR, stepCodeQuietEnvironment, type PiFlavor } from "./flavor.ts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -35,6 +36,22 @@ const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
   "--version",
   "-v",
 ]);
+
+const RESERVED_STEP_LAUNCH_ARGUMENTS = new Set([
+  "--approval-mode",
+  "--cwd",
+  "--include-live-events",
+  "--non-interactive-approval",
+  "--non-interactive-denial",
+  "--plan",
+  "--plan-review-surface",
+  "--sdk-stdio",
+  "--tool-override",
+]);
+
+const STEP_FILE_CHANGE_TOOLS = ["write_file", "edit_file"] as const;
+export const isStepFileChangeTool = (name: string) =>
+  STEP_FILE_CHANGE_TOOLS.some((tool) => tool === name);
 
 const PI_ARGUMENTS_WITH_VALUES = new Set([
   "--api-key",
@@ -86,8 +103,12 @@ export type PiLaunchArgsResolution =
   | { readonly ok: true; readonly args: ReadonlyArray<string> }
   | { readonly ok: false; readonly message: string };
 
-function reservedPiArgument(arg: string): string | undefined {
-  for (const reserved of RESERVED_PI_LAUNCH_ARGUMENTS) {
+function reservedPiArgument(arg: string, flavor: PiFlavor): string | undefined {
+  const reservedArgs =
+    flavor === STEP_CODE_FLAVOR
+      ? [...RESERVED_PI_LAUNCH_ARGUMENTS, ...RESERVED_STEP_LAUNCH_ARGUMENTS]
+      : RESERVED_PI_LAUNCH_ARGUMENTS;
+  for (const reserved of reservedArgs) {
     if (arg === reserved || (reserved.startsWith("--") && arg.startsWith(`${reserved}=`))) {
       return reserved;
     }
@@ -109,7 +130,10 @@ function normalizePiBuiltInEqualsArguments(args: ReadonlyArray<string>): Readonl
  * storage. T3 owns RPC mode and session identity, so arguments that select a
  * different execution mode or native session are rejected before spawn.
  */
-export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution {
+export function resolvePiLaunchArgs(
+  launchArgs: string,
+  flavor: PiFlavor = PI_FLAVOR,
+): PiLaunchArgsResolution {
   // Pi parses equals-form tokens only as extension flags, even when their name
   // matches a built-in option. Split known built-ins while leaving arbitrary
   // extension flags in their native form.
@@ -119,23 +143,26 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === undefined) continue;
-    const reserved = reservedPiArgument(arg);
+    const reserved = reservedPiArgument(arg, flavor);
     if (reserved !== undefined) {
       return {
         ok: false,
-        message: `Pi launch argument '${reserved}' is controlled by SSHCode and cannot be overridden.`,
+        message: `${flavor.label} launch argument '${reserved}' is controlled by SSHCode and cannot be overridden.`,
       };
     }
     if (arg === "--") {
       return {
         ok: false,
-        message: "Pi launch arguments cannot include positional prompts.",
+        message: `${flavor.label} launch arguments cannot include positional prompts.`,
       };
     }
     if (PI_ARGUMENTS_WITH_VALUES.has(arg)) {
       const value = args[index + 1];
-      if (value === undefined) {
-        return { ok: false, message: `Pi launch argument '${arg}' requires a value.` };
+      if (
+        value === undefined ||
+        (flavor === STEP_CODE_FLAVOR && reservedPiArgument(value, flavor))
+      ) {
+        return { ok: false, message: `${flavor.label} launch argument '${arg}' requires a value.` };
       }
       if (arg === "--provider") hasProvider = true;
       if (arg === "--model") hasModel = true;
@@ -158,18 +185,24 @@ export function resolvePiLaunchArgs(launchArgs: string): PiLaunchArgsResolution 
       continue;
     }
     if (arg.startsWith("-")) {
-      return { ok: false, message: `Pi launch argument '${arg}' is not supported by SSHCode.` };
+      return {
+        ok: false,
+        message: `${flavor.label} launch argument '${arg}' is not supported by SSHCode.`,
+      };
     }
     return {
       ok: false,
-      message: `Pi launch arguments cannot include positional prompt '${arg}'.`,
+      message: `${flavor.label} launch arguments cannot include positional prompt '${arg}'.`,
     };
   }
   // Pi 1.0 exits at startup on `--provider` without `--model`; older versions
   // silently ran another provider's default model. Rejecting it here makes
   // every spawn site report the reason instead of a bare exit code.
   if (hasProvider && !hasModel) {
-    return { ok: false, message: "Pi launch argument '--provider' requires '--model'." };
+    return {
+      ok: false,
+      message: `${flavor.label} launch argument '--provider' requires '--model'.`,
+    };
   }
   return { ok: true, args };
 }
@@ -254,6 +287,7 @@ export const materializePiT3McpExtension = Effect.fn("materializePiT3McpExtensio
 
 export function buildPiRpcLaunch(input: {
   readonly launchArgs: ReadonlyArray<string>;
+  readonly flavor?: PiFlavor;
   readonly environment: NodeJS.ProcessEnv;
   readonly mcpSession: McpProviderSessionConfig | undefined;
   readonly extensionPath: string | undefined;
@@ -281,11 +315,31 @@ export function buildPiRpcLaunch(input: {
       : input.launchArgs;
   const launchArgs =
     input.disableTools === true ? withoutToolSelectionArgs(extensionSafeArgs) : extensionSafeArgs;
+  const stepCode = input.flavor === STEP_CODE_FLAVOR;
+  const fullAccess = input.runtimeMode === "full-access";
+  const auto = input.runtimeMode === "auto";
   const args = [
     "--mode",
     "rpc",
+    ...(stepCode ? ["--no-update-check", "--include-live-events"] : []),
     ...(input.ephemeral === true ? ["--no-session"] : []),
     ...launchArgs,
+    ...(stepCode
+      ? [
+          // The low-level auto flag takes precedence over Step's Full Access preset.
+          ...(fullAccess ? [] : ["--approval-mode", auto ? "auto" : "confirm"]),
+          "--non-interactive-approval",
+          fullAccess || auto ? "allow" : "deny",
+          "--non-interactive-denial",
+          "continue",
+          "--tool-override",
+          "exit_plan_mode=allow",
+          ...(input.runtimeMode === "auto-accept-edits"
+            ? STEP_FILE_CHANGE_TOOLS.flatMap((name) => ["--tool-override", `${name}=allow`])
+            : []),
+          ...(hasT3Extension ? ["--plan-review-surface"] : []),
+        ]
+      : []),
     // Restrictions follow user launch args so a configured --tools or
     // --extension cannot silently re-enable unattended text-generation code.
     ...(input.disableExtensions === true ? ["--no-extensions"] : []),
@@ -298,8 +352,10 @@ export function buildPiRpcLaunch(input: {
   ) {
     args.push("--extension", input.extensionPath);
   }
-  const environment = { ...input.environment };
-  // These values belong to the current SSHCode session. Never let a Pi child reuse
+  const environment = stepCode
+    ? stepCodeQuietEnvironment(input.environment)
+    : { ...input.environment };
+  // These values belong to the current T3 session. Never let a Pi child reuse
   // credentials inherited from the server or a parent provider process.
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
@@ -308,18 +364,27 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_PI_SUBAGENT_ENV];
   delete environment[T3_PI_INSTRUCTIONS_ENV];
   delete environment[T3_PI_TOKENS_LOW_ENV];
+  if (stepCode && fullAccess) delete environment.STEP_APPROVAL_MODE;
 
   return {
     args,
     env: {
       ...environment,
+      ...(stepCode
+        ? {
+            STEP_PERMISSION_PRESET: fullAccess ? "full-access" : auto ? "approve-for-me" : "ask",
+          }
+        : {}),
       ...(hasT3Extension && input.extensionPath !== undefined
         ? { [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
         : {}),
       ...(hasT3Extension && input.runtimeMode !== undefined
         ? {
-            [T3_PI_RUNTIME_MODE_ENV]:
-              input.runtimeMode === "auto" ? "approval-required" : input.runtimeMode,
+            [T3_PI_RUNTIME_MODE_ENV]: stepCode
+              ? "full-access"
+              : input.runtimeMode === "auto"
+                ? "approval-required"
+                : input.runtimeMode,
           }
         : {}),
       ...(hasT3Mcp && input.mcpSession !== undefined

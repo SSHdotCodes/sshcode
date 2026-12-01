@@ -78,8 +78,14 @@ export function piRecordNumber(input: unknown, key: string): number | undefined 
  * Returns null for slugs without a usable separator so callers can reject the
  * selection instead of silently leaving Pi on its configured default.
  */
-export function parsePiModelSlug(slug: string): { provider: string; modelId: string } | null {
+export function parsePiModelSlug(
+  slug: string,
+  defaultProvider?: string,
+): { provider: string; modelId: string } | null {
   const separator = slug.indexOf("/");
+  if (separator === -1 && defaultProvider && slug.length > 0) {
+    return { provider: defaultProvider, modelId: slug };
+  }
   if (separator <= 0 || separator === slug.length - 1) return null;
   return { provider: slug.slice(0, separator), modelId: slug.slice(separator + 1) };
 }

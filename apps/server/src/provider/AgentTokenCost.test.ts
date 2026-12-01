@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import { deferMcpCatalog } from "../mcp/DeferredMcpCatalog.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentTokenCost from "./AgentTokenCost.ts";
@@ -49,6 +50,7 @@ const turns = [
     { usedTokens: 127_108, inputTokens: 9_297_614 },
   ],
   ["grok", "grok_second", "2026-11-28T06:00:00.000Z", undefined],
+  ["stepCode", "stepCode", "2026-11-28T07:00:00.000Z", { usedTokens: 40_000 }],
   [
     "acpRegistry",
     "acpRegistry_devin",
@@ -73,6 +75,7 @@ const layer = AgentTokenCost.layer.pipe(
         provider("opencode", "opencode", "2.0.18"),
         provider("muse", "muse"),
         provider("pi", "pi", "1.0.0"),
+        provider("stepCode", "stepCode", "0.3.6"),
       ]),
     }),
   ),
@@ -81,6 +84,7 @@ const layer = AgentTokenCost.layer.pipe(
       providerInstances: {
         acpRegistry_devin: { driver: "acpRegistry", config: { agentId: "devin" } },
         acpRegistry_kimi_open: { driver: "acpRegistry", config: { agentId: "kimi" } },
+        stepCode: { driver: "stepCode" },
       },
     } as never),
   ),
@@ -96,7 +100,7 @@ const representativeTool = {
 };
 
 const measurementInput = (
-  driver: "opencode" | "muse" | "pi" | "cursor",
+  driver: "opencode" | "muse" | "pi" | "stepCode" | "cursor",
   runtime?: Parameters<typeof AgentTokenCost.agentFixedText>[0]["runtime"],
   tokens: AgentBehaviorLevels["tokens"] = "default",
 ) =>
@@ -180,6 +184,28 @@ describe("AgentTokenCost", () => {
     assert.strictEqual(deferred?.toolBytes, 0);
   });
 
+  it("counts Step Code's extension prompt and the tools SSHCode actually sends it", () => {
+    const tools = [{ ...representativeTool, name: "t3_project_list" }];
+    const fixed = AgentTokenCost.agentFixedText({ ...measurementInput("stepCode"), tools });
+    const rules = orchestrationInstructionsFor(undefined, () => true, false).trim();
+    const runtime = buildRuntimeInstructions({ harness: "Step Code" });
+    const wireTools = deferMcpCatalog(tools) as ReadonlyArray<typeof representativeTool>;
+    assert.deepStrictEqual(fixed, {
+      rulesBytes: bytes(`\n\n${rules}\n\n${runtime}`),
+      toolBytes: bytes(
+        JSON.stringify(
+          wireTools.map(({ name, description, inputSchema }) => ({
+            name: `mcp__t3-code__${name}`,
+            description,
+            inputSchema,
+          })),
+        ),
+      ),
+      toolsLoadOnLookup: true,
+      detail: "what SSHCode sends; Step Code adds its own",
+    });
+  });
+
   it("measures Cursor's first-turn wrapper and runtime addition without the user's words", () => {
     const first = t3OrchestrationPromptForFirstRun({
       prompt: "Continue.",
@@ -238,6 +264,7 @@ describe("AgentTokenCost", () => {
         claudeCode: { turns: 3, typical: 200_000 },
         antigravity: { turns: 1, typical: 127_108 },
         grok: { turns: 1, typical: undefined },
+        stepCode: { turns: 1, typical: 40_000 },
         devin: { turns: 1, typical: 91_623 },
         // Enabled but unused this week: measured, no turns.
         codex: { turns: 0, typical: undefined },
@@ -254,6 +281,9 @@ describe("AgentTokenCost", () => {
         report.harnesses.find((entry) => entry.harness === "pi")?.detail,
         "tools looked up when needed",
       );
+      const step = report.harnesses.find((entry) => entry.harness === "stepCode");
+      assert.strictEqual(step?.detail, "what SSHCode sends; Step Code adds its own");
+      assert.isTrue(step?.default.toolsLoadOnLookup);
       for (const entry of report.harnesses) {
         assert.isTrue(entry.low.fixedTextBytes > 0, entry.harness);
         assert.isTrue(entry.default.fixedTextBytes > entry.low.fixedTextBytes, entry.harness);

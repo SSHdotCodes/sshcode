@@ -284,10 +284,105 @@ describe("pickBestModels", () => {
     );
     const preview = candidates.find((c) => c.key === "preview-x")!;
     const solid = candidates.find((c) => c.key === "solid-1-5")!;
+    const apex = candidates.find((c) => c.key === "apex-2")!;
     expect(preview.label).toBe("Preview X");
-    // The same grade as a benchmarked model reads as that model's quality.
-    expect(preview.quality).toBeCloseTo(solid.quality!, 5);
     expect(preview.benchmarkQuality).toBeUndefined();
+    // Average grades leave every model where its benchmark put it.
+    expect(solid.quality).toBeCloseTo(solid.benchmarkQuality!, 5);
+    // With no benchmark it counts as a typical model: here, halfway between the two measured.
+    expect(preview.quality).toBeCloseTo((apex.quality! + solid.quality!) / 2, 5);
+  });
+
+  it("never lets grades alone win Quality or Value while measured models exist", () => {
+    // The real case: a preview model with no public benchmark and sixteen kind grades on easy
+    // work, beside benchmarked leaders graded on hard work.
+    const { picks, candidates } = pickBestModels(
+      input({
+        routes: [
+          used("apex-2", 400, 4_000_000),
+          used("solid-1.5", 90, 3_000_000),
+          used("preview-x", 1, 3_000_000, { modelLabel: "Preview X" }),
+        ],
+        grades: [
+          {
+            instanceId: "cloud",
+            model: "apex-2",
+            runs: 170,
+            rated: 170,
+            average: 8.7,
+            completed: 170,
+          },
+          {
+            instanceId: "cloud",
+            model: "solid-1.5",
+            runs: 300,
+            rated: 300,
+            average: 8.6,
+            completed: 300,
+          },
+          {
+            instanceId: "cloud",
+            model: "preview-x",
+            runs: 16,
+            rated: 16,
+            average: 9.6,
+            completed: 16,
+          },
+        ],
+      }),
+    );
+    const preview = candidates.find((c) => c.key === "preview-x")!;
+    expect(preview.quality).toBeDefined();
+    expect(preview.quality!).toBeLessThanOrEqual(100);
+    expect(picks.quality.winner?.label).toBe("Apex 2");
+    expect(picks.quality.ranked.map((c) => c.key)).not.toContain("preview-x");
+    expect(picks.value.ranked.map((c) => c.key)).not.toContain("preview-x");
+    // It still competes where a benchmark is not the claim: cost.
+    expect(picks.frugal.ranked.map((c) => c.key)).toContain("preview-x");
+  });
+
+  it("keeps a measured leader on top when everyone's grades are about the same", () => {
+    // Flag-only grading gives most runs the same score: that must not pull the best model
+    // toward the middle or lift a weaker one.
+    const { candidates } = pickBestModels(
+      input({
+        routes: [route("apex-2"), route("solid-1.5"), route("swift-mini")],
+        grades: [
+          {
+            instanceId: "cloud",
+            model: "apex-2",
+            runs: 24,
+            rated: 24,
+            average: 8.5,
+            completed: 24,
+          },
+          {
+            instanceId: "cloud",
+            model: "solid-1.5",
+            runs: 300,
+            rated: 300,
+            average: 8.5,
+            completed: 300,
+          },
+          {
+            instanceId: "cloud",
+            model: "swift-mini",
+            runs: 200,
+            rated: 200,
+            average: 8.5,
+            completed: 200,
+          },
+        ],
+      }),
+    );
+    for (const candidate of candidates) {
+      if (candidate.benchmarkQuality === undefined) continue;
+      const leader = candidates.find((c) => c.key === "apex-2")!;
+      expect(candidate.quality! / leader.quality!).toBeCloseTo(
+        candidate.benchmarkQuality / leader.benchmarkQuality!,
+        5,
+      );
+    }
   });
 
   it("picks value as quality per dollar among models near the best", () => {

@@ -35,6 +35,7 @@ import { workspaceFileRpcHandlers } from "../ws.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
+import { recycledWorktreeRecordName, WARM_WORKTREES_DIRECTORY } from "../worktreesDirectory.ts";
 import * as WorkspaceScope from "./WorkspaceScope.ts";
 
 const TESTED_METHODS = [
@@ -881,6 +882,95 @@ describe("Workspace file-scope confinement", () => {
             assert.isFalse(yield* scope.isReadPathAllowed(danglingLink));
           }
         }).pipe(Effect.provide(scopeLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("WorkspaceScope rejects an unclaimed spare worktree until the pool releases it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scope-spare-base-" });
+      const projectRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-scope-spare-project-" });
+      const configLayer = ServerConfig.layerTest(projectRoot, baseDir);
+      const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(configLayer));
+      yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
+      const worktreesDir = yield* fs.realPath(config.worktreesDir);
+      const spare = path.join(worktreesDir, "repo", "t3-spare");
+      const spareFile = path.join(spare, "README.md");
+      yield* writeFile(spareFile, "spare\n");
+      const marker = path.join(
+        worktreesDir,
+        WARM_WORKTREES_DIRECTORY,
+        recycledWorktreeRecordName(spare, worktreesDir, path)!,
+      );
+      yield* writeFile(marker, "{}");
+
+      const scopeLayer = WorkspaceScope.layer.pipe(
+        Layer.provide(
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([]) }),
+        ),
+        Layer.provide(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadWorktreePaths: () => Effect.succeed([]),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            scratchRoot: Effect.succeed(Option.none()),
+            namedProjectsRoot: path.join(baseDir, "projects"),
+          }),
+        ),
+        Layer.provide(ServerSettings.ServerSettingsService.layerTest({})),
+        Layer.provide(configLayer),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const scope = yield* WorkspaceScope.WorkspaceScope;
+        const err = yield* scope.assertWorkspaceCwd(spare).pipe(Effect.flip);
+        assert.strictEqual(err._tag, "WorkspaceRootOutsideAllowedScopeError");
+        assert.isFalse(yield* scope.isReadPathAllowed(spareFile));
+        // A published claim removes the pool record; the checkout is then an ordinary worktree.
+        yield* fs.remove(marker);
+        assert.strictEqual(yield* scope.assertWorkspaceCwd(spare), spare);
+        assert.isTrue(yield* scope.isReadPathAllowed(spareFile));
+      }).pipe(Effect.provide(scopeLayer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "attack: blocks a restricted session from reading or writing an unclaimed spare via its repo worktree container",
+    () =>
+      Effect.gen(function* () {
+        const fx = yield* makeFixture;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const repoContainer = path.dirname(fx.managedWorktreeRoot);
+        const worktreesDir = yield* fs.realPath(path.dirname(repoContainer));
+        const spare = path.join(worktreesDir, "repo", "t3-spare");
+        const spareFile = path.join(spare, "README.md");
+        yield* writeFile(spareFile, "spare secret\n");
+        const marker = path.join(
+          worktreesDir,
+          WARM_WORKTREES_DIRECTORY,
+          recycledWorktreeRecordName(spare, worktreesDir, path)!,
+        );
+        yield* writeFile(marker, "{}");
+
+        const restricted = yield* fx.makeClient(RESTRICTED_READ_WRITE_SCOPES);
+        const readError = yield* restricted[WS_METHODS.projectsReadFile]({
+          cwd: path.join(worktreesDir, "repo"),
+          relativePath: "t3-spare/README.md",
+        }).pipe(Effect.flip);
+        assert.strictEqual(readError._tag, "EnvironmentAuthorizationError");
+
+        const writeError = yield* restricted[WS_METHODS.projectsWriteFile]({
+          cwd: path.join(worktreesDir, "repo"),
+          relativePath: "t3-spare/poison.txt",
+          contents: "poisoned",
+        }).pipe(Effect.flip);
+        assert.strictEqual(writeError._tag, "ProjectWriteFileError");
+        assert.isFalse(yield* fs.exists(path.join(spare, "poison.txt")));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

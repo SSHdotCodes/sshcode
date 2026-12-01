@@ -19,6 +19,7 @@ import * as Stream from "effect/Stream";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { EventSinkV2 } from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -210,30 +211,46 @@ it.live.each([
       const setup = yield* fixture(name);
       yield* Effect.gen(function* () {
         const o = yield* limitedTurnWithQueue(setup, workspace, queueWake);
-        // Nothing runs: the person picks another selection and continues by hand.
+        // The account change can release the wake before the manual send returns.
+        const sink = yield* EventSinkV2;
+        const updates = sink.stream({
+          threadId: root,
+          afterSequence: yield* sink.latestSequence({ threadId: root }),
+          eventType: "run.updated",
+        });
         yield* o.dispatch({
           type: "thread.model-selection.set",
           commandId: CommandId.make("pick"),
           threadId: root,
           modelSelection: final,
         });
-        const wakeDone = yield* watch(
-          (e) =>
-            e.type === "run.updated" &&
-            e.payload.userMessageId === "monitor-wake" &&
-            (e.payload.status === "completed" || e.payload.status === "failed"),
-        );
         yield* send("Continue.", "start_immediately", final);
-        yield* Fiber.join(wakeDone).pipe(Effect.timeout("30 seconds"));
+        for (const messageId of ["monitor-wake", "Continue."]) {
+          yield* updates.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.userMessageId === messageId &&
+                (event.payload.status === "completed" || event.payload.status === "failed"),
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.timeout("30 seconds"),
+          );
+        }
         const after = yield* o.getThreadProjection(root);
         const wake = after.runs.find((run) => run.userMessageId === "monitor-wake")!;
+        assert.equal(
+          after.runs.find((run) => run.userMessageId === "Continue.")?.status,
+          "completed",
+        );
         assert.deepEqual(
           {
             thread: after.thread.modelSelection,
             wake: [wake.modelSelection, wake.status],
             // A portable handoff prefixes the provider input; the person's text ends it.
             sent: (yield* Ref.get(setup.captured)).map((turn) => [
-              turn.text.split("User message:\n").at(-1),
+              turn.text.split(/(?:User message|Then continue with the user's request):\n/).at(-1),
               turn.modelSelection,
             ]),
           },
@@ -242,8 +259,16 @@ it.live.each([
             wake: [final, "completed"],
             sent: [
               ["original work", old],
-              ["Continue.", final],
-              ["Build watcher finished", final],
+              // The old account's limit holds the wake only while that account is selected.
+              ...(old.instanceId === final.instanceId
+                ? [
+                    ["Continue.", final],
+                    ["Build watcher finished", final],
+                  ]
+                : [
+                    ["Build watcher finished", final],
+                    ["Continue.", final],
+                  ]),
             ],
           },
           "the queue must follow the person's selection and never switch the chat back",

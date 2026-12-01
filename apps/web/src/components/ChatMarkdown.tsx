@@ -17,6 +17,7 @@ import {
   inlineCodeFilePathCandidate,
 } from "@t3tools/shared/markdownLinks";
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
+import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
 import { isAbsolutePath } from "@t3tools/shared/path";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts";
@@ -3584,6 +3585,45 @@ const CHAT_MARKDOWN_COMPONENTS = {
   },
 } satisfies Components;
 
+type ShellDollarMarkdownNode = {
+  type?: string;
+  value?: string;
+  position?: unknown;
+  children?: ShellDollarMarkdownNode[];
+};
+
+function remarkShellDollarSpans() {
+  return (tree: ShellDollarMarkdownNode, file: { value?: unknown }) => {
+    if (typeof file.value !== "string") return;
+    const source = file.value;
+    const visit = (node: ShellDollarMarkdownNode) => {
+      if (!node.children) return;
+      for (let index = 0; index < node.children.length; index++) {
+        const child = node.children[index]!;
+        if (child.type === "inlineMath") {
+          const position = child.position as
+            | { start?: { offset?: number }; end?: { offset?: number } }
+            | undefined;
+          const start = position?.start?.offset;
+          const end = position?.end?.offset;
+          if (start !== undefined && end !== undefined) {
+            const formulaSource = source.slice(start, end);
+            if (isNonFormulaShellDollarSpan(formulaSource, source[end])) {
+              node.children[index] = {
+                type: "text",
+                value: formulaSource,
+                position: child.position,
+              };
+            }
+          }
+        }
+        visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
 const sharedMarkdownPlugins = new Map<unknown, Map<string, PluggableList>>();
 
 const combinedPlugins = new WeakMap<PluggableList, WeakMap<PluggableList, PluggableList>>();
@@ -3704,6 +3744,7 @@ function ChatMarkdown({
                 typeof mathPlugin,
                 { singleDollarTextMath: boolean },
               ],
+              remarkShellDollarSpans,
             ]
           : []),
         ...(lineBreaks ? CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS : CHAT_MARKDOWN_REMARK_PLUGINS),

@@ -1,4 +1,5 @@
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
+import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
@@ -62,10 +63,14 @@ export function findMathBlocks(
         const start = node.position?.start.offset;
         const end = node.position?.end.offset;
         if (start === undefined || end === undefined) return null;
+        const source = markdown.slice(start, end);
+        if (node.type === "inlineMath" && isNonFormulaShellDollarSpan(source, markdown[end])) {
+          return { type: "text", value: source };
+        }
         return {
           type: "math",
           tex: node.value ?? "",
-          source: markdown.slice(start, end),
+          source,
           display:
             node.type === "math" || !!node.data?.hProperties?.className?.includes("math-display"),
         };

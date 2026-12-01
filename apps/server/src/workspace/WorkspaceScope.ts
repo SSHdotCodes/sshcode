@@ -7,7 +7,8 @@
  * Known workspace roots:
  * - active registered project roots (`ProjectStoreV2.listShells`)
  * - registered thread worktree paths (`ProjectionStoreV2.getThreadWorktreePaths`)
- * - non-private worktree directories under T3-managed worktree roots
+ * - non-private worktree directories under T3-managed worktree roots (an unclaimed spare's
+ *   pool record makes it private; see `isPrivateWorktree`)
  * - the Scratch ("No project") folder (`ManagedProjectFolders.scratchRoot`)
  *
  * Restricted reads (sessions holding `filesystem:read` without
@@ -23,6 +24,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -35,6 +37,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   isFilesystemRoot,
+  isPrivateWorktree,
   LEGACY_PARKED_WORKTREES_DIRECTORY,
   managedWorktreesDirectories,
   WARM_WORKTREES_DIRECTORY,
@@ -71,8 +74,8 @@ export function isInsideRealRoot(realRoot: string, realTarget: string, path: Pat
 }
 
 /**
- * Managed worktree directories hold worktrees in subdirectories; the parent
- * directory itself and internal warm-pool metadata folders are not workspaces.
+ * Managed worktree directories hold worktrees two levels down; the parent directory, its
+ * per-repository containers and internal warm-pool metadata folders are not workspaces.
  */
 export function isInsideManagedWorktreeRoot(
   realWorktreesDir: string,
@@ -88,9 +91,13 @@ export function isInsideManagedWorktreeRoot(
   ) {
     return false;
   }
-  const firstSegment = relative.split(path.sep)[0];
+  // Worktrees live at `<worktreesDir>/<repo>/<name>`. The repo folder is only a container and
+  // can hold private spares next to real worktrees, so it is never a workspace itself.
+  const [firstSegment, secondSegment] = relative.split(path.sep);
   return (
-    firstSegment !== WARM_WORKTREES_DIRECTORY && firstSegment !== LEGACY_PARKED_WORKTREES_DIRECTORY
+    secondSegment !== undefined &&
+    firstSegment !== WARM_WORKTREES_DIRECTORY &&
+    firstSegment !== LEGACY_PARKED_WORKTREES_DIRECTORY
   );
 }
 
@@ -199,6 +206,7 @@ export class WorkspaceScope extends Context.Service<
 
 export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig.ServerConfig;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -254,6 +262,24 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  /**
+   * An unclaimed spare sits at `<worktrees>/<repo>/<name>` like a real worktree, but only its
+   * pool record says it is private. Paths reached through a known project root stay allowed.
+   */
+  const inPrivateSpare = Effect.fnUntraced(function* (
+    realTarget: string,
+    roots: WorkspaceAllowedRoots,
+  ) {
+    if (roots.projectRoots.some((root) => isInsideRealRoot(root, realTarget, path))) return false;
+    for (const dir of roots.managedWorktreesDirs) {
+      if (!isInsideManagedWorktreeRoot(dir, realTarget, path)) continue;
+      const [repo, name] = path.relative(dir, realTarget).split(path.sep);
+      if (repo === undefined || name === undefined) continue;
+      if (yield* isPrivateWorktree(path.join(dir, repo, name), path, fs, dir)) return true;
+    }
+    return false;
+  });
+
   const resolveCandidate = Effect.fnUntraced(function* (
     candidate: string,
     options?: { readonly expandHome?: boolean },
@@ -270,7 +296,11 @@ export const make = Effect.gen(function* () {
     "WorkspaceScope.assertWorkspaceCwd",
   )(function* (cwd, options) {
     const [roots, resolvedCwd] = yield* Effect.all([allowedRoots, resolveCandidate(cwd, options)]);
-    if (resolvedCwd === null || !isPathWithinWorkspaceRoots(resolvedCwd, roots, path)) {
+    if (
+      resolvedCwd === null ||
+      !isPathWithinWorkspaceRoots(resolvedCwd, roots, path) ||
+      (yield* inPrivateSpare(resolvedCwd, roots))
+    ) {
       return yield* new WorkspaceRootOutsideAllowedScopeError({
         cwd,
         ...(resolvedCwd !== null ? { resolvedCwd } : {}),
@@ -286,7 +316,9 @@ export const make = Effect.gen(function* () {
       allowedRoots,
       resolveCandidate(targetPath, options),
     ]);
-    return resolvedTarget !== null && isPathWithinReadRoots(resolvedTarget, roots, path);
+    if (resolvedTarget === null || !isPathWithinReadRoots(resolvedTarget, roots, path))
+      return false;
+    return !(yield* inPrivateSpare(resolvedTarget, roots));
   });
 
   return WorkspaceScope.of({ allowedRoots, assertWorkspaceCwd, isReadPathAllowed });

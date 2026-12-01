@@ -56,6 +56,8 @@ import {
   isFilesystemRoot,
   isPrivateWorktree,
   managedWorktreesDirectories,
+  realWorktreesDirectory,
+  WARM_WORKTREES_DIRECTORY,
 } from "./worktreesDirectory.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
@@ -309,11 +311,11 @@ const make = Effect.gen(function* () {
       .pipe(Effect.map((resources) => resources.length > 0));
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const defaultWorktreesDir = yield* fs
-    .realPath(config.worktreesDir)
-    .pipe(Effect.orElseSucceed(() => path.resolve(config.worktreesDir)));
+  const defaultWorktreesDir = realWorktreesDirectory(path, config.worktreesDir);
   const privateWorktree = (worktreePath: string) =>
-    isPrivateWorktree(worktreePath, path, fs, defaultWorktreesDir);
+    defaultWorktreesDir.pipe(
+      Effect.flatMap((worktreesRoot) => isPrivateWorktree(worktreePath, path, fs, worktreesRoot)),
+    );
   const liveTerminals = new Map<string, Map<string, TerminalSummary>>();
   const orphanSizes = new Map<string, number | null>();
   const noteTerminal = (terminal: TerminalSummary) => {
@@ -536,7 +538,13 @@ const make = Effect.gen(function* () {
             if ((yield* fs.stat(gitPath)).type === "File") yield* report(projectDirectory);
             return;
           }
+          // The pool folder holds its records and owner lock; only a leftover checkout there is an orphan.
+          const poolFolder = projectDirectory === path.join(root, WARM_WORKTREES_DIRECTORY);
           for (const worktreePath of yield* directories(projectDirectory, root)) {
+            if (poolFolder) {
+              const link = path.join(worktreePath, ".git");
+              if (!(yield* fs.exists(link)) || (yield* fs.stat(link)).type !== "File") continue;
+            }
             yield* report(worktreePath);
           }
         }).pipe(Effect.orElseSucceed(() => undefined));

@@ -818,6 +818,8 @@ export interface ProjectionStoreV2Shape {
    */
   readonly getThreadWorktreePaths: (options?: {
     readonly includeArchived?: boolean;
+    /** Deleted threads too; one the user deleted may have kept its checkout. */
+    readonly includeDeleted?: boolean;
   }) => Effect.Effect<
     ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }>,
     ProjectionStoreV2Error
@@ -2298,12 +2300,16 @@ export function threadShellFromProjection(
         (left, right) =>
           DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
       )[0] ?? null;
+  const limitedRun = usageLimitRunPresentedAsLatest(
+    projection.runs,
+    projection.turnItems,
+    providerSession?.lastError ?? null,
+  );
   const latestRun =
-    usageLimitRunPresentedAsLatest(
-      projection.runs,
-      projection.turnItems,
-      providerSession?.lastError ?? null,
-    ) ?? latestUnheldRun(projection.runs);
+    limitedRun?.providerInstanceId === projection.thread.providerInstanceId
+      ? limitedRun
+      : latestUnheldRun(projection.runs);
+  const failure = latestRootProviderFailure(latestRun, projection.turnItems);
   const activeRun =
     projection.runs
       .filter(isInterruptibleRunForShell)
@@ -2409,7 +2415,10 @@ export function threadShellFromProjection(
       activityRun === null ? null : orchestrationV2RunWorkStartedAt(activityRun),
     status: latestRun?.status ?? "idle",
     ...threadErrorSummary(
-      latestRootProviderFailure(latestRun, projection.turnItems),
+      failure?.class === "usage_limit" &&
+        latestRun?.providerInstanceId !== projection.thread.providerInstanceId
+        ? null
+        : failure,
       providerSession?.lastError ?? null,
     ),
     pendingRuntimeRequest:
@@ -3103,19 +3112,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLink') IS NOT NULL
                     OR json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinks') IS NOT NULL
                     OR json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard') IS NOT NULL
+                    OR json_type(orchestration_v2_projection_threads.payload_json, '$.linkedEditNote') IS NOT NULL
                     OR json_type(excluded.payload_json, '$.threadLink') IS NOT NULL
                     OR json_type(excluded.payload_json, '$.threadLinks') IS NOT NULL
                     OR json_type(excluded.payload_json, '$.threadLinkGuard') IS NOT NULL
+                    OR json_type(excluded.payload_json, '$.linkedEditNote') IS NOT NULL
                     THEN json_remove(
                       json_set(
-                        json_remove(excluded.payload_json, '$.threadLink', '$.threadLinks', '$.threadLinkGuard'),
+                        json_remove(excluded.payload_json, '$.threadLink', '$.threadLinks', '$.threadLinkGuard', '$.linkedEditNote'),
                         '$.threadLink', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLink'),
                         '$.threadLinks', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLinks'),
-                        '$.threadLinkGuard', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard')
+                        '$.threadLinkGuard', json_extract(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard'),
+                        '$.linkedEditNote', json_extract(orchestration_v2_projection_threads.payload_json, '$.linkedEditNote')
                       ),
                       CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLink') IS NULL THEN '$.threadLink' ELSE '$.__kept' END,
                       CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinks') IS NULL THEN '$.threadLinks' ELSE '$.__kept' END,
-                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard') IS NULL THEN '$.threadLinkGuard' ELSE '$.__kept' END
+                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.threadLinkGuard') IS NULL THEN '$.threadLinkGuard' ELSE '$.__kept' END,
+                      CASE WHEN json_type(orchestration_v2_projection_threads.payload_json, '$.linkedEditNote') IS NULL THEN '$.linkedEditNote' ELSE '$.__kept' END
                     )
                   ELSE excluded.payload_json
                 END
@@ -5238,7 +5251,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY session.updated_at DESC, session.provider_session_id DESC
               LIMIT 1
             ) AS last_error
-          FROM orchestration_v2_projection_threads t
+          -- Only threads with an error item can have a root usage-limit failure. Enumerate
+          -- their IDs from the sparse covering index before reading any thread payloads.
+          FROM (
+            SELECT DISTINCT thread_id FROM orchestration_v2_projection_turn_items
+              INDEXED BY orchestration_v2_projection_turn_items_failed_error_idx
+            WHERE type = 'error' AND status = 'failed'
+          ) AS candidates
+          CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = candidates.thread_id
           -- Most threads have no failed run. Avoid sorting their history.
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = CASE WHEN EXISTS (
             SELECT 1 FROM orchestration_v2_projection_runs failed
@@ -5255,7 +5275,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC,
               latest.ordinal DESC, latest.run_id DESC
             LIMIT 1
-          ) END AND r.status = 'failed'
+          ) END AND r.status = 'failed' AND r.provider_instance_id = t.provider_instance_id
           INNER JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
             SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
             WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
@@ -5599,6 +5619,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   )
                   AND type IN ('command_execution', 'dynamic_tool', 'subagent')
                   AND status IN ('pending', 'running', 'waiting')
+                UNION
+                SELECT thread_id FROM orchestration_v2_projection_threads
+                WHERE archived_at IS NULL AND deleted_at IS NULL
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_type(payload_json, '$.pendingAccountMove') = 'object'
+                    ELSE 0 END
                 UNION
                 SELECT thread_id FROM orchestration_v2_effect_outbox
                 WHERE status IN ('pending', 'running')
@@ -8935,7 +8961,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 LIMIT 1
               ) AS last_error,
               (
-                SELECT item.payload_json
+                SELECT CASE
+                  WHEN r.provider_instance_id <> t.provider_instance_id
+                    AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+                  THEN NULL ELSE item.payload_json END
                 FROM orchestration_v2_projection_turn_items item
                 INNER JOIN orchestration_v2_projection_runs r ON r.run_id = item.run_id
                 WHERE r.run_id = presented.run_id
@@ -8951,7 +8980,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               json_extract(blocked.payload_json, '$.startedAt') AS blocking_run_started_at,
               blocked.completed_at AS blocking_run_completed_at,
               (
-                SELECT item.payload_json
+                SELECT CASE
+                  WHEN blocked.provider_instance_id <> t.provider_instance_id
+                    AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+                  THEN NULL ELSE item.payload_json END
                 FROM orchestration_v2_projection_turn_items item
                 WHERE item.thread_id = t.thread_id
                   AND item.run_id = blocked.run_id
@@ -9872,9 +9904,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       sql<{ readonly thread_id: string; readonly worktree_path: string }>`
         SELECT thread_id, json_extract(payload_json, '$.worktreePath') AS worktree_path
         FROM orchestration_v2_projection_threads
-        WHERE deleted_at IS NULL
+        WHERE json_extract(payload_json, '$.worktreePath') IS NOT NULL
+          ${options?.includeDeleted ? sql`` : sql`AND deleted_at IS NULL`}
           ${options?.includeArchived ? sql`` : sql`AND archived_at IS NULL`}
-          AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
       `.pipe(
         Effect.map((rows) =>
           rows.map((row) => ({
@@ -11429,7 +11461,7 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
         Ref.get(replayState).pipe(
           Effect.map((state) =>
             [...state.projections.values()].flatMap(({ thread }) =>
-              thread.deletedAt === null &&
+              (thread.deletedAt === null || options?.includeDeleted === true) &&
               (thread.archivedAt === null || options?.includeArchived === true) &&
               thread.worktreePath !== null
                 ? [{ threadId: thread.id, worktreePath: thread.worktreePath }]

@@ -31,7 +31,7 @@ import { CursorDriver, type CursorDriverEnv } from "@t3tools/provider-cursor/ser
 import { GrokDriver, type GrokDriverEnv } from "@t3tools/provider-grok/server";
 import { OpenCodeDriver, type OpenCodeDriverEnv } from "@t3tools/provider-opencode/server";
 import { MuseDriver, type MuseDriverEnv } from "@t3tools/provider-muse/server";
-import { PiDriver, type PiDriverEnv } from "@t3tools/provider-pi/server";
+import { PiDriver, StepCodeDriver, type PiDriverEnv } from "@t3tools/provider-pi/server";
 import { vibeUsageReader } from "./Drivers/vibeUsage.ts";
 import { devinUsageReader } from "./Drivers/devinUsage.ts";
 import { qwenUsageReader } from "./Drivers/qwenUsage.ts";
@@ -70,6 +70,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   OpenCodeDriver,
   AntigravityDriver,
   PiDriver,
+  StepCodeDriver,
   MuseDriver,
   AcpRegistryDriver,
 ];

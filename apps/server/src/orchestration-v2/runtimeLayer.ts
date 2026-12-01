@@ -31,6 +31,7 @@ import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WarmWorktreePool from "../project/WarmWorktreePool.ts";
+import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -307,6 +308,8 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
 );
+// The pool is built before the orchestration layers that also provide ExecutionResources; the
+// shared layer instance gives it the same pins. TerminalManager comes from the server context.
 export const layerWarmWorktreePool = WarmWorktreePool.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -314,6 +317,7 @@ export const layerWarmWorktreePool = WarmWorktreePool.layer.pipe(
       layerProjectSetupScriptRunner,
       ProjectionStore.layer,
       GitVcsDriver.layer,
+      ExecutionResources.layer,
     ),
   ),
 );

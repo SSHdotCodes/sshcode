@@ -17,6 +17,7 @@ import {
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
+import { getProviderClient } from "./providerClients";
 import { resolveProviderOptionDescriptors } from "./providerOptions";
 import {
   findCatalogModel,
@@ -72,7 +73,11 @@ export function providerDisplayLabel(provider: {
   readonly instanceId: string;
 }): string {
   if (provider.displayName) return provider.displayName;
-  return PROVIDER_DISPLAY_NAMES[provider.driver as ProviderDriverKind] ?? provider.instanceId;
+  return (
+    PROVIDER_DISPLAY_NAMES[provider.driver as ProviderDriverKind] ??
+    getProviderClient(provider.driver)?.label ??
+    provider.instanceId
+  );
 }
 
 /**

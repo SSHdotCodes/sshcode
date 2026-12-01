@@ -10,6 +10,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 const state = vi.hoisted(() => ({
   guestSharing: true as boolean | undefined,
   invites: undefined as "ok" | "no-guest-address" | "encryption-required" | undefined,
+  writing: false,
   command: vi.fn<(input: unknown) => Promise<unknown>>(),
 }));
 
@@ -21,8 +22,9 @@ vi.mock("~/state/entities", () => ({
         {
           environment: {
             capabilities: {
-              ...(state.guestSharing === undefined ? {} : { guestSharing: state.guestSharing }),
               threadLinksRemoteInvites: state.invites,
+              threadLinksWrite: state.writing,
+              ...(state.guestSharing === undefined ? {} : { guestSharing: state.guestSharing }),
             },
           },
         },
@@ -57,6 +59,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   state.guestSharing = true;
   state.invites = "ok";
+  state.writing = false;
   state.command.mockReset();
   container = document.createElement("div");
   document.body.append(container);
@@ -135,6 +138,22 @@ it("creates an invite, keeps the one-time link only while mounted, and loses it 
   render();
   expect(container.textContent).not.toContain("https://share.example.test/link#secret");
   expect(button("Create invite")).toBeDefined();
+});
+
+it("shows the write warning before creating an invite in the shared Mac and web renderer", async () => {
+  state.writing = true;
+  state.command.mockResolvedValue(AsyncResult.success({}));
+  render();
+  expect(container.textContent).toContain("your folder can be read and changed");
+  expect(container.textContent).toContain("Source and build files can be changed");
+  expect(container.textContent).toContain("you or your agent install, build, test, or commit");
+  expect(container.textContent).toContain("trust as collaborators");
+  await act(async () => button("Create invite").click());
+  expect(state.command).toHaveBeenCalledWith(
+    expect.objectContaining({
+      input: expect.objectContaining({ action: "create-invite", folderWrite: true }),
+    }),
+  );
 });
 
 it.each([

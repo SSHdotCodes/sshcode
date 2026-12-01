@@ -3,6 +3,7 @@ import {
   AuthAccessWriteScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
@@ -35,6 +36,24 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("checks the filesystem-write grant on both clients and server for Link mutations", () => {
+    for (const required of [clientRpcRequiredScopes, RpcAuthorization.requiredScopesForRpcCall]) {
+      for (const action of ["create-invite", "paste-invite", "approve", "set-policy"]) {
+        expect(required(WS_METHODS.threadLinksRemote, { action, folderWrite: true })).toContain(
+          AuthFilesystemWriteScope,
+        );
+      }
+      for (const action of ["undo", "undo-all"]) {
+        expect(required(WS_METHODS.threadLinksEdits, { action })).toEqual([
+          AuthOrchestrationOperateScope,
+          AuthFilesystemWriteScope,
+        ]);
+      }
+      expect(required(WS_METHODS.threadLinksEdits, { action: "status" })).toEqual([
+        AuthOrchestrationOperateScope,
+      ]);
+    }
+  });
   it("requires chat operate permission for Link on the server and client", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.threadLinksCommand)).toBe(
       AuthOrchestrationOperateScope,

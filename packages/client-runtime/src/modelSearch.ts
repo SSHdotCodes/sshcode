@@ -151,7 +151,12 @@ export function rankModelPickerSearch<T>(
     .map((entry) => entry.item);
 }
 
-const makerNameKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+const pickerNameKey = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+export function modelPickerExactName(name: string, query: string): boolean {
+  const wanted = pickerNameKey(query);
+  return wanted.length >= 2 && pickerNameKey(name) === wanted;
+}
 
 /**
  * The maker a query names outright ("meta", "Z.ai", or the company behind it: "alibaba"),
@@ -162,12 +167,12 @@ export function makerNamedByQuery<
     readonly maker: { readonly label: string; readonly aliases?: ReadonlyArray<string> };
   },
 >(groups: ReadonlyArray<G>, query: string): G | null {
-  const wanted = makerNameKey(query);
+  const wanted = pickerNameKey(query);
   if (wanted.length < 2) return null;
   return (
     groups.find((group) =>
       [group.maker.label, ...(group.maker.aliases ?? [])].some(
-        (name) => makerNameKey(name) === wanted,
+        (name) => pickerNameKey(name) === wanted,
       ),
     ) ?? null
   );

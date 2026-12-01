@@ -5,16 +5,24 @@ import {
   type ModelSelection,
   type CommandId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2AppThread,
   type OrchestrationV2Run,
+  type ProviderSessionId,
+  type ProviderTurnId,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   type ServerProvider,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { usageWindowsForModel } from "@t3tools/shared/accountBalance";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { isUsageWindowLimited } from "@t3tools/shared/usageLimits";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -24,6 +32,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { assertProviderInstanceEnabled } from "./ProviderInstancePolicy.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
+import { nextAutomaticProviderRetry } from "./ProviderRetry.ts";
 import { WORKSPACE_PREPARATION_INPUT } from "./workspacePreparation.ts";
 import {
   EffectOutboxV2,
@@ -31,12 +40,14 @@ import {
   type PendingOrchestrationEffectV2,
 } from "./EffectOutbox.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
+import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2, type ProviderSwitchPlanV2 } from "./ProviderSwitchService.ts";
 import { accountUnavailable } from "../provider/accountAvailability.ts";
 import {
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
   mergeRestartCancelledBackgroundWork,
+  rosterTaskWakesAgent,
   withDriverShellWake,
 } from "./RestartBackgroundNote.ts";
 
@@ -49,19 +60,24 @@ export class AccountMoveUnavailableError extends Schema.TaggedError<AccountMoveU
   }
 }
 
-function destinationBlocker(provider: ServerProvider, model: string, now: number) {
-  const name = provider.displayName ?? provider.instanceId;
-  if (provider.auth.status === "unauthenticated") return `${name} is signed out.`;
-  const refusal = accountUnavailable(provider, now, model);
-  if (refusal !== undefined) return `${name}: ${refusal.reason}`;
-  if (
-    usageWindowsForModel(provider, model).some(
+function accountLimit(provider: ServerProvider, model: string, now: number) {
+  return (
+    accountUnavailable(provider, now, model)?.reason ??
+    (usageWindowsForModel(provider, model).some(
       (window) =>
         isUsageWindowLimited(window) &&
         (window.resetsAt === undefined || Date.parse(window.resetsAt) > now),
     )
-  )
-    return `${name}: Usage limit reached.`;
+      ? "Usage limit reached."
+      : undefined)
+  );
+}
+
+function destinationBlocker(provider: ServerProvider, model: string, now: number) {
+  const name = provider.displayName ?? provider.instanceId;
+  if (provider.auth.status === "unauthenticated") return `${name} is signed out.`;
+  const refusal = accountLimit(provider, model, now);
+  if (refusal !== undefined) return `${name}: ${refusal}`;
   if (
     !provider.enabled ||
     !provider.installed ||
@@ -84,15 +100,11 @@ type MoveRecords = Pick<
   OrchestrationV2ThreadProjection,
   "runs" | "attempts" | "nodes" | "subagents" | "turnItems" | "providerThreads" | "checkpointScopes"
 >;
-type MoveEvent = {
-  [K in OrchestrationV2DomainEvent["type"]]: Omit<
-    Extract<OrchestrationV2DomainEvent, { type: K }>,
-    "id"
-  >;
-}[OrchestrationV2DomainEvent["type"]];
+type WithoutId<Event> = Event extends OrchestrationV2DomainEvent ? Omit<Event, "id"> : never;
+type MoveEvent = WithoutId<OrchestrationV2DomainEvent>;
 
 /** A queued run, its attempt, its root and its checkpoint all start on the same native thread. */
-function moveQueue(
+export function moveQueue(
   records: MoveRecords,
   queuedRuns: ReadonlyArray<OrchestrationV2Run>,
   previous: ModelSelection,
@@ -159,11 +171,75 @@ function moveQueue(
   return events;
 }
 
-function cutBackgroundWork(records: MoveRecords, source: OrchestrationV2Run, now: DateTime.Utc) {
-  const events: MoveEvent[] = [];
-  const base = { threadId: source.threadId, occurredAt: now };
+export const ACCOUNT_MOVE_COMMAND_WAIT_MS = 15 * 60_000;
+type PendingMove = NonNullable<OrchestrationV2AppThread["pendingAccountMove"]>;
+
+export function accountMoveHasDeadline(move: PendingMove | undefined): boolean {
+  return move?.waitingForCommand === true || move?.waitingForAgentWake === true;
+}
+
+export type AccountMoveBoundary =
+  | { readonly type: "deadline" }
+  | { readonly type: "session-ended"; readonly providerSessionId: ProviderSessionId }
+  | { readonly type: "turn"; readonly runId: OrchestrationV2Run["id"] }
+  | {
+      readonly type: "step" | "command";
+      readonly runId: OrchestrationV2Run["id"] | null;
+      readonly providerThreadId: OrchestrationV2Run["providerThreadId"];
+      readonly providerTurnId?: ProviderTurnId | null;
+      readonly at: DateTime.Utc;
+      readonly wakesAgent?: boolean;
+    };
+
+/** Read the completion after the adapter's result has committed to the conversation. */
+export function accountMoveItemBoundary(
+  item: OrchestrationV2TurnItem,
+  at: DateTime.Utc,
+): AccountMoveBoundary | undefined {
+  if (item.providerThreadId == null || item.status !== "completed") return;
+  const boundary = {
+    runId: item.runId,
+    providerThreadId: item.providerThreadId,
+    providerTurnId: item.providerTurnId ?? null,
+    at,
+  };
+  switch (item.type) {
+    case "command_execution":
+      if (item.input !== WORKSPACE_PREPARATION_INPUT) return { ...boundary, type: "command" };
+      return;
+    case "dynamic_tool":
+    case "file_change":
+    case "file_search":
+    case "web_search":
+      return { ...boundary, type: "step" };
+    case "subagent":
+      if (item.origin === "provider_native") return { ...boundary, type: "step" };
+  }
+}
+
+const inFlightStatuses = ["pending", "running", "waiting"] as const;
+
+function blocksToolBoundary(item: OrchestrationV2TurnItem): boolean {
+  // Active native items can be tools or their open requests. Prose, plans and
+  // app-owned work do not participate in the provider's tool lifecycle.
+  switch (item.type) {
+    case "assistant_message":
+    case "reasoning":
+    case "proposed_plan":
+    case "todo_list":
+      return false;
+    case "subagent":
+      return item.origin === "provider_native";
+    case "command_execution":
+      return item.input !== WORKSPACE_PREPARATION_INPUT;
+    default:
+      return true;
+  }
+}
+
+function workCutByMove(records: MoveRecords, source: OrchestrationV2Run) {
   const native = records.providerThreads.find((row) => row.id === source.providerThreadId);
-  if (!native) return events;
+  if (!native) return [];
   const nativeIds = new Set<string>();
   const work = records.turnItems.flatMap((item) => {
     if (
@@ -182,6 +258,17 @@ function cutBackgroundWork(records: MoveRecords, source: OrchestrationV2Run, now
     if (!nativeIds.has(task.taskId))
       work.push(withDriverShellWake(cancelledRosterTaskWork(task), native.driver));
   }
+  return work;
+}
+
+function cutBackgroundWork(
+  records: MoveRecords,
+  source: OrchestrationV2Run,
+  now: DateTime.Utc,
+  work: ReturnType<typeof workCutByMove>,
+) {
+  const events: MoveEvent[] = [];
+  const base = { threadId: source.threadId, occurredAt: now };
   if (work.length)
     events.push({
       ...base,
@@ -222,6 +309,7 @@ export const makeAccountMove = Effect.gen(function* () {
   const ids = yield* IdAllocator.IdAllocatorV2;
   const outbox = yield* EffectOutboxV2;
   const switches = yield* ProviderSwitchServiceV2;
+  const sessions = yield* ProviderSessionManagerV2;
   const adapters = yield* ProviderAdapterRegistryV2;
   const displayName = (instanceId: ModelSelection["instanceId"]) =>
     Option.isNone(registry)
@@ -238,14 +326,46 @@ export const makeAccountMove = Effect.gen(function* () {
     target: ModelSelection,
     plan: ProviderSwitchPlanV2,
     now: DateTime.Utc,
+    options: { readonly force?: boolean; readonly boundary?: AccountMoveBoundary },
   ) {
     const current = yield* store.getThreadRecords(threadId, ["runs"]);
     const latest = latestExecutedRun(current.runs);
     if (!latest) return;
     const pending = yield* pendingAccountMove(outbox, latest.id);
+    const deferred = current.thread.pendingAccountMove;
+    const { boundary } = options;
+    const sameSource = deferred?.sourceRunId === latest.id;
+    if (
+      boundary &&
+      (!deferred ||
+        latest.providerInstanceId !== current.thread.providerInstanceId ||
+        (sameSource &&
+          deferred.waitingForAgentWake &&
+          boundary.type !== "deadline" &&
+          boundary.type !== "session-ended") ||
+        (boundary.type === "deadline" && !accountMoveHasDeadline(deferred)) ||
+        (boundary.type === "turn" && boundary.runId !== latest.id) ||
+        ((boundary.type === "step" || boundary.type === "command") &&
+          (boundary.providerThreadId !== latest.providerThreadId ||
+            DateTime.toEpochMillis(boundary.at) < deferred.requestedAtMs ||
+            (!(
+              boundary.type === "command" &&
+              boundary.runId === null &&
+              deferred.waitingForCommand
+            ) &&
+              (boundary.runId !== latest.id || boundary.providerTurnId == null)))))
+    )
+      return { events: [], inFlight: false, deferred };
+
     const accountChange = plan.instanceChanged && plan.transition.type === "restart_and_resume";
     // Runs queued under the replaced selection follow the person's choice even when nothing moves.
-    if (!pending && !accountChange && !current.runs.some((run) => run.status === "queued")) return;
+    if (
+      !pending &&
+      !deferred &&
+      !accountChange &&
+      !current.runs.some((run) => run.status === "queued")
+    )
+      return;
     const readRecords = store.getThreadRecords(
       threadId,
       [
@@ -262,7 +382,7 @@ export const makeAccountMove = Effect.gen(function* () {
       ],
       {
         turnItemTypes: ["command_execution", "dynamic_tool", "subagent"],
-        turnItemStatuses: ["pending", "running", "waiting"],
+        turnItemStatuses: inFlightStatuses,
         liveNodesOnly: true,
       },
     );
@@ -271,23 +391,73 @@ export const makeAccountMove = Effect.gen(function* () {
       return source &&
         source.providerInstanceId === records.thread.providerInstanceId &&
         (["running", "starting", "preparing"].includes(source.status) ||
-          // A finished turn ("waiting" is its checkpoint capture) moves only for awaited work.
+          // "Waiting" is checkpoint capture. Work the provider still owns can outlive it.
           ((source.status === "waiting" || source.status === "completed") &&
-            restartContinuationRun(records, now)?.id === source.id))
+            (restartContinuationRun(records, now)?.id === source.id ||
+              workCutByMove(records, source).some((entry) => entry.kind === "shell"))))
         ? source
         : undefined;
     };
     let records = yield* readRecords;
+    const latestRootTurn = (records: Effect.Success<typeof readRecords>, run: OrchestrationV2Run) =>
+      records.providerTurns.findLast(
+        (turn) => turn.runAttemptId === run.activeAttemptId && turn.nodeId === run.rootNodeId,
+      );
+    if (boundary?.type === "command" && boundary.runId === null && !sameSource && deferred) {
+      // The buffered wake already took over. A roster update cannot cut it
+      // before its own safe point or keep a deadline for the shell that ended.
+      return {
+        events: [],
+        inFlight: false,
+        deferred: workCutByMove(records, latest).some((entry) => entry.kind === "shell")
+          ? deferred
+          : { ...deferred, waitingForCommand: false },
+      };
+    }
+    if (boundary?.type === "step" || boundary?.type === "command") {
+      const activeTurn = latestRootTurn(records, latest);
+      if (
+        boundary.runId !== null &&
+        (boundary.providerTurnId !== activeTurn?.id ||
+          (activeTurn?.status !== "running" &&
+            (boundary.type !== "command" || !deferred?.waitingForCommand)))
+      )
+        return { events: [], inFlight: false, deferred };
+      if (
+        activeTurn?.status === "running" &&
+        (yield* store.getThreadRecords(threadId, ["turnItems"], {
+          turnItemRunId: latest.id,
+          turnItemStatuses: inFlightStatuses,
+        })).turnItems.some(
+          (item) => item.providerTurnId === activeTurn.id && blocksToolBoundary(item),
+        )
+      ) {
+        if (
+          boundary.type === "command" &&
+          deferred?.waitingForCommand &&
+          !workCutByMove(records, latest).some((entry) => entry.kind === "shell")
+        )
+          return {
+            events: [],
+            inFlight: false,
+            deferred: { ...deferred, waitingForCommand: false },
+          };
+        return { events: [], inFlight: false, deferred };
+      }
+    }
     let source = pending ? latest : accountChange ? movableSource(records) : undefined;
+    let providers: ReadonlyArray<ServerProvider> = [];
     let destination: ServerProvider | undefined;
     // An idle chat has nothing to move: do not wait on a quota refresh for it.
-    if (source !== undefined) {
+    if (source !== undefined && !boundary) {
       // A bounded quota refresh can outlast the turn. Decide against its state after the probe.
-      destination = Option.isNone(registry)
-        ? undefined
-        : (yield* registry.value.getProvidersForUsageLimits(target.instanceId)).find(
-            (p) => p.instanceId === target.instanceId,
-          );
+      providers = Option.isNone(registry)
+        ? []
+        : yield* registry.value.getProvidersForUsageLimits([
+            target.instanceId,
+            latest.providerInstanceId,
+          ]);
+      destination = providers.find((p) => p.instanceId === target.instanceId);
       records = yield* readRecords;
       if (!pending) source = movableSource(records);
       // A Stop that already reached the turn wins: the selection applies to the next turn.
@@ -301,18 +471,179 @@ export const makeAccountMove = Effect.gen(function* () {
       )
         source = undefined;
     }
-    const moving = !pending && source !== undefined;
-    const accountName = destination?.displayName ?? target.instanceId;
-    if (moving || pending) {
+    const accountName =
+      (boundary ? deferred?.accountName : destination?.displayName) ?? target.instanceId;
+    const nowMs = yield* Clock.currentTimeMillis;
+    if (!boundary && (source || pending)) {
       yield* assertProviderInstanceEnabled(yield* settings.getProviderPolicy.pipe(Effect.orDie), {
         projectId: records.thread.projectId,
         instanceId: target.instanceId,
       });
       const reason = destination
-        ? destinationBlocker(destination, target.model, DateTime.toEpochMillis(now))
+        ? destinationBlocker(destination, target.model, nowMs)
         : `${accountName} is unavailable.`;
       if (reason) return yield* new AccountMoveUnavailableError({ reason });
     }
+    const latestSource = latestExecutedRun(records.runs);
+    const failure =
+      accountChange && boundary?.type === "turn" && latestSource?.status === "failed"
+        ? latestRootProviderFailure(
+            latestSource,
+            (yield* store.getThreadRecords(threadId, ["turnItems"], {
+              turnItemRunId: latestSource.id,
+              turnItemTypes: ["error"],
+              turnItemStatuses: ["failed"],
+            })).turnItems,
+          )
+        : null;
+    const continueFailedSource =
+      failure !== null &&
+      (failure.class === "usage_limit" ||
+        nextAutomaticProviderRetry(failure, undefined, now) !== undefined);
+    const sourceTurnSettled =
+      latestSource !== null &&
+      (latestSource.status === "waiting" ||
+        latestSource.status === "completed" ||
+        latestRootTurn(records, latestSource)?.status === "completed");
+    const sourceThread = records.providerThreads.find(
+      (thread) => thread.id === latestSource?.providerThreadId,
+    );
+    const sourceSessionLive = records.providerSessions.some(
+      (session) =>
+        session.id === sourceThread?.providerSessionId &&
+        session.status !== "stopped" &&
+        session.status !== "error",
+    );
+    // Session release can commit before it clears the command's roster entry.
+    if (
+      boundary?.type === "session-ended" &&
+      (!accountChange ||
+        sourceThread?.providerSessionId !== boundary.providerSessionId ||
+        sourceSessionLive ||
+        !(
+          deferred?.waitingForAgentWake ||
+          (deferred?.waitingForCommand &&
+            sourceTurnSettled &&
+            sourceThread.pendingBackgroundTasks?.some(
+              (task) => task.kind === "command" && rosterTaskWakesAgent(task, sourceThread.driver),
+            ))
+        ))
+    )
+      return { events: [], inFlight: false, deferred };
+    const endWakeWait =
+      accountChange &&
+      (boundary?.type === "session-ended" ||
+        (boundary?.type === "deadline" && deferred?.waitingForAgentWake === true));
+    const settledCommandExit =
+      accountChange &&
+      boundary?.type === "command" &&
+      deferred?.waitingForCommand === true &&
+      sameSource &&
+      sourceTurnSettled;
+    if (continueFailedSource || settledCommandExit || endWakeWait)
+      source = latestSource ?? undefined;
+    if (
+      source &&
+      !pending &&
+      boundary &&
+      (yield* store.getThreadRecords(threadId, ["turnItems"], {
+        turnItemTypes: ["run_interrupt_request"],
+        turnItemRunIds: [source.id],
+      })).turnItems.some((item) => item.type === "run_interrupt_request" && !item.forAccountMove)
+    )
+      source = undefined;
+    const work = source && accountChange ? workCutByMove(records, source) : [];
+    const shellRunning = work.some((entry) => entry.kind === "shell");
+    const providerFinished =
+      source !== undefined && latestRootTurn(records, source)?.status === "completed";
+    const working =
+      !providerFinished &&
+      source !== undefined &&
+      ["preparing", "starting", "running"].includes(source.status);
+    const oldAccount = providers.find((p) => p.instanceId === latest.providerInstanceId);
+    const oldAccountOut =
+      oldAccount !== undefined &&
+      (oldAccount.auth.status === "unauthenticated" ||
+        accountLimit(oldAccount, latest.modelSelection.model, nowMs) !== undefined);
+    // An already-started provider turn cannot reach a safe point after its runtime is gone.
+    // A preparing or starting run may still be opening its session.
+    const lostRunningSession =
+      !boundary &&
+      source?.status === "running" &&
+      latestRootTurn(records, source)?.status === "running" &&
+      (sourceThread?.providerSessionId == null ||
+        !(yield* sessions.isLive(sourceThread.providerSessionId)));
+    if (!options.force && !oldAccountOut && !lostRunningSession && accountChange && !pending) {
+      if (!boundary && (working || shellRunning || (sameSource && deferred.waitingForAgentWake))) {
+        const request = {
+          requestId: commandId,
+          sourceRunId: latest.id,
+          modelSelection: target,
+          accountName,
+          requestedAtMs: sameSource ? deferred.requestedAtMs : DateTime.toEpochMillis(now),
+          waitingForCommand:
+            shellRunning && (!working || (sameSource && deferred.waitingForCommand)),
+          ...(sameSource && deferred.waitingForAgentWake ? { waitingForAgentWake: true } : {}),
+        } satisfies PendingMove;
+        return { events: [], inFlight: false, deferred: request };
+      }
+      if (
+        boundary &&
+        deferred &&
+        shellRunning &&
+        !continueFailedSource &&
+        nowMs < deferred.requestedAtMs + ACCOUNT_MOVE_COMMAND_WAIT_MS &&
+        boundary.type !== "deadline" &&
+        boundary.type !== "session-ended"
+      ) {
+        const { waitingForAgentWake: _waitingForAgentWake, ...request } = deferred;
+        return {
+          events: [],
+          inFlight: false,
+          deferred:
+            deferred.waitingForCommand && sameSource
+              ? deferred
+              : { ...request, sourceRunId: latest.id, waitingForCommand: true },
+        };
+      }
+      if (
+        boundary?.type === "command" &&
+        settledCommandExit &&
+        source !== undefined &&
+        boundary.wakesAgent &&
+        sourceSessionLive &&
+        deferred
+      ) {
+        return {
+          events: [],
+          inFlight: false,
+          deferred: { ...deferred, waitingForCommand: false, waitingForAgentWake: true as const },
+        };
+      }
+      // Once a settled turn has deferred for a shell, its exit event makes
+      // the next decision, including whether the provider will wake itself.
+      if (
+        boundary?.type === "turn" &&
+        sameSource &&
+        !continueFailedSource &&
+        deferred.waitingForCommand &&
+        !shellRunning &&
+        sourceTurnSettled
+      )
+        return { events: [], inFlight: false, deferred };
+    }
+    // A natural finish with no shell work only changes the next turn's selection.
+    if (
+      deferred &&
+      !working &&
+      !shellRunning &&
+      !pending &&
+      !continueFailedSource &&
+      !settledCommandExit &&
+      !endWakeWait
+    )
+      source = undefined;
+    const moving = !pending && source !== undefined;
     const queueSource = source ?? latest;
     const native = records.providerThreads.find((row) => row.id === queueSource.providerThreadId);
     if (!native) return;
@@ -325,7 +656,8 @@ export const makeAccountMove = Effect.gen(function* () {
         run.modelSelection.model === previousSelection.model &&
         !pending?.retainedQueueRunIds?.includes(run.id),
     );
-    const events = moving && source !== undefined ? cutBackgroundWork(records, source, now) : [];
+    const events =
+      moving && source !== undefined ? cutBackgroundWork(records, source, now, work) : [];
     if (following.length > 0) {
       // Subsequent selections may return to the source or leave its continuation group.
       const bindingPlan =
@@ -405,11 +737,17 @@ export const makeAccountMove = Effect.gen(function* () {
           modelSelection: target,
           accountName,
           ...(retained.length ? { retainedQueueRunIds: retained.map((run) => run.id) } : {}),
-          settled: source.status === "waiting" || source.status === "completed",
+          settled: providerFinished || source.status === "waiting" || source.status === "completed",
+          ...(boundary ? { quiet: true } : {}),
         },
       },
     };
-    return { events, inFlight: false, move: { source, continuation } };
+    return {
+      events,
+      inFlight: false,
+      move: { source, continuation },
+      clearsUsageLimit: failure?.class === "usage_limit",
+    };
   });
   return { prepare, displayName };
 });

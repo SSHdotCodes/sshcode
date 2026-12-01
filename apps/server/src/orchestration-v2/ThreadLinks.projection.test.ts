@@ -115,3 +115,27 @@ it.effect.each([
     assert.equal(shell?.threadLinks?.[3]?.pausedAt, "2026-11-29T12:00:00.000Z");
   }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "SQL keeps a linked edit note through stale routine updates and does not revive a cleared one",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      yield* store.apply({
+        id: EventId.make("note-created"),
+        type: "thread.created",
+        threadId: ownerId,
+        occurredAt: at,
+        payload: thread,
+      });
+      const linkedEditNote = { editId: "edit", peer: "Peer", paths: ["fixture.txt"] };
+      yield* store.apply(threadLinkEvent("set-edit-note", { ...thread, linkedEditNote }, at));
+      yield* store.apply(routine("thread.visited", "before-note", thread));
+      assert.deepEqual((yield* store.getThread(ownerId)).linkedEditNote, linkedEditNote);
+      yield* store.apply(threadLinkEvent("clear-edit-note", thread, at));
+      yield* store.apply(
+        routine("thread.metadata-updated", "before-clear", { ...thread, linkedEditNote }),
+      );
+      assert.isUndefined((yield* store.getThread(ownerId)).linkedEditNote);
+    }).pipe(Effect.provide(layerSql)),
+);

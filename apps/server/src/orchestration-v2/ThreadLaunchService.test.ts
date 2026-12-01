@@ -124,7 +124,7 @@ interface HarnessOptions {
   readonly renameBranch?: GitWorkflow.GitWorkflowService["Service"]["renameBranch"];
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly claimWarm?: WarmWorktreePool.WarmWorktreePool["Service"]["claim"];
-  readonly recordWarmSetup?: WarmWorktreePool.WarmWorktreePool["Service"]["recordSetup"];
+  readonly recordWarmSetup?: WarmWorktreePool.WarmWorktreePool["Service"]["noteWorktreeStart"];
   readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
@@ -241,7 +241,8 @@ function makeHarness(options: HarnessOptions = {}) {
     }),
     Layer.succeed(WarmWorktreePool.WarmWorktreePool, {
       claim: options.claimWarm ?? (() => Effect.succeed(null)),
-      recordSetup: options.recordWarmSetup ?? (() => Effect.void),
+      noteWorktreeStart: options.recordWarmSetup ?? (() => Effect.void),
+      reserveForegroundSetup: Effect.void,
       recycle: () => Effect.succeed("unavailable"),
     }),
     Layer.mock(TextGeneration.TextGeneration)({
@@ -4439,6 +4440,7 @@ it.effect("binds a warm worktree before a delegated run starts and skips termina
       Effect.sync(() => {
         const lease = {
           path: worktreePath,
+          setupReady: true,
           publish: Effect.sync(() => {
             published = true;
           }),
@@ -4476,6 +4478,74 @@ it.effect("binds a warm worktree before a delegated run starts and skips termina
     );
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.effect(
+  "runs normal setup in a claimed spare with changed inputs before releasing the subagent",
+  () =>
+    Effect.gen(function* () {
+      const worktreePath = "/repo-worktrees/project/t3-prepared-checkout";
+      const setupStarted = yield* Deferred.make<void>();
+      const finishSetup = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        hasCommit: (input) => Effect.succeed(input.refName === "HEAD"),
+        claimWarm: (input) =>
+          Effect.sync(() => {
+            const lease = {
+              path: worktreePath,
+              setupReady: false,
+              publish: Effect.void,
+              abandon: Effect.die("a claimed checkout should be published"),
+            };
+            input.onClaimed(lease);
+            return lease;
+          }),
+        runSetup: (input) => {
+          if (input.worktreePath !== worktreePath) return Effect.succeed({ status: "no-script" });
+          assert.isTrue(input.subagentWorktree);
+          return Deferred.succeed(setupStarted, undefined).pipe(
+            Effect.as({
+              status: "started",
+              scriptId: "setup",
+              scriptName: "Install dependencies",
+              scriptCommand: "fixture-install",
+              terminalId: "fixture-setup",
+              cwd: worktreePath,
+              async: false,
+              completion: Deferred.await(finishSetup).pipe(
+                Effect.as({ exitCode: 0, durationMs: 0 }),
+              ),
+            }),
+          );
+        },
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const lead = yield* launches.launch(
+          launchInput({ command: "mismatch-lead", thread: "mismatch-lead", message: "Lead work" }),
+        );
+        const child = yield* launches.startUserSubagent({
+          commandId: CommandId.make("mismatch-child"),
+          threadId: lead.threadId,
+          task: "Run the checks",
+          modelSelection: pickedModel,
+        });
+        yield* Deferred.await(setupStarted);
+        const preparing = yield* threads.getThreadProjection(child.childThreadId);
+        assert.equal(preparing.thread.worktreePath, worktreePath);
+        assert.equal(preparing.runs[0]?.status, "preparing");
+        assert.equal(harness.createWorktree.mock.calls.length, 0);
+        yield* Deferred.succeed(finishSetup, undefined);
+        yield* tracker.stream(child.childThreadId).pipe(
+          Stream.filter((snapshot) => snapshot?.phase === "done"),
+          Stream.runHead,
+        );
+        const released = yield* threads.getThreadProjection(child.childThreadId);
+        assert.equal(released.runs[0]?.status, "starting");
+      }).pipe(Effect.provide(harness.layer));
+    }),
+);
 
 it.effect("the user starts a subagent in a chat whose lead is mid-turn", () => {
   const harness = makeHarness();

@@ -421,6 +421,10 @@ describe("LinkFiles asking-side validation, formatting, clipping & error sentenc
     expect(linkFileErrorMessage("binary")).toContain("binary");
     expect(linkFileErrorMessage("too_large")).toContain("too large");
     expect(linkFileErrorMessage("rate_limited")).toContain("Too many");
+    // A refused edit can mean a full undo history, which does not clear shortly.
+    expect(linkFileErrorMessage("rate_limited", true)).toBe(
+      "This link's edit limit is reached, or its undo history on the other side is full.",
+    );
     expect(linkFileErrorMessage("invalid")).toContain("Invalid");
   });
 });

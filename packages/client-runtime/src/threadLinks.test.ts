@@ -11,11 +11,13 @@ import {
   linkedPeerIds,
   linkModelDisplayName,
   linkShortFolder,
+  linkWriteWarning,
   linkWorkspaceThreadId,
   matchesLinkSearch,
   parseThreadLinkActionId,
   remoteLinkEndedReasonText,
   remoteLinkErrorText,
+  remoteLinkRowLabel,
   remoteHeldNeedsYouText,
   supportsRemoteThreadLinks,
   threadLinkActionMenuItems,
@@ -273,6 +275,33 @@ describe("remote thread link helpers", () => {
     expect(remoteLinkErrorText({ message: "Approval is stale." })).toBe("Approval is stale.");
   });
 
+  it("labels a pasted remote link as waiting until approval, then linked as before", () => {
+    const base = remoteLink("remote-pending", "");
+    const pending = {
+      ...base,
+      remote: { ...base.remote, role: "dialer" as const, state: "pending" as const },
+    };
+    expect(remoteLinkRowLabel(pending.remote)).toBe("Waiting for approval on the other computer");
+    const active = {
+      ...base,
+      remote: {
+        ...base.remote,
+        role: "dialer" as const,
+        state: "active" as const,
+        peerName: "Workstation",
+      },
+    };
+    expect(remoteLinkRowLabel(active.remote)).toBe("Linked with “Workstation” · another computer");
+    // Only the pasting side waits on the other computer; the inviting side has the approval card.
+    const hostPending = {
+      ...base,
+      remote: { ...base.remote, state: "pending" as const, peerName: "Requester" },
+    };
+    expect(remoteLinkRowLabel(hostPending.remote)).toBe(
+      "Linked with “Requester” · another computer",
+    );
+  });
+
   it("pluralizes the held-message Needs You row", () => {
     expect(remoteHeldNeedsYouText(1, "Workstation")).toBe("1 message from “Workstation” to review");
     expect(remoteHeldNeedsYouText(2, "Workstation")).toBe(
@@ -392,5 +421,13 @@ describe("linkModelDisplayName", () => {
         providers,
       ),
     ).toBe("Claude Sonnet 4.6");
+  });
+});
+
+describe("linkWriteWarning", () => {
+  it("says write access includes code that runs on install, build, test or commit", () => {
+    expect(linkWriteWarning("Ana")).toContain(
+      "code that runs when you or your agent install, build, test, or commit",
+    );
   });
 });

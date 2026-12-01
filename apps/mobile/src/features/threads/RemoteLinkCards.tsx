@@ -2,7 +2,9 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import {
+  linkWriteWarning,
   remoteLinkErrorText,
+  remoteLinkFolderAccess,
   remoteThreadLinkEntries,
   supportsRemoteThreadLinks,
 } from "@t3tools/client-runtime/thread-links";
@@ -70,7 +72,7 @@ export function RemoteLinkRequestCard(props: {
         </Text>
         <Text className="text-sm text-foreground-muted">
           {remote.peerFolder
-            ? `Their folder: “${remote.peerFolder.label}” (readable)`
+            ? `Their folder: “${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
             : "Their folder: not shared"}
         </Text>
       </View>
@@ -85,6 +87,11 @@ export function RemoteLinkRequestCard(props: {
         through Cloudflare and are not end-to-end encrypted; the code shows the right person pasted
         your invite, not that nobody can read the traffic.
       </Text>
+      {remote.state !== "ended" && remote.policy.folderWrite === true ? (
+        <Text className="text-sm leading-5 text-foreground-muted">
+          {linkWriteWarning(`Linked chat “${remote.peerName.trim() || "Another computer"}”`)}
+        </Text>
+      ) : null}
       {props.error ? (
         <Text accessibilityRole="alert" className="text-sm text-danger-foreground">
           {props.error}
@@ -234,6 +241,7 @@ export function RemoteLinkCards({ thread }: { readonly thread: EnvironmentThread
       | {
           action: "approve" | "decline";
           linkId: CommandId;
+          folderWrite?: boolean;
         }
       | {
           action: "deliver-held" | "discard-held";
@@ -281,6 +289,7 @@ export function RemoteLinkCards({ thread }: { readonly thread: EnvironmentThread
             void run(`approve:${linkKey(requestLink)}`, {
               action: "approve",
               linkId: requestLink.id,
+              ...(requestLink.remote.policy.folderWrite === true ? { folderWrite: true } : {}),
             })
           }
           onDecline={() =>

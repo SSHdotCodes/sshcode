@@ -328,10 +328,13 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
         toolsLoadOnLookup: sshcodeDefers,
       };
     }
-    case "pi": {
-      const exposure = input.runtime?.piToolExposure;
+    case "pi":
+    case "stepCode": {
+      const stepCode = input.harness === "stepCode";
+      // Step Code uses the direct Pi extension API with SSHCode's compact MCP catalog.
+      const exposure = stepCode ? "direct" : input.runtime?.piToolExposure;
       if (exposure === undefined) return null;
-      const instructions = `${orchestrationInstructionsFor(undefined, () => subagentsAllowed, false).trim()}\n\n${runtimeLine("Pi")}`;
+      const instructions = `${orchestrationInstructionsFor(undefined, () => subagentsAllowed, false).trim()}\n\n${runtimeLine(stepCode ? "Step Code" : "Pi")}`;
       const index =
         exposure === "deferred" && behavior.tokens !== "low" && listed.length > 0
           ? `\n\nAvailable t3-code MCP tools. For a tool absent from your current definitions, use tool_search with its exact name and limit 1, then call it.\n${piDiscoveryCatalog(listed)}`
@@ -341,8 +344,9 @@ function fixedTextNow(input: Parameters<typeof agentFixedText>[0]): FixedText | 
         toolBytes:
           exposure === "direct" ? toolJsonBytes(withToolNamePrefix(listed, T3_MCP_PREFIX)) : 0,
         toolsLoadOnLookup: exposure === "deferred" ? true : sshcodeDefers,
-        detail:
-          exposure === "deferred"
+        detail: stepCode
+          ? "what SSHCode sends; Step Code adds its own"
+          : exposure === "deferred"
             ? "tools looked up when needed"
             : "older Pi: tools listed in full",
       };

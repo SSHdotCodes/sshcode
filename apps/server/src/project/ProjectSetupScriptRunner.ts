@@ -133,7 +133,10 @@ export class ProjectSetupScriptRunner extends Context.Service<
       input: ProjectSetupScriptRunnerInput,
     ) => Effect.Effect<ProjectSetupScriptRunnerResult, ProjectSetupScriptRunnerError>;
     /** Foreground setup takes priority over interruptible background preparation. */
-    readonly whenIdle: <A, E, R>(task: Effect.Effect<A, E, R>) => Effect.Effect<void, E, R>;
+    readonly whenIdle: <A, E, R>(
+      task: Effect.Effect<A, E, R>,
+      quietForMs: number,
+    ) => Effect.Effect<void, E, R>;
   }
 >()("t3/project/ProjectSetupScriptRunner") {}
 
@@ -228,13 +231,14 @@ export const make = Effect.gen(function* () {
     yield* HostProcess.Environment,
   );
   let activeSetups = 0;
+  let lastSetupEndedAt = -Infinity;
   let foregroundStarted = Deferred.makeUnsafe<void>();
-  const whenIdle: ProjectSetupScriptRunner["Service"]["whenIdle"] = (task) =>
-    Effect.suspend(() =>
-      activeSetups === 0
-        ? Effect.raceFirst(task.pipe(Effect.asVoid), Deferred.await(foregroundStarted))
-        : Effect.void,
-    );
+  const whenIdle: ProjectSetupScriptRunner["Service"]["whenIdle"] = (task, quietForMs) =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      if (activeSetups > 0 || now - lastSetupEndedAt < quietForMs) return;
+      yield* Effect.raceFirst(task.pipe(Effect.asVoid), Deferred.await(foregroundStarted));
+    });
 
   /**
    * Watches the setup terminal for the completion sentinel. Terminal output is
@@ -493,8 +497,11 @@ export const make = Effect.gen(function* () {
           foregroundStarted = Deferred.makeUnsafe<void>();
           yield* Deferred.succeed(started, undefined);
         }
-        const endSetup = Effect.sync(() => {
-          if (trackSetup) activeSetups--;
+        const endSetup = Effect.gen(function* () {
+          if (!trackSetup) return;
+          const now = yield* Clock.currentTimeMillis;
+          activeSetups--;
+          if (activeSetups === 0) lastSetupEndedAt = now;
         });
         yield* restore(
           terminalManager.write({

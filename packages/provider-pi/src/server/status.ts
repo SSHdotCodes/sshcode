@@ -13,7 +13,9 @@ import {
   type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
+import { PI_FLAVOR, STEP_CODE_FLAVOR, stepCodeQuietEnvironment, type PiFlavor } from "./flavor.ts";
 import type { PiSettings } from "../settings.ts";
+import { checkStepCodeAuth } from "./stepCodeAccount.ts";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -69,6 +71,21 @@ const PI_PRESENTATION = {
   requiresNewThreadForModelChange: false,
 } as const;
 
+const providerPresentation = (flavor: PiFlavor) =>
+  flavor === STEP_CODE_FLAVOR
+    ? {
+        ...PI_PRESENTATION,
+        displayName: flavor.label,
+        showInteractionModeToggle: true,
+        supportedRuntimeModes: [
+          "approval-required",
+          "auto-accept-edits",
+          "auto",
+          "full-access",
+        ] as const,
+      }
+    : PI_PRESENTATION;
+
 const VERSION_PROBE_TIMEOUT_MS = 4_000;
 const PI_RPC_DISCOVERY_TIMEOUT_MS = 15_000;
 /**
@@ -94,12 +111,28 @@ interface PiDiscovery extends PiDiscoveredCommands {
 function piModelsFromSettings(
   customModels: ReadonlyArray<CustomModelSetting> | undefined,
   discovered: ReadonlyArray<ServerProviderModel> = [],
+  flavor: PiFlavor = PI_FLAVOR,
 ): ReadonlyArray<ServerProviderModel> {
   return providerModelsFromSettings(
-    [PI_DEFAULT_MODEL, ...discovered],
+    [{ ...PI_DEFAULT_MODEL, name: `${flavor.label} default` }, ...discovered],
     customModels ?? [],
     EMPTY_PI_MODEL_CAPABILITIES,
   );
+}
+
+/** Step Code reports each model's id as its name: "step-3.5-flash-2603" reads "Step 3.5 Flash 2603". */
+export function stepModelName(id: string): string | undefined {
+  const step = /^step-(\d+(?:\.\d+)?)(?:-(flash|preview))?(?:-(\d{4}))?$/i.exec(id);
+  if (!step) return undefined;
+  const [, version, tier, date] = step;
+  return [
+    "Step",
+    version,
+    tier === undefined ? undefined : `${tier[0]!.toUpperCase()}${tier.slice(1).toLowerCase()}`,
+    date,
+  ]
+    .filter((part) => part !== undefined)
+    .join(" ");
 }
 
 function parseDiscoveredModels(
@@ -128,9 +161,13 @@ function parseDiscoveredModels(
     const slug = `${provider}/${id}`;
     if (seen.has(slug)) continue;
     seen.add(slug);
+    const reported = recordString(model, "name");
     parsed.push({
       slug,
-      name: recordString(model, "name") ?? slug,
+      name:
+        (reported === undefined || reported === id ? stepModelName(id) : undefined) ??
+        reported ??
+        slug,
       subProvider: provider,
       isCustom: false,
       capabilities: thinkingCapabilitiesForPiModel(
@@ -148,9 +185,11 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
-  cwd?: string,
+  cwd: string | undefined,
+  flavor: PiFlavor,
 ) {
   const launch = buildPiRpcLaunch({
+    flavor,
     launchArgs,
     environment,
     mcpSession: undefined,
@@ -158,7 +197,7 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
     ephemeral: true,
   });
   const connection = yield* makePiRpcConnection({
-    command: piSettings.binaryPath || "pi",
+    command: piSettings.binaryPath || flavor.command,
     args: launch.args,
     cwd,
     env: launch.env,
@@ -189,9 +228,16 @@ const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* 
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
-  cwd?: string,
+  cwd: string | undefined,
+  flavor: PiFlavor,
 ) {
-  const connection = yield* makePiDiscoveryConnection(piSettings, environment, launchArgs, cwd);
+  const connection = yield* makePiDiscoveryConnection(
+    piSettings,
+    environment,
+    launchArgs,
+    cwd,
+    flavor,
+  );
   const stateData = yield* connection.request({ type: "get_state" });
   const modelsData = yield* connection.request({ type: "get_available_models" });
   const commandsData = yield* connection
@@ -204,7 +250,8 @@ const discoverPiViaRpc = (
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv,
   launchArgs: ReadonlyArray<string>,
-  cwd?: string,
+  cwd: string | undefined,
+  flavor: PiFlavor,
 ) =>
   Effect.gen(function* () {
     const { stateData, modelsData, commandsData } = yield* readPiInventory(
@@ -212,6 +259,7 @@ const discoverPiViaRpc = (
       environment,
       launchArgs,
       cwd,
+      flavor,
     ).pipe(
       // Pi's RPC mode reads stdin only after session_start, so a startup dialog (an MCP adapter asking
       // to approve a project server) can never be answered and Pi exits. Retry declining project trust
@@ -221,7 +269,8 @@ const discoverPiViaRpc = (
           error._tag === "PiRpcError" &&
           (error.operation === "read" || error.operation === "exit") &&
           !launchArgs.some((arg) => PI_PROJECT_TRUST_ARGUMENTS.has(arg)),
-        () => readPiInventory(piSettings, environment, [...launchArgs, "--no-approve"], cwd),
+        () =>
+          readPiInventory(piSettings, environment, [...launchArgs, "--no-approve"], cwd, flavor),
       ),
     );
     const discoveredModels = yield* Effect.fromResult(parseDiscoveredModels(modelsData, stateData));
@@ -236,8 +285,13 @@ const discoverPiViaRpc = (
 
 /** Probe the full command catalog Pi exposes in a workspace without changing machine health. */
 export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
-  function* (piSettings: PiSettings, environment: NodeJS.ProcessEnv, cwd: string) {
-    const launchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
+  function* (
+    piSettings: PiSettings,
+    environment: NodeJS.ProcessEnv,
+    cwd: string,
+    flavor: PiFlavor = PI_FLAVOR,
+  ) {
+    const launchArgs = resolvePiLaunchArgs(piSettings.launchArgs, flavor);
     if (!launchArgs.ok) {
       return yield* new PiRpcError({ operation: "launch", detail: launchArgs.message });
     }
@@ -246,6 +300,7 @@ export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
       environment,
       launchArgs.args,
       cwd,
+      flavor,
     );
     // A failed read must not replace a previously usable workspace catalog with an empty one.
     const commandsData = yield* connection.request({ type: "get_commands" });
@@ -262,16 +317,27 @@ export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
   }),
 );
 
-const runPiVersionCommand = (piSettings: PiSettings, environment: NodeJS.ProcessEnv) =>
+const runPiVersionCommand = (
+  piSettings: PiSettings,
+  environment: NodeJS.ProcessEnv,
+  flavor: PiFlavor,
+  cwd: string | undefined,
+) =>
   Effect.gen(function* () {
-    const command = piSettings.binaryPath || "pi";
-    const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
-      env: environment,
-    });
+    const command = piSettings.binaryPath || flavor.command;
+    const env = flavor === STEP_CODE_FLAVOR ? stepCodeQuietEnvironment(environment) : environment;
+    const spawnCommand = yield* resolveSpawnCommand(
+      command,
+      flavor === STEP_CODE_FLAVOR ? ["--no-update-check", "--version"] : ["--version"],
+      {
+        env: environment,
+      },
+    );
     return yield* spawnAndCollect(
       command,
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: environment,
+        env,
+        ...(flavor === STEP_CODE_FLAVOR && cwd !== undefined ? { cwd } : {}),
         shell: spawnCommand.shell,
       }),
     );
@@ -279,13 +345,14 @@ const runPiVersionCommand = (piSettings: PiSettings, environment: NodeJS.Process
 
 export function buildInitialPiProviderSnapshot(
   piSettings: PiSettings,
+  flavor: PiFlavor = PI_FLAVOR,
 ): Effect.Effect<ServerProviderDraft> {
   return Effect.gen(function* () {
     const checkedAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
-    const models = piModelsFromSettings(piSettings.customModels);
+    const models = piModelsFromSettings(piSettings.customModels, [], flavor);
     if (!piSettings.enabled) {
       return buildServerProvider({
-        presentation: PI_PRESENTATION,
+        presentation: providerPresentation(flavor),
         enabled: false,
         checkedAt,
         models,
@@ -294,12 +361,12 @@ export function buildInitialPiProviderSnapshot(
           version: null,
           status: "warning",
           auth: { status: "unknown" },
-          message: "Pi is disabled in SSHCode settings.",
+          message: `${flavor.label} is disabled in SSHCode settings.`,
         },
       });
     }
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: true,
       checkedAt,
       models,
@@ -308,7 +375,7 @@ export function buildInitialPiProviderSnapshot(
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "Checking Pi CLI availability...",
+        message: `Checking ${flavor.label} CLI availability...`,
       },
     });
   });
@@ -318,13 +385,15 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   piSettings: PiSettings,
   environment: NodeJS.ProcessEnv = process.env,
   cwd?: string,
+  flavor: PiFlavor = PI_FLAVOR,
 ): Effect.fn.Return<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const fallbackModels = piModelsFromSettings(piSettings.customModels);
+  const minimumVersion = flavor === STEP_CODE_FLAVOR ? "0.1.8" : MINIMUM_PI_VERSION;
+  const fallbackModels = piModelsFromSettings(piSettings.customModels, [], flavor);
 
   if (!piSettings.enabled) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: false,
       checkedAt,
       models: fallbackModels,
@@ -333,12 +402,12 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version: null,
         status: "warning",
         auth: { status: "unknown" },
-        message: "Pi is disabled in SSHCode settings.",
+        message: `${flavor.label} is disabled in SSHCode settings.`,
       },
     });
   }
 
-  const versionResult = yield* runPiVersionCommand(piSettings, environment).pipe(
+  const versionResult = yield* runPiVersionCommand(piSettings, environment, flavor, cwd).pipe(
     Effect.timeoutOption(VERSION_PROBE_TIMEOUT_MS),
     Effect.result,
   );
@@ -347,7 +416,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     const error = versionResult.failure;
     yield* Effect.logWarning("Pi CLI health check failed.", { errorTag: error._tag });
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -357,15 +426,17 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "error",
         auth: { status: "unknown" },
         message: isCommandMissingCause(error)
-          ? "Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."
-          : "Failed to execute Pi CLI health check.",
+          ? flavor === STEP_CODE_FLAVOR
+            ? "Step Code CLI (`step`) was not found in ~/.stepcode/bin or on PATH."
+            : "Pi CLI (`pi`) is not installed or not on PATH. Install with `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`."
+          : `Failed to execute ${flavor.label} CLI health check.`,
       },
     });
   }
 
   if (Option.isNone(versionResult.success)) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -375,7 +446,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         status: "error",
         auth: { status: "unknown" },
         refreshing: true,
-        message: "Pi CLI is installed but timed out while running `pi --version`.",
+        message: `${flavor.label} CLI is installed but timed out while running \`${flavor.command} --version\`.`,
       },
     });
   }
@@ -384,7 +455,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
   const version = parseGenericCliVersion(`${versionOutput.stdout}\n${versionOutput.stderr}`);
   if (versionOutput.code !== 0) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -393,14 +464,14 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: "Pi CLI is installed but failed to run.",
+        message: `${flavor.label} CLI is installed but failed to run.`,
       },
     });
   }
 
   if (version === null) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -409,14 +480,14 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version: null,
         status: "error",
         auth: { status: "unknown" },
-        message: `SSHCode could not determine the Pi version. Pi ${MINIMUM_PI_VERSION} or newer is required.`,
+        message: `SSHCode could not determine the ${flavor.label} version. ${flavor.label} ${minimumVersion} or newer is required.`,
       },
     });
   }
 
-  if (compareSemverVersions(version, MINIMUM_PI_VERSION) < 0) {
+  if (compareSemverVersions(version, minimumVersion) < 0) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -425,15 +496,15 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: `Pi ${version} is unsupported. Update to Pi ${MINIMUM_PI_VERSION} or newer.`,
+        message: `${flavor.label} ${version} is unsupported. Update to ${flavor.label} ${minimumVersion} or newer.`,
       },
     });
   }
 
-  const resolvedLaunchArgs = resolvePiLaunchArgs(piSettings.launchArgs);
+  const resolvedLaunchArgs = resolvePiLaunchArgs(piSettings.launchArgs, flavor);
   if (!resolvedLaunchArgs.ok) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
@@ -447,11 +518,21 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     });
   }
 
+  const auth =
+    flavor === STEP_CODE_FLAVOR
+      ? yield* checkStepCodeAuth({
+          binaryPath: piSettings.binaryPath || flavor.command,
+          cwd,
+          environment,
+        })
+      : undefined;
+
   const discoveryExit = yield* discoverPiViaRpc(
     piSettings,
     environment,
     resolvedLaunchArgs.args,
     cwd,
+    flavor,
   ).pipe(Effect.timeoutOption(PI_RPC_DISCOVERY_TIMEOUT_MS), Effect.exit);
   if (Exit.isFailure(discoveryExit)) {
     const failure = Cause.findErrorOption(discoveryExit.cause);
@@ -462,42 +543,42 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         : {}),
     });
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
       probe: {
         installed: true,
         version,
-        status: "ready",
-        auth: { status: "unknown" },
-        message:
-          "Pi is available, but SSHCode could not refresh its models and commands. The live session will retry startup.",
+        status: auth?.status === "unauthenticated" ? "warning" : "ready",
+        auth: auth ?? { status: "unknown" },
+        message: `${flavor.label} is available, but SSHCode could not refresh its models and commands. The live session will retry startup.`,
       },
     });
   }
   if (Option.isNone(discoveryExit.value)) {
     return buildServerProvider({
-      presentation: PI_PRESENTATION,
+      presentation: providerPresentation(flavor),
       enabled: piSettings.enabled,
       checkedAt,
       models: fallbackModels,
       probe: {
         installed: true,
         version,
-        status: "ready",
-        auth: { status: "unknown" },
+        status: auth?.status === "unauthenticated" ? "warning" : "ready",
+        auth: auth ?? { status: "unknown" },
         refreshing: true,
-        message:
-          "Pi is available, but model and command discovery needs interactive input. The live session will handle it.",
+        message: `${flavor.label} is available, but model and command discovery needs interactive input. The live session will handle it.`,
       },
     });
   }
 
   const discovery = discoveryExit.value.value;
-  const models = piModelsFromSettings(piSettings.customModels, discovery.models);
+  const authenticated =
+    auth === undefined ? discovery.authenticated : auth.status === "authenticated";
+  const models = piModelsFromSettings(piSettings.customModels, discovery.models, flavor);
   return buildServerProvider({
-    presentation: PI_PRESENTATION,
+    presentation: providerPresentation(flavor),
     enabled: piSettings.enabled,
     checkedAt,
     models,
@@ -506,13 +587,18 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
     probe: {
       installed: true,
       version,
-      status: discovery.authenticated ? "ready" : "warning",
-      auth: { status: discovery.authenticated ? "authenticated" : "unauthenticated", type: "pi" },
-      ...(discovery.authenticated
+      status: authenticated ? "ready" : "warning",
+      auth: auth ?? {
+        status: authenticated ? "authenticated" : "unauthenticated",
+        type: flavor.kind,
+      },
+      ...(authenticated
         ? {}
         : {
             message:
-              "Pi has no usable models. Run `pi` in a terminal and use /login, or configure an API key in ~/.pi/agent.",
+              flavor === STEP_CODE_FLAVOR
+                ? "Sign in with Step Code to use Step models."
+                : "Pi has no usable models. Run `pi` in a terminal and use /login, or configure an API key in ~/.pi/agent.",
           }),
     },
   });

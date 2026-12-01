@@ -7,11 +7,13 @@ import type { RpcSession } from "../rpc/session.ts";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
+  AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSettingsWriteScope,
   AuthProvidersManageScope,
   AuthSourceControlWriteScope,
+  CommandId,
   ORCHESTRATION_V2_WS_METHODS,
   ThreadId,
   EnvironmentId,
@@ -62,6 +64,39 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect(
+    "requires the destination environment's operate and filesystem-write grants for linked edit undo",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const registry = yield* setup;
+          const permission = createCommandPermissions(runtime, WS_METHODS.threadLinksEdits);
+          const input = {
+            action: "undo-all" as const,
+            threadId: ThreadId.make("chat"),
+            linkId: CommandId.make("link"),
+          };
+          registry.set(sessions(env), AsyncResult.success(grant(false)));
+          const writable = {
+            ...grant(true),
+            permissions: [AuthOrchestrationOperateScope, AuthFilesystemWriteScope],
+          };
+          registry.set(sessions(other), AsyncResult.success(writable));
+          expect((yield* permission.authorize(registry, env, input).pipe(Effect.exit))._tag).toBe(
+            "Failure",
+          );
+          registry.set(sessions(env), AsyncResult.success(grant(true)));
+          expect(registry.get(permission.permissionAtom(env, input))).toBe(false);
+          yield* permission.authorize(registry, env, {
+            ...input,
+            action: "status",
+            editId: "edit",
+          });
+          registry.set(sessions(env), AsyncResult.success(writable));
+          yield* permission.authorize(registry, env, input);
+        }),
+      ),
+  );
   it.effect("allows board history reads without permission to post", () =>
     Effect.gen(function* () {
       const registry = yield* setup;

@@ -48,6 +48,22 @@ export const layer = Layer.unwrap(
     const layerSerialization = SharedObservability.layerOtlpSerialization(traces.protocol);
     const resource = ServerConfig.otlpResource(config, yield* HostProcess.Hostname);
     const attribution = yield* ResourceAttribution.ResourceAttribution;
+    // One sink owns the trace file. Completed spans, browser spans and orphaned
+    // log records all append through it so rotation and size caps apply once.
+    const traceSink = yield* makeTraceSink({
+      filePath: config.serverTracePath,
+      maxBytes: config.traceMaxBytes,
+      maxFiles: config.traceMaxFiles,
+      batchWindowMs: config.traceBatchWindowMs,
+      onFlush: (stats) =>
+        attribution.record({
+          component: "server-trace",
+          operation: "append",
+          logicalWriteBytes: stats.logicalWriteBytes,
+          count: stats.count,
+          durationMs: stats.durationMs,
+        }),
+    });
 
     const layerTraceReferences = Layer.mergeAll(
       Layer.succeed(Tracer.MinimumTraceLevel, config.traceMinLevel),
@@ -60,20 +76,6 @@ export const layer = Layer.unwrap(
 
     const layerTracer = Layer.unwrap(
       Effect.gen(function* () {
-        const sink = yield* makeTraceSink({
-          filePath: config.serverTracePath,
-          maxBytes: config.traceMaxBytes,
-          maxFiles: config.traceMaxFiles,
-          batchWindowMs: config.traceBatchWindowMs,
-          onFlush: (stats) =>
-            attribution.record({
-              component: "server-trace",
-              operation: "append",
-              logicalWriteBytes: stats.logicalWriteBytes,
-              count: stats.count,
-              durationMs: stats.durationMs,
-            }),
-        });
         const delegate =
           config.otlpTracesUrl === undefined
             ? undefined
@@ -89,7 +91,7 @@ export const layer = Layer.unwrap(
           maxBytes: config.traceMaxBytes,
           maxFiles: config.traceMaxFiles,
           batchWindowMs: config.traceBatchWindowMs,
-          sink,
+          sink: traceSink,
           ...(delegate ? { delegate } : {}),
           routineSpanNames: ROUTINE_TRACE_SPANS,
           routineSpanMinDurationMs: ROUTINE_TRACE_SPAN_MIN_DURATION_MS,
@@ -97,7 +99,7 @@ export const layer = Layer.unwrap(
 
         return Layer.mergeAll(
           Layer.succeed(Tracer.Tracer, tracer),
-          BrowserTraceCollector.layer(sink),
+          BrowserTraceCollector.layer(traceSink),
         );
       }),
     ).pipe(Layer.provide(OtlpExporter.layerFlusher), Layer.provideMerge(layerSerialization));
@@ -119,7 +121,12 @@ export const layer = Layer.unwrap(
 
     return layerOtelWarnings.pipe(
       Layer.provideMerge(
-        Layer.mergeAll(ServerLogger.layer, layerTraceReferences, layerTracer, metricsLayer),
+        Layer.mergeAll(
+          ServerLogger.layer(traceSink),
+          layerTraceReferences,
+          layerTracer,
+          metricsLayer,
+        ),
       ),
       Layer.provide(
         OtelEnvironment.layerResourceAttributes(config.otelEnvironment.resourceAttributes),

@@ -388,11 +388,27 @@ export function withStandInFigures(
   newer: ReadonlyMap<string, NewerVersion>,
 ): PickBenchmarks {
   const added = new Map<string, PickBenchmarkModel>();
+  // Rows that list a new release (its efforts, its price) before anyone has scored it.
+  const unscored = new Set<PickBenchmarkModel>();
+  const measured = (row: PickBenchmarkModel) => Object.keys(row.scores).length > 0;
   for (const [key, version] of newer) {
-    if (added.has(version.slug) || benchmarkFor(version.slug, benchmarks) !== undefined) continue;
+    if (added.has(version.slug)) continue;
+    const own = benchmarkFor(version.slug, benchmarks);
+    if (own !== undefined && measured(own)) continue;
     for (const older of version.replaces) {
       const row = benchmarkFor(older, benchmarks);
-      if (row === undefined) continue;
+      if (row === undefined || !measured(row)) continue;
+      if (own !== undefined) {
+        // Its own row stays for everything it does know; only the scores are borrowed.
+        unscored.add(own);
+        added.set(version.slug, {
+          ...own,
+          scores: row.scores,
+          ...(row.scoreEfforts === undefined ? {} : { scoreEfforts: row.scoreEfforts }),
+          figuresFrom: row.label,
+        });
+        break;
+      }
       const [environmentId, instanceId] = key.split("\0");
       const olderName =
         providers
@@ -414,7 +430,10 @@ export function withStandInFigures(
   }
   return added.size === 0
     ? benchmarks
-    : { ...benchmarks, models: [...benchmarks.models, ...added.values()] };
+    : {
+        ...benchmarks,
+        models: [...benchmarks.models.filter((row) => !unscored.has(row)), ...added.values()],
+      };
 }
 
 /**
@@ -824,7 +843,7 @@ const TITLES: Record<ModelPickKind, string> = {
 
 const RULES: Record<ModelPickKind, string> = {
   quality:
-    "Public benchmark scores at the effort you run, each scaled against the best model and weighted by how much it tells models apart, blended with your subagent ratings. The headline shows one benchmark. Percentages compare the overall quality score. Completed unflagged work can contribute an automatic rating. Exact ties share a rank and are listed by model ID.",
+    "Public benchmark scores at the effort you run, each scaled against the best model and weighted by how much it tells models apart. Your subagent ratings then move a model up or down from there, by how far they sit from your average rating. A model with no public benchmark cannot win Quality or Value. The headline shows one benchmark. Percentages compare the overall quality score. Completed unflagged work can contribute an automatic rating. Exact ties share a rank and are listed by model ID.",
   value: `Quality per estimated dollar of benchmark work, among models scoring at least ${PICK_QUALITY_FLOOR.value * 100}% of the leader. We allocate a monthly fee by each model’s share of that account’s priced usage over 30 days, including input and cache costs. For models with no priced output on the account we use another route’s token mix or list rates. Without a plan rate, the API rate is a proxy. Missing benchmark task sizes use the median.`,
   speed: `Estimated generation time on benchmark tasks among models scoring at least ${PICK_QUALITY_FLOOR.speed * 100}% of the leader. Task output tokens divided by tokens per second. Uses your response timings when available, otherwise public throughput. Models without a comparable task size follow by throughput.`,
   frugal: `Among models costing at most $${NEAR_FREE_PER_M_OUTPUT_USD.toFixed(2)} per million output tokens including context, highest quality wins, then throughput. Outside that budget we rank by estimated cost for comparable work. Local inference has no API fee. Plans below 10% remaining are skipped.`,

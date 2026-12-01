@@ -39,12 +39,14 @@ import {
   type ProviderInstanceId,
   ServerSettings,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 
 import * as Settings from "../serverSettings.ts";
+import { findStepCodeBinary, StepCodeDriver } from "@t3tools/provider-pi/server";
 import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
@@ -239,9 +241,23 @@ export const layer: Layer.Layer<
     const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
       Effect.orElseSucceed(() => undefined),
     );
-    const builtInInstances = modelScopeBuiltInInstances(
-      path.join(config.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME),
-    );
+    const env = yield* HostProcess.Environment;
+    // QA fixtures select their own binaries. Never launch a host CLI from them.
+    const stepBinary =
+      !env.T3CODE_QA_SANDBOX && !env.VITEST ? yield* findStepCodeBinary(env) : null;
+    const builtInInstances = {
+      ...modelScopeBuiltInInstances(path.join(config.stateDir, MODELSCOPE_QWEN_HOME_DIR_NAME)),
+      ...(stepBinary
+        ? {
+            [StepCodeDriver.driverKind]: {
+              driver: StepCodeDriver.driverKind,
+              enabled: true,
+              // StepFun's terms grant broad rights over prompts and outputs and offer no zero-retention setting.
+              trainsOnContent: true,
+            },
+          }
+        : {}),
+    };
     const initialConfigMap =
       initialSettings === undefined
         ? ({} as ProviderInstanceConfigMap)

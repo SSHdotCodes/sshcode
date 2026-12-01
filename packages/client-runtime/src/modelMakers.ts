@@ -194,6 +194,14 @@ const MAKERS: ReadonlyArray<ModelMaker & { readonly families: ReadonlyArray<stri
     monogram: "M",
   },
   {
+    id: "stepfun",
+    label: "StepFun",
+    aliases: ["Step", "Step Code"],
+    families: ["step"],
+    icon: { driver: "stepCode" },
+    monogram: "S",
+  },
+  {
     id: "recursive",
     label: "Flint",
     aliases: ["Recursive"],
@@ -289,6 +297,7 @@ const PREFERRED_HARNESSES: Readonly<Record<string, ReadonlyArray<string>>> = {
   grok: ["grok"],
   mistral: ["mistral"],
   muse: ["muse"],
+  step: ["stepCode"],
   // Google's own agent, on the Google AI plan.
   gemini: ["antigravity"],
   swe: ["devin"],
@@ -307,6 +316,7 @@ const HARNESS_MATCHERS: Readonly<Record<string, (route: ModelRouteSource) => boo
   qwen: (route) => /\bqwen code\b/i.test(route.instanceName),
   mistral: (route) => /\bmistral vibe\b/i.test(route.instanceName),
   muse: (route) => route.driver === "muse",
+  stepCode: (route) => route.driver === "stepCode",
   antigravity: (route) => route.driver === "antigravity",
   devin: isDevinRoute,
 };
@@ -501,6 +511,15 @@ const GATEWAY_NAMES = new Set(Object.values(GATEWAY_LABELS).map((label) => label
 /** A name a person would read: no ids, no route notes in parentheses. */
 function readableName(source: ModelRouteSource): { readonly text: string; readonly score: number } {
   const full = source.name.trim();
+  // Step Code reports ids as names. Keep version dots and the dated release suffix.
+  const step = /^step-(\d+(?:\.\d+)?)(?:-(flash|preview))?(?:-(\d{4}))?$/i.exec(full);
+  if (step) {
+    const [, version, tier, date] = step;
+    return {
+      text: ["Step", version, tier && titleCase(tier), date].filter(Boolean).join(" "),
+      score: 0,
+    };
+  }
   // A Fusion pairing is named by its brackets: "Fusion (Claude Opus 5.5 + SWE-2)", with the
   // pair's effort settings dropped.
   const fusion = /^fusion\s*\((.+)\)$/i.exec(full);

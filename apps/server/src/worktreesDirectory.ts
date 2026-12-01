@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's realPath keeps the caller's letter case.
+import * as NodeFSP from "node:fs/promises";
+
 import type * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -27,7 +30,34 @@ export function recycledWorktreeRecordName(
   return name.length <= 230 ? name : null;
 }
 
-/** pnpm writes absolute paths into its launchers. A claimed worktree stays at the same path. */
+/**
+ * The worktrees folder's real path with its on-disk letter case, as the spare pool spells it.
+ * Until the folder exists this is the resolved path; the first successful lookup is remembered,
+ * so callers can ask per request without a lookup per entry.
+ */
+export function realWorktreesDirectory(
+  path: Path.Path,
+  worktreesDir: string,
+): Effect.Effect<string> {
+  let real: string | undefined;
+  return Effect.suspend(() =>
+    real !== undefined
+      ? Effect.succeed(real)
+      : Effect.tryPromise(() => NodeFSP.realpath(worktreesDir)).pipe(
+          Effect.tap((resolved) =>
+            Effect.sync(() => {
+              real = resolved;
+            }),
+          ),
+          Effect.orElseSucceed(() => path.resolve(worktreesDir)),
+        ),
+  );
+}
+
+/**
+ * pnpm writes absolute paths into its launchers. A claimed worktree stays at the same path.
+ * `worktreesDir` must already be the real path (see `realWorktreesDirectory`).
+ */
 export function isPrivateWorktree(
   candidate: string,
   path: Path.Path,

@@ -796,12 +796,15 @@ export const layer: Layer.Layer<
           completedAt: input.terminal.status === "completed" ? null : completedAt,
           checkpointScopeId: input.checkpointScope.id,
         };
-        // The run's copy can be older than what the adapter's session stored since.
-        const finalizedProviderThread = EventSink.providerThreadStatusWrite({
-          ...input.providerThread,
-          status: finalProviderThreadStatus(input.terminal.threadDisposition),
-          updatedAt: completedAt,
-        });
+        // Session-scoped background work can update the roster independently of this run.
+        const finalizedProviderThread = EventSink.providerThreadStatusWrite(
+          {
+            ...input.providerThread,
+            status: finalProviderThreadStatus(input.terminal.threadDisposition),
+            updatedAt: completedAt,
+          },
+          { preserveBackgroundRoster: input.terminal.threadDisposition === "reusable" },
+        );
         const runEventId = yield* allocateEventId();
         const nodeEventId = yield* allocateEventId();
         const providerThreadEventId = yield* allocateEventId();

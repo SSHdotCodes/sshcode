@@ -684,6 +684,14 @@ export const layerExecutor: Layer.Layer<
                 reason: effect.request.reason,
               })
               .pipe(
+                Effect.andThen(
+                  effect.request.deleteSubagentThreads === true
+                    ? threads.deleteDelegatedTasks({
+                        threadId: effect.threadId,
+                        commandId: effect.commandId,
+                      })
+                    : Effect.void,
+                ),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({

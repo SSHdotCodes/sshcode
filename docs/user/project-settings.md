@@ -148,23 +148,28 @@ runs the `runOnWorktreeCreate` script from its own `t3.json`, unless the project
 action list. Subagents in a new worktree start only after that setup finishes, waiting up to 10
 minutes, and are told if it failed.
 
-On macOS and Linux, repositories can opt into faster subagent launches from the default
+On macOS and Linux, repositories can opt into faster chat and subagent launches from the default
 worktree location. Add `worktreeSetupCache.inputs` to `t3.json` with Git globs for every tracked
-dependency input, including lockfiles, package manifests and the setup script. T3 runs the
-setup action with `T3CODE_WORKTREE_SETUP_CACHE=prepare` to install into `node_modules` while
-the machine is idle. On reuse it runs the action with `T3CODE_WORKTREE_SETUP_CACHE=reuse` so
-it can recreate checkout-specific files without another install. With the variable unset,
-the action should perform its normal full setup. A changed input or an unavailable warm
-checkout uses full setup.
+dependency input, including lockfiles, package manifests and the setup script. After a new
+worktree starts, SSHCode prepares a spare checkout in the background at low priority, once no setup
+has run for 90 seconds, by running the setup action with `T3CODE_WORKTREE_SETUP_CACHE=prepare`
+to install into `node_modules`. The next new worktree claims the spare and runs the action with
+`T3CODE_WORKTREE_SETUP_CACHE=reuse` so it can recreate checkout-specific files without another
+install. With the variable unset, the action should perform its normal full setup. A changed
+input, copied parent edits or an unavailable spare uses full setup. A starting chat or subagent
+stops any spare that is still being prepared.
 
-When a deleted chat releases its worktree, the server can clean and reuse the checkout in place.
-Saved chats reserve their checkout paths. Repositories without a setup action can also reuse clean
-checkouts without keeping dependency folders.
-
-The server keeps one spare per recently used repository and at most two total. It retires
-spares after seven days of inactivity or when free space drops below 12 GiB. Set
-`T3CODE_WARM_WORKTREES_PER_REPO=0` in the server's environment to turn warming off, or set
-it to `2` to allow both spares for the same repository when there is room.
+Only the repository with the most recent new worktree, within the last 24 hours, keeps spares: one
+by default. A new worktree in another repository retires the previous repository's spares before
+any are prepared for the new one, and a spare is retired after 24 hours without a new worktree. No
+spare is prepared while less than 20 GB is free, and below 10 GB ready spares are removed, oldest
+first, until space recovers. Set `"spareWorktrees"` in the server's `settings.json` to `0` to turn
+spares off or `2` to keep two. Without that setting, `T3CODE_WARM_WORKTREES_PER_REPO` in the
+server's environment applies the same way. A setup action that writes worktree-local Git config or
+leaves a `post-checkout` hook inside `node_modules` gets no spare. Spares are removed only through
+Git, and only exactly as prepared: a spare with changes, files of its own (ignored ones included),
+another branch or other commits is never used or removed. It stays as an ordinary worktree that
+**Storage Cleanup** lists.
 
 Settings a repository can also declare in `t3.json`, such as the workspace for new threads,
 resolve in one order: a project override, then the environment setting, then `t3.json`, then the

@@ -2030,6 +2030,8 @@ export function deriveMessagesTimelineRows(input: {
           timelineEntry.entry.toolLifecycleStatus === "failed") ||
         timelineEntry.entry.tone === "error" ||
         timelineEntry.entry.sourceActivityKind === "runtime.error" ||
+        (timelineEntry.entry.projectedItem?.item.type === "file_change" &&
+          timelineEntry.entry.projectedItem.item.linkedEdit !== undefined) ||
         timelineEntry.entry.itemType === "system_notice" ||
         timelineEntry.entry.itemType === "notification"
       ) {
@@ -2052,6 +2054,8 @@ export function deriveMessagesTimelineRows(input: {
           nextEntry.entry.sourceActivityKind === "context-compaction" ||
           nextEntry.entry.tone === "error" ||
           nextEntry.entry.sourceActivityKind === "runtime.error" ||
+          (nextEntry.entry.projectedItem?.item.type === "file_change" &&
+            nextEntry.entry.projectedItem.item.linkedEdit !== undefined) ||
           nextEntry.entry.itemType === "system_notice" ||
           nextEntry.entry.itemType === "notification" ||
           activeWorkEntryIds.has(nextEntry.id) ||

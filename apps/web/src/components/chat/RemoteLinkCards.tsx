@@ -5,7 +5,12 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { remoteLinkErrorText, remoteLinkPeerName } from "@t3tools/client-runtime/thread-links";
+import {
+  linkWriteWarning,
+  remoteLinkErrorText,
+  remoteLinkFolderAccess,
+  remoteLinkPeerName,
+} from "@t3tools/client-runtime/thread-links";
 import { visibleGuestPrompt } from "@t3tools/shared/guestPrompt";
 import {
   remoteThreadLinkEntries,
@@ -68,6 +73,9 @@ export function RemoteLinkRequestCard({
         commandId: CommandId.make(randomUUID()),
         threadId,
         linkId,
+        ...(action === "approve" && remote.policy.folderWrite === true
+          ? { folderWrite: true }
+          : {}),
       },
     });
     setBusy(null);
@@ -91,10 +99,13 @@ export function RemoteLinkRequestCard({
         </p>
         <p className="text-sm text-muted-foreground">
           {remote.peerFolder
-            ? `Their folder: “${remote.peerFolder.label}” (readable)`
+            ? `Their folder: “${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
             : "Their folder: not shared"}
         </p>
       </div>
+      {!ended && remote.policy.folderWrite === true ? (
+        <p className="text-sm text-muted-foreground">{linkWriteWarning(`Linked chat “${name}”`)}</p>
+      ) : null}
       {remote.matchCode ? (
         <>
           <div className="grid gap-1 rounded-xl bg-muted px-3 py-2">

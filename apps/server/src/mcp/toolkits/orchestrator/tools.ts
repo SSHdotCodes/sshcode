@@ -421,7 +421,7 @@ const ThreadInterruptTool = Tool.make("t3_thread_interrupt", {
   .annotate(Tool.Destructive, true);
 
 const LinkFilesInput = Schema.Struct({
-  op: Schema.Literals(["list", "read", "search"]),
+  op: Schema.Literals(["list", "read", "search", "write", "delete"]),
   link: Schema.optionalKey(Schema.String.annotate({ description: "Link id; omit with one link." })),
   path: Schema.optionalKey(Schema.String),
   depth: Schema.optionalKey(Schema.Int),
@@ -429,20 +429,22 @@ const LinkFilesInput = Schema.Struct({
   lineCount: Schema.optionalKey(Schema.Int),
   query: Schema.optionalKey(Schema.String),
   caseSensitive: Schema.optionalKey(Schema.Boolean),
+  baseVersion: Schema.optionalKey(
+    Schema.NullOr(Schema.String).annotate({ description: "Current read version; null to create." }),
+  ),
+  content: Schema.optionalKey(Schema.String),
 });
 
 export const LinkFilesTool = Tool.make("t3_link_files", {
-  description: "List, read or plain search a linked folder.",
+  description: "Read or edit files in a linked chat.",
   parameters: LinkFilesInput,
   success: Schema.Struct({ text: Schema.String }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
 })
-  .annotate(Tool.Title, "Read a linked chat's folder")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true);
+  .annotate(Tool.Title, "Access a linked chat's folder")
+  .annotate(Tool.Destructive, true);
 
 const monitorDependencies = [
   McpInvocationContext.McpInvocationContext,

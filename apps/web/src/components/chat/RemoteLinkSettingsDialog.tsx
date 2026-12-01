@@ -1,12 +1,14 @@
 import { useMemo, useState } from "react";
 import { CommandId, type EnvironmentId, type ThreadId } from "@t3tools/contracts";
 import {
+  linkWriteWarning,
   remoteLinkEndedReasonText,
+  remoteLinkFolderAccess,
   remoteLinkPeerName,
   threadLinkEntryById,
 } from "@t3tools/client-runtime/thread-links";
 import { randomUUID } from "~/lib/utils";
-import { useThreadShell } from "~/state/entities";
+import { useServerConfigs, useThreadShell } from "~/state/entities";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { Button } from "../ui/button";
@@ -80,11 +82,15 @@ export function RemoteLinkSettingsDialog({
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
   const unlinkCommand = useAtomCommand(serverEnvironment.threadLinksCommand);
   const [busy, setBusy] = useState(false);
+  const [confirmWriting, setConfirmWriting] = useState(false);
+  const canWrite =
+    useServerConfigs().get(environmentId)?.environment.capabilities.threadLinksWrite === true;
   const ended = remote?.state === "ended";
 
   const setPolicy = async (patch: {
     readonly incoming?: "deliver" | "hold";
     readonly folder?: "off" | "read";
+    readonly folderWrite?: boolean;
     readonly showModel?: boolean;
   }) => {
     if (linkId === null || busy) return;
@@ -119,7 +125,13 @@ export function RemoteLinkSettingsDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setConfirmWriting(false);
+        onOpenChange(next);
+      }}
+    >
       <DialogPopup>
         <DialogHeader>
           <DialogTitle>Link settings</DialogTitle>
@@ -161,7 +173,11 @@ export function RemoteLinkSettingsDialog({
                 />
                 <SettingSelect
                   label="My folder"
-                  value={remote.policy.folder}
+                  value={
+                    remote.policy.folder === "read" && remote.policy.folderWrite
+                      ? "write"
+                      : remote.policy.folder
+                  }
                   disabled={busy}
                   choices={[
                     ["off", "Off"],
@@ -169,9 +185,44 @@ export function RemoteLinkSettingsDialog({
                       "read",
                       `Read${thread?.worktreePath ? ` · ${thread.worktreePath.split(/[\\/]/u).findLast(Boolean) ?? thread.worktreePath}` : ""}`,
                     ],
+                    ...(canWrite ? [["write", "Read and write"] as const] : []),
                   ]}
-                  onChange={(folder) => void setPolicy({ folder: folder as "off" | "read" })}
+                  onChange={(folder) => {
+                    if (folder === "write") {
+                      if (remote.policy.folderWrite !== true) setConfirmWriting(true);
+                    } else {
+                      setConfirmWriting(false);
+                      void setPolicy({
+                        folder: folder === "off" ? "off" : "read",
+                        folderWrite: false,
+                      });
+                    }
+                  }}
                 />
+                {confirmWriting ? (
+                  <section className="grid gap-2 rounded-md border border-border p-3 text-sm">
+                    <p>{linkWriteWarning(`Linked chat “${remoteLinkPeerName(remote)}”`)}</p>
+                    <div className="flex gap-2">
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          setConfirmWriting(false);
+                          void setPolicy({ folder: "read", folderWrite: true });
+                        }}
+                        disabled={busy}
+                      >
+                        Allow writing
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setConfirmWriting(false)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  </section>
+                ) : null}
                 <label className="flex items-center justify-between gap-3 text-sm">
                   <span className="font-medium">Show my model</span>
                   <Switch
@@ -202,7 +253,9 @@ export function RemoteLinkSettingsDialog({
                   </p>
                   <p>
                     <span className="text-muted-foreground">Folder</span>{" "}
-                    {remote.peerFolder ? `“${remote.peerFolder.label}” (readable)` : "Not shared"}
+                    {remote.peerFolder
+                      ? `“${remote.peerFolder.label}” (${remoteLinkFolderAccess(remote.peerFolder)})`
+                      : "Not shared"}
                   </p>
                 </div>
               </section>
@@ -210,7 +263,13 @@ export function RemoteLinkSettingsDialog({
                 <Button type="button" variant="ghost-destructive" onClick={unlink} disabled={busy}>
                   Unlink
                 </Button>
-                <Button type="button" onClick={() => onOpenChange(false)}>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    setConfirmWriting(false);
+                    onOpenChange(false);
+                  }}
+                >
                   Done
                 </Button>
               </div>

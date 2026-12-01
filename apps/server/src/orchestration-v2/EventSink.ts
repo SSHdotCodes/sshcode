@@ -1,4 +1,3 @@
-import * as ThreadMoveRevision from "./ThreadMoveRevision.ts";
 import {
   CHAT_ONLY_WAKE_STREAK_LIMIT,
   CommandId,
@@ -115,7 +114,7 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
-const statusWrites = new WeakSet<OrchestrationV2ProviderThread>();
+const statusWrites = new WeakMap<OrchestrationV2ProviderThread, boolean>();
 
 /**
  * Tags a provider-thread payload that a writer copied to change its status. Every EventSink
@@ -126,8 +125,9 @@ const statusWrites = new WeakSet<OrchestrationV2ProviderThread>();
  */
 export const providerThreadStatusWrite = <Thread extends OrchestrationV2ProviderThread>(
   payload: Thread,
+  options?: { readonly preserveBackgroundRoster?: boolean },
 ): Thread => {
-  statusWrites.add(payload);
+  statusWrites.set(payload, options?.preserveBackgroundRoster === true);
   return payload;
 };
 
@@ -141,6 +141,7 @@ const decodeLinkActivityItem = Schema.decodeUnknownOption(
 export interface RemoteLinkChange {
   readonly thread: OrchestrationV2AppThread;
   readonly notices?: ReadonlyArray<string>;
+  readonly items?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** Cancel the queued runs this link's messages started (the link ended). */
   readonly cancelQueuedOf?: CommandId;
 }
@@ -227,6 +228,7 @@ export interface EventSinkV2Shape {
     input: ThreadLinkAwarenessReceipt & {
       readonly messageId: MessageId;
       readonly quietRunIds?: ReadonlyArray<RunId>;
+      readonly linkedEditNoteId?: string;
     },
   ) => Effect.Effect<void, EventSinkV2Error>;
   readonly commandThreadLink: (input: ThreadLinkCommand) => Effect.Effect<void, ThreadLinkError>;
@@ -257,7 +259,6 @@ export interface EventSinkV2Shape {
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly linkActor?: ThreadId;
-    readonly moveRevision?: number;
     readonly steerGuard?: {
       readonly runId: RunId;
       readonly attemptId: RunAttemptId;
@@ -498,7 +499,8 @@ const layerBase: Layer.Layer<
         (event) =>
           Effect.gen(function* () {
             if (event.type !== "provider-thread.updated") return event;
-            if (!statusWrites.has(event.payload)) return event;
+            const preserveBackgroundRoster = statusWrites.get(event.payload);
+            if (preserveBackgroundRoster === undefined) return event;
             const stored = yield* readStored(event.payload.id);
             if (stored === undefined) return event;
             const sessionOf = (thread: OrchestrationV2ProviderThread) =>
@@ -507,11 +509,31 @@ const layerBase: Layer.Layer<
                 : `${thread.nativeThreadRef.driver}:${thread.nativeThreadRef.nativeId}`;
             if (sessionOf(stored) !== sessionOf(event.payload)) return event;
             // Whole values, never merged: the adapter may have removed a key on purpose.
-            const { nativeMetadata: _metadata, contextUsage: _usage, ...payload } = event.payload;
+            const {
+              nativeMetadata: _metadata,
+              contextUsage: _usage,
+              pendingBackgroundTasks: _tasks,
+              waitingOnBackgroundWork: _waiting,
+              backgroundWaitStartedAt: _waitStartedAt,
+              ...payload
+            } = event.payload;
+            const background =
+              preserveBackgroundRoster && stored.providerSessionId === payload.providerSessionId
+                ? stored
+                : event.payload;
             return {
               ...event,
               payload: {
                 ...payload,
+                ...(background.pendingBackgroundTasks === undefined
+                  ? {}
+                  : { pendingBackgroundTasks: background.pendingBackgroundTasks }),
+                ...(background.waitingOnBackgroundWork === undefined
+                  ? {}
+                  : { waitingOnBackgroundWork: background.waitingOnBackgroundWork }),
+                ...(background.backgroundWaitStartedAt === undefined
+                  ? {}
+                  : { backgroundWaitStartedAt: background.backgroundWaitStartedAt }),
                 ...(stored.nativeMetadata === undefined
                   ? {}
                   : { nativeMetadata: stored.nativeMetadata }),
@@ -528,7 +550,21 @@ const layerBase: Layer.Layer<
       effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> = [],
       admittingMessage = false,
     ) {
-      const activity = yield* linkEventsForActivity(yield* keepStoredNativeState(input));
+      const visible = input.some(
+        (event) =>
+          event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",
+      )
+        ? yield* Effect.filter(input, (event) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "run_interrupt_result" &&
+            event.payload.runId !== null
+              ? EffectOutbox.movedRun(effectOutbox, event.payload.runId).pipe(
+                  Effect.map((move) => move?.quiet !== true),
+                )
+              : Effect.succeed(true),
+          )
+        : input;
+      const activity = yield* linkEventsForActivity(yield* keepStoredNativeState(visible));
       const events = yield* linkEventsForDelivery(activity, effects, admittingMessage);
       const runOrdinals = new Map(
         events.flatMap((event) =>
@@ -1463,15 +1499,6 @@ const layerBase: Layer.Layer<
     ) {
       const result = yield* commitThenPublish(
         Effect.gen(function* () {
-          if (
-            input.moveRevision !== undefined &&
-            (yield* ThreadMoveRevision.read(sql, input.threadId)) !== input.moveRevision
-          ) {
-            return yield* new EventSinkWriteError({
-              eventCount: input.events.length,
-              commandId: input.commandId,
-            });
-          }
           if (input.steerGuard !== undefined) {
             const guard = input.steerGuard;
             const rows = yield* sql<{ readonly valid: number }>`
@@ -1864,10 +1891,17 @@ const layerBase: Layer.Layer<
         commitThenPublish(
           Effect.gen(function* () {
             const thread = yield* readLinkThread(input.threadId);
-            if (thread === undefined || linksOf(thread).length === 0) return [];
+            if (thread === undefined) return [];
             const occurredAt = yield* DateTime.now;
             const key = `link-prompt:${input.messageId}`;
             let next = thread;
+            if (
+              next.linkedEditNote !== undefined &&
+              next.linkedEditNote.editId === input.linkedEditNoteId
+            ) {
+              const { linkedEditNote: _, ...rest } = next;
+              next = rest;
+            }
             for (const receipt of input.receipts ?? []) {
               const link = linkById(next, receipt.linkId);
               if (link === undefined || link.awarenessReceipt === receipt.key) continue;
@@ -1946,6 +1980,7 @@ const layerBase: Layer.Layer<
               ...(change.notices ?? []).map((message, index) =>
                 remoteLinkNotice(`${input.key}:${index}`, thread, message, now),
               ),
+              ...(change.items ?? []),
             ];
             const normalized = yield* normalizeEvents(events);
             const stored = yield* eventStore.append({ events: normalized });

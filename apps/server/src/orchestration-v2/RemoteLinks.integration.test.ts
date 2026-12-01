@@ -26,6 +26,8 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as LinkEditJournal from "../link/LinkEditJournal.ts";
+import { LinkFolderReader, layer as linkFolderReader } from "../workspace/LinkFolderReader.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -56,7 +58,8 @@ const sentAt = "2026-11-29T20:00:00.000Z";
 
 const setup = Effect.gen(function* () {
   const cwd = yield* checkpointWorkspace("remote-link");
-  const directory = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+  const fs = yield* FileSystem.FileSystem;
+  const directory = yield* fs.makeTempDirectoryScoped();
   const database = SqlitePersistence.layerFromPath(`${directory}/state.sqlite`).pipe(
     Layer.provide(NodeServices.layer),
   );
@@ -76,12 +79,24 @@ const setup = Effect.gen(function* () {
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
       { databaseLayer: database, runEffectWorker },
     );
-    return RemoteLinkService.layer({
-      modelNames: Effect.succeed(new Map([["fixture-model", "Fixture Model"]])),
-      ...(enabled === undefined ? {} : { enabled }),
-    }).pipe(Layer.provide(transport.layer), Layer.provideMerge(orchestration));
+    return Layer.effect(
+      RemoteLinkService.RemoteLinkService,
+      Effect.gen(function* () {
+        const reader = yield* LinkFolderReader;
+        const journal = yield* LinkEditJournal.make(directory, reader);
+        return yield* RemoteLinkService.makeRemoteLinkService({
+          modelNames: Effect.succeed(new Map([["fixture-model", "Fixture Model"]])),
+          ...(enabled === undefined ? {} : { enabled }),
+          journal,
+        });
+      }),
+    ).pipe(
+      Layer.provide(transport.layer),
+      Layer.provide(linkFolderReader),
+      Layer.provideMerge(orchestration),
+    );
   };
-  return { cwd, captured, transport, runtime };
+  return { cwd, fs, captured, transport, runtime };
 });
 
 const actions = (cwd: string) =>
@@ -517,7 +532,7 @@ live(
         model: "Fixture Model",
         working: false,
       });
-      // The peer's own facts after approval: "write" reads as "read" on a stage 1 build.
+      // A new peer advertises write while the client contract still carries access: "read".
       yield* remote.received(
         linkId,
         facts(3, "Bob's\u0000 renamed‮ chat", {
@@ -530,7 +545,7 @@ live(
       assert.equal(updated?.peerName, "Bob's renamed chat");
       assert.equal(updated?.peerModel, "Opus");
       assert.isTrue(updated?.peerWorking);
-      assert.deepEqual(updated?.peerFolder, { label: "bob-repo", access: "read" });
+      assert.deepEqual(updated?.peerFolder, { label: "bob-repo", access: "read", write: true });
       // An older revision changes nothing.
       yield* remote.received(linkId, facts(2, "Old name"));
       assert.equal((yield* remoteLinkOf(ids.a, linkId))?.remote?.peerName, "Bob's renamed chat");
@@ -594,6 +609,45 @@ live(
       yield* remote.approved(linkIds[0]!);
       assert.equal((yield* remoteLinkOf(ids.a, linkIds[0]!))?.remote?.state, "active");
     }),
+);
+
+live("a pasted Link grants writes only after approval and journals them for Undo", (fixture) =>
+  Effect.gen(function* () {
+    const { fs } = fixture;
+    const { create, remote } = yield* actions(fixture.cwd);
+    yield* create(ids.a);
+    const { linkId } = yield* remote.command({
+      action: "paste-invite",
+      commandId: CommandId.make("paste-writable-invite"),
+      threadId: ids.a,
+      inviteUrl: "https://host.example.test/link#v=1&s=write-fixture",
+      audience: "own",
+      folderWrite: true,
+    });
+    assert.isDefined(linkId);
+    const args = { path: "peer-edit.txt", content: "peer fixture\n", baseVersion: null };
+    const file = `${fixture.cwd}/${args.path}`;
+    const send = yield* Effect.flip(
+      remote.send({ threadId: ids.a, linkId, text: "Hello", key: "pending-send" }),
+    );
+    assert.equal(send.message, "The other computer has not approved this link yet.");
+    const request = yield* Effect.flip(
+      remote.readFiles({ threadId: ids.a, linkId, request: { op: "write", args } }),
+    );
+    assert.equal(request.message, send.message);
+    assert.deepEqual(yield* Ref.get(fixture.transport.fileRequests), []);
+    assert.deepEqual(yield* remote.writeSharedFolder(linkId, args), { ok: false, error: "policy" });
+    assert.isFalse(yield* fs.exists(file));
+
+    yield* remote.approved(linkId);
+    assert.isTrue((yield* remote.writeSharedFolder(linkId, args)).ok);
+    assert.equal(yield* fs.readFileString(file), args.content);
+    assert.deepEqual(yield* remote.edits({ action: "undo-all", threadId: ids.a, linkId }), {
+      available: false,
+      undone: 1,
+    });
+    assert.isFalse(yield* fs.exists(file));
+  }),
 );
 
 live(

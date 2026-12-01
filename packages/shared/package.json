@@ -19,6 +19,10 @@
       "types": "./src/chatControls.ts",
       "import": "./src/chatControls.ts"
     },
+    "./runtimeModeEnforcement": {
+      "types": "./src/runtimeModeEnforcement.ts",
+      "import": "./src/runtimeModeEnforcement.ts"
+    },
     "./bots": {
       "types": "./src/bots.ts",
       "import": "./src/bots.ts"
@@ -407,6 +411,10 @@
       "types": "./src/linkFrames.ts",
       "import": "./src/linkFrames.ts"
     },
+    "./linkFolderRules": {
+      "types": "./src/linkFolderRules.ts",
+      "import": "./src/linkFolderRules.ts"
+    },
     "./linkFolderSecrets": {
       "types": "./src/linkFolderSecrets.ts",
       "import": "./src/linkFolderSecrets.ts"
@@ -674,6 +682,10 @@
     "./markdownPlainValues": {
       "types": "./src/markdownPlainValues.ts",
       "import": "./src/markdownPlainValues.ts"
+    },
+    "./shellDollarSpan": {
+      "types": "./src/shellDollarSpan.ts",
+      "import": "./src/shellDollarSpan.ts"
     },
     "./fileLinks": {
       "types": "./src/fileLinks.ts",

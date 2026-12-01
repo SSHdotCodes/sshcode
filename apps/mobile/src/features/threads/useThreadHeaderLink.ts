@@ -4,7 +4,9 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import {
   linkedChatsSummary,
   linkedPeerIds,
+  remoteLinkFolderAccess,
   remoteLinkPeerName,
+  remoteLinkRowLabel,
   remoteThreadLinkEntries,
   supportsRemoteThreadLinks,
   threadLinkEntries,
@@ -54,9 +56,12 @@ export function useThreadHeaderLink(thread: EnvironmentThreadShell | null) {
           : (titles.get(first.peerThreadId) ?? "Linked chat");
     const line =
       entries.length === 1 && first?.kind === "remote"
-        ? first.remote.offlineSince !== undefined
-          ? `“${firstName}” · offline since ${formatTranscriptTimestamp(first.remote.offlineSince)}`
-          : `Linked with “${firstName}” · another computer`
+        ? `${remoteLinkRowLabel(
+            first.remote,
+            first.remote.offlineSince !== undefined
+              ? `“${firstName}” · offline since ${formatTranscriptTimestamp(first.remote.offlineSince)}`
+              : null,
+          )}${first.remote.state === "active" ? ` · Their folder: ${remoteLinkFolderAccess(first.remote.peerFolder)}` : ""}`
         : linkedChatsSummary(firstName, entries.length);
     return { line };
   }, [remoteSupported, shells, thread]);

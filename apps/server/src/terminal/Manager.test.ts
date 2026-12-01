@@ -1378,6 +1378,42 @@ it.layer(
     }),
   );
 
+  it.effect("pins a worktree a terminal opened under another letter case", (context) =>
+    Effect.gen(function* () {
+      const { manager } = yield* createManager();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const worktree = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-case-" }),
+      );
+      const alias = path.join(path.dirname(worktree), path.basename(worktree).toUpperCase());
+      if (!(yield* fs.exists(alias))) return context.skip("Requires a case-insensitive filesystem");
+      yield* manager.open(openInput({ cwd: alias }));
+      expect(yield* manager.hasOpenInWorkspace!(worktree)).toBe(true);
+    }),
+  );
+
+  it.effect(
+    "pins a worktree when a terminal opened a symlinked subdirectory that was later removed",
+    () =>
+      Effect.gen(function* () {
+        const { manager } = yield* createManager();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const worktree = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-sub-real-" }),
+        );
+        const linkParent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-sub-link-" });
+        const link = path.join(linkParent, "wt-link");
+        yield* fs.symlink(worktree, link);
+        const child = path.join(link, "ephemeral");
+        yield* fs.makeDirectory(child);
+        yield* manager.open(openInput({ cwd: child }));
+        yield* fs.remove(child, { recursive: true });
+        expect(yield* manager.hasOpenInWorkspace!(worktree)).toBe(true);
+      }),
+  );
+
   it.effect("keeps terminals that get input or output while closeIdle checks them", () =>
     Effect.gen(function* () {
       const ptyAdapter = new FakePtyAdapter();

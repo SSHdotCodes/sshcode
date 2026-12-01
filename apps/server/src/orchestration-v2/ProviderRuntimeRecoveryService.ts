@@ -6,6 +6,7 @@ import {
   type ProviderThreadId,
   type ProviderSessionId,
   type OrchestrationV2RestartCancelledBackgroundWork,
+  type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   isOrchestrationV2WorkActive,
@@ -19,6 +20,7 @@ import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import { moveQueue } from "./AccountMove.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -270,6 +272,24 @@ export const make = Effect.gen(function* () {
           ),
         );
       const events: Array<OrchestrationV2DomainEvent> = [];
+      const { pendingAccountMove: deferred, ...thread } = projection.thread;
+      const pendingMove =
+        thread.archivedAt === null && thread.deletedAt === null ? deferred : undefined;
+      const applyingMove = trigger === "startup" ? pendingMove : undefined;
+      const latestRun = latestExecutedRun(projection.runs);
+      const requestedSource =
+        pendingMove && projection.runs.find((run) => run.id === pendingMove.sourceRunId);
+      // A buffered wake may have begun on the source session before shutdown.
+      const moveSource =
+        requestedSource &&
+        (latestRun?.providerInstanceId === requestedSource.providerInstanceId &&
+        latestRun.providerThreadId === requestedSource.providerThreadId
+          ? latestRun
+          : requestedSource);
+      const followsPendingMove = (run: OrchestrationV2Run) =>
+        moveSource?.providerThreadId != null &&
+        run.providerInstanceId === thread.providerInstanceId &&
+        run.modelSelection.model === thread.modelSelection.model;
       // Background work that outlived its settled turn. The provider transcript
       // cannot record its death, so the next provider turn is told instead.
       // Shutdown records it too: a graceful restart cancels it there first.
@@ -344,7 +364,7 @@ export const make = Effect.gen(function* () {
         // A monitor's report, a child's result or another agent's message is between agents:
         // it stays queued and starts after startup (resumeQueuedRuns) instead of waiting for
         // the user.
-        if (automaticWakeMessageIds.has(run.userMessageId)) continue;
+        if (automaticWakeMessageIds.has(run.userMessageId) || followsPendingMove(run)) continue;
         if (run.queueHeld === true) continue;
         events.push({
           id: yield* allocateEventId(),
@@ -491,7 +511,8 @@ export const make = Effect.gen(function* () {
         )) {
           // A waiting run's provider turn already settled; its open items are
           // background work. A running run's items die with its turn.
-          if (run.status === "waiting") recordCancelledBackgroundItem(item);
+          if (run.status === "waiting" || run.id === moveSource?.id)
+            recordCancelledBackgroundItem(item);
           events.push({
             id: yield* allocateEventId(),
             type: "turn-item.updated",
@@ -504,7 +525,7 @@ export const make = Effect.gen(function* () {
           });
         }
       }
-      const cutRuns = runs.filter((run) => run.status !== "queued");
+      const cutRuns = runs.filter((run) => run.status !== "queued" && run.id !== moveSource?.id);
       if (cutRuns.length > 0) {
         const firstOrdinal = yield* projections.getNextTurnItemOrdinal(projection.thread.id).pipe(
           Effect.mapError(
@@ -712,14 +733,61 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      if (applyingMove) {
+        const target = applyingMove.modelSelection;
+        events.push({
+          id: yield* allocateEventId(),
+          type: "thread.provider-switched",
+          threadId: thread.id,
+          providerInstanceId: target.instanceId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            modelSelection: target,
+            providerInstanceId: target.instanceId,
+            updatedAt: now,
+          },
+        });
+        if (moveSource?.providerThreadId != null) {
+          const following = queuedRuns.filter(
+            (run) => !bufferedMessageIds.has(run.userMessageId) && followsPendingMove(run),
+          );
+          const movedQueue = moveQueue(
+            { ...projection, checkpointScopes: [] },
+            following,
+            thread.modelSelection,
+            target,
+            moveSource.providerThreadId,
+            true,
+            false,
+            now,
+          );
+          for (const event of movedQueue) events.push({ ...event, id: yield* allocateEventId() });
+        }
+      }
       const candidate =
         trigger === "startup"
           ? restartContinuationRun({ ...projection, providerSessions: continuationSessions }, now)
           : undefined;
       const continuationRun =
-        candidate && (queueContinuation || undeliveredAccountMove(candidate, projection))
-          ? candidate
-          : undefined;
+        applyingMove &&
+        moveSource &&
+        (runs.some((run) => run.id === moveSource.id) ||
+          moveSource.status === "interrupted" ||
+          moveSource.status === "cancelled" ||
+          ((moveSource.status === "waiting" || moveSource.status === "completed") &&
+            moveSource.providerThreadId !== null &&
+            ((applyingMove.waitingForAgentWake && moveSource.id === applyingMove.sourceRunId) ||
+              [
+                ...(cancelledBackgroundWork.get(moveSource.providerThreadId) ?? []),
+                ...(moveSource.restartCancelledBackgroundWork ?? []),
+              ].some((work) => work.kind === "shell"))))
+          ? moveSource
+          : !applyingMove &&
+              candidate &&
+              (queueContinuation || undeliveredAccountMove(candidate, projection))
+            ? candidate
+            : undefined;
       // Continuing after updates is off: Overview lists the cut run instead.
       if (
         candidate &&
@@ -740,7 +808,29 @@ export const make = Effect.gen(function* () {
               id: `effect:restart-continuation:${continuationRun.id}`,
               commandId,
               threadId: projection.thread.id,
-              request: { type: "provider-runtime.continue", sourceRunId: continuationRun.id },
+              request: {
+                type: "provider-runtime.continue",
+                sourceRunId: continuationRun.id,
+                ...(applyingMove
+                  ? {
+                      accountMove: {
+                        modelSelection: applyingMove.modelSelection,
+                        accountName: applyingMove.accountName,
+                        settled:
+                          continuationRun.status === "waiting" ||
+                          continuationRun.status === "completed",
+                        quiet: true,
+                        retainedQueueRunIds: queuedRuns
+                          .filter(
+                            (run) =>
+                              run.providerInstanceId !== thread.providerInstanceId ||
+                              run.modelSelection.model !== thread.modelSelection.model,
+                          )
+                          .map((run) => run.id),
+                      },
+                    }
+                  : {}),
+              },
             },
           ]
         : [];
@@ -935,6 +1025,9 @@ export const make = Effect.gen(function* () {
     for (const threadId of threadIds) {
       yield* Effect.gen(function* () {
         const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
+        // Startup enqueues the account-aware continuation under this run's
+        // effect ID. A shutdown snapshot would occupy that ID first.
+        if (projection.thread.pendingAccountMove !== undefined) return;
         const run = restartContinuationRun(projection, yield* DateTime.now);
         if (!run) return;
         if (

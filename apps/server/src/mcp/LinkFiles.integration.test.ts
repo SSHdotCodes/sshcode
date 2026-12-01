@@ -76,6 +76,7 @@ const scratchPeerThreadId = ThreadId.make("thread:l7a-scratch-peer");
 const unlinkedThreadId = ThreadId.make("thread:l7a-unlinked");
 const decodeDelegateResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
 const timestamp = IsoDateTime.make("2026-11-29T00:00:00.000Z");
+const LINK_PENDING_APPROVAL_MESSAGE = "The other computer has not approved this link yet.";
 
 const client = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -344,7 +345,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               rev: 1,
               name: "Peer Box",
               working: false,
-              folder: { label: "peer-repo", access: "read" },
+              folder: { label: "peer-repo", access: "write" },
             } as LinkFrame);
 
             // Pending link gets the one denial sentence on both asking and answering sides.
@@ -393,6 +394,89 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             });
             expect(searchRes.isError).not.toBe(true);
             expect(resultText(searchRes)).toBe("src/app.ts:1: export const greeting = 'hello';");
+
+            const readFrame = answeringSeam.onFileRequest;
+            yield* transport.setFileRequestHandler((id, request) =>
+              request.op === "write"
+                ? Effect.succeed({
+                    ok: true as const,
+                    result: { version: request.args.delete === true ? null : "a".repeat(32) },
+                  })
+                : readFrame(id, { t: "file", id: "f-fixture", ...request }),
+            );
+            const created = yield* callFiles(scopeFor(hostThreadId), {
+              op: "write",
+              path: "src/peer-edit.ts",
+              baseVersion: null,
+              content: "fixture text",
+            });
+            expect(resultText(created)).toBe(`Written. Version ${"a".repeat(32)}`);
+            const deleted = yield* callFiles(scopeFor(hostThreadId), {
+              op: "delete",
+              path: "src/peer-edit.ts",
+              baseVersion: "a".repeat(32),
+            });
+            expect(resultText(deleted)).toBe("Deleted.");
+            const sent = yield* Ref.get(transport.fileRequests);
+            expect(sent.slice(-2).map(({ request }) => request)).toEqual([
+              {
+                op: "write",
+                args: { path: "src/peer-edit.ts", baseVersion: null, content: "fixture text" },
+              },
+              {
+                op: "write",
+                args: { path: "src/peer-edit.ts", baseVersion: "a".repeat(32), delete: true },
+              },
+            ]);
+
+            // Writes follow the calling chat's mode, like its local edits; reads still work.
+            for (const [command, message] of [
+              [
+                { type: "thread.interaction-mode.set", interactionMode: "plan" },
+                "Edits are off in plan mode.",
+              ],
+              [
+                { type: "thread.runtime-mode.set", runtimeMode: "approval-required" },
+                "Edits are off in read-only mode.",
+              ],
+            ] as const) {
+              yield* orchestrator.dispatch({
+                ...command,
+                commandId: CommandId.make(`mode:${command.type}`),
+                threadId: hostThreadId,
+              });
+              for (const args of [
+                { op: "write", path: "src/plan.ts", baseVersion: null, content: "x" },
+                { op: "delete", path: "src/app.ts", baseVersion: "a".repeat(32) },
+              ]) {
+                expect(
+                  declaredFailure(yield* callFiles(scopeFor(hostThreadId), args)),
+                ).toMatchObject({ code: "capability_denied", message });
+              }
+              const stillReads = yield* callFiles(scopeFor(hostThreadId), {
+                op: "read",
+                path: "src/app.ts",
+              });
+              expect(stillReads.isError).not.toBe(true);
+              yield* orchestrator.dispatch(
+                command.type === "thread.interaction-mode.set"
+                  ? {
+                      type: command.type,
+                      commandId: CommandId.make("mode:default"),
+                      threadId: hostThreadId,
+                      interactionMode: "default",
+                    }
+                  : {
+                      type: command.type,
+                      commandId: CommandId.make("mode:full"),
+                      threadId: hostThreadId,
+                      runtimeMode: "full-access",
+                    },
+              );
+            }
+            const writes = (requests: typeof sent) =>
+              requests.filter(({ request }) => request.op === "write").length;
+            expect(writes(yield* Ref.get(transport.fileRequests))).toBe(writes(sent));
 
             // Reading secret `.env` returns the single denial sentence without leaking host path.
             const envRes = yield* callFiles(scopeFor(hostThreadId), { op: "read", path: ".env" });
@@ -553,6 +637,30 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               audience: "own",
             });
             const dialerLinkId = pasted.linkId!;
+            const beforePendingRequests = (yield* Ref.get(transport.fileRequests)).length;
+            for (const args of [
+              { op: "list", link: dialerLinkId },
+              { op: "read", link: dialerLinkId, path: "dialer.md" },
+              { op: "search", link: dialerLinkId, query: "dialer" },
+              {
+                op: "write",
+                link: dialerLinkId,
+                path: "pending.txt",
+                baseVersion: null,
+                content: "must not leave this computer",
+              },
+              {
+                op: "delete",
+                link: dialerLinkId,
+                path: "dialer.md",
+                baseVersion: "a".repeat(32),
+              },
+            ] as const) {
+              expect(declaredFailure(yield* callFiles(scopeFor(hostThreadId), args))).toMatchObject(
+                { message: LINK_PENDING_APPROVAL_MESSAGE },
+              );
+            }
+            expect((yield* Ref.get(transport.fileRequests)).length).toBe(beforePendingRequests);
             yield* remote.received(dialerLinkId, {
               t: "facts",
               rev: 1,

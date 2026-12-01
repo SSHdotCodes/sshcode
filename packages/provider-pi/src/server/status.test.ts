@@ -211,6 +211,26 @@ describe("PiProvider", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("names Step models for people when the CLI reports their ids as names", () =>
+    Effect.gen(function* () {
+      const spawner = yield* piDiscoverySpawner({
+        models: [
+          { provider: "step", id: "step-5", name: "step-5" },
+          { provider: "step", id: "step-3.5-flash-2603" },
+          { provider: "step", id: "step-5-preview", name: "Step Five Preview" },
+          { provider: "anthropic", id: "claude-sonnet-4" },
+        ],
+      });
+      const snapshot = yield* checkPiProviderStatus(settings).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      assert.deepEqual(
+        snapshot.models.slice(1).map((model) => model.name),
+        ["Step 5", "Step 3.5 Flash 2603", "Step Five Preview", "anthropic/claude-sonnet-4"],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("reports a known unauthenticated inventory when Pi returns no usable models", () =>
     Effect.gen(function* () {
       const spawner = yield* piDiscoverySpawner({ models: [] });

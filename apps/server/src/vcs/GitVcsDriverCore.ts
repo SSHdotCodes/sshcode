@@ -38,7 +38,11 @@ import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { isPrivateWorktree, resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import {
+  isPrivateWorktree,
+  realWorktreesDirectory,
+  resolveWorktreesDirectory,
+} from "../worktreesDirectory.ts";
 import {
   parseConfiguredRemoteUrls,
   parseRemoteNames,
@@ -974,9 +978,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig.ServerConfig;
-  const managedWorktreesDir = yield* fileSystem
-    .realPath(worktreesDir)
-    .pipe(Effect.orElseSucceed(() => path.resolve(worktreesDir)));
+  const managedWorktreesDir = realWorktreesDirectory(path, worktreesDir);
   const crypto = yield* Crypto.Crypto;
   const hostPlatform = yield* HostProcess.Platform;
   const parentEdits = yield* ParentEditsSnapshot.make;
@@ -3344,10 +3346,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               [branchName, path.normalize(path.resolve(worktreePath))] as const,
           )
         : [];
+    const worktreesRoot = yield* managedWorktreesDir;
     const existingWorktreeEntries = yield* Effect.filter(
       parsedWorktreeEntries,
       ([, worktreePath]) =>
-        isPrivateWorktree(worktreePath, path, fileSystem, managedWorktreesDir).pipe(
+        isPrivateWorktree(worktreePath, path, fileSystem, worktreesRoot).pipe(
           Effect.flatMap((hidden) =>
             hidden ? Effect.succeed(false) : fileSystem.exists(worktreePath),
           ),
@@ -4218,9 +4221,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const listWorktreePaths: GitVcsDriver.GitVcsDriver["Service"]["listWorktreePaths"] = (cwd) =>
     registeredWorktreePaths("GitVcsDriver.listWorktreePaths", cwd).pipe(
       Effect.flatMap((paths) =>
-        Effect.filter(paths, (candidate) =>
-          isPrivateWorktree(candidate, path, fileSystem, managedWorktreesDir).pipe(
-            Effect.map((hidden) => !hidden),
+        managedWorktreesDir.pipe(
+          Effect.flatMap((worktreesRoot) =>
+            Effect.filter(paths, (candidate) =>
+              isPrivateWorktree(candidate, path, fileSystem, worktreesRoot).pipe(
+                Effect.map((hidden) => !hidden),
+              ),
+            ),
           ),
         ),
       ),

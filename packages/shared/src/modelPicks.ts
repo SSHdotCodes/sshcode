@@ -10,7 +10,9 @@
  * How each pick is made (the same words the UI shows):
  * - Quality: public benchmark scores at the effort the user runs, scaled
  *   against the best model and weighted by how much each benchmark tells
- *   models apart, blended with the user's own grades once there are enough.
+ *   models apart. The user's own grades then move a model up or down from
+ *   there; they never set its level, so a model without a public benchmark
+ *   cannot win Quality or Value.
  * - Value: the most quality per dollar the user really pays, among models
  *   within 15% of the best. On a flat-price plan that is the plan's price
  *   allocated over that account's priced work in the evidence window. Cost is for
@@ -48,9 +50,11 @@ export const PICK_QUALITY_FLOOR: Readonly<Record<ModelPickKind, number>> = {
  */
 export const NEAR_FREE_PER_M_OUTPUT_USD = 0.1;
 
-// Own grades count for at most half of quality, reaching that slowly.
+// Own grades move quality by at most half of what they say, reaching that slowly.
 const GRADE_WEIGHT_CAP = 0.5;
 const GRADE_WEIGHT_HALF_AT = 20;
+// Where grades start from when no model at all has a public benchmark.
+const UNMEASURED_QUALITY = 90;
 // A handful of grades says little: pull them toward everyone's average.
 const GRADE_PRIOR_RUNS = 5;
 // Quality points one grade point is worth when too few models have both.
@@ -1001,14 +1005,13 @@ function mergedGrade(grades: ReadonlyArray<PickGrades>) {
 }
 
 /**
- * Puts own grades on the benchmark quality scale. Grades bunch near the top of
- * 1–10 while benchmarks spread wide, so a grade is read relative to the models
- * that have both: their average grade maps to their average benchmark quality,
- * and one spread of grades to one spread of quality. Matching spreads, rather
- * than fitting a line, keeps the user's grades just as loud when they disagree
- * with the benchmarks, which is exactly when they matter.
+ * Quality points one grade point is worth. Grades bunch near the top of 1–10 while
+ * benchmarks spread wide, so among the models that have both, one spread of grades counts
+ * as one spread of benchmark quality. Matching spreads, rather than fitting a line, keeps
+ * the user's grades just as loud when they disagree with the benchmarks, which is exactly
+ * when they matter.
  */
-function gradeScale(drafts: ReadonlyArray<Draft>, priorGrade: number) {
+function pointsPerGrade(drafts: ReadonlyArray<Draft>, priorGrade: number): number {
   let weight = 0;
   let gradeSum = 0;
   let qualitySum = 0;
@@ -1021,26 +1024,19 @@ function gradeScale(drafts: ReadonlyArray<Draft>, priorGrade: number) {
     gradeSum += grade * draft.grade.rated;
     qualitySum += draft.benchmarkQuality * draft.grade.rated;
   }
-  if (weight === 0) {
-    // Nothing to anchor on: the average grade stands for a solidly good model.
-    return (grade: number) => 90 + (grade - priorGrade) * DEFAULT_POINTS_PER_GRADE;
-  }
+  if (both.length < 3 || weight < 15) return DEFAULT_POINTS_PER_GRADE;
   const meanGrade = gradeSum / weight;
   const meanQuality = qualitySum / weight;
-  let pointsPerGrade = DEFAULT_POINTS_PER_GRADE;
-  if (both.length >= 3 && weight >= 15) {
-    let gradeVariance = 0;
-    let qualityVariance = 0;
-    for (const point of both) {
-      gradeVariance += point.weight * (point.grade - meanGrade) ** 2;
-      qualityVariance += point.weight * (point.quality - meanQuality) ** 2;
-    }
-    // Bounded so a few odd grades cannot flatten or explode the scale.
-    if (gradeVariance > 0) {
-      pointsPerGrade = Math.min(15, Math.max(2, Math.sqrt(qualityVariance / gradeVariance)));
-    }
+  let gradeVariance = 0;
+  let qualityVariance = 0;
+  for (const point of both) {
+    gradeVariance += point.weight * (point.grade - meanGrade) ** 2;
+    qualityVariance += point.weight * (point.quality - meanQuality) ** 2;
   }
-  return (grade: number) => meanQuality + (grade - meanGrade) * pointsPerGrade;
+  // Bounded so a few odd grades cannot flatten or explode the scale.
+  return gradeVariance > 0
+    ? Math.min(15, Math.max(2, Math.sqrt(qualityVariance / gradeVariance)))
+    : DEFAULT_POINTS_PER_GRADE;
 }
 
 function shrunkGrade(grade: { average: number; rated: number }, prior: number): number {
@@ -1255,7 +1251,14 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       },
     ];
   });
-  const toQuality = gradeScale(drafts, priorGrade);
+  const perGrade = pointsPerGrade(drafts, priorGrade);
+  // A graded model nobody has benchmarked counts as a typical model until someone does.
+  const typicalQuality =
+    median(
+      drafts.flatMap((draft) =>
+        draft.benchmarkQuality === undefined ? [] : [draft.benchmarkQuality],
+      ),
+    ) ?? UNMEASURED_QUALITY;
 
   const candidates: PickCandidate[] = drafts.map((draft) => {
     const { group, route, record } = draft;
@@ -1269,15 +1272,17 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
       route.costKnown && outputTokens(route) >= MIN_COSTED_OUTPUT_TOKENS ? route : record;
     let quality = draft.benchmarkQuality;
     if (draft.grade) {
-      const own = Math.min(100, toQuality(shrunkGrade(draft.grade, priorGrade)));
-      const weight =
-        quality === undefined
-          ? 1
-          : Math.min(
-              GRADE_WEIGHT_CAP,
-              draft.grade.rated / (draft.grade.rated + GRADE_WEIGHT_HALF_AT),
-            );
-      quality = quality === undefined ? own : quality * (1 - weight) + own * weight;
+      // A grade says how the work a model was handed turned out, and easy work earns a high
+      // one: it tells models apart on the user's tasks, not how capable each is. So grades
+      // move a model up or down from its benchmark by how far they sit from everyone's
+      // average. Blending levels instead pulled every model toward the middle and let a
+      // model with a few kind grades and no benchmark outrank the measured leaders.
+      const weight = Math.min(
+        GRADE_WEIGHT_CAP,
+        draft.grade.rated / (draft.grade.rated + GRADE_WEIGHT_HALF_AT),
+      );
+      const shift = weight * (shrunkGrade(draft.grade, priorGrade) - priorGrade) * perGrade;
+      quality = Math.max(0, (quality ?? typicalQuality) + shift);
     }
 
     let costPerMOutput: number | undefined;
@@ -1351,9 +1356,15 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
     };
   });
 
-  // Every score reads against the best model here, so the top is always 100.
+  // Grades alone cannot say a model is among the best: where public benchmarks exist, only
+  // measured models compete for Quality and Value.
+  const measured = candidates.some((candidate) => candidate.benchmarkQuality !== undefined);
+  const competes = (candidate: PickCandidate) =>
+    !measured || candidate.benchmarkQuality !== undefined;
+  // Every score reads against the best of those, so the top is always 100.
   let top = 0;
-  for (const candidate of candidates) top = Math.max(top, candidate.quality ?? 0);
+  for (const candidate of candidates)
+    if (competes(candidate)) top = Math.max(top, candidate.quality ?? 0);
   // The typical model's tokens for the public task set: the yardstick for "the same work".
   const typicalTokens = median(
     candidates.flatMap((candidate) =>
@@ -1363,7 +1374,7 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
   const scaled: PickCandidate[] = candidates.map((candidate) => ({
     ...candidate,
     ...(top > 0 && candidate.quality !== undefined
-      ? { quality: (candidate.quality / top) * 100 }
+      ? { quality: Math.min(100, (candidate.quality / top) * 100) }
       : {}),
     ...(typicalTokens !== undefined && typicalTokens > 0 && candidate.tokensPerTask !== undefined
       ? { tokensForSameWork: candidate.tokensPerTask / typicalTokens }
@@ -1375,6 +1386,7 @@ export function pickBestModels(input: ModelPicksInput): ModelPicks {
 
   const quality = scaled
     .filter(clears("quality"))
+    .filter(competes)
     .sort((a, b) => b.quality! - a.quality! || a.key.localeCompare(b.key));
   const value = quality
     .filter(clears("value"))

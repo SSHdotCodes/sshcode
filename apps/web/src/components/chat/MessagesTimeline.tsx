@@ -214,6 +214,7 @@ import type {
   KnownComposerContextRecord,
 } from "@t3tools/contracts";
 import { Button, InlineButton } from "../ui/button";
+import { LinkedEditRow } from "./LinkedEditRow";
 import { MorphIcon } from "~/components/MorphIcon";
 import { useAssetUrlRefresh, useAssetUrls, useAssetUrlState } from "../../assets/assetUrls";
 import { MediaActions, type MediaActionSource } from "../media/MediaActions";
@@ -7435,7 +7436,17 @@ type WorkEntryRowProps = {
 
 const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowProps) {
   const ctx = use(TimelineRowCtx);
-  const item = props.workEntry.projectedItem?.item;
+  const projected = props.workEntry.projectedItem;
+  const item = projected?.item;
+  if (projected && item?.type === "file_change" && item.linkedEdit !== undefined) {
+    return (
+      <LinkedEditRow
+        item={{ ...item, linkedEdit: item.linkedEdit }}
+        projected={projected}
+        environmentId={ctx.activeThreadEnvironmentId}
+      />
+    );
+  }
   if (item?.type === "system_notice" && item.id.startsWith("link:")) {
     const Icon = item.message.startsWith("Unlinked") ? Unlink2Icon : Link2Icon;
     return (

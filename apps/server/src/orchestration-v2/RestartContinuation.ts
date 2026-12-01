@@ -12,7 +12,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { NeedsYouTracker } from "../overview/NeedsYouTracker.ts";
-import type { AccountMoveRequest } from "./EffectOutbox.ts";
+import { isAccountMoveContinuationSource, type AccountMoveRequest } from "./EffectOutbox.ts";
 import type { ProjectionRuntimeRecoveryState } from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
@@ -27,6 +27,7 @@ import {
   withDriverShellWake,
   isRestartNoteSource,
   neverReachedProvider,
+  QUIET_ACCOUNT_MOVE_PROMPT,
   RESTART_CONTINUE_PROMPT,
   RESTART_LOST_REQUEST_NOTE,
   restartCancelledBackgroundWorkNote,
@@ -253,7 +254,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     if (
       !source ||
       (input.accountMove !== undefined
-        ? source.status !== "interrupted" && source.status !== "cancelled"
+        ? !isAccountMoveContinuationSource(source, input.accountMove)
         : !isRestartContinuationSource(source, projection.providerTurns) ||
           restartContinuationBlocked(
             projection,
@@ -388,10 +389,9 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         ...(noteText === undefined ? [] : [noteText]),
         ...(restartClosedRequest(projection, source) ? [RESTART_LOST_REQUEST_NOTE] : []),
       ];
+      const resume = input.accountMove?.quiet ? QUIET_ACCOUNT_MOVE_PROMPT : RESTART_CONTINUE_PROMPT;
       const prompt =
-        notes.length === 0
-          ? RESTART_CONTINUE_PROMPT
-          : [...notes, ...(settled ? [] : [RESTART_CONTINUE_PROMPT])].join("\n\n");
+        notes.length === 0 ? resume : [...notes, ...(settled ? [] : [resume])].join("\n\n");
       // A settled turn already took its messages; a cut one may not have read them.
       const unread = settled ? [] : yield* unreadMidTurnMessages(threads, input.threadId, source);
       continuation = {

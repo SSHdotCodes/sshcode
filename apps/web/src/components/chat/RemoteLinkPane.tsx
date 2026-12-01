@@ -6,7 +6,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
+import { linkWriteWarning, remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -31,9 +31,11 @@ function failureText(result: AtomCommandResult<unknown, unknown>) {
 function AudienceChoice({
   value,
   onChange,
+  writing,
 }: {
   readonly value: ThreadLinkRemoteAudience;
   readonly onChange: (value: ThreadLinkRemoteAudience) => void;
+  readonly writing: boolean;
 }) {
   return (
     <div className="grid gap-2">
@@ -47,12 +49,12 @@ function AudienceChoice({
             [
               "own",
               "Another of my computers",
-              "Messages are delivered, your folder can be read, your model name is shown.",
+              `Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown.`,
             ],
             [
               "other",
               "Someone else's computer",
-              "Messages are delivered, your folder can be read, your model name is shown. Link only with people you trust.",
+              `Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown. Link only with people you trust.`,
             ],
           ] as const
         ).map(([choice, label, description]) => (
@@ -65,6 +67,7 @@ function AudienceChoice({
           </label>
         ))}
       </RadioGroup>
+      {writing ? <p className="text-xs text-muted-foreground">{linkWriteWarning()}</p> : null}
       <p className="text-xs text-muted-foreground">You can change this later in Link settings.</p>
     </div>
   );
@@ -88,6 +91,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   // The server says whether it can invite: a guest address, and no required encryption.
   const capabilities = useServerConfigs().get(source.environmentId)?.environment.capabilities;
   const invites = capabilities?.threadLinksRemoteInvites;
+  const writing = capabilities?.threadLinksWrite === true;
   // Read via an optional shape so builds whose capabilities omit guestSharing still typecheck.
   const canHost =
     (capabilities as { readonly guestSharing?: boolean } | undefined)?.guestSharing === true;
@@ -118,6 +122,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       commandId: CommandId.make(randomUUID()),
       threadId: source.id,
       audience,
+      ...(writing ? { folderWrite: true } : {}),
     });
     if (value?.linkId && value.inviteUrl) {
       setInvite({
@@ -151,6 +156,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       threadId: source.id,
       inviteUrl,
       audience,
+      ...(writing ? { folderWrite: true } : {}),
     });
     if (value !== null) {
       setMatchCode(value.matchCode ?? null);
@@ -175,7 +181,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
 
   return (
     <div className="grid min-w-0 gap-4" data-remote-link-pane>
-      <AudienceChoice value={audience} onChange={setAudience} />
+      <AudienceChoice value={audience} onChange={setAudience} writing={writing} />
 
       <section className="grid gap-2 rounded-lg border border-border/70 p-3">
         <div>

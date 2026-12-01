@@ -230,9 +230,9 @@ function HowPicked({ table }: { readonly table: ModelBenchmarkTable }) {
             </div>
           ))}
           <p className="border-t border-border/60 pt-2 text-muted-foreground">
-            Quality combines public benchmarks with rated subagent tasks where available. Usage is
-            your last {PICKS_WINDOW_DAYS} days. Plan prices are list prices unless you enter what
-            you pay under Your plans.
+            Quality starts from public benchmarks; your rated subagent tasks move a model up or down
+            from there. Usage is your last {PICKS_WINDOW_DAYS} days. Plan prices are list prices
+            unless you enter what you pay under Your plans.
             {metrics.length > 0
               ? ` Benchmarks: ${metrics
                   .map((metric) => [metric.label, metric.version].filter((part) => part).join(" "))

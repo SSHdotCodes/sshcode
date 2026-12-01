@@ -31,6 +31,22 @@ describe("selectableChoices", () => {
 
 describe("runtimeModeChoicesForSupportedModes", () => {
   it("keeps controls usable when forward-compatible decoding removes every advertised mode", () => {
-    expect(runtimeModeChoicesForSupportedModes([])).toHaveLength(4);
+    expect(runtimeModeChoicesForSupportedModes([], "codex")).toHaveLength(4);
+  });
+
+  it.each([
+    ["codex", "Codex sandbox: commands can read, not write.", "No sandbox."],
+    ["claudeAgent", "Approvals only; SSHCode adds no OS sandbox.", "SSHCode adds no OS sandbox."],
+    ["cursor", "Cursor's shell sandbox is on.", "No sandbox."],
+    ["muse", "Muse's shell sandbox is on.", "No sandbox."],
+  ])("describes enforcement for the supported %s modes", (driver, supervised, fullAccess) => {
+    const choices = runtimeModeChoicesForSupportedModes(
+      ["approval-required", "full-access"],
+      driver,
+    );
+    expect(choices.map(({ mode, enforcement }) => [mode, enforcement])).toEqual([
+      ["approval-required", supervised],
+      ["full-access", fullAccess],
+    ]);
   });
 });

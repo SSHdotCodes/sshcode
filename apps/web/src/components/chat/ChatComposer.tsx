@@ -26,6 +26,7 @@ import { skillCommandLabel } from "~/skillCommandLabel";
 import { useComposerTypingGuard } from "./useComposerTypingGuard";
 import { DESKTOP_PASTE_AS_TEXT_EVENT } from "../../lib/desktopPasteAsText";
 import { runtimeModeConfig, runtimeModeOptions as runtimeModes } from "./runtimeModeConfig";
+import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 import { isLocalEnvironmentDisabled } from "../../localEnvironment";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -1391,6 +1392,7 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
   showInteractionModeToggle: boolean;
   interactionMode: ProviderInteractionMode;
   runtimeMode: RuntimeMode;
+  providerDriver: ProviderDriverKind;
   /** The mode new chats start in. A chat in any other mode shows the mode's name. */
   defaultRuntimeMode?: RuntimeMode | undefined;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
@@ -1494,6 +1496,9 @@ export const ComposerFooterModeControls = memo(function ComposerFooterModeContro
                       </span>
                       <span className="text-muted-foreground text-xs leading-4">
                         {option.description}
+                      </span>
+                      <span className="text-muted-foreground text-xs leading-4">
+                        {runtimeModeEnforcementLabel(props.providerDriver, option.mode)}
                       </span>
                     </div>
                   </div>
@@ -1740,6 +1745,7 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   isCompacting: boolean;
+  pendingAccountMoveNotice?: ReactNode;
   bannerItems: readonly ComposerBannerStackEntry[];
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
   onUsageLimitsCommand?: (() => void) | undefined;
@@ -6252,6 +6258,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           showInteractionModeToggle={planModeUiEnabled && !approvalModes?.plan}
           interactionMode={interactionMode}
           runtimeMode={compatibleRuntimeMode}
+          providerDriver={selectedProvider}
           defaultRuntimeMode={defaultRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
           size={composerControlsCollapsed ? "xs" : "sm"}
@@ -6534,6 +6541,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           <CompactComposerControlsMenu
             interactionMode={interactionMode}
             runtimeMode={compatibleRuntimeMode}
+            providerDriver={selectedProvider}
             runtimeModeOptions={compatibleRuntimeModeOptions}
             size={composerControlsCollapsed ? "xs" : "sm"}
             hidden={composerControlsHidden || !showRestingControlsOverflow}
@@ -7937,6 +7945,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             items={bannerStackItems}
             attachedAbove={props.queuedRunsControl}
           />
+          {props.pendingAccountMoveNotice}
           <RemoteLinkComposerCards threadRef={routeThreadRef} />
           {!activityStackItem && (shownSyncPhase || inlineTasksBadge) ? (
             <ComposerBanner.Attachment>

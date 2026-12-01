@@ -1850,6 +1850,28 @@ it("renders complete math while leaving prices, shell variables and streaming pa
     expect(chatMarkdownClipboardPayload(selection)?.text).toBe("$x^2$");
     selection.removeAllRanges();
     expect(container.textContent).toContain("Price $5 and $10. Set $HOME and $PATH.");
+
+    const shellMessage = 'hostname; echo "rc=$?"; type -a hostname; uname -n; echo "rc2=$?"';
+    await act(async () => root.render(<ChatMarkdown cwd={undefined} text={shellMessage} />));
+    expect(container.querySelector("[data-markdown-math]")).toBeNull();
+    expect(container.textContent).toBe(shellMessage);
+    expect(container.textContent?.match(/\$\?/g)).toHaveLength(2);
+
+    for (const source of ["Run $(date) and $(whoami)", "${A}/x and ${B}/y"]) {
+      await act(async () => root.render(<ChatMarkdown cwd={undefined} text={source} />));
+      expect(container.querySelector("[data-markdown-math]")).toBeNull();
+      expect(container.textContent).toBe(source);
+    }
+
+    await act(async () =>
+      root.render(<ChatMarkdown cwd={undefined} text={"$x^2$ and $(a+b)^2$"} />),
+    );
+    expect(
+      [...container.querySelectorAll("[data-markdown-math]")].map((node) =>
+        node.getAttribute("data-markdown-copy"),
+      ),
+    ).toEqual(["$x^2$", "$(a+b)^2$"]);
+
     await act(async () =>
       root.render(<ChatMarkdown cwd={undefined} isStreaming text={"unfinished $$\\frac{1}"} />),
     );

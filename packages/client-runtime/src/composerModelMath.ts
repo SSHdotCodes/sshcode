@@ -1,6 +1,7 @@
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkMath from "remark-math";
+import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
 
 const mathParser = unified().use(remarkParse).use(remarkMath).freeze();
 
@@ -29,7 +30,12 @@ export function composerModelMathRanges(text: string) {
     ) {
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
-      if (start !== undefined && end !== undefined) ranges.push({ start, end });
+      if (start !== undefined && end !== undefined) {
+        const source = text.slice(start, end);
+        if (!(node.type === "inlineMath" && isNonFormulaShellDollarSpan(source, text[end]))) {
+          ranges.push({ start, end });
+        }
+      }
     } else node.children?.forEach(visit);
   };
   visit(mathParser.parse(text));

@@ -1332,6 +1332,10 @@ export const ServerSettings = Schema.Struct({
   agentToolPolicy: AgentToolPolicy.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_AGENT_TOOL_POLICY)),
   ),
+  /** Clean prepared worktrees kept for the repository with the latest new worktree. Omitted uses one. */
+  spareWorktrees: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 2 })),
+  ),
   // Null means no client has migrated this preference yet; an empty value is
   // authoritative so another device cannot resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1693,13 +1697,13 @@ const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new S
 
 /** Built-in drivers whose default instance runs before the user configures it. */
 const DEFAULT_ENABLED_DEFAULT_INSTANCES: ReadonlySet<ProviderInstanceId> = new Set(
-  ["codex", "claudeAgent"].map((instanceId) => ProviderInstanceId.make(instanceId)),
+  ["codex", "claudeAgent", "stepCode"].map((instanceId) => ProviderInstanceId.make(instanceId)),
 );
 
 /**
  * Whether the built-in default instance at `instanceId` is enabled while
  * settings have no `providerInstances` entry for it. Codex and Claude start
- * on. Any other id without an entry has no running instance.
+ * on, as does Step Code when its local CLI is detected.
  */
 export const isUnconfiguredDefaultInstanceEnabled = (instanceId: ProviderInstanceId): boolean =>
   DEFAULT_ENABLED_DEFAULT_INSTANCES.has(instanceId);

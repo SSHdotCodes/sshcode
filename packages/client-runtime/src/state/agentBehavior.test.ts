@@ -313,6 +313,7 @@ describe("Token use cost line", () => {
     expect(agentTokenHarness("opencode")).toBe("opencode");
     expect(agentTokenHarness("muse")).toBe("muse");
     expect(agentTokenHarness("pi")).toBe("pi");
+    expect(agentTokenHarness("stepCode")).toBe("stepCode");
     expect(agentTokenHarness("cursor")).toBe("cursor");
     expect(agentTokenHarness(undefined)).toBeNull();
   });
@@ -336,6 +337,25 @@ describe("Token use cost line", () => {
         harness: "cursor",
         text: "Cursor · about 1,000 tokens · what SSHCode sends; Cursor adds its own",
       },
+    ]);
+  });
+
+  it("shows Step Code separately from Pi in the breakdown", () => {
+    const view = agentTokenCostLine(
+      "default",
+      report(
+        ["pi", "stepCode"].map((harness) => ({
+          harness,
+          low: level(1),
+          default: level(4_000),
+          high: level(1),
+          turns: 1,
+        })),
+      ),
+    );
+    expect(view?.rows.map((row) => row.text)).toEqual([
+      "Pi · about 1,000 tokens",
+      "Step Code · about 1,000 tokens",
     ]);
   });
 });

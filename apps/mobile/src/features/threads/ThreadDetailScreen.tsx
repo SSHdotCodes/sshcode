@@ -223,6 +223,7 @@ import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import { markLoad } from "@t3tools/client-runtime/load-marks";
 
 export interface ThreadDetailScreenProps {
+  readonly pendingAccountMoveNotice?: React.ReactNode;
   readonly usageContext?: import("./ThreadUsageRows").ThreadUsageContext | null;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
@@ -1826,6 +1827,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       />
                     </Animated.View>
                   ) : null}
+                  {props.pendingAccountMoveNotice}
                   <RemoteLinkCards thread={props.selectedThread} />
                   {usageLimitsReport && activeUserInputRequestId === null ? (
                     <Animated.View

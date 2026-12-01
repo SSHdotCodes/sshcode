@@ -1,4 +1,9 @@
 import {
+  REMOTE_LINK_APPROVED_NOTICE,
+  REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
+  REMOTE_LINK_PENDING_NOTICE,
+} from "../orchestration-v2/RemoteLinks.ts";
+import {
   linkedPeerPrompt,
   LINK_PEER_REPLY_NOTICE,
   LINK_PEER_RESTART_DENIED,
@@ -125,7 +130,10 @@ import { ANTIGRAVITY_FRAMING_NOTE } from "./acp/AntigravityFramingNote.ts";
 import { prependAcpPromptNote } from "@t3tools/provider-acp/server/adapter";
 import budget from "./agentContextBudget.json" with { type: "json" };
 import { agentFixedText } from "./AgentTokenCost.ts";
-import { RESTART_LOST_REQUEST_NOTE } from "../orchestration-v2/RestartBackgroundNote.ts";
+import {
+  QUIET_ACCOUNT_MOVE_PROMPT,
+  RESTART_LOST_REQUEST_NOTE,
+} from "../orchestration-v2/RestartBackgroundNote.ts";
 import { DEFAULT_AGENT_TOOL_POLICY, DEFAULT_BOT_PERMISSIONS } from "@t3tools/contracts";
 import { botInstructions, memoryNotes } from "../bots/botInstructions.ts";
 import { setBotThreads } from "../bots/botsRuntime.ts";
@@ -520,7 +528,10 @@ it.effect("replays six Devin and Muse actions with every tool reachable", () =>
       ].toSorted(),
     ).toEqual(full.map(({ name }) => name).toSorted());
     const validator = new AjvJsonSchemaValidator();
-    const instances = { implementation: { driver: "acpRegistry", config: { agentId: "devin" } } };
+    const instances = {
+      implementation: { driver: "acpRegistry", config: { agentId: "devin" } },
+      customStep: { driver: "stepCode" },
+    };
     const script = [
       ["delegate_task", { task: "Review this patch." }, false],
       ["monitor_start", { command: "sleep 60", description: "Wait", wakeOn: false }, false],
@@ -532,6 +543,8 @@ it.effect("replays six Devin and Muse actions with every tool reachable", () =>
     for (const [instance, harness] of [
       ["implementation", "devin"],
       ["muse", "muse"],
+      ["stepCode", "stepCode"],
+      ["customStep", "stepCode"],
     ] as const) {
       expect(deferredMcpHarness(instances, instance)).toBe(harness);
       for (const [name, input, deferred] of script) {
@@ -785,6 +798,9 @@ it.effect("agent context matches the committed budget", () =>
       linkedPeerRestartRefusalBytes: utf8Bytes(LINK_PEER_RESTART_DENIED),
       linkedPeerWriteRefusalBytes: utf8Bytes(LINK_PEER_WRITE_DENIED),
       linkedSubagentRefusalBytes: utf8Bytes(LINK_SUBAGENT_DENIED),
+      remoteLinkPendingApprovalRefusalBytes: utf8Bytes(REMOTE_LINK_PENDING_APPROVAL_MESSAGE),
+      remoteLinkPendingNoticeBytes: utf8Bytes(REMOTE_LINK_PENDING_NOTICE),
+      remoteLinkApprovedNoticeBytes: utf8Bytes(REMOTE_LINK_APPROVED_NOTICE),
       linkedPeerTextOnlyRefusalBytes: utf8Bytes(LINK_PEER_TEXT_ONLY),
       linkedQuietHistoryFrameBytes: utf8Bytes(quietHistoryFrame("")),
       unlinkedChatPromptAddedBytes:
@@ -875,6 +891,7 @@ it.effect("agent context matches the committed budget", () =>
           (codex.additionalContext?.[key]?.value === entry.value ? 0 : utf8Bytes(entry.value)),
         0,
       ),
+      quietAccountMovePromptBytes: utf8Bytes(QUIET_ACCOUNT_MOVE_PROMPT),
       restartLostRequestNoteBytes: utf8Bytes(RESTART_LOST_REQUEST_NOTE),
       webhookUnsignedValuePrefixBytes: utf8Bytes(WEBHOOK_UNSIGNED_VALUE_PREFIX),
       webhookUnsignedBlockHeaderBytes: utf8Bytes(WEBHOOK_UNSIGNED_BLOCK_HEADER),
@@ -1060,7 +1077,7 @@ it.effect("agent context matches the committed budget", () =>
     expect(linkFilesTool).toBeDefined();
     expect(
       linkFilesTool!.nameBytes + linkFilesTool!.descriptionBytes + linkFilesTool!.inputSchemaBytes,
-    ).toBeLessThanOrEqual(450);
+    ).toBeLessThanOrEqual(600);
     const discoveryNames = discovery.split("\n").map((line) => line.split(" — ")[0]);
     expect(discoveryNames.toSorted()).toEqual(
       inventory.tools.map((tool) => tool.name).filter((name) => name !== TEAM_BOARD_TOOL),

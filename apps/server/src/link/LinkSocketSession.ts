@@ -7,6 +7,7 @@ import {
   type LinkFileListResult,
   type LinkFileReadResult,
   type LinkFileSearchResult,
+  type LinkFileWriteResult,
   type LinkFrame,
   type LinkFrameType,
 } from "@t3tools/contracts";
@@ -94,7 +95,11 @@ export type LinkMessageDisposition =
 export type LinkFileResponsePayload =
   | {
       readonly ok: true;
-      readonly result: LinkFileListResult | LinkFileReadResult | LinkFileSearchResult;
+      readonly result:
+        | LinkFileListResult
+        | LinkFileReadResult
+        | LinkFileSearchResult
+        | LinkFileWriteResult;
     }
   | { readonly ok: false; readonly error: LinkFileErrorCode };
 

@@ -447,6 +447,7 @@ it.effect.each([false, true])(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(projection.thread),
               getProviderControlContext: () =>
                 Effect.sync(() => ({
                   providerThread,
@@ -526,6 +527,7 @@ it.effect.each(["failed", "interrupted", "cancelled"] as const)(
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(projection.thread),
               getProviderControlContext: () =>
                 Effect.sync(() => ({
                   providerThread,

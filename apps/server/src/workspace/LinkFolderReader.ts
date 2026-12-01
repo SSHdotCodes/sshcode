@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 /**
- * LinkFolderReader - the strict, read-only folder server for Link across computers (design
- * §8.2-8.6). It answers `list`, `read` and `search` for one folder, given the folder's stored real
+ * LinkFolderReader - the strict folder server for Link across computers (design §8 and §9).
+ * It answers `list`, `read`, `search` and `write` for one folder, given the folder's stored real
  * path and a peer-supplied relative path. Who may call it, and over what transport, is decided by
  * its callers.
  *
@@ -30,6 +30,8 @@ import * as NodePath from "node:path";
 
 import {
   LINK_LIMITS,
+  T3ProjectFile,
+  T3_PROJECT_FILE_NAME,
   LinkFileErrorCode,
   LinkFileListArgs,
   type LinkFileListEntry,
@@ -39,8 +41,16 @@ import {
   LinkFileSearchArgs,
   type LinkFileSearchMatch,
   type LinkFileSearchResult,
+  LinkFileWriteArgs,
+  type LinkFileWriteResult,
   linkFilePathWithinLimits,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import {
+  linkCommandPaths,
+  linkPathIsNeverWritable,
+  linkPathMatchesReference,
+} from "@t3tools/shared/linkFolderRules";
 import {
   foldLinkPathSegment,
   linkPathIsSecret,
@@ -67,6 +77,12 @@ export class LinkFolderError extends Schema.TaggedError<LinkFolderError>()("Link
 const decodeListArgs = Schema.decodeUnknownExit(LinkFileListArgs);
 const decodeReadArgs = Schema.decodeUnknownExit(LinkFileReadArgs);
 const decodeSearchArgs = Schema.decodeUnknownExit(LinkFileSearchArgs);
+const decodeWriteArgs = Schema.decodeUnknownExit(LinkFileWriteArgs);
+const decodeProjectFile = Schema.decodeUnknownExit(Schema.fromJsonString(T3ProjectFile));
+const CONFIG_BYTES = 128 * 1024;
+const REPOSITORY_COMMAND_KEYS =
+  "^(core\\.hookspath|filter\\..*\\.(clean|smudge|process)|diff\\..*\\.textconv|merge\\..*\\.driver|include\\.path|includeif\\..*\\.path)$";
+const MAX_COMMAND_PATHS = 1024;
 
 const refuse = (code: LinkFileErrorCode) => Effect.fail(new LinkFolderError({ code }));
 const DENIED = () => new LinkFolderError({ code: "denied" });
@@ -79,6 +95,44 @@ interface FolderInput {
   readonly extraSecretPatterns?: ReadonlyArray<string>;
 }
 
+export interface LinkFolderEdit extends LinkFileWriteResult {
+  readonly path: string;
+  readonly before: string | null;
+  readonly beforeMode?: number;
+  readonly after: string | null;
+}
+
+interface WriteInput extends FolderInput {
+  readonly args: LinkFileWriteArgs;
+  readonly linkId?: string;
+  readonly authorize?: Effect.Effect<boolean>;
+  readonly beforeCommit?: (edit: LinkFolderEdit) => Effect.Effect<void, LinkFolderError>;
+  readonly afterCommit?: (edit: LinkFolderEdit) => Effect.Effect<void>;
+  /** Bytes the caller stores to undo this edit; the write quota is charged at least this much. */
+  readonly journalBytes?: (edit: LinkFolderEdit) => number;
+  /** Names the temporary file, so recovery after a crash can find and remove it. */
+  readonly tempId?: string;
+  readonly activity?: {
+    readonly load: Effect.Effect<ReadonlyArray<LinkWriteActivity>, LinkFolderError>;
+    readonly save: (
+      entries: ReadonlyArray<LinkWriteActivity>,
+    ) => Effect.Effect<void, LinkFolderError>;
+  };
+}
+
+export interface LinkWriteActivity {
+  readonly at: number;
+  readonly bytes: number;
+  readonly createOrDelete: boolean;
+}
+
+interface RestoreEdit {
+  readonly path: string;
+  readonly before: string | null;
+  readonly beforeMode?: number | undefined;
+  readonly afterVersion: string | null;
+}
+
 export interface LinkFolderReaderShape {
   readonly list: (
     input: FolderInput & { readonly args: LinkFileListArgs },
@@ -89,6 +143,19 @@ export interface LinkFolderReaderShape {
   readonly search: (
     input: FolderInput & { readonly args: LinkFileSearchArgs },
   ) => Effect.Effect<LinkFileSearchResult, LinkFolderError>;
+  readonly write: (
+    input: WriteInput & { readonly linkId: string },
+  ) => Effect.Effect<LinkFolderEdit, LinkFolderError>;
+  readonly restore: (
+    input: FolderInput & {
+      readonly edits: ReadonlyArray<RestoreEdit>;
+      readonly afterCommit: (index: number, edit: LinkFolderEdit) => Effect.Effect<void>;
+    },
+  ) => Effect.Effect<ReadonlyArray<string>, LinkFolderError>;
+  /** The file's version; first removes the temporary file a crashed write `tempId` left. */
+  readonly inspectVersion: (
+    input: FolderInput & { readonly path: string; readonly tempId?: string },
+  ) => Effect.Effect<string | null, LinkFolderError>;
 }
 
 export class LinkFolderReader extends Context.Service<LinkFolderReader, LinkFolderReaderShape>()(
@@ -108,7 +175,10 @@ export const sameFileIdentity = (left: FileIdentity, right: FileIdentity) =>
 // Paths
 
 // eslint-disable-next-line no-control-regex -- control characters are what this refuses.
-const UNSAFE_CHARACTERS = /[\u0000-\u001f\u007f-\u009f:\\]/;
+const UNSAFE_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\p{Cf}:\\]/u;
+const WRITE_TEMP_PREFIX = ".sshcode-link-";
+const WRITE_TEMP_NAME_LENGTH = WRITE_TEMP_PREFIX.length + 36;
+const TEMP_ID = /^[a-f0-9-]{36}$/u;
 
 /** §8.3 step 1 for one segment; applied to requested, real and discovered names alike. */
 const segmentAllowed = (segment: string) =>
@@ -148,6 +218,7 @@ const exactRelative = (root: string, candidate: string): ReadonlyArray<string> |
 /** Deny rules on one spelling: path shape, version-control internals, secrets (folded inside). */
 const pathDenied = (segments: ReadonlyArray<string>, extra: ReadonlyArray<string> | undefined) =>
   !pathShapeAllowed(segments) ||
+  segments.some((segment) => foldLinkPathSegment(segment).startsWith(WRITE_TEMP_PREFIX)) ||
   linkPathIsVersionControl(segments) ||
   linkPathIsSecret(segments, extra);
 
@@ -193,8 +264,13 @@ type RepoEvaluation = { readonly ok: true; readonly rules: RepoRules } | { reado
 
 interface FolderState {
   readonly lock: Semaphore.Semaphore;
-  readonly repos: Map<string, { readonly at: number; readonly evaluation: RepoEvaluation }>;
+  readonly writeLock: Semaphore.Semaphore;
+  readonly repos: Map<
+    string,
+    { readonly at: number; readonly evaluation: RepoEvaluation; stale?: boolean }
+  >;
   lastUsed: number;
+  pendingWrites: number;
 }
 
 /** A repository on a path's ancestor walk: its work tree, Git directory and listing directory. */
@@ -525,13 +601,26 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
   options?: LinkFolderReaderOptions,
 ) {
   const vcs = yield* VcsProcess.VcsProcess;
+  const platform = yield* HostProcess.Platform;
+  const home = yield* HostProcess.HomeDirectory;
+  const systemPathLimit = platform === "win32" ? 32_767 : platform === "darwin" ? 1024 : 4096;
+  const writePathFits = (path: string) =>
+    (platform === "win32" ? path.length : Buffer.byteLength(path, "utf8")) < systemPathLimit;
   const folders = new Map<string, FolderState>();
+  const writeHistory = new Map<string, ReadonlyArray<LinkWriteActivity>>();
+  const hourMs = 60 * 60 * 1000;
+  const dayMs = 24 * hourMs;
 
   /** Drops the caches of folders with no request for `folderCacheIdleMs`. */
   const sweep = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     for (const [key, state] of folders) {
-      if (now - state.lastUsed >= LINK_LIMITS.folderCacheIdleMs) folders.delete(key);
+      if (state.pendingWrites === 0 && now - state.lastUsed >= LINK_LIMITS.folderCacheIdleMs)
+        folders.delete(key);
+    }
+    for (const [linkId, history] of writeHistory) {
+      const last = history.at(-1);
+      if (last === undefined || now - last.at >= dayMs) writeHistory.delete(linkId);
     }
   });
   yield* Effect.forkScoped(
@@ -546,8 +635,10 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
     if (!state) {
       state = {
         lock: Semaphore.makeUnsafe(LINK_LIMITS.gitConcurrentPerFolder),
+        writeLock: Semaphore.makeUnsafe(1),
         repos: new Map(),
         lastUsed: now,
+        pendingWrites: 0,
       };
       folders.set(root, state);
     }
@@ -649,7 +740,9 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       const key = `${cwd.value}\u0000${repo.gitDir}`;
       const fresh = (now: number) => {
         const cached = state.repos.get(key);
-        return cached && now - cached.at < LINK_LIMITS.gitCacheMs ? cached.evaluation : undefined;
+        return cached && !cached.stale && now - cached.at < LINK_LIMITS.gitCacheMs
+          ? cached.evaluation
+          : undefined;
       };
       const early = fresh(yield* Clock.currentTimeMillis);
       if (early) return early;
@@ -661,7 +754,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
           for (const [repoKey, entry] of state.repos) {
             if (startedAt - entry.at >= LINK_LIMITS.gitCacheMs) state.repos.delete(repoKey);
           }
-          if (state.repos.size >= LINK_LIMITS.gitRepositoriesPerFolder) {
+          if (!state.repos.has(key) && state.repos.size >= LINK_LIMITS.gitRepositoriesPerFolder) {
             return { ok: false } satisfies RepoEvaluation;
           }
           const evaluation = yield* runLsFiles({
@@ -714,6 +807,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
     segments: ReadonlyArray<string>,
     kind: "file" | "directory",
     exact: boolean,
+    missing = false,
   ) =>
     Effect.gen(function* () {
       const chain = yield* repositoryChain(memo, root, segments, kind);
@@ -728,6 +822,17 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
         if (relativeSegments.length === 0) continue;
         const relative = relativeSegments.join("/");
         const asFile = inner === undefined && kind === "file";
+        if (missing && asFile) {
+          const paths = [...new Set([relative, relative.normalize("NFC")])];
+          const ignored = yield* state.lock.withPermits(1)(
+            runGit(repo, ["check-ignore", "-z", "--stdin"], LINK_LIMITS.gitOutputBytes, {
+              stdin: `${paths.join("\0")}\0`,
+              okExitCodes: [0, 1],
+            }),
+          );
+          if (ignored !== "") return false;
+          continue;
+        }
         const listed = exact
           ? asFile
             ? yield* listedExactly(repo, rules.files, relative)
@@ -866,7 +971,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
   const afterResolve = (path: string) => options?.afterResolve?.(path) ?? Effect.void;
 
   /** §8.3 step 4 for a file: open without following, then the opened file must be the checked one. */
-  const openChecked = (checked: Checked) =>
+  const openChecked = (checked: Checked, limit: number = LINK_LIMITS.readFileBytes) =>
     Effect.gen(function* () {
       yield* afterResolve(checked.realPath);
       const flags =
@@ -884,8 +989,8 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
         ) {
           return yield* deny();
         }
-        if (stats.value.size > BigInt(LINK_LIMITS.readFileBytes)) return yield* refuse("too_large");
-        const bytes = yield* settle(() => readBounded(handle, LINK_LIMITS.readFileBytes));
+        if (stats.value.size > BigInt(limit)) return yield* refuse("too_large");
+        const bytes = yield* settle(() => readBounded(handle, limit));
         if (!bytes.ok) return yield* deny();
         if (bytes.value === "too_large" || bytes.value === "binary") {
           return yield* refuse(bytes.value);
@@ -941,6 +1046,536 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       if (!requested || pathDenied(requested, input.extraSecretPatterns)) return yield* deny();
       const segments = yield* onDiskSpelling(root, requested, input.extraSecretPatterns);
       return { root, segments, state: folderState(root, now), memo: makeMemo() };
+    });
+
+  // Inspect ancestors one at a time, before accessing anything beneath them. Missing suffixes
+  // are allowed for a create. No existing symlink is traversed, even within the shared folder.
+  const resolveWritePath = (
+    input: FolderInput,
+    requested: ReadonlyArray<string>,
+    created?: Array<{ readonly path: string; readonly identity: FileIdentity }>,
+  ) =>
+    Effect.gen(function* () {
+      const root = yield* verifyFolder(input.folder);
+      const realSegments: string[] = [];
+      let missing = false;
+      let file: Checked | undefined;
+      for (const [index, segment] of requested.entries()) {
+        const final = index === requested.length - 1;
+        if (missing) {
+          realSegments.push(segment);
+          continue;
+        }
+        const parent = NodePath.join(root, ...realSegments);
+        let path = NodePath.join(parent, segment);
+        let stats = yield* settle(() => NodeFSP.lstat(path, { bigint: true }));
+        const nfc = segment.normalize("NFC");
+        if (!stats.ok && stats.code === "ENOENT" && nfc !== segment.normalize("NFD")) {
+          const children = yield* settle(() => NodeFSP.readdir(parent));
+          if (!children.ok) return yield* deny();
+          const matches = children.value.filter((child) => child.normalize("NFC") === nfc);
+          if (matches.length > 1) return yield* deny();
+          if (matches[0] !== undefined) {
+            path = NodePath.join(parent, matches[0]);
+            stats = yield* settle(() => NodeFSP.lstat(path, { bigint: true }));
+            if (!stats.ok) return yield* deny();
+          }
+        }
+        if (!stats.ok && stats.code === "ENOENT" && created !== undefined && !final) {
+          const made = yield* settle(() => NodeFSP.mkdir(path));
+          if (!made.ok && made.code !== "EEXIST") return yield* deny();
+          stats = yield* settle(() => NodeFSP.lstat(path, { bigint: true }));
+          if (made.ok && stats.ok && stats.value.isDirectory()) {
+            created.push({ path, identity: stats.value });
+          }
+        }
+        if (!stats.ok) {
+          if (stats.code !== "ENOENT") return yield* deny();
+          realSegments.push(segment);
+          missing = true;
+          continue;
+        }
+        if (
+          final ? !stats.value.isFile() || stats.value.nlink !== 1n : !stats.value.isDirectory()
+        ) {
+          return yield* deny();
+        }
+        const real = yield* settle(() => NodeFSP.realpath(path));
+        const inside = real.ok ? exactRelative(root, real.value) : null;
+        if (
+          !real.ok ||
+          inside === null ||
+          inside.length !== index + 1 ||
+          !pathShapeAllowed(inside) ||
+          linkPathIsNeverWritable(inside, input.extraSecretPatterns)
+        ) {
+          return yield* deny();
+        }
+        const identity = yield* settle(() => NodeFSP.lstat(real.value, { bigint: true }));
+        if (!identity.ok || !sameFileIdentity(identity.value, stats.value)) return yield* deny();
+        realSegments.splice(0, realSegments.length, ...inside);
+        if (final) file = { realPath: real.value, realSegments, stats: identity.value };
+      }
+      return { path: NodePath.join(root, ...realSegments), realSegments, file };
+    });
+
+  const currentText = (file: Checked | undefined) =>
+    Effect.gen(function* () {
+      if (file === undefined) return { version: null, text: null } as const;
+      const bytes = yield* openChecked(file, LINK_LIMITS.journalEntryBytes);
+      if (decodeText(bytes) === null) return yield* refuse("binary");
+      return { version: versionOf(bytes), text: Buffer.from(bytes).toString("utf8") };
+    });
+
+  const checkWriteRate = (
+    previous: ReadonlyArray<LinkWriteActivity>,
+    at: number,
+    bytes: number,
+    createOrDelete: boolean,
+  ) => {
+    const history = previous.filter((entry) => at - entry.at < dayMs);
+    if (
+      history.filter((entry) => at - entry.at < hourMs).length >= LINK_LIMITS.writesPerHour ||
+      (createOrDelete &&
+        history.filter((entry) => entry.createOrDelete).length >=
+          LINK_LIMITS.createsAndDeletesPerDay) ||
+      history.reduce((total, entry) => total + entry.bytes, bytes) > LINK_LIMITS.writtenBytesPerDay
+    )
+      return refuse("rate_limited");
+    return Effect.succeed([...history, { at, bytes, createOrDelete }]);
+  };
+
+  const commitWrite = (
+    path: string,
+    bytes: Buffer | null,
+    mode: number,
+    replacing: boolean,
+    verify: Effect.Effect<void, LinkFolderError>,
+    tempId: string,
+  ) =>
+    Effect.gen(function* () {
+      if (bytes === null) {
+        yield* verify;
+        const removed = yield* settle(() => NodeFSP.unlink(path));
+        if (!removed.ok) return yield* refuse(removed.code === "ENOENT" ? "conflict" : "denied");
+        return;
+      }
+      const temp = NodePath.join(NodePath.dirname(path), `${WRITE_TEMP_PREFIX}${tempId}`);
+      const opened = yield* settle(() => NodeFSP.open(temp, "wx", 0o600));
+      if (!opened.ok) return yield* deny();
+      yield* Effect.gen(function* () {
+        const written = yield* settle(async () => {
+          try {
+            await opened.value.writeFile(bytes);
+            await opened.value.chmod(mode);
+          } finally {
+            await opened.value.close();
+          }
+        });
+        if (!written.ok) return yield* deny();
+        yield* verify;
+        // link() publishes a create atomically without ever replacing a concurrently created file.
+        const published = yield* settle(() =>
+          replacing ? NodeFSP.rename(temp, path) : NodeFSP.link(temp, path),
+        );
+        if (!published.ok)
+          return yield* refuse(published.code === "EEXIST" ? "conflict" : "denied");
+      }).pipe(Effect.ensuring(settle(() => NodeFSP.unlink(temp))));
+    }).pipe(Effect.uninterruptible);
+
+  const projectCommands = (root: string) =>
+    Effect.gen(function* () {
+      const path = NodePath.join(root, T3_PROJECT_FILE_NAME);
+      const opened = yield* settle(() =>
+        NodeFSP.open(
+          path,
+          NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
+        ),
+      );
+      if (!opened.ok) return opened.code === "ENOENT" ? [] : yield* deny();
+      const handle = opened.value;
+      const raw = yield* Effect.gen(function* () {
+        const stats = yield* settle(() => handle.stat({ bigint: true }));
+        if (
+          !stats.ok ||
+          !stats.value.isFile() ||
+          stats.value.nlink !== 1n ||
+          stats.value.size > BigInt(CONFIG_BYTES)
+        )
+          return yield* deny();
+        const result = yield* settle(() => readBounded(handle, CONFIG_BYTES));
+        if (!result.ok || typeof result.value === "string") return yield* deny();
+        return decodeText(result.value);
+      }).pipe(Effect.ensuring(settle(() => handle.close())));
+      if (raw === null) return yield* deny();
+      const decoded = decodeProjectFile(raw);
+      // An invalid project file cannot register scripts with the project loader.
+      return Exit.isSuccess(decoded)
+        ? [
+            ...(decoded.value.scripts ?? []).map((entry) => entry.command),
+            ...(decoded.value.mergeChecks ?? []),
+          ]
+        : [];
+    });
+
+  const expandConfiguredPath = (name: string) =>
+    name.startsWith("~/") ? NodePath.join(home, name.slice(2)) : name;
+
+  // Configuration can name a file through a local alias even when the peer asks for its real name.
+  const realConfiguredPath = (path: string) =>
+    Effect.gen(function* () {
+      let current = path;
+      const missing: string[] = [];
+      for (let depth = 0; depth <= LINK_LIMITS.pathSegments; depth++) {
+        const real = yield* settle(() => NodeFSP.realpath(current));
+        if (real.ok) return NodePath.join(real.value, ...missing.toReversed());
+        if (real.code !== "ENOENT") return undefined;
+        const parent = NodePath.dirname(current);
+        if (parent === current) return undefined;
+        missing.push(NodePath.basename(current));
+        current = parent;
+      }
+      return undefined;
+    });
+
+  const checkConfiguredCommands = (
+    state: FolderState,
+    memo: OpMemo,
+    root: string,
+    requested: ReadonlyArray<string>,
+    real: ReadonlyArray<string>,
+  ) =>
+    Effect.gen(function* () {
+      const references = new Map<string, boolean>();
+      const addCommand = (command: string, cwd: string) => {
+        for (const { path, directories } of linkCommandPaths(command)) {
+          if (references.size > MAX_COMMAND_PATHS) return;
+          let base = cwd;
+          const bases = [cwd];
+          for (const directory of directories) {
+            base = NodePath.resolve(base, expandConfiguredPath(directory));
+            bases.push(base);
+          }
+          for (const base of bases) {
+            const candidate = NodePath.resolve(base, expandConfiguredPath(path));
+            if (!references.has(candidate)) references.set(candidate, false);
+          }
+        }
+      };
+      for (const command of yield* projectCommands(root)) addCommand(command, root);
+      const chain = yield* repositoryChain(memo, root, real, "file");
+      if (chain === "error") return yield* deny();
+      for (const repo of chain) {
+        const config = yield* state.lock.withPermits(1)(
+          runGit(
+            repo,
+            [
+              "-c",
+              "core.hooksPath=/dev/null",
+              "config",
+              "--local",
+              "--no-includes",
+              "-z",
+              "--get-regexp",
+              REPOSITORY_COMMAND_KEYS,
+            ],
+            CONFIG_BYTES,
+            { stdin: "", okExitCodes: [0, 1] },
+          ),
+        );
+        if (config === null) return yield* deny();
+        for (const line of config.split("\0")) {
+          if (!line) continue;
+          const separator = line.indexOf("\n");
+          if (separator === -1) return yield* deny();
+          const key = line.slice(0, separator);
+          const value = line.slice(separator + 1).trim();
+          if (key === "core.hookspath") {
+            if (value)
+              references.set(NodePath.resolve(repo.workTree, expandConfiguredPath(value)), true);
+          } else if (key.startsWith("include")) {
+            // The command may be configured in another file. Do not follow config includes.
+            return yield* deny();
+          } else {
+            addCommand(value, repo.workTree);
+            if (repo.workTree !== root) addCommand(value, root);
+          }
+        }
+      }
+      if (references.size > MAX_COMMAND_PATHS) return yield* deny();
+      const matches = (candidate: string, directory: boolean) => {
+        const relative = exactRelative(root, candidate);
+        return (
+          relative !== null &&
+          (linkPathMatchesReference(requested, relative, directory) ||
+            linkPathMatchesReference(real, relative, directory))
+        );
+      };
+      for (const [candidate, directory] of references) {
+        if (matches(candidate, directory)) return yield* deny();
+        const resolved = yield* realConfiguredPath(candidate);
+        if (resolved !== undefined && matches(resolved, directory)) return yield* deny();
+      }
+    });
+
+  const prepareWrite = (input: FolderInput, state: FolderState, path: string) =>
+    Effect.gen(function* () {
+      const requested = parseRelativePath(path, false);
+      if (!requested || linkPathIsNeverWritable(requested, input.extraSecretPatterns)) {
+        return yield* deny();
+      }
+      const target = yield* resolveWritePath(input, requested);
+      const sibling = NodePath.join(
+        NodePath.dirname(target.path),
+        "x".repeat(WRITE_TEMP_NAME_LENGTH),
+      );
+      if (!writePathFits(target.path) || !writePathFits(sibling)) return yield* deny();
+      const memo = makeMemo();
+      for (const [spelling, exact] of [
+        [requested, false],
+        [target.realSegments, true],
+      ] as const) {
+        if (
+          !(yield* ignoreAdmits(state, memo, input.folder, spelling, "file", exact, !target.file))
+        ) {
+          return yield* deny();
+        }
+      }
+      yield* checkConfiguredCommands(state, memo, input.folder, requested, target.realSegments);
+      return { requested, target, memo };
+    });
+
+  const writeLocked = (input: WriteInput, state: FolderState, restoreMode?: number) =>
+    Effect.gen(function* () {
+      const args = yield* decodeArgs(input.args, decodeWriteArgs);
+      if (
+        args.content !== undefined &&
+        Buffer.byteLength(args.content, "utf8") > LINK_LIMITS.writeFileBytes
+      ) {
+        return yield* refuse("too_large");
+      }
+      const bytes = args.content === undefined ? null : Buffer.from(args.content, "utf8");
+      if (bytes !== null && args.content !== bytes.toString("utf8"))
+        return yield* refuse("invalid");
+      if (bytes?.includes(0)) return yield* refuse("binary");
+      const authorize = input.authorize ?? Effect.succeed(true);
+      if (!(yield* authorize)) return yield* refuse("policy");
+      const { requested, target, memo } = yield* prepareWrite(input, state, args.path);
+      if (args.baseVersion === null && target.file !== undefined) return yield* refuse("conflict");
+      const before = yield* currentText(target.file);
+      if (before.version !== args.baseVersion) return yield* refuse("conflict");
+      const edit: LinkFolderEdit = {
+        path: target.realSegments.join("/"),
+        before: before.text,
+        ...(target.file === undefined
+          ? {}
+          : { beforeMode: Number(target.file.stats.mode & 0o777n) }),
+        after: args.content ?? null,
+        version: bytes === null ? null : versionOf(bytes),
+      };
+      const at = yield* Clock.currentTimeMillis;
+      const previous =
+        input.linkId === undefined
+          ? []
+          : input.activity
+            ? yield* input.activity.load
+            : (writeHistory.get(input.linkId) ?? []);
+      const history =
+        input.linkId === undefined
+          ? undefined
+          : yield* checkWriteRate(
+              previous,
+              at,
+              Math.max(
+                bytes?.length ?? 0,
+                input.journalBytes?.(edit) ?? Buffer.byteLength(before.text ?? "", "utf8"),
+              ),
+              args.baseVersion === null || bytes === null,
+            );
+      if (!(yield* authorize)) return yield* refuse("policy");
+      const verify = Effect.gen(function* () {
+        yield* checkConfiguredCommands(state, memo, input.folder, requested, target.realSegments);
+        const latest = yield* resolveWritePath(input, requested);
+        if (
+          latest.path !== target.path ||
+          (target.file &&
+            (!latest.file ||
+              !sameFileIdentity(target.file.stats, latest.file.stats) ||
+              target.file.stats.mode !== latest.file.stats.mode)) ||
+          (yield* currentText(latest.file)).version !== args.baseVersion
+        )
+          return yield* refuse("conflict");
+        if (!(yield* authorize)) return yield* refuse("policy");
+      });
+      const created: Array<{ readonly path: string; readonly identity: FileIdentity }> = [];
+      let applied = false;
+      let reserved = false;
+      yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          yield* input.beforeCommit?.(edit) ?? Effect.void;
+          if (!(yield* authorize)) return yield* refuse("policy");
+          if (input.activity !== undefined && history !== undefined) {
+            yield* input.activity.save(history);
+            reserved = true;
+          }
+          const latest = yield* resolveWritePath(
+            input,
+            requested,
+            args.baseVersion === null ? created : undefined,
+          );
+          if (latest.path !== target.path) return yield* refuse("conflict");
+          yield* commitWrite(
+            target.path,
+            bytes,
+            (edit.beforeMode ?? restoreMode ?? 0o644) & 0o777,
+            target.file !== undefined,
+            verify,
+            input.tempId !== undefined && TEMP_ID.test(input.tempId)
+              ? input.tempId
+              : NodeCrypto.randomUUID(),
+          );
+          applied = true;
+          if (input.linkId !== undefined && input.activity === undefined && history !== undefined)
+            writeHistory.set(input.linkId, history);
+          const repos = yield* repositoryChain(memo, input.folder, target.realSegments, "file");
+          if (repos !== "error") {
+            const changedGitDirs = new Set(repos.map((repo) => repo.gitDir));
+            for (const cached of folders.values()) {
+              for (const [key, entry] of cached.repos) {
+                if (changedGitDirs.has(key.slice(key.indexOf("\0") + 1))) entry.stale = true;
+              }
+            }
+          }
+          yield* input.afterCommit?.(edit) ?? Effect.void;
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (applied) return;
+              for (const { path, identity } of created.toReversed()) {
+                const current = yield* settle(() => NodeFSP.lstat(path, { bigint: true }));
+                if (
+                  !current.ok ||
+                  !current.value.isDirectory() ||
+                  !sameFileIdentity(identity, current.value)
+                )
+                  continue;
+                const real = yield* settle(() => NodeFSP.realpath(path));
+                if (real.ok && real.value === path) yield* settle(() => NodeFSP.rmdir(path));
+              }
+              if (reserved && input.activity)
+                yield* input.activity.save(previous).pipe(
+                  Effect.catchTags({
+                    LinkFolderError: () =>
+                      Effect.logWarning("Could not release a Link write quota reservation."),
+                  }),
+                );
+            }),
+          ),
+        ),
+      );
+      return edit;
+    });
+
+  const write: LinkFolderReaderShape["write"] = (input) =>
+    Effect.gen(function* () {
+      const state = folderState(input.folder, yield* Clock.currentTimeMillis);
+      return yield* withWriteLock(state, writeLocked(input, state));
+    }).pipe(Effect.withSpan("LinkFolderReader.write"));
+
+  const withWriteLock = <A, E>(state: FolderState, body: Effect.Effect<A, E>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        state.pendingWrites++;
+      }),
+      () => state.writeLock.withPermits(1)(body),
+      () =>
+        Effect.sync(() => {
+          state.pendingWrites--;
+        }),
+    );
+
+  const restore: LinkFolderReaderShape["restore"] = (input) =>
+    Effect.gen(function* () {
+      const state = folderState(input.folder, yield* Clock.currentTimeMillis);
+      return yield* withWriteLock(
+        state,
+        Effect.gen(function* () {
+          const versions = new Map<string, string | null>();
+          const conflicts = new Set<string>();
+          for (const edit of input.edits) {
+            const checked = yield* prepareWrite(input, state, edit.path).pipe(Effect.result);
+            if (checked._tag === "Failure") {
+              conflicts.add(edit.path);
+              continue;
+            }
+            const { target } = checked.success;
+            if (!versions.has(target.path)) {
+              const current = yield* currentText(target.file).pipe(Effect.result);
+              if (current._tag === "Failure") {
+                conflicts.add(edit.path);
+                continue;
+              }
+              versions.set(target.path, current.success.version);
+            }
+            if (versions.get(target.path) !== edit.afterVersion) conflicts.add(edit.path);
+            versions.set(
+              target.path,
+              edit.before === null ? null : versionOf(Buffer.from(edit.before)),
+            );
+          }
+          if (conflicts.size > 0) return [...conflicts];
+          for (const [index, edit] of input.edits.entries()) {
+            const args: LinkFileWriteArgs =
+              edit.before === null
+                ? { path: edit.path, baseVersion: edit.afterVersion!, delete: true }
+                : { path: edit.path, baseVersion: edit.afterVersion, content: edit.before };
+            yield* writeLocked(
+              {
+                folder: input.folder,
+                ...(input.extraSecretPatterns === undefined
+                  ? {}
+                  : { extraSecretPatterns: input.extraSecretPatterns }),
+                args,
+                afterCommit: (restored) => input.afterCommit(index, restored),
+              },
+              state,
+              edit.beforeMode,
+            );
+          }
+          return [];
+        }),
+      );
+    }).pipe(Effect.withSpan("LinkFolderReader.restore"));
+
+  // A crash between creating the temporary file and removing it leaves it behind, possibly as a
+  // second hard link of the new file. Its parent must be its exact, symlink-free path.
+  const removeTemp = (folder: string, path: string, tempId: string) =>
+    Effect.gen(function* () {
+      const requested = parseRelativePath(path, false);
+      if (!requested || !TEMP_ID.test(tempId)) return yield* deny();
+      const dir = NodePath.join(yield* verifyFolder(folder), ...requested.slice(0, -1));
+      const real = yield* settle(() => NodeFSP.realpath(dir));
+      if (!real.ok) return isMissing(real) ? undefined : yield* deny();
+      if (real.value !== dir) return yield* deny();
+      const temp = NodePath.join(dir, `${WRITE_TEMP_PREFIX}${tempId}`);
+      const stats = yield* settle(() => NodeFSP.lstat(temp));
+      if (!stats.ok) return isMissing(stats) ? undefined : yield* deny();
+      if (!stats.value.isFile()) return yield* deny();
+      const removed = yield* settle(() => NodeFSP.unlink(temp));
+      if (!removed.ok && !isMissing(removed)) return yield* deny();
+    });
+
+  const inspectVersion: LinkFolderReaderShape["inspectVersion"] = (input) =>
+    Effect.gen(function* () {
+      const state = folderState(input.folder, yield* Clock.currentTimeMillis);
+      return yield* withWriteLock(
+        state,
+        Effect.gen(function* () {
+          if (input.tempId !== undefined) yield* removeTemp(input.folder, input.path, input.tempId);
+          const { target } = yield* prepareWrite(input, state, input.path);
+          return (yield* currentText(target.file)).version;
+        }),
+      );
     });
 
   /** A directory checked for list or search: steps 1-4 like any other path. */
@@ -1203,10 +1838,13 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
       return { matches, truncated, filesScanned };
     }).pipe(Effect.withSpan("LinkFolderReader.search"));
 
-  return Object.assign(LinkFolderReader.of({ list, read, search }), {
-    /** Test seam: folders whose caches are held. */
-    cachedFolderCount: () => folders.size,
-  });
+  return Object.assign(
+    LinkFolderReader.of({ list, read, search, write, restore, inspectVersion }),
+    {
+      /** Test seam: folders whose caches are held. */
+      cachedFolderCount: () => folders.size,
+    },
+  );
 });
 
 export const layer = Layer.effect(LinkFolderReader, make()).pipe(Layer.provide(VcsProcess.layer));

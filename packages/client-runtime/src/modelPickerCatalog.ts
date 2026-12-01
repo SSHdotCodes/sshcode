@@ -39,6 +39,8 @@ export const MODEL_PICKER_CURATION: {
   readonly nativeOnlyFamilies: ReadonlySet<string>;
   /** Makers whose other harnesses' routes show beside the native one, under the same row. */
   readonly sharedRouteFamilies: ReadonlySet<string>;
+  /** Makers whose plan offers older or dated releases as distinct choices. */
+  readonly publishedReleaseFamilies: ReadonlySet<string>;
   readonly publishers: ReadonlySet<string>;
   readonly excludedModels: RegExp;
 } = {
@@ -56,10 +58,11 @@ export const MODEL_PICKER_CURATION: {
     "inkling",
     "composer",
     "muse",
+    "step",
   ]),
   nativeOnlyFamilies: new Set(["codex", "claude", "grok", "gemini", "composer"]),
-  // Muse also runs through OpenCode (Zen and Go), which can work when Muse Code's own billing doesn't.
-  sharedRouteFamilies: new Set(["muse"]),
+  sharedRouteFamilies: new Set(["muse", "step"]),
+  publishedReleaseFamilies: new Set(["step"]),
   publishers: new Set([
     "openai",
     "anthropic",
@@ -82,6 +85,8 @@ export const MODEL_PICKER_CURATION: {
     "meta-llama",
     "cursor",
     "muse",
+    "step",
+    "stepfun",
   ]),
   // Gemma and Google's media makers (Omni video, Lyria, Nano Banana) are not coding models; DeepSeek Chat/R1 and MiniMax-01 are retired.
   excludedModels:
@@ -189,6 +194,8 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   const providers = new Map(
     input.providers.map((provider) => [provider.instanceId as string, provider]),
   );
+  const keepsPublishedReleases = (source: ModelRouteSource) =>
+    MODEL_PICKER_CURATION.publishedReleaseFamilies.has(modelVendorFamily(source) ?? "");
   const configs = new Map(
     input.providers.map((provider) => [
       provider.instanceId as string,
@@ -269,7 +276,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     // Prefer the rolling release over a dated copy when the catalog lists both.
     const rolling = source.slug.replace(/[-@](?:\d{4}-?\d{2}-?\d{2}|\d{4})$/, "");
     const base = inventoryByRef.get(routeKey({ instanceId: source.instanceId, slug: rolling }));
-    if (base && base !== source) {
+    if (base && base !== source && !keepsPublishedReleases(source)) {
       aliasIds.add(routeKey(source));
       aliases.set(routeKey(source), { instanceId: base.instanceId, slug: base.slug });
     }
@@ -411,9 +418,10 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     const generation = pickerGeneration(source);
     return (
       source.isLegacy ||
-      oldPlanRoutes.has(routeKey(source)) ||
-      modelMetadata.get(routeKey(source))?.isOld ||
-      (generation !== null && oldGenerations.has(generation))
+      (!keepsPublishedReleases(source) &&
+        (oldPlanRoutes.has(routeKey(source)) ||
+          modelMetadata.get(routeKey(source))?.isOld ||
+          (generation !== null && oldGenerations.has(generation))))
     );
   };
   const isAliasCopy = (source: T) =>

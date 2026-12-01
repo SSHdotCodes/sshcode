@@ -9,11 +9,35 @@ import * as Tracer from "effect/Tracer";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 
-import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
+import {
+  DEFAULT_SIGNAL_EXPORT,
+  type TraceRecord,
+  type TraceSink,
+} from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 
 import * as ServerConfig from "./config.ts";
 import * as ServerLogger from "./serverLogger.ts";
+
+const noopTraceSink: TraceSink = {
+  filePath: "unused",
+  push: () => {},
+  flush: Effect.void,
+  close: () => Effect.void,
+};
+
+const memoryTraceSink = () => {
+  const records: Array<TraceRecord> = [];
+  const sink: TraceSink = {
+    filePath: "memory",
+    push: (record) => {
+      records.push(record);
+    },
+    flush: Effect.void,
+    close: () => Effect.void,
+  };
+  return { records, sink };
+};
 
 interface ExportedRequest {
   readonly url: string;
@@ -93,7 +117,7 @@ const logThrough = (overrides: Partial<ServerConfig.ServerConfig["Service"]>) =>
     const requests: Array<ExportedRequest> = [];
     yield* Effect.log("server logger under test").pipe(
       Effect.provide(
-        ServerLogger.layer.pipe(
+        ServerLogger.layer(noopTraceSink).pipe(
           Layer.provide(layerConfig(overrides)),
           Layer.provide(layerCollector(requests)),
         ),
@@ -124,7 +148,7 @@ const logInSpanThrough = (overrides: Partial<ServerConfig.ServerConfig["Service"
       Effect.withSpan("server-logger-test"),
       Effect.provide(
         Layer.mergeAll(
-          ServerLogger.layer.pipe(
+          ServerLogger.layer(noopTraceSink).pipe(
             Layer.provide(layerConfig(overrides)),
             Layer.provide(layerCollector(requests)),
           ),
@@ -226,6 +250,27 @@ describe("ServerLoggerLive", () => {
       assert.include(requests[0]?.body ?? "", "server logger under test");
       assert.lengthOf(spans, 1);
       assert.lengthOf(spans[0]?.events ?? [], 0);
+    }),
+  );
+  it.effect("still writes an orphan warning to the trace sink while exporting logs", () =>
+    Effect.gen(function* () {
+      const requests: Array<ExportedRequest> = [];
+      const trace = memoryTraceSink();
+      yield* Effect.logWarning("orphan warning under test").pipe(
+        Effect.provide(
+          ServerLogger.layer(trace.sink).pipe(
+            Layer.provide(layerConfig({ otlpLogsUrl: "https://collector.example.com/v1/logs" })),
+            Layer.provide(layerCollector(requests)),
+          ),
+        ),
+      );
+
+      assert.lengthOf(requests, 1);
+      assert.include(requests[0]?.body ?? "", "orphan warning under test");
+      assert.deepEqual(
+        trace.records.map((record) => [record.type, record.name]),
+        [["log", "orphan warning under test"]],
+      );
     }),
   );
 });

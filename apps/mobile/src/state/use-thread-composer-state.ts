@@ -401,7 +401,10 @@ export function useThreadComposerState() {
   const draftAttachments = editedDraft?.attachments ?? [];
   const selectedThreadQueueCount = selectedThreadQueuedMessages.length;
   const selectedThread = selectedThreadShell;
-  const modelSelection = selectedThread?.modelSelection ?? null;
+  const modelSelection =
+    selectedThreadProjection?.projection.thread.pendingAccountMove?.modelSelection ??
+    selectedThread?.modelSelection ??
+    null;
   const pendingHandoff = useMemo(
     () =>
       resolvePendingHandoff(

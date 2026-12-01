@@ -55,6 +55,7 @@ import {
   PI_PROVIDER,
   type PiAdapterV2Options,
 } from "./adapter.ts";
+import { STEP_CODE_FLAVOR } from "./flavor.ts";
 import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
@@ -373,6 +374,7 @@ const makeAdapter = Effect.fnUntraced(function* (
   launchArgs = "",
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
+  flavor?: PiAdapterV2Options["flavor"],
 ) {
   const spawner =
     forkFake === undefined
@@ -401,8 +403,9 @@ const makeAdapter = Effect.fnUntraced(function* (
     );
   }
   return yield* makePiAdapterV2({
-    instanceId: PI_INSTANCE_ID,
-    settings: { enabled: true, binaryPath: "pi", launchArgs, customModels: [] },
+    instanceId: flavor ? ProviderInstanceId.make(flavor.kind) : PI_INSTANCE_ID,
+    settings: { enabled: true, binaryPath: flavor?.command ?? "pi", launchArgs, customModels: [] },
+    ...(flavor ? { flavor } : {}),
     environment: {},
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 });
@@ -414,13 +417,20 @@ const openRuntime = Effect.fnUntraced(function* (
   providerSessionId = SESSION_ID,
   forkFake?: FakePi,
   continuationRequests?: PiAdapterV2Options["continuationRequests"],
+  stepCode?: { policy: typeof runtimePolicy },
 ) {
-  const adapter = yield* makeAdapter(fake, "", forkFake, continuationRequests);
+  const adapter = yield* makeAdapter(
+    fake,
+    "",
+    forkFake,
+    continuationRequests,
+    stepCode ? STEP_CODE_FLAVOR : undefined,
+  );
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId,
-    modelSelection: modelSelection(model),
-    runtimePolicy,
+    modelSelection: { instanceId: adapter.instanceId, model },
+    runtimePolicy: stepCode?.policy ?? runtimePolicy,
   });
   const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
   yield* runtime.events.pipe(
@@ -474,6 +484,7 @@ const startTurn = Effect.fnUntraced(function* (
   runOrdinal = 1,
   threadId = THREAD_ID,
   continuation = false,
+  policy = runtimePolicy,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -494,7 +505,7 @@ const startTurn = Effect.fnUntraced(function* (
       creationSource: continuation ? "provider" : "web",
     },
     modelSelection: selection ?? modelSelection(model),
-    runtimePolicy,
+    runtimePolicy: policy,
   });
 });
 
@@ -5337,5 +5348,241 @@ describe("PiRpc early process exit", () => {
       assert.equal(error.operation, "read");
       assert.equal(error.detail, "pi process exited with code 1");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("Step Code RPC", () => {
+  it.effect("sends images, switches Step model and effort, steers and persists context usage", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const host = yield* ProviderHost.ProviderHost;
+      const fs = yield* FileSystem.FileSystem;
+      const { runtime, takeEvent } = yield* openRuntime(
+        fake,
+        "default",
+        THREAD_ID,
+        SESSION_ID,
+        undefined,
+        undefined,
+        { policy: runtimePolicy },
+      );
+      const selection = {
+        instanceId: runtime.instanceId,
+        model: "step-3.7-flash",
+        options: [{ id: "thinking", value: "low" }],
+      };
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: selection,
+        runtimePolicy,
+      });
+      const image = {
+        type: "image",
+        id: "step-image",
+        name: "image.png",
+        mimeType: "image/png",
+        sizeBytes: 2,
+      } satisfies ChatAttachment;
+      yield* fs.writeFile(host.resolveAttachmentPath(image)!, new Uint8Array([1, 2]));
+      yield* startTurn(runtime, providerThread, selection.model, [image], "Image check", selection);
+      const firstPrompt = yield* fake.takeRequest("prompt");
+      const prompt =
+        firstPrompt["message"] === "/plan off" ? yield* fake.takeRequest("prompt") : firstPrompt;
+      assert.equal(prompt["message"], "Image check");
+      assert.deepEqual(prompt["images"], [{ type: "image", data: "AQI=", mimeType: "image/png" }]);
+      assert.include(
+        fake.allRequests().find((record) => record["type"] === "set_model"),
+        { provider: "step", modelId: "step-3.7-flash" },
+      );
+      assert.include(
+        fake.allRequests().find((record) => record["type"] === "set_thinking_level"),
+        { level: "low" },
+      );
+      const running = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+      );
+      if (running.type !== "provider_turn.updated") return assert.fail("Missing running turn");
+      fake.setStreaming(true);
+      yield* fake.emit({ type: "agent_start" });
+      const runId = RunId.make("run:thread-pi-test:1");
+      yield* runtime.steerTurn({
+        threadId: THREAD_ID,
+        runId,
+        providerThread,
+        providerTurnId: running.providerTurn.id,
+        message: {
+          messageId: "message:step-steer" as never,
+          text: "Reply with done",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      assert.include(
+        fake.allRequests().find((record) => record["message"] === "Reply with done"),
+        {
+          type: "prompt",
+          streamingBehavior: "steer",
+        },
+      );
+      yield* fake.emit({ type: "message_start", message: { role: "assistant" } });
+      yield* fake.emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_end", contentIndex: 0, content: "Checking." },
+      });
+      yield* fake.emit({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_end", contentIndex: 1, content: "Done" },
+      });
+      const reasoning = yield* takeEvent(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "reasoning",
+      );
+      const text = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message",
+      );
+      assert.equal(reasoning.driver, "stepCode");
+      assert.equal(text.driver, "stepCode");
+      fake.queueStats({ contextUsage: { contextWindow: 262_144, tokens: 27 } });
+      fake.setStreaming(false);
+      yield* fake.emit({ type: "agent_settled" });
+      const settled = yield* takeEvent(
+        (event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
+      );
+      if (settled.type !== "provider_turn.updated") return assert.fail("Missing settled turn");
+      assert.include(settled.providerTurn.tokenUsage, { usedTokens: 27, maxTokens: 262_144 });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("acknowledges Step Code full access for this session only", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      yield* openRuntime(fake, "default", THREAD_ID, SESSION_ID, undefined, undefined, {
+        policy: runtimePolicy,
+      });
+      const sessionOnly = "Yes, continue anyway — apply full access for this session";
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "step-full-access",
+        method: "select",
+        title: "Enable full access?\n\nConfirm this startup choice.",
+        options: [sessionOnly, "Remember this choice", "Cancel"],
+      });
+      const response = yield* fake.takeRequest("extension_ui_response");
+      assert.equal(response["id"], "step-full-access");
+      assert.equal(response["value"], sessionOnly);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "surfaces native approval, writes, shell calls and proposed plans with Step Code identity",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const policy = {
+          ...runtimePolicy,
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+        } as const;
+        const { runtime, takeEvent } = yield* openRuntime(
+          fake,
+          "default",
+          THREAD_ID,
+          SESSION_ID,
+          undefined,
+          undefined,
+          { policy },
+        );
+        const selection = { instanceId: runtime.instanceId, model: "default" };
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: selection,
+          runtimePolicy: policy,
+        });
+        assert.equal(providerThread.nativeThreadRef?.driver, "stepCode");
+        assert.includeMembers(
+          [...fake.lastSpawn().args],
+          ["--no-update-check", "--include-live-events", "--plan-review-surface"],
+        );
+        assert.equal(fake.lastSpawn().env.STEP_PERMISSION_PRESET, "ask");
+        yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "Plan a test file",
+          selection,
+          1,
+          THREAD_ID,
+          false,
+          policy,
+        );
+        assert.equal((yield* fake.takeRequest("prompt"))["message"], "/plan on");
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: "status-update",
+          method: "setStatus",
+          statusKey: "step-goal",
+          statusText: "active",
+        });
+        yield* fake.emit({
+          type: "extension_ui_request",
+          id: "write-approval",
+          method: "confirm",
+          title: "Approve write_file [12345678]",
+          message: "Write a.txt",
+        });
+        const approval = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+        );
+        if (approval.type !== "turn_item.updated" || approval.turnItem.type !== "approval_request")
+          return assert.fail("Missing approval");
+        assert.equal(approval.turnItem.requestKind, "file-change");
+        yield* runtime.respondToRuntimeRequest({
+          requestId: approval.turnItem.requestId,
+          decision: "accept",
+        });
+        const reply = yield* fake.takeRequest("extension_ui_response");
+        assert.equal(reply["id"], "write-approval");
+        assert.equal(reply["confirmed"], true);
+
+        for (const [toolName, args, itemType] of [
+          ["write_file", { path: "a.txt", content: "hi" }, "file_change"],
+          ["run_command", { command: "pwd" }, "command_execution"],
+          ["mcp__t3-code__t3_tool", { name: "list_scheduled_tasks" }, "dynamic_tool"],
+        ] as const) {
+          yield* fake.emit({ type: "tool_execution_start", toolName, toolCallId: toolName, args });
+          yield* fake.emit({
+            type: "tool_execution_end",
+            toolName,
+            toolCallId: toolName,
+            result: { content: [{ type: "text", text: "ok" }] },
+          });
+          const event = yield* takeEvent(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === itemType &&
+              event.turnItem.status === "completed",
+          );
+          assert.equal(event.driver, "stepCode");
+        }
+        yield* fake.emit({
+          type: "tool_execution_end",
+          toolName: "exit_plan_mode",
+          toolCallId: "plan-1",
+          result: {
+            details: { outcome: "external_approval_required", planContents: "Create a.txt." },
+          },
+        });
+        const plan = yield* takeEvent((event) => event.type === "plan.updated");
+        assert.equal(plan.driver, "stepCode");
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

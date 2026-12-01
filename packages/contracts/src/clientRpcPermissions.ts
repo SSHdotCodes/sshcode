@@ -45,6 +45,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.teamBoardPost]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadLinksCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadLinksRemote]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadLinksEdits]: AuthOrchestrationOperateScope,
   [WS_METHODS.sharedSkillsCommand]: AuthSettingsWriteScope,
   [WS_METHODS.workflowsMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.workflowsCompile]: AuthOrchestrationOperateScope,
@@ -126,7 +127,7 @@ export function clientRpcRequiredScopes(
       : [...new Set([...scopes, AuthProvidersManageScope])];
   }
   // A link to another computer is outside access, and its folder can be read: making,
-  // approving or changing one needs the settings grant and folder reads too.
+  // approving or changing one needs settings and the corresponding folder grants.
   if (
     method === WS_METHODS.threadLinksRemote &&
     typeof input === "object" &&
@@ -135,7 +136,14 @@ export function clientRpcRequiredScopes(
   )
     return ["list-held", "deliver-held", "discard-held"].includes(String(input.action))
       ? [AuthOrchestrationOperateScope]
-      : [AuthOrchestrationOperateScope, AuthSettingsWriteScope, AuthFilesystemReadScope];
+      : [
+          AuthOrchestrationOperateScope,
+          AuthSettingsWriteScope,
+          AuthFilesystemReadScope,
+          ...("folderWrite" in input && input.folderWrite === true
+            ? [AuthFilesystemWriteScope]
+            : []),
+        ];
   // State includes approval codes, so reading it requires the same grant as approving.
   // Approving can grant up to full access, so the approver must hold all of it.
   if (method === WS_METHODS.outsideAgentsSubscribe || method === WS_METHODS.outsideAgentsCommand)
@@ -146,6 +154,14 @@ export function clientRpcRequiredScopes(
       AuthSettingsWriteScope,
       AuthSourceControlWriteScope,
     ];
+  if (
+    method === WS_METHODS.threadLinksEdits &&
+    typeof input === "object" &&
+    input !== null &&
+    "action" in input &&
+    input.action !== "status"
+  )
+    return [AuthOrchestrationOperateScope, AuthFilesystemWriteScope];
   if (
     method === WS_METHODS.apiKeysManage &&
     typeof input === "object" &&

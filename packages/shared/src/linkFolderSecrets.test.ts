@@ -22,6 +22,7 @@ describe("linkPathIsSecret", () => {
     ".envrc.private",
     ".t3/x",
     ".T3/userdata/statev2.sqlite",
+    "custom-state/LINK-JOURNAL/demo/edit.json",
     "certs/server.pem",
     "server.KEY",
     "a.p12",

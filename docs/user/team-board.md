@@ -22,7 +22,7 @@ While a board has posts, a **Team board** pill sits above the composer of the le
 - **Files** lists every file two or more subagents claimed or changed, who touched which lines, and whether their work will conflict when merged.
 - **Message the team** sends your note to every working subagent. Earlier notices can arrive first.
 
-The three newest directed or person notes can follow a subagent into its next turn for up to 24 hours while the board stays open. With handoffs enabled, a completed wait can wake an idle subagent even if the board has closed. The board shows what each subagent holds right now. After the team finishes, you can reread the board from the chat menu.
+The three newest directed or person notes can follow a subagent into its next turn for up to 24 hours while the board stays open. The board shows what each subagent holds right now. After the team finishes, you can reread the board from the chat menu.
 
 ## What it costs
 

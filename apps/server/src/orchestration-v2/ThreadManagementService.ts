@@ -525,6 +525,17 @@ export interface ThreadManagementServiceShape {
     // gates; the type stays accurate anyway.
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  /**
+   * Deletes the local subagent threads directly under a thread. Every retry of a delete
+   * cascade replays the same child command ids instead of duplicating deletion events.
+   */
+  readonly deleteDelegatedTasks: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+  }) => Effect.Effect<
+    void,
+    Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
+  >;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
@@ -1630,6 +1641,29 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  const deleteDelegatedTasks: ThreadManagementServiceShape["deleteDelegatedTasks"] = (input) =>
+    Effect.gen(function* () {
+      const records = yield* orchestrator.getThreadRecords(input.threadId, ["subagents"]);
+      for (const task of records.subagents) {
+        if (task.childThreadId === null || task.remote !== undefined) continue;
+        const child = yield* orchestrator.getThreadShell(task.childThreadId);
+        if (
+          child === null ||
+          child.deletedAt !== null ||
+          child.lineage.parentThreadId !== input.threadId ||
+          child.lineage.parentEnvironmentId !== undefined ||
+          child.lineage.relationshipToParent !== "subagent"
+        ) {
+          continue;
+        }
+        yield* dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make(`${input.commandId}:delete-subagent:${task.childThreadId}`),
+          threadId: task.childThreadId,
+        });
+      }
+    });
+
   return ThreadManagementService.of({
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
@@ -1694,6 +1728,7 @@ const make = Effect.gen(function* () {
     updateChatTabs,
     interruptThread,
     stopDelegatedTasks,
+    deleteDelegatedTasks,
     stopWorkflow,
     backgroundToolCall,
     getThreadEventSequence: orchestrator.getThreadEventSequence,

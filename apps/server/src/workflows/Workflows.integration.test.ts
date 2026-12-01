@@ -194,7 +194,8 @@ it.live.each([
         }),
         Layer.succeed(WarmWorktreePool.WarmWorktreePool, {
           claim: () => Effect.succeed(null),
-          recordSetup: () => Effect.void,
+          noteWorktreeStart: () => Effect.void,
+          reserveForegroundSetup: Effect.void,
           recycle: () => Effect.succeed("unavailable"),
         }),
         SetupTracker.layer,

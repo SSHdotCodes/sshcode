@@ -213,6 +213,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadLinks: Schema.optionalKey(Schema.Boolean),
   /** Server accepts threadLinks.remote and projects remote link state on thread shells. */
   threadLinksRemote: Schema.optionalKey(Schema.Boolean),
+  /** Can grant write access and undo edits made through Link. */
+  threadLinksWrite: Schema.optionalKey(Schema.Boolean),
   /** Whether this server can make link invites now; read beside `threadLinksRemote`. */
   threadLinksRemoteInvites: Schema.optionalKey(
     Schema.Literals(["ok", "no-guest-address", "encryption-required"]),

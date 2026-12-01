@@ -49,6 +49,7 @@ import { ThreadFind, ThreadFindCanvas, type ThreadFindControls } from "./chat/Th
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import { useTimelineMessageArrivals } from "./chat/useTimelineMessageArrivals";
 import type { TimelinePromptNavigation } from "./chat/useTimelinePromptNavigation";
+import { PendingAccountMoveNotice } from "./chat/PendingAccountMoveNotice";
 import { usageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   reconcileHeldWorktreeSetup,
@@ -2236,9 +2237,12 @@ export default function ChatView(props: ChatViewProps) {
   // Never replay old persisted picks, including drafts saved before this rule.
   const composerRuntimeMode = serverThread?.runtimeMode ?? draftRuntimeMode;
   const composerInteractionMode = serverThread?.interactionMode ?? draftInteractionMode;
-  const composerActiveProvider = serverThread?.modelSelection.instanceId ?? draftActiveProvider;
+  const pendingAccountMove = serverProjection?.thread.pendingAccountMove;
   const composerSelectedModelSelection =
-    serverThread?.modelSelection ?? draftSelectedModelSelection;
+    pendingAccountMove?.modelSelection ??
+    serverThread?.modelSelection ??
+    draftSelectedModelSelection;
+  const composerActiveProvider = composerSelectedModelSelection?.instanceId ?? draftActiveProvider;
   const promptRef = useRef("");
   const composerImagesRef = useRef<ComposerImageAttachment[]>([]);
   const composerFilesRef = useRef<ComposerFileAttachment[]>([]);
@@ -12431,7 +12435,8 @@ export default function ChatView(props: ChatViewProps) {
   };
   const onImplementPlanInNewThreadStable = useStableCallback(onImplementPlanInNewThread);
 
-  const currentThreadModelSelection = activeThread?.modelSelection;
+  const currentThreadModelSelection =
+    pendingAccountMove?.modelSelection ?? activeThread?.modelSelection;
   const [previousComposerModelSelection, setPreviousComposerModelSelection] = useState(
     currentThreadModelSelection,
   );
@@ -13807,6 +13812,24 @@ export default function ChatView(props: ChatViewProps) {
                               isPreparingWorktree={isPreparingWorktree && !sendQueuesBehindSetup}
                               queuedRunsControl={queuedRunsControl}
                               teamBoardPill={teamBoardPill}
+                              pendingAccountMoveNotice={
+                                isServerThread && pendingAccountMove ? (
+                                  <PendingAccountMoveNotice
+                                    move={pendingAccountMove}
+                                    canSwitch={canOperateThread}
+                                    onSwitch={() =>
+                                      void pickThreadModel({
+                                        environmentId,
+                                        input: {
+                                          threadId: activeThread.id,
+                                          modelSelection: pendingAccountMove.modelSelection,
+                                          switchNow: pendingAccountMove.requestId,
+                                        },
+                                      })
+                                    }
+                                  />
+                                ) : undefined
+                              }
                               bannerItems={
                                 composerBannerItems.length === 0
                                   ? EMPTY_COMPOSER_BANNER_ITEMS

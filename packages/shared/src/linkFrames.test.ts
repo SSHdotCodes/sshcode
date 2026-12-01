@@ -233,7 +233,8 @@ describe("decodeLinkFrame: forward compatibility", () => {
     );
     expect(verdict.kind).toBe("frame");
     if (verdict.kind !== "frame" || verdict.frame.t !== "facts") return;
-    expect(readLinkFolderAccess(verdict.frame)).toBe("read");
+    expect(readLinkFolderAccess(verdict.frame, "read")).toBe("read");
+    expect(readLinkFolderAccess(verdict.frame)).toBe("write");
   });
 });
 

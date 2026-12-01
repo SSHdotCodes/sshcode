@@ -790,11 +790,25 @@ export function EnvironmentProviderSettings({
     const driver = providerSettings.provider;
     const defaultInstanceId = defaultInstanceIdForDriver(driver);
     const explicitInstance = settings.providerInstances?.[defaultInstanceId];
-    // An unconfigured default slot runs with the driver's default config.
-    const effectiveInstance: ProviderInstanceConfig = explicitInstance ?? { driver };
+    // Step Code registers its default only after the environment discovers the binary.
+    const detectedStepCode =
+      driver === "stepCode"
+        ? serverProviders.find(
+            (provider) => provider.instanceId === defaultInstanceId && provider.driver === driver,
+          )
+        : undefined;
+    const effectiveInstance: ProviderInstanceConfig = explicitInstance ?? {
+      driver,
+      ...(detectedStepCode === undefined
+        ? {}
+        : {
+            enabled: detectedStepCode.enabled,
+            ...(detectedStepCode.trainsOnContent === true ? { trainsOnContent: true } : {}),
+          }),
+    };
     const isDirty = explicitInstance !== undefined;
-    // Drivers without a default instance list only their configured instances.
-    const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
+    const hasDefaultSlot =
+      providerSettings.hasDefaultInstance || isDirty || detectedStepCode !== undefined;
     if (
       hasDefaultSlot &&
       (driver === "codex" ||

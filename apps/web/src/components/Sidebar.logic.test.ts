@@ -1873,6 +1873,86 @@ describe("getFallbackThreadIdAfterDelete", () => {
 
     expect(fallbackThreadId).toBe(ThreadId.make("thread-next"));
   });
+
+  it("does not fall back to a subagent in the deleted chat tree", () => {
+    const projectId = ProjectId.make("project-1");
+    const rootId = ThreadId.make("thread-root");
+    const childId = ThreadId.make("thread-child");
+    const grandchildId = ThreadId.make("thread-grandchild");
+    const fallbackThreadId = getFallbackThreadIdAfterDelete({
+      threads: [
+        makeThread({
+          id: childId,
+          projectId,
+          createdAt: "2026-03-09T10:10:00.000Z",
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: rootId,
+            relationshipToParent: "subagent",
+          },
+          messages: [],
+        }),
+        makeThread({
+          id: grandchildId,
+          projectId,
+          createdAt: "2026-03-09T10:09:00.000Z",
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: childId,
+            relationshipToParent: "subagent",
+          },
+          messages: [],
+        }),
+        makeThread({
+          id: rootId,
+          projectId,
+          createdAt: "2026-03-09T10:05:00.000Z",
+          messages: [],
+        }),
+        makeThread({
+          id: ThreadId.make("thread-sibling"),
+          projectId,
+          createdAt: "2026-03-09T10:07:00.000Z",
+          messages: [],
+        }),
+      ],
+      deletedThreadId: rootId,
+      sortOrder: "created_at",
+    });
+
+    expect(fallbackThreadId).toBe(ThreadId.make("thread-sibling"));
+  });
+
+  it("can fall back to a fork of the deleted chat", () => {
+    const projectId = ProjectId.make("project-1");
+    const rootId = ThreadId.make("thread-root");
+    const forkId = ThreadId.make("thread-fork");
+    const fallbackThreadId = getFallbackThreadIdAfterDelete({
+      threads: [
+        makeThread({
+          id: forkId,
+          projectId,
+          createdAt: "2026-03-09T10:10:00.000Z",
+          lineage: {
+            rootThreadId: rootId,
+            parentThreadId: rootId,
+            relationshipToParent: "fork",
+          },
+          messages: [],
+        }),
+        makeThread({
+          id: rootId,
+          projectId,
+          createdAt: "2026-03-09T10:05:00.000Z",
+          messages: [],
+        }),
+      ],
+      deletedThreadId: rootId,
+      sortOrder: "created_at",
+    });
+
+    expect(fallbackThreadId).toBe(forkId);
+  });
 });
 describe("sortProjectsForSidebar", () => {
   it("sorts projects by the most recent user message across their threads", () => {

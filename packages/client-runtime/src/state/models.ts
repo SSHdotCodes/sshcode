@@ -4,7 +4,6 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestsOf } from "@t3tools/shared/threadPullRequests";
 import { plainContextText } from "@t3tools/shared/composerContextReferences";
-import { formatStorageBytes } from "@t3tools/shared/storageUsage";
 import type {
   ThreadLinkedPullRequest,
   EnvironmentId,
@@ -461,92 +460,3 @@ export function resolveThreadWaitingStartedAt(input: {
     ? earliestStart
     : completedAt;
 }
-
-export function threadMoveMenuPresentation(input: {
-  readonly thread: Pick<
-    EnvironmentThreadShell,
-    | "archivedAt"
-    | "deletedAt"
-    | "lineage"
-    | "source"
-    | "runtime"
-    | "hasPendingApprovals"
-    | "hasPendingUserInput"
-  >;
-  readonly label: string;
-  readonly canOperate: boolean;
-  readonly connectionReason: string | null;
-  readonly unavailableProvider: string | null;
-}) {
-  const { thread } = input;
-  if (
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    thread.lineage.relationshipToParent === "subagent" ||
-    thread.source.movedTo !== undefined ||
-    thread.source.moveImport !== undefined
-  )
-    return null;
-  const reason =
-    thread.hasPendingUserInput || thread.hasPendingApprovals
-      ? "Answer the open question first"
-      : thread.runtime != null && threadRunStatusIsActive(thread.runtime.status)
-        ? "Wait for the agent to finish"
-        : (input.connectionReason ??
-          input.unavailableProvider ??
-          (input.canOperate ? null : "You don't have permission to move this chat"));
-  return { label: input.label, reason };
-}
-
-export function threadMoveSheetCopy(preview: import("@t3tools/contracts").ThreadMovePreview) {
-  const { computer, sourceComputer, estimatedTokens, shortened, fallback, backgroundWork } =
-    preview;
-  const formattedSize = formatStorageBytes(preview.folderBytes);
-  return {
-    folder: `The chat continues on ${computer} with its messages${preview.folderBytes === 0 ? "" : ` and its folder (${formattedSize})`}.`,
-    copyTime:
-      preview.allowed && preview.folderBytes > 512 * 1024 ** 2
-        ? `Copying ${formattedSize} can take a few minutes.`
-        : null,
-    ignored: preview.ignoredFiles
-      ? `Files Git ignores (like node_modules or .env) stay on ${sourceComputer}.`
-      : null,
-    warning: `The first message on ${computer} re-reads the conversation once, about ${estimatedTokens.toLocaleString()} tokens, instead of using the cache.${shortened ? " Older parts are summarized." : ""}`,
-    fallback:
-      fallback === null
-        ? null
-        : `${fallback.from} isn't set up on ${computer}. Using ${fallback.to}.`,
-    background:
-      [
-        backgroundWork
-          ? `Monitors, scheduled work and running commands of this chat stay on ${sourceComputer} and stop.`
-          : null,
-        preview.linkEnds ? "This chat's links end." : null,
-        preview.botStays ? "Its bot stays with the archived chat." : null,
-      ]
-        .filter(Boolean)
-        .join(" ") || null,
-  };
-}
-
-export function threadMoveDate(value: string): string {
-  const date = DateTime.make(value);
-  return date._tag === "None"
-    ? "an unknown date"
-    : new Intl.DateTimeFormat(undefined, {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      }).format(DateTime.toEpochMillis(date.value));
-}
-
-export function isThreadMoveRejection(error: unknown): error is Error {
-  return (
-    error instanceof Error &&
-    "_tag" in error &&
-    (error._tag === "ThreadMoveError" || error._tag === "EnvironmentAuthorizationError")
-  );
-}
-
-export const THREAD_MOVE_CLOSE_DELAY_MS = 10_000;
-export const THREAD_MOVE_NO_START = "The move didn't start. Nothing changed.";

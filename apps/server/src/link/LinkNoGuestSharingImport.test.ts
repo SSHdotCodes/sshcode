@@ -14,6 +14,7 @@ export const LINK_WITHOUT_GUEST_SHARING_TARGETS = [
   { kind: "dir", path: "apps/server/src/link" },
   { kind: "glob", dir: "apps/server/src/orchestration-v2", pattern: /^RemoteLink.*\.ts$/u },
   { kind: "file", path: "apps/server/src/orchestration-v2/ThreadLinks.ts" },
+  { kind: "file", path: "apps/server/src/workspace/LinkFolderReader.ts" },
   // Link MCP tools and access checks
   { kind: "file", path: "apps/server/src/mcp/toolkits/orchestrator/tools.ts" },
   { kind: "file", path: "apps/server/src/mcp/toolkits/orchestrator/handlers.ts" },
@@ -22,6 +23,7 @@ export const LINK_WITHOUT_GUEST_SHARING_TARGETS = [
   // Web Link screens
   { kind: "glob", dir: "apps/web/src/components/chat", pattern: /^RemoteLink.*\.tsx$/u },
   { kind: "file", path: "apps/web/src/components/chat/LinkChatDialog.tsx" },
+  { kind: "file", path: "apps/web/src/components/chat/LinkedEditRow.tsx" },
   { kind: "file", path: "apps/web/src/components/settings/RemoteLinksSwitchSetting.tsx" },
   // Phone Link screens
   {
@@ -30,7 +32,8 @@ export const LINK_WITHOUT_GUEST_SHARING_TARGETS = [
     pattern: /^(?:RemoteLink|Link).*\.tsx$/u,
   },
   { kind: "file", path: "apps/mobile/src/features/settings/RemoteLinksSwitchRow.tsx" },
-  // Shared client runtime
+  // Shared Link rules and client runtime
+  { kind: "file", path: "packages/shared/src/linkFolderRules.ts" },
   { kind: "file", path: "packages/client-runtime/src/threadLinks.ts" },
 ] as const;
 

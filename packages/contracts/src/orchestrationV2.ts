@@ -423,6 +423,14 @@ export const OrchestrationV2AppThread = Schema.Struct({
   threadLink: Schema.optional(ThreadLink),
   threadLinks: Schema.optional(ThreadLinks),
   threadLinkGuard: Schema.optional(ThreadLinkGuard),
+  linkedEditNote: Schema.optional(
+    Schema.Struct({
+      editId: Schema.String,
+      peer: Schema.String,
+      paths: Schema.Array(Schema.String),
+      more: Schema.optional(Schema.Boolean),
+    }),
+  ),
   ...OrchestrationV2CreationFields,
   /** Creation receipt only; independent chats have no parent lineage. */
   createdChat: Schema.optional(
@@ -439,6 +447,18 @@ export const OrchestrationV2AppThread = Schema.Struct({
   title: TrimmedNonEmptyString,
   providerInstanceId: ProviderInstanceId,
   modelSelection: ModelSelection,
+  pendingAccountMove: Schema.optional(
+    Schema.Struct({
+      requestId: CommandId,
+      sourceRunId: RunId,
+      modelSelection: ModelSelection,
+      accountName: Schema.String,
+      requestedAtMs: NonNegativeInt,
+      waitingForCommand: Schema.Boolean,
+      /** The shell exited and its provider still owns the buffered wake turn. */
+      waitingForAgentWake: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
@@ -1767,6 +1787,13 @@ export const OrchestrationV2TurnItemStatus = Schema.Literals([
 
 export type OrchestrationV2TurnItemStatus = typeof OrchestrationV2TurnItemStatus.Type;
 
+/** Owner-side file edits that came through a linked chat. */
+const ThreadLinkedEdit = Schema.Struct({
+  linkId: CommandId,
+  editId: Schema.String,
+  peer: Schema.String,
+});
+
 /** One structured file operation reported by a provider inside a file_change item. */
 export const OrchestrationV2FileChangeDetail = Schema.Struct({
   operation: TrimmedNonEmptyString,
@@ -1995,6 +2022,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("file_change"),
+    linkedEdit: Schema.optional(ThreadLinkedEdit),
     fileName: TrimmedNonEmptyString,
     additions: Schema.optional(NonNegativeInt),
     deletions: Schema.optional(NonNegativeInt),
@@ -2960,6 +2988,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("file_change"),
+    linkedEdit: Schema.optional(ThreadLinkedEdit),
     fileName: TrimmedNonEmptyString,
     additions: Schema.optional(NonNegativeInt),
     deletions: Schema.optional(NonNegativeInt),
@@ -3467,7 +3496,6 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
-    move: Schema.optional(Schema.Struct({ destination: ThreadMovedTo, revision: NonNegativeInt })),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unarchive"),
@@ -3667,6 +3695,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     modelSelection: ModelSelection,
+    /** Apply this pending request immediately, if it is still current. */
+    switchNow: Schema.optional(CommandId),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-session.detach"),
@@ -3871,6 +3901,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     modelSelection: ModelSelection,
+    /** Apply this pending request immediately, if it is still current. */
+    switchNow: Schema.optional(CommandId),
   }),
 ]);
 export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;

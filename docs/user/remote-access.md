@@ -34,6 +34,18 @@ connection. Pull request diffs and provider settings keep working after the
 previous credential expires. A failed renewal affects that request; it does not
 disconnect an otherwise healthy conversation.
 
+## Link a chat to another computer
+
+On web and desktop, enable **Link chats with other computers** in **Settings →
+Connections**. On mobile, open the environment's settings to enable it. Open
+**Link chats** for the chat and paste the invitation from the other computer.
+The public server accepts invitations. The person who created the invitation
+must approve it before either chat can send messages or access the shared folder.
+
+New links share folder read and write access by default. You can choose **Read**
+or **Off** in the link's settings at any time. Edits made by the other chat
+appear in the chat timeline, where you can review and undo them.
+
 ## Pair over a LAN or private network
 
 Use direct pairing when the other device can reach the host's network address.

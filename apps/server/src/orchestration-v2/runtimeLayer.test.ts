@@ -8023,3 +8023,199 @@ it.layer(
       }),
   );
 });
+
+it.layer(layerTest)("thread deletion cascade", (it) => {
+  it.effect(
+    "deleting a thread deletes its finished and running local subagent threads at every depth",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:runtime-delete-cascade");
+        const createThread = (threadId: ThreadId, title: string) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`runtime-delete-cascade:create:${threadId}`),
+            threadId,
+            projectId,
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+        const send = (threadId: ThreadId, text: string) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`runtime-delete-cascade:send:${threadId}:${text}`),
+            threadId,
+            messageId: MessageId.make(`runtime-delete-cascade:message:${threadId}:${text}`),
+            text,
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        const delegate = (parentThreadId: ThreadId, task: string) =>
+          Effect.gen(function* () {
+            const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs.at(
+              -1,
+            )!;
+            yield* orchestrator.dispatch({
+              type: "delegated_task.request",
+              commandId: CommandId.make(`runtime-delete-cascade:delegate:${task}`),
+              parentThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              completionWake: "always",
+              createdBy: "agent",
+              creationSource: "mcp",
+            });
+            return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+              (candidate) => candidate.prompt === task,
+            )!.childThreadId!;
+          });
+        const completeLatestRun = (threadId: ThreadId, label: string) =>
+          Effect.gen(function* () {
+            const run = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!;
+            const now = yield* DateTime.now;
+            yield* projections.apply({
+              id: EventId.make(`event:runtime-delete-cascade:${label}:run-completed`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            });
+          });
+        const completeSubagent = (
+          parentThreadId: ThreadId,
+          childThreadId: ThreadId,
+          label: string,
+        ) =>
+          Effect.gen(function* () {
+            const task = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+              (candidate) => candidate.childThreadId === childThreadId,
+            )!;
+            const now = yield* DateTime.now;
+            yield* projections.apply({
+              id: EventId.make(`event:runtime-delete-cascade:${label}:subagent-completed`),
+              type: "subagent.updated",
+              threadId: parentThreadId,
+              occurredAt: now,
+              payload: {
+                ...task,
+                status: "completed",
+                result: `${label} result`,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+          });
+
+        yield* seedProject({
+          projectId,
+          title: "Delete cascade",
+          workspaceRoot: "/work/runtime-delete-cascade",
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        const parentThreadId = ThreadId.make("thread:runtime-delete-cascade-parent");
+        yield* createThread(parentThreadId, "Lead");
+        yield* send(parentThreadId, "lead work");
+        yield* completeLatestRun(parentThreadId, "fork-source");
+        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+
+        const forkThreadId = ThreadId.make("thread:runtime-delete-cascade-fork");
+        yield* orchestrator.dispatch({
+          type: "thread.fork",
+          commandId: CommandId.make("runtime-delete-cascade:fork"),
+          sourceThreadId: parentThreadId,
+          targetThreadId: forkThreadId,
+          sourcePoint: { type: "run", runId: parentRun.id },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const mentioningThreadId = ThreadId.make("thread:runtime-delete-cascade-mentioned");
+        yield* createThread(mentioningThreadId, "Mentioning chat");
+        yield* send(mentioningThreadId, `This chat only mentions ${parentThreadId}.`);
+
+        yield* send(parentThreadId, "delegate work");
+        const firstChildThreadId = yield* delegate(parentThreadId, "first finished child");
+        const secondChildThreadId = yield* delegate(parentThreadId, "running child");
+        const grandchildThreadId = yield* delegate(firstChildThreadId, "finished grandchild");
+        yield* completeSubagent(parentThreadId, firstChildThreadId, "first-child");
+        yield* completeLatestRun(firstChildThreadId, "first-child");
+        yield* completeSubagent(firstChildThreadId, grandchildThreadId, "grandchild");
+        yield* completeLatestRun(grandchildThreadId, "grandchild");
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+            (task) => task.childThreadId === secondChildThreadId,
+          )?.status,
+          "running",
+        );
+
+        for (const threadId of [
+          parentThreadId,
+          forkThreadId,
+          mentioningThreadId,
+          firstChildThreadId,
+          secondChildThreadId,
+          grandchildThreadId,
+        ]) {
+          yield* outbox.cancelUnsettled({
+            threadId,
+            effectTypes: ["provider-turn.start"],
+            reason: "Provider startup is not under test.",
+          });
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.delete",
+          commandId: CommandId.make("runtime-delete-cascade:delete-parent"),
+          threadId: parentThreadId,
+        });
+        yield* worker.drain();
+
+        for (const threadId of [
+          parentThreadId,
+          firstChildThreadId,
+          secondChildThreadId,
+          grandchildThreadId,
+        ]) {
+          assert.isNotNull((yield* orchestrator.getThreadShell(threadId))?.deletedAt);
+        }
+        for (const threadId of [forkThreadId, mentioningThreadId]) {
+          assert.isNull((yield* orchestrator.getThreadShell(threadId))?.deletedAt);
+        }
+        const snapshot = yield* orchestrator.getShellSnapshot();
+        const visibleThreadIds = new Set(
+          [...snapshot.threads, ...snapshot.archivedThreads].map((thread) => thread.id),
+        );
+        for (const threadId of [
+          parentThreadId,
+          firstChildThreadId,
+          secondChildThreadId,
+          grandchildThreadId,
+        ]) {
+          assert.isFalse(visibleThreadIds.has(threadId));
+        }
+        assert.isTrue(visibleThreadIds.has(forkThreadId));
+        assert.isTrue(visibleThreadIds.has(mentioningThreadId));
+        assert.deepEqual(
+          (yield* orchestrator.getThreadProjection(secondChildThreadId)).runs.map(
+            (run) => run.status,
+          ),
+          ["interrupted"],
+        );
+      }),
+  );
+});

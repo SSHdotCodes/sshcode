@@ -1,10 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { linkWriteWarning, remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
+import {
+  linkWriteWarning,
+  pendingRemoteLinkMatchCode,
+  remoteLinkErrorText,
+} from "@t3tools/client-runtime/thread-links";
 import {
   CommandId,
   type ThreadLinkErrorReason,
+  type ThreadLinkRemoteAudience,
   type ThreadRemoteLinkResult,
 } from "@t3tools/contracts";
 import { QrCode } from "@t3tools/shared/qrCode";
@@ -31,7 +36,8 @@ const ERROR_REASONS = new Set([
   "link-limit",
 ]);
 
-function failureText(result: unknown): string {
+/** One plain line for a failed `threadLinks.remote` command. */
+export function remoteLinkFailureText(result: unknown): string {
   const cause = squashAtomCommandFailure(result as never);
   const record = cause instanceof Error ? cause : null;
   const reason =
@@ -103,9 +109,39 @@ function SmallButton(props: {
   );
 }
 
+/** Whose computer the other one is, with the write warning when the folder can be changed. */
+export function AudienceChoice(props: {
+  readonly value: ThreadLinkRemoteAudience;
+  readonly onChange: (value: ThreadLinkRemoteAudience) => void;
+  readonly writing: boolean;
+}) {
+  const access = `Messages are delivered, your folder can be read${props.writing ? " and changed" : ""}, your model name is shown.`;
+  return (
+    <>
+      <ListSection footer="You can change this later in Link settings." separated>
+        <ListChoiceRow
+          label="Another of my computers"
+          description={access}
+          selected={props.value === "own"}
+          onPress={() => props.onChange("own")}
+        />
+        <ListChoiceRow
+          label="Someone else's computer"
+          description={`${access} Link only with people you trust.`}
+          selected={props.value === "other"}
+          onPress={() => props.onChange("other")}
+        />
+      </ListSection>
+      {props.writing ? (
+        <Text className="px-2 text-sm text-foreground-muted">{linkWriteWarning()}</Text>
+      ) : null}
+    </>
+  );
+}
+
 /** The Another computer pane of Link chats: host an invite or paste one. */
 export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadShell }) {
-  const [audience, setAudience] = useState<"own" | "other">("own");
+  const [audience, setAudience] = useState<ThreadLinkRemoteAudience>("own");
   const [invite, setInvite] = useState<{
     readonly linkId: CommandId;
     readonly url: string;
@@ -113,7 +149,13 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   } | null>(null);
   const [showQr, setShowQr] = useState(false);
   const [inviteText, setInviteText] = useState("");
-  const [matchCode, setMatchCode] = useState<string | null>(null);
+  const [pasted, setPasted] = useState<{
+    readonly linkId: string | null;
+    readonly matchCode: string | null;
+  } | null>(null);
+  // Older hosts send the code a moment later, on the link itself.
+  const matchCode =
+    pasted === null ? null : pendingRemoteLinkMatchCode(source, pasted.linkId, pasted.matchCode);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const permitted = useAtomValue(
@@ -121,9 +163,6 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   );
   const capabilities = useEnvironmentServerConfig(source.environmentId)?.environment.capabilities;
   const invites = capabilities?.threadLinksRemoteInvites;
-  // Read via an optional shape so builds whose capabilities omit guestSharing still typecheck.
-  const canHost =
-    (capabilities as { readonly guestSharing?: boolean } | undefined)?.guestSharing === true;
   const writing = capabilities?.threadLinksWrite === true;
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote, {
     reportFailure: false,
@@ -133,11 +172,11 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   const run = async (
     key: string,
     input:
-      | { action: "create-invite"; audience: "own" | "other"; folderWrite?: boolean }
+      | { action: "create-invite"; audience: ThreadLinkRemoteAudience; folderWrite?: boolean }
       | {
           action: "paste-invite";
           inviteUrl: string;
-          audience: "own" | "other";
+          audience: ThreadLinkRemoteAudience;
           folderWrite?: boolean;
         }
       | { action: "revoke-invite"; linkId: CommandId },
@@ -153,7 +192,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
     const result = await remoteCommand({ environmentId: source.environmentId, input: payload });
     setBusy(null);
     if (result._tag === "Success") return result.value;
-    setError(failureText(result));
+    setError(remoteLinkFailureText(result));
     return null;
   };
 
@@ -181,7 +220,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       ...(writing ? { folderWrite: true } : {}),
     });
     if (result !== null) {
-      setMatchCode(result.matchCode ?? "");
+      setPasted({ linkId: result.linkId ?? null, matchCode: result.matchCode?.trim() || null });
       setInviteText("");
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     }
@@ -197,23 +236,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
 
   return (
     <View className="gap-5">
-      <ListSection footer="You can change this later in Link settings." separated>
-        <ListChoiceRow
-          label="Another of my computers"
-          description={`Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown.`}
-          selected={audience === "own"}
-          onPress={() => setAudience("own")}
-        />
-        <ListChoiceRow
-          label="Someone else's computer"
-          description={`Messages are delivered, your folder can be read${writing ? " and changed" : ""}, your model name is shown. Link only with people you trust.`}
-          selected={audience === "other"}
-          onPress={() => setAudience("other")}
-        />
-      </ListSection>
-      {writing ? (
-        <Text className="px-2 text-sm text-foreground-muted">{linkWriteWarning()}</Text>
-      ) : null}
+      <AudienceChoice value={audience} onChange={setAudience} writing={writing} />
 
       <ListSection title="Invite the other computer">
         <View className="gap-3 px-4 py-4">
@@ -222,9 +245,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
               <Text className="text-sm text-foreground-muted">
                 {invites === "encryption-required"
                   ? 'Turn off "require end-to-end encryption" to link with another computer.'
-                  : canHost
-                    ? "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections."
-                    : "To invite someone, use a computer with a public address."}
+                  : "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below."}
               </Text>
             ) : (
               <RequestActionButton
@@ -267,7 +288,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
 
       <ListSection title="Paste an invite from the other computer">
         <View className="gap-3 px-4 py-4">
-          {matchCode === null ? (
+          {pasted === null ? (
             <>
               <TextInput
                 value={inviteText}
@@ -287,7 +308,8 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
           ) : (
             <View className="gap-1">
               <Text className="text-base text-foreground">
-                Waiting for approval. Match code <Text className="font-t3-bold">{matchCode}</Text>
+                Waiting for approval. Match code{" "}
+                <Text className="font-t3-bold">{matchCode ?? "…"}</Text>
               </Text>
               <Text className="text-sm text-foreground-muted">
                 Tell the other person this code.

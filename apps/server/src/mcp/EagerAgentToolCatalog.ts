@@ -2,7 +2,17 @@ import { TEAM_BOARD_DESCRIPTION } from "../teamBoard/model.ts";
 import type { ToolsListTransform } from "./AgentToolCatalog.ts";
 import { compactAdvertisedInput } from "./advertisedJsonSchema.ts";
 const eagerRegistryAgents = new Set(["devin", "hermes", "kimi"]);
-const outputSchemaIgnoredRegistryAgents = new Set(["hermes", "kimi", "qwen-code"]);
+const outputSchemaIgnoredRegistryAgents = new Set(["hermes", "kimi", "minimax-code", "qwen-code"]);
+
+/** Antigravity's refresh of a live MCP catalog is unverified. */
+export function callerSupportsLinkFiles(
+  instances: Readonly<Record<string, { readonly driver: string } | undefined>>,
+  instanceId: string | undefined,
+): boolean {
+  if (instanceId === undefined) return false;
+  const driver = instances[instanceId]?.driver ?? instanceId;
+  return driver !== "antigravity" && driver !== "antigravity_pro";
+}
 
 /**
  * Harnesses proven never to forward MCP `outputSchema` to their model (verified from
@@ -32,7 +42,7 @@ export function callerIgnoresOutputSchema(
   return (
     "commandPath" in config &&
     typeof config.commandPath === "string" &&
-    /(?:^|[/\\])(?:hermes(?:-acp)?|kimi(?:-steer)?|qwen(?:-code)?)(?:\.exe)?$/iu.test(
+    /(?:^|[/\\])(?:hermes(?:-acp)?|kimi(?:-steer)?|qwen(?:-code)?|code-acp)(?:\.exe)?$/iu.test(
       config.commandPath.trim(),
     )
   );
@@ -100,10 +110,6 @@ const descriptions: Readonly<Record<string, string>> = {
   bot_memory: "Add, edit or remove your dated notes.",
   ask_user:
     "Ask up to 4 user questions on a card with '(Recommended)' first; answers arrive as messages.",
-  cloud_session_move:
-    "Move chat/subagents to cloud when asked or needed to outlive this Mac; track via cloud_session_status.",
-  cloud_session_return:
-    "Return cloud session to this Mac; call alone last because it ends the turn.",
   computer_action:
     "Act on a computer lease via snapshot refs; clickAt needs captureId from computer_screenshot.",
   computer_open: "Lease desktop control for GUI testing.",
@@ -157,7 +163,7 @@ const descriptions: Readonly<Record<string, string>> = {
     "List, read, edit, cancel, or reorder queued messages; promote_to_steer targets an active run.",
   search_x: "Search X posts via keywords/operators. Defaults to 7 days; deep searches all dates.",
   team_board: TEAM_BOARD_DESCRIPTION,
-  t3_link_files: "List, read or plain search a linked folder.",
+  t3_link_files: "List, read, search, write or delete files in a linked chat's folder.",
   t3_pending_request_list: "List pending user questions for this or another accessible thread.",
   t3_pending_request_read: "Read a pending user question and its options.",
   t3_pending_request_respond: "Answer a pending user question by requestId and question IDs.",
@@ -195,7 +201,7 @@ const fieldGuidance: Readonly<Record<string, string>> = {
 
 const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   delegate_task: {
-    role: "Task kind: implementation, research, review, design, test, or general.",
+    role: "Kind of work.",
     isolation: "shared by default; worktree starts at last commit and runs setup.",
     target:
       "Separate providerInstanceId and model from orchestrator_capabilities. Omit to inherit.",

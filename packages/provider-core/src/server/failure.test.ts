@@ -28,6 +28,83 @@ import * as IdAllocator from "./IdAllocator.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 it.each([
+  [
+    "This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.",
+    "provider.quota",
+    "Other requests are using the available credits. Retry after they finish or add credits.",
+    "usage_limit",
+    false,
+  ],
+  [
+    "Unable to connect to API: SSL certificate hostname mismatch",
+    "api_error",
+    "The certificate does not match the provider’s hostname. Check the provider URL and network connection.",
+    "transport_error",
+    true,
+  ],
+  [
+    'API error occurred: Status 429. Body: {"message":"Too many requests"}',
+    null,
+    "The provider’s rate limit was reached, so wait before retrying.",
+    "usage_limit",
+    false,
+  ],
+  [
+    '{"error":{"code":"insufficient_quota","message":"Quota exhausted"}}',
+    null,
+    "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
+    "usage_limit",
+    false,
+  ],
+  [
+    'API Error: 401 {"error":{"message":"OAuth token expired"}}',
+    null,
+    "The provider’s sign-in expired, so sign in again and retry.",
+    "authentication_error",
+    false,
+  ],
+  [
+    'API error: Status 400. Body: {"error":{"code":"context_length_exceeded"}}',
+    null,
+    "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.",
+    "provider_error",
+    false,
+  ],
+  [
+    "Error: upstream failed\n    at request (client.js:18:5)",
+    null,
+    "The provider could not complete this turn, so retry or open the error details.",
+    "provider_error",
+    null,
+  ],
+  [
+    "503",
+    null,
+    "The provider is temporarily unavailable, so retry in a moment.",
+    "provider_error",
+    true,
+  ],
+] as const)("summarizes native failure %s", (message, code, summary, kind, retryable) => {
+  assert.deepEqual(makeProviderFailure({ message, code, class: "provider_error" }), {
+    summary,
+    message,
+    code,
+    class: kind,
+    retryable,
+  });
+});
+
+it("keeps an unrecognized failure that reads as a sentence in the provider's words", () => {
+  const message = "QA provider error (requested)";
+  assert.deepEqual(makeProviderFailure({ message, code: null, class: "provider_error" }), {
+    message,
+    code: null,
+    class: "provider_error",
+    retryable: null,
+  });
+});
+
+it.each([
   ["insufficient_quota", "Quota exhausted", "usage_limit"],
   ["InternalError", "Insufficient token quota", "usage_limit"],
   ["InternalError", "Your account has exhausted its monthly token quota", "usage_limit"],
@@ -500,4 +577,40 @@ it("tells the user to sign in only when an ACP agent answers auth_required", () 
     "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
   );
   assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603)));
+});
+
+it.each([
+  "Unable to connect to API: SSL certificate hostname mismatch",
+  "TLS certificate verification failed",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "Connection failed",
+  "Can't reach the API",
+  "Unable to connect to API",
+  "fetch failed",
+  "Sign-in timed out",
+  "Auth-refresh timeout",
+  "Antigravity sent nothing for 15 minutes",
+])("recognizes terminal network failure %s", (message) => {
+  const failure = makeProviderFailure({ class: "provider_error", message });
+  assert.equal(failure.class, "transport_error");
+  assert.isTrue(failure.retryable);
+});
+
+it.each([
+  "signed out",
+  "invalid API key",
+  "usage limit reached",
+  "policy block",
+  "request refused",
+  "invalid request",
+])("keeps %s terminal even alongside a connection error", (reason) => {
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    message: reason + ": fetch failed",
+  });
+  assert.isFalse(failure.retryable);
 });

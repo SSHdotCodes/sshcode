@@ -14,7 +14,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { AuthOrchestrationOperateScope, type CommandId } from "@t3tools/contracts";
-import { useEnvironmentScopeDenied } from "../../state/session";
+import { useEnvironmentScopeDenied, useEnvironmentScopeLookupFailed } from "../../state/session";
 import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { useTerminalHandoff } from "../../state/terminal-handoff";
 import { useUiMode } from "../discord/useUiMode";
@@ -26,6 +26,7 @@ import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useAtomValue } from "@effect/atom-react";
+import { optionsKeptOnAccountSwitch } from "@t3tools/client-runtime/state/thread-execution";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
 import {
@@ -92,10 +93,11 @@ import {
   setComposerDraftText,
   composerContextImportsAtom,
   countComposerDraftAttachmentsAfterSelection,
+  useComposerDraft,
 } from "../../state/use-composer-drafts";
 import { appAtomRegistry } from "../../state/atom-registry";
 import type { ComposerDocumentAttachment } from "../../lib/composerContext";
-import { useProject, useThreadShells } from "../../state/entities";
+import { useProject } from "../../state/entities";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 
 import { AppText as Text } from "../../components/AppText";
@@ -136,7 +138,6 @@ import {
 import { ComposerCommandPopover } from "./ComposerCommandPopover";
 import { ComposerPopoverAnchor } from "./ComposerPopoverAnchor";
 import { PlanTip } from "./PlanTip";
-import { accountAcceptsModel } from "@t3tools/shared/accountBalance";
 import { ComposerQueuedEditAttachments } from "./ComposerQueuedEdit";
 import { useComposerCommandMenu } from "./use-composer-command-menu";
 import {
@@ -180,8 +181,8 @@ const WorkflowPicker = lazy(() =>
 
 export interface ThreadComposerProps {
   readonly canOperateThread: boolean;
-  readonly draftMessage: string;
-  readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
+  readonly draftMessage?: string;
+  readonly draftAttachments?: ReadonlyArray<DraftComposerAttachment>;
   readonly placeholder: string;
   readonly contentMaxWidth?: number;
   readonly bottomInset?: number;
@@ -472,6 +473,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     props.environmentId,
     AuthOrchestrationOperateScope,
   );
+  const scopeLookupFailed = useEnvironmentScopeLookupFailed(props.environmentId);
   const pendingPastedTextAttachmentCountRef = useRef(0);
   const [pendingPastedTextAttachmentCount, setPendingPastedTextAttachmentCount] = useState(0);
   const settingsSheetPresentation = useThreadSettingsSheetPresentation({
@@ -487,14 +489,26 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const [previewVideo, setPreviewVideo] = useState<VideoPreviewSource | null>(null);
   const queuedEdit = props.queuedEdit ?? null;
+  const composerOwnerKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
+  // Content lives under the edit's own draft while a queued message is open;
+  // the owner key still identifies this composer for settings and dictation.
+  const composerDraftKey = props.draftKey ?? composerOwnerKey;
+  const subscribedDraft = useComposerDraft(
+    props.draftMessage === undefined || props.draftAttachments === undefined
+      ? composerDraftKey
+      : null,
+  );
+  const draftMessage = props.draftMessage ?? subscribedDraft.text;
+  const draftAttachments = props.draftAttachments ?? subscribedDraft.attachments;
+  const hasDraftText = draftMessage.trim().length > 0;
   const hasContent =
-    props.draftMessage.trim().length > 0 ||
-    props.draftAttachments.length > 0 ||
+    hasDraftText ||
+    draftAttachments.length > 0 ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
   // Only media belongs above the composer; every other file reads as its inline chip.
   const stripAttachments = useMemo(
-    () => composerStripAttachments(props.draftAttachments),
-    [props.draftAttachments],
+    () => composerStripAttachments(draftAttachments),
+    [draftAttachments],
   );
   // Stopping the agent is not what the send button means in edit mode.
   const showStopAction =
@@ -505,7 +519,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     props.connectionState === "connected" &&
     composerAttachmentsStillUploading({
       environmentId: props.environmentId,
-      attachments: props.draftAttachments,
+      attachments: draftAttachments,
       serverConfig: props.serverConfig,
       states: uploadStates,
     });
@@ -534,31 +548,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     () => resolveProvidersEnabledForProject(props.serverConfig, props.selectedThread.projectId),
     [props.serverConfig, props.selectedThread.projectId],
   );
-  // A chat that already ran is only offered its other account when this one is nearly out:
-  // moving it costs a full re-read. Closed once, the tip stays closed on every device.
-  const updateServerSettings = useAtomCommand(serverEnvironment.updateSettings, {
-    label: "account tip dismissal",
-    reportFailure: false,
-  });
-  const serverSettings = props.serverConfig?.settings;
-  const chatHasRun = props.selectedThread.latestRun !== null;
-  const accountTip = useMemo(() => {
-    if (!chatHasRun || !serverSettings) return undefined;
-    const dismissed = serverSettings.accountTipDismissedThreads;
-    const { environmentId, id, projectId } = props.selectedThread;
-    return {
-      dismissed: dismissed.includes(id),
-      onDismiss: () => {
-        void updateServerSettings({
-          environmentId,
-          input: {
-            patch: { dismissAccountTipForThread: id },
-          },
-        });
-      },
-      accepts: accountAcceptsModel(serverSettings, projectId),
-    };
-  }, [chatHasRun, props.selectedThread, serverSettings, updateServerSettings]);
   const currentRuntimeMode = props.selectedThread.runtimeMode;
   const modelUnavailable =
     props.connectionState === "connected" &&
@@ -575,10 +564,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       ) ?? null
     );
   }, [props.serverConfig, props.selectedThread.modelSelection.instanceId]);
-  const composerOwnerKey = scopedThreadKey(props.environmentId, props.selectedThread.id);
-  // Content lives under the edit's own draft while a queued message is open;
-  // the owner key still identifies this composer for settings and dictation.
-  const composerDraftKey = props.draftKey ?? composerOwnerKey;
   const compressingVideo = useCompressingComposerVideo(composerDraftKey);
   const workflowComposer = useWorkflowComposer({
     environmentId: props.environmentId,
@@ -641,10 +626,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     modelOptions: mentionModelOptions,
     modelCatalogInput,
     modelProviders: props.serverConfig?.providers,
-    draftMessage: props.draftMessage,
+    draftMessage,
     ownerKey: composerDraftKey,
     environmentId: props.environmentId,
-    threadShells: useThreadShells(),
     currentThreadId: props.selectedThread.id,
     projectCwd: props.projectCwd,
     pullRequestProjectId: props.serverConfig?.environment.capabilities.pullRequests
@@ -665,7 +649,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     onPickWorkflow: workflowComposer.enabled ? workflowComposer.pick : undefined,
     // With attachments aboard the pick just inserts the text, so it sends as a prompt.
     onUsageLimits:
-      usageLimitsOffered && props.draftAttachments.length === 0 ? openUsageLimits : undefined,
+      usageLimitsOffered && draftAttachments.length === 0 ? openUsageLimits : undefined,
   });
   const voiceInput = useVoiceInputController({
     ownerKey: composerDraftKey,
@@ -693,7 +677,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const isToolbarVisible = isExpanded || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
     environmentId: props.environmentId,
-    attachments: props.draftAttachments,
+    attachments: draftAttachments,
     connected: props.connectionState === "connected",
     serverConfig: props.serverConfig,
     states: uploadStates,
@@ -709,7 +693,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const canSend =
     (props.canOperateThread || props.connectionState !== "connected") &&
     (props.pendingAnswer
-      ? props.pendingAnswer.canSubmit && !props.pendingAnswer.responding
+      ? (props.pendingAnswer.canSubmit || hasDraftText) && !props.pendingAnswer.responding
       : hasContent) &&
     !contextImports[composerDraftKey] &&
     !isSubmissionLocked &&
@@ -729,11 +713,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         (current) =>
           current ?? {
             ...source,
-            gallery: filePreviewGallery(source, composerImageGallery(props.draftAttachments)),
+            gallery: filePreviewGallery(source, composerImageGallery(draftAttachments)),
           },
       );
     },
-    [isFocused, props.draftAttachments],
+    [isFocused, draftAttachments],
   );
 
   const closePreview = useCallback(() => {
@@ -920,8 +904,6 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       interceptWorkflowSend,
       composerDraftKey,
       terminalHandoff.blockReason,
-      props.draftMessage,
-      props.draftAttachments.length,
       navigation,
       onChangeDraftMessage,
       openUsageLimits,
@@ -983,6 +965,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     [currentModelOption?.capabilities, currentModelSelection.options],
   );
   const settingsOwnerId = composerOwnerKey;
+  const activeSettingsPrompt = settingsSheetPresentation.isActive ? draftMessage : "";
   const settingsRouteSession = useMemo<ExistingThreadSettingsRouteSession>(
     () => ({
       ownerId: settingsOwnerId,
@@ -993,9 +976,21 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       providerGroups: threadProviderGroups,
       selectedModel: currentModelSelection,
       reportedModelSelection: props.reportedModelSelection,
-      prompt: props.draftMessage,
+      prompt: activeSettingsPrompt,
       onPromptChange: props.onChangeDraftMessage,
-      onSelectModel: (option) => props.onUpdateModelSelection(option.selection),
+      onSelectModel: (option) => {
+        // The same model on another account keeps the chat's effort and speed.
+        const kept = optionsKeptOnAccountSwitch({
+          current: currentModelSelection,
+          currentDriver: currentModelOption?.providerDriver,
+          nextInstanceId: option.selection.instanceId,
+          nextDriver: option.providerDriver,
+          nextModel: option.selection.model,
+        });
+        props.onUpdateModelSelection(
+          kept === undefined ? option.selection : { ...option.selection, options: kept },
+        );
+      },
       optionDescriptors: providerOptionDescriptors,
       onUpdateOptionSelections: (options) => {
         rememberModelOptions(
@@ -1011,9 +1006,10 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       onUpdateInteractionMode: props.onUpdateInteractionMode,
     }),
     [
+      activeSettingsPrompt,
       currentModelSelection,
+      currentModelOption?.providerDriver,
       props.reportedModelSelection,
-      props.draftMessage,
       props.onChangeDraftMessage,
       currentRuntimeMode,
       props.onUpdateModelSelection,
@@ -1028,9 +1024,17 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     ],
   );
   const openSettings = useCallback(() => {
-    settingsRoutePresentation.present(settingsRouteSession);
+    settingsRoutePresentation.present({
+      ...settingsRouteSession,
+      prompt: getComposerDraftSnapshot(composerDraftKey).text,
+    });
     settingsSheetPresentation.open();
-  }, [settingsRoutePresentation.present, settingsRouteSession, settingsSheetPresentation.open]);
+  }, [
+    composerDraftKey,
+    settingsRoutePresentation.present,
+    settingsRouteSession,
+    settingsSheetPresentation.open,
+  ]);
 
   useEffect(() => {
     if (settingsSheetPresentation.isActive) {
@@ -1183,15 +1187,17 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           </Pressable>
         ) : null}
 
-        {serverSettings?.balanceAccounts ? (
+        {props.serverConfig?.settings.balanceAccounts ? (
           <PlanTip
             chatKey={composerOwnerKey}
             providers={planTipProviders}
             selection={currentModelSelection}
-            running={accountTip}
+            thread={props.selectedThread}
+            settings={props.serverConfig?.settings}
             blocked={
               props.hidden === true ||
               props.planTipBlocked === true ||
+              props.sendBlockedReason != null ||
               settingsSheetPresentation.isActive ||
               !props.canOperateThread ||
               props.connectionState !== "connected"
@@ -1325,7 +1331,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 onInertChipPress={() => inputRef.current?.focus()}
                 ref={inputRef}
                 multiline
-                value={props.draftMessage}
+                value={draftMessage}
                 readOnly={isSubmissionLocked || voiceInput.freezesEditor}
                 skills={composerMenu.skills}
                 selection={composerMenu.selection}
@@ -1555,7 +1561,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                         label={modelLabel}
                         shortName={currentModelOption?.shortName}
                         instanceLabel={acpInstanceName}
-                        prompt={props.draftMessage}
+                        prompt={draftMessage}
                         maxWidth="100%"
                         onPress={openSettings}
                       />
@@ -1594,9 +1600,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           </Animated.View>
         </ComposerSurface>
 
-        {props.connectionState === "connected" && operateDenied ? (
+        {props.connectionState !== "connected" ? null : operateDenied ? (
           <Text className="pt-2 text-xs text-foreground-muted">
             This connection cannot control this task. You can still edit your draft.
+          </Text>
+        ) : scopeLookupFailed ? (
+          // Send is off until the host says what this connection may do; say why.
+          <Text className="pt-2 text-xs text-foreground-muted">
+            Can't check what this connection may do. Trying again.
           </Text>
         ) : null}
       </Animated.View>
@@ -1612,7 +1623,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       ) : null}
       {scheduleOpen ? (
         <ScheduleMessageSheet
-          prompt={props.draftMessage}
+          prompt={draftMessage}
           disabledReason={
             scheduledMessageUnavailableReason(props.serverConfig) ??
             (!canScheduleMessage

@@ -1,6 +1,11 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
+import { makeGrokXSearch } from "@t3tools/provider-grok/testing";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -164,4 +169,124 @@ it.effect("read-only deep searches fall back to Grok when the archive returns no
       Effect.provideService(McpSchema.McpServerClient, client),
     );
   }),
+);
+
+// Grok 2.0.5 completed the MCP invocation with a billing problem inside the result.
+const creditProblem = encodeJson({
+  status: 402,
+  title: "Payment Required",
+  detail: "credits depleted",
+});
+it.live.each([
+  {
+    name: "connector billing result",
+    tool: "X__search_posts_all",
+    output: creditProblem,
+    isError: true,
+  },
+  {
+    name: "wrapped connector billing result",
+    tool: "X__search_posts_all",
+    output: encodeJson({ isError: true, content: [{ type: "text", text: creditProblem }] }),
+    isError: true,
+  },
+  {
+    name: "billing error from another tool",
+    tool: "other__search_posts_all",
+    output: creditProblem,
+    isError: false,
+  },
+  {
+    name: "post discussing exhausted credits",
+    tool: "X__search_posts_all",
+    output: encodeJson({ data: [{ text: creditProblem }] }),
+    isError: false,
+  },
+])("search_x reports the $name through MCP", ({ tool, output, isError }) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped();
+    const call = {
+      toolCallId: "post-search",
+      title: "MCP:search_posts_all",
+      _meta: { "x.ai/tool": { name: "use_tool" } },
+      rawInput: { variant: "MCPTool", tool_name: tool },
+    };
+    const frames = [
+      { sessionUpdate: "tool_call", ...call },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: call.toolCallId,
+        status: "completed",
+        rawOutput: { type: "MCP", output: { OkayOutput: output } },
+      },
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NO_MATCHES" } },
+    ];
+    const binaryPath = writeFakeCli({
+      directory,
+      name: "grok-fixture",
+      source: `
+      import { createInterface } from "node:readline";
+      const send = (frame) => console.log(JSON.stringify({jsonrpc: "2.0", ...frame}));
+      for await (const line of createInterface({ input: process.stdin })) {
+        const {id, method} = JSON.parse(line);
+        if (id === undefined) continue;
+        if (method === "initialize") send({id, result: {protocolVersion: 1}});
+        else if (method === "session/new") send({id, result: {sessionId: "search"}});
+        else if (method === "session/prompt") {
+          for (const update of ${JSON.stringify(frames)}) send({method: "session/update", params: {sessionId: "search", update}});
+          send({id, result: {stopReason: "end_turn"}});
+        } else send({id, error: {code: -32601, message: "Unknown method"}});
+      }`,
+    });
+    const search = yield* makeGrokXSearch({
+      grokSettings: {
+        binaryPath,
+        enabled: true,
+        homePath: "",
+        shareMainFolder: false,
+        customModels: [],
+      },
+      environment: { ...process.env, GROK_HOME: directory },
+      homeDirectory: directory,
+      cwd: path.join(directory, "workspace"),
+      usageLimits: Effect.succeed({ checkedAt: "2026-12-02T00:00:00Z", windows: [] }),
+    });
+    const registry = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+      listInstances: Effect.succeed([
+        {
+          enabled: true,
+          displayName: "First account",
+          xSearch: search,
+        } as unknown as ProviderInstance,
+      ]),
+    });
+    const result = yield* Effect.flatMap(McpServer.McpServer, (server) =>
+      server.callTool({ name: "search_x", arguments: { query: "from:xai" } }),
+    ).pipe(
+      Effect.provide(
+        McpHttpServer.layerXPostToolkit.pipe(
+          Layer.provideMerge(McpServer.McpServer.layer),
+          Layer.provide(noSavedKey),
+          Layer.provide(registry),
+          Layer.provide(ServerSettings.layerTest()),
+        ),
+      ),
+      Effect.provideService(FetchHttpClient.Fetch, async () => {
+        throw new Error("Unexpected HTTP request");
+      }),
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, client),
+    );
+    expect(result.isError).toBe(isError);
+    expect(result.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining(
+        isError
+          ? "First account: X search credits are used up on Grok's side (HTTP 402)."
+          : "No matching posts on X.",
+      ),
+    });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -1,4 +1,10 @@
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -7,17 +13,22 @@ import {
   accountResetLabel,
   accountRoomLabel,
   accountRouteStep,
+  foldProviderPlanRoutes,
+  pickProviderPlanRoute,
+  providerPlanGroupKey,
   rankAccountRoutes,
   accountStandings,
   routeStanding,
   sameAccountPool,
 } from "./accountRoutes.ts";
+import { favoriteModelOptions, planModelFavoriteToggle } from "./modelFavorites.ts";
 import {
   type ModelRouteSource,
   defaultModelRoute,
   groupModelsByMaker,
   rememberChosenModelRoute,
 } from "./modelMakers.ts";
+import { continueOnOtherPlan } from "./planTip.ts";
 
 // Reset labels read the viewer's clock; pin one that is not New York's.
 vi.stubEnv("TZ", "America/Los_Angeles");
@@ -149,12 +160,12 @@ describe("accountRouteStep", () => {
     );
   });
 
-  it("chooses by the balance when the kept account's route cannot run", () => {
+  it("keeps the pinned or running account even when its route is temporarily unavailable", () => {
     const route = defaultModelRoute(fable, {
       isAvailable: (candidate) => candidate.source.instanceId !== "claudeAgent",
       account: accountRouteStep(providers, { now: NOW, instanceId: "claudeAgent" }),
     });
-    expect(route?.source.instanceId).toBe("claudeAgent_work");
+    expect(route?.source.instanceId).toBe("claudeAgent");
   });
 
   it("only moves to an account whose route can run", () => {
@@ -401,5 +412,448 @@ describe("routeStanding", () => {
       "20% left",
     );
     expect(routeStanding(providers, "missing", "claude-opus-5-5", NOW)).toBeUndefined();
+  });
+});
+
+describe("foldProviderPlanRoutes and order-independent plan picking", () => {
+  const snapNow = Date.parse("2026-12-03T22:44:20.485Z");
+  const opus = "claude-opus-5-5";
+  const neon = "gemini-4-neon";
+
+  const max1: ServerProvider = {
+    ...account("claudeAgent", "Max 1", 35),
+    models: [{ slug: opus, name: "Claude Opus 5.5", isCustom: false, capabilities: null }],
+    usageLimits: {
+      checkedAt: "2026-12-03T22:40:34.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 35,
+          resetsAt: "2026-12-09T12:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  };
+  const max2: ServerProvider = {
+    ...max1,
+    instanceId: ProviderInstanceId.make("claudeAgent_work"),
+    displayName: "Max 2",
+    usageLimits: {
+      checkedAt: "2026-12-03T22:40:34.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 22,
+          resetsAt: "2026-12-10T14:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  };
+  const googlePro: ServerProvider = {
+    ...account("antigravity_pro", "Google Pro", 0),
+    driver: ProviderDriverKind.make("antigravity"),
+    continuation: { groupKey: "antigravity:instance:antigravity_pro" },
+    models: [
+      { slug: neon, name: "Gemini 4 Neon", isCustom: false, capabilities: null },
+      { slug: opus, name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+    ],
+    usageLimits: {
+      checkedAt: "2026-12-03T22:28:59.000Z",
+      unavailable: { reason: "unsupported" },
+      windows: [],
+    },
+  };
+  const googleUltra: ServerProvider = {
+    ...googlePro,
+    instanceId: ProviderInstanceId.make("antigravity"),
+    displayName: "Google Ultra",
+    continuation: { groupKey: "antigravity:instance:antigravity" },
+    usageLimits: {
+      checkedAt: "2026-12-03T22:29:10.000Z",
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Gemini · Weekly",
+          modelIds: [neon],
+          usedPercent: 24,
+          resetsAt: "2026-12-08T06:10:11.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  };
+  const devin: ServerProvider = {
+    ...account("acpRegistry_devin", "Devin", 0),
+    driver: ProviderDriverKind.make("acpRegistry"),
+    continuation: { groupKey: "acpRegistry:instance:acpRegistry_devin" },
+    models: [
+      {
+        slug: "claude-opus-5-5-medium",
+        name: "Claude Opus 5.5",
+        isCustom: false,
+        capabilities: null,
+      },
+    ],
+    usageLimits: undefined,
+  };
+  const makeModel = (list: ReadonlyArray<ServerProvider>, slugFilter?: string) => {
+    const modelSources = list.flatMap((provider): ModelRouteSource[] =>
+      provider.models
+        .filter((entry) => slugFilter === undefined || entry.slug.includes(slugFilter))
+        .map((entry) => ({
+          instanceId: provider.instanceId,
+          driver: provider.driver,
+          instanceName: provider.displayName ?? provider.instanceId,
+          slug: entry.slug,
+          name: entry.name,
+          isLegacy: false,
+        })),
+    );
+    return groupModelsByMaker(modelSources)[0]!.models[0]!;
+  };
+
+  it("folds near-tie Claude plans and non-continuation Google plans order-independently while keeping harnesses separate", () => {
+    const all = [max2, max1, googlePro, googleUltra, devin];
+    const opusModel = makeModel(all, "opus");
+    const folded = foldProviderPlanRoutes(opusModel.routes, all, {
+      now: snapNow,
+      instanceId: null,
+      balance: true,
+    });
+    expect(folded.map((entry) => entry.route.source.instanceId)).toEqual([
+      "claudeAgent",
+      "antigravity",
+      "acpRegistry_devin",
+    ]);
+    // Reversing route order produces the exact same plan per provider.
+    const reverseCopy = <T>(items: ReadonlyArray<T>): T[] =>
+      items.reduceRight<T[]>((acc, item) => {
+        acc.push(item);
+        return acc;
+      }, []);
+    const foldedReversed = foldProviderPlanRoutes(reverseCopy(opusModel.routes), reverseCopy(all), {
+      now: snapNow,
+      instanceId: null,
+      balance: true,
+    });
+    expect(new Set(foldedReversed.map((entry) => entry.route.source.instanceId))).toEqual(
+      new Set(["claudeAgent", "antigravity", "acpRegistry_devin"]),
+    );
+    // Provider plan keys separate ACP registry agents from cloud plans.
+    const claudeGroup = folded.find((entry) => entry.route.source.instanceId === "claudeAgent")!;
+    expect(claudeGroup.routes.map((route) => route.source.instanceId).sort()).toEqual([
+      "claudeAgent",
+      "claudeAgent_work",
+    ]);
+    expect(providerPlanGroupKey(claudeGroup.route)).not.toBe(
+      providerPlanGroupKey(
+        folded.find((entry) => entry.route.source.instanceId === "acpRegistry_devin")!.route,
+      ),
+    );
+  });
+
+  it("folds Google Ultra and Google Pro into one row, prefers open Google Ultra, and falls back to Google Pro when Ultra is out", () => {
+    const pair = [googlePro, googleUltra];
+    const neonModel = makeModel(pair, "gemini");
+    expect(
+      pickProviderPlanRoute(neonModel.routes, pair, {
+        now: snapNow,
+        instanceId: null,
+        balance: true,
+      })?.source.instanceId,
+    ).toBe("antigravity");
+
+    // When Google Ultra hits its weekly limit, new chats fold onto Google Pro.
+    const ultraOut: ServerProvider = {
+      ...googleUltra,
+      usageLimits: {
+        checkedAt: "2026-12-03T22:29:10.000Z",
+        windows: [
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            modelIds: [neon],
+            usedPercent: 100,
+            limited: true,
+            resetsAt: "2026-12-08T06:10:11.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    expect(
+      pickProviderPlanRoute(neonModel.routes, [googlePro, ultraOut], {
+        now: snapNow,
+        instanceId: null,
+        balance: true,
+      })?.source.instanceId,
+    ).toBe("antigravity_pro");
+
+    // A running chat or hand-picked pin on Google Pro stays on Google Pro.
+    expect(
+      pickProviderPlanRoute(neonModel.routes, pair, {
+        now: snapNow,
+        instanceId: "antigravity_pro",
+        balance: true,
+      })?.source.instanceId,
+    ).toBe("antigravity_pro");
+
+    // sameAccountPool recognizes Google Ultra + Pro so Runs in picks don't poison routeMemory.
+    expect(
+      sameAccountPool(pair)(
+        { instanceId: "antigravity", slug: neon },
+        { instanceId: "antigravity_pro", slug: neon },
+      ),
+    ).toBe(true);
+
+    // accountStandings ranks Google Ultra and Pro together with a clear note.
+    const standings = accountStandings(
+      pair,
+      { instanceId: "antigravity_pro", model: neon },
+      snapNow,
+      (id) => (id === "antigravity" ? "Google Ultra" : "Google Pro"),
+    );
+    expect(standings.pickedInstanceId).toBe("antigravity");
+    expect(standings.newChatNote).toBe("New chats start on Google Ultra: it has room.");
+  });
+
+  it("folds separate-home Claude plans (e.g. Tower own sign-in without shareMainFolder) into one picker row", () => {
+    const unlinkedMax2: ServerProvider = {
+      ...max2,
+      continuation: { groupKey: "claude:home:/tower/.claude-max2" },
+    };
+    const pair = [unlinkedMax2, max1];
+    const opusModel = makeModel(pair, "opus");
+    const folded = foldProviderPlanRoutes(opusModel.routes, pair, {
+      now: snapNow,
+      instanceId: null,
+      balance: true,
+    });
+    expect(folded).toHaveLength(1);
+    expect(folded[0]!.route.source.instanceId).toBe("claudeAgent");
+    expect(folded[0]!.routes).toHaveLength(2);
+  });
+
+  it("keeps a pinned plan even when it is temporarily unavailable or out", () => {
+    const pair = [max1, max2];
+    const opusModel = makeModel(pair, "opus");
+    const isRunnable = (route: (typeof opusModel.routes)[number]) =>
+      route.source.instanceId !== "claudeAgent_work";
+
+    const chosen = pickProviderPlanRoute(
+      opusModel.routes,
+      pair,
+      { now: snapNow, instanceId: "claudeAgent_work", balance: true },
+      isRunnable,
+    );
+    expect(chosen?.source.instanceId).toBe("claudeAgent_work");
+
+    const folded = foldProviderPlanRoutes(
+      opusModel.routes,
+      pair,
+      { now: snapNow, instanceId: "claudeAgent_work", balance: true },
+      isRunnable,
+    );
+    expect(folded).toHaveLength(1);
+    expect(folded[0]!.route.source.instanceId).toBe("claudeAgent_work");
+
+    const browsed = defaultModelRoute(opusModel, {
+      isAvailable: isRunnable,
+      account: accountRouteStep(pair, {
+        now: snapNow,
+        instanceId: "claudeAgent_work",
+        balance: true,
+      }),
+    });
+    expect(browsed?.source.instanceId).toBe("claudeAgent_work");
+
+    expect(
+      accountPinAfterPick({
+        pinned: true,
+        previousInstanceId: "claudeAgent_work",
+        nextInstanceId: chosen!.source.instanceId,
+        accountPick: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("breaks ties deterministically between numeric-equivalent instance IDs (claude-01 vs claude-001)", () => {
+    const p1: ServerProvider = {
+      ...max1,
+      instanceId: ProviderInstanceId.make("claude-01"),
+      displayName: "Ultra",
+      usageLimits: undefined,
+    };
+    const p2: ServerProvider = {
+      ...max1,
+      instanceId: ProviderInstanceId.make("claude-001"),
+      displayName: "Ultra",
+      usageLimits: undefined,
+    };
+    const mForward = makeModel([p1, p2], "opus");
+    const mReverse = makeModel([p2, p1], "opus");
+    expect(
+      pickProviderPlanRoute(mForward.routes, [p1, p2], {
+        now: snapNow,
+        instanceId: null,
+        balance: false,
+      })?.source.instanceId,
+    ).toBe(
+      pickProviderPlanRoute(mReverse.routes, [p2, p1], {
+        now: snapNow,
+        instanceId: null,
+        balance: false,
+      })?.source.instanceId,
+    );
+  });
+
+  it("requires continuation compatibility in continueOnOtherPlan even without a clock override", () => {
+    const ultraLow: ServerProvider = {
+      ...googleUltra,
+      usageLimits: {
+        checkedAt: "2026-12-03T22:29:10.000Z",
+        windows: [
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            modelIds: ["gemini-4-neon"],
+            usedPercent: 96,
+            resetsAt: "2026-12-08T06:10:11.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const proOpen: ServerProvider = {
+      ...googlePro,
+      usageLimits: {
+        checkedAt: "2026-12-03T22:29:10.000Z",
+        windows: [
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            modelIds: ["gemini-4-neon"],
+            usedPercent: 5,
+            resetsAt: "2026-12-08T06:10:11.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    expect(
+      continueOnOtherPlan(true, [ultraLow, proOpen], {
+        instanceId: ultraLow.instanceId,
+        model: "gemini-4-neon",
+      }),
+    ).toBeNull();
+  });
+
+  it("folds two 600-model OpenCode profiles in linear catalog reads and within perf budget", () => {
+    const size = 600;
+    const driver = ProviderDriverKind.make("opencode");
+    const slugs = Array.from({ length: size }, (_, index) => `opencode-go/qwen-${index + 1}`);
+    let slugReads = 0;
+    const makeOpenCode = (id: string): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      driver,
+      displayName: id,
+      continuation: { groupKey: `opencode:instance:${id}` },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-03T22:44:20.485Z",
+      models: slugs.map((slug) => ({
+        get slug() {
+          slugReads++;
+          return slug;
+        },
+        name: slug,
+        isCustom: false,
+        capabilities: null,
+      })),
+      slashCommands: [],
+      skills: [],
+    });
+    const providers = [makeOpenCode("opencode"), makeOpenCode("opencode_work")];
+    const groups = groupModelsByMaker(
+      providers.flatMap(({ instanceId }) =>
+        slugs.map((slug) => ({
+          instanceId,
+          driver,
+          instanceName: instanceId,
+          name: slug,
+          slug,
+          isLegacy: false,
+        })),
+      ),
+    );
+    const models = groups.flatMap((group) => group.models);
+    slugReads = 0;
+    const start = performance.now();
+    const folded = models.flatMap((entry) =>
+      foldProviderPlanRoutes(entry.routes, providers, {
+        now: snapNow,
+        instanceId: null,
+        balance: true,
+      }),
+    );
+    const elapsedMs = performance.now() - start;
+    expect(folded).toHaveLength(size);
+    expect(slugReads).toBeLessThanOrEqual(size * providers.length);
+    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  it("stars one ACP harness without starring or clearing a different ACP harness", () => {
+    const id = EnvironmentId.make("mac");
+    const driver = ProviderDriverKind.make("acpRegistry");
+    const slug = "claude-opus-5-5";
+    const instances = ["acpRegistry_alpha", "acpRegistry_beta"].map((entry) =>
+      ProviderInstanceId.make(entry),
+    );
+    const options = instances.map((instanceId) => ({
+      providerDriver: driver,
+      selection: { instanceId, model: slug },
+    }));
+    const configsWith = (starred: typeof instances) =>
+      new Map([
+        [
+          id,
+          {
+            providers: [],
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: Object.fromEntries(
+                instances.map((instanceId) => [instanceId, { driver, config: {} }]),
+              ),
+              favorites: starred.map((provider) => ({ provider, model: slug })),
+            },
+          },
+        ],
+      ]);
+    const starred = favoriteModelOptions(options, configsWith(instances.slice(0, 1)), id, []);
+    const patches = planModelFavoriteToggle({
+      option: options[0]!,
+      configs: configsWith(instances),
+      pickerEnvironmentId: id,
+      connectedEnvironmentIds: new Set([id]),
+      legacyFavorites: [],
+      favorite: false,
+    });
+    expect({
+      starred: starred.map((option) => option.selection.instanceId),
+      removed: patches.get(id)?.setModelFavorites?.map((favorite) => favorite.provider),
+    }).toEqual({ starred: [instances[0]], removed: [instances[0]] });
   });
 });

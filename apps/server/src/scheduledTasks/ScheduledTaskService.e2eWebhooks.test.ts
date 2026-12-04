@@ -130,6 +130,7 @@ const withE7bService = <A, E>(
   options: {
     readonly require?: RequireMode;
     readonly gate?: Deferred.Deferred<void>;
+    readonly onDeliveriesDrained?: Deferred.Deferred<void>;
     readonly launch?: ThreadLaunchService.ThreadLaunchService["Service"]["launch"];
   } = {},
 ) =>
@@ -143,7 +144,26 @@ const withE7bService = <A, E>(
           Effect.andThen(options.gate ? Deferred.await(options.gate) : Effect.void),
           Effect.as({ threadId: ThreadId.make("thread-e7b"), resumed: false } as never),
         ));
+    const state = yield* ScheduledTaskState.ScheduledTaskState;
+    const drained = options.onDeliveriesDrained;
     const layerDependencies = Layer.mergeAll(
+      Layer.succeed(ScheduledTaskState.ScheduledTaskState, {
+        ...state,
+        update: (f) => {
+          let removedLast = false;
+          return state
+            .update((previous) => {
+              const next = f(previous);
+              removedLast = previous.deliveries.length > 0 && next.deliveries.length === 0;
+              return next;
+            })
+            .pipe(
+              Effect.tap(() =>
+                removedLast && drained ? Deferred.succeed(drained, undefined) : Effect.void,
+              ),
+            );
+        },
+      }),
       NodePlatformCrypto.layer,
       Layer.mock(Scheduler.Scheduler)({
         register: () => Effect.void,
@@ -580,6 +600,7 @@ describe("E7b webhooks negative tests", () => {
   // Bug: task disabled while a signed delivery is queued behind an earlier run must release its claim.
   it.effect("releases the sig: claim when a task is disabled while queued", () =>
     Effect.gen(function* () {
+      const drained = yield* Deferred.make<void>();
       const gate = yield* Deferred.make<void>();
       yield* withE7bService(
         ({ service, launches, sql }) =>
@@ -611,17 +632,11 @@ describe("E7b webhooks negative tests", () => {
             yield* service.setEnabled({ id: task.id, enabled: false });
             yield* Deferred.succeed(gate, undefined);
 
-            let rows = yield* sql`
+            yield* Deferred.await(drained);
+            const rows = yield* sql`
               SELECT relay_delivery_id FROM scheduled_task_webhook_relay_deliveries
               WHERE relay_delivery_id = ${key2}
             `;
-            for (let i = 0; i < 200 && rows.length > 0; i++) {
-              yield* Effect.yieldNow;
-              rows = yield* sql`
-                SELECT relay_delivery_id FROM scheduled_task_webhook_relay_deliveries
-                WHERE relay_delivery_id = ${key2}
-              `;
-            }
             assert.equal(rows.length, 0);
 
             // Re-enable and retry req2: it must run!
@@ -631,7 +646,7 @@ describe("E7b webhooks negative tests", () => {
             assert.equal(retry2._tag === "accepted" ? retry2.outcome : "", "accepted");
             yield* Queue.take(launches);
           }),
-        { gate },
+        { gate, onDeliveriesDrained: drained },
       );
     }),
   );

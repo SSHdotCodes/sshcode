@@ -241,19 +241,36 @@ it.effect.each(lossCases)(
     }).pipe(Effect.provide(layer)),
 );
 
-const recoveryCases = [
-  { condition: "missing", previous: true, expected: "degraded" },
-  { condition: "unreadable", previous: true, expected: "locked" },
-  { condition: "corrupt", previous: true, expected: "degraded" },
-  { condition: "missing", previous: false, expected: "locked" },
-  { condition: "unreadable", previous: false, expected: "locked" },
-  { condition: "corrupt", previous: false, expected: "locked" },
-  { condition: "newer version", previous: true, expected: "locked" },
+/** `knows`: a copy that can still be read says whether require mode was on. */
+const damageCases = [
+  { condition: "missing", previous: true, expected: "degraded", knows: true },
+  { condition: "unreadable", previous: true, expected: "locked", knows: true },
+  { condition: "corrupt", previous: true, expected: "degraded", knows: true },
+  { condition: "missing", previous: false, expected: "locked", knows: false },
+  { condition: "unreadable", previous: false, expected: "locked", knows: false },
+  { condition: "corrupt", previous: false, expected: "locked", knows: false },
+  { condition: "newer version", previous: true, expected: "locked", knows: true },
+  // A newer build's copy is not used, but what it says about require mode is.
+  { condition: "newer version", previous: false, expected: "locked", knows: true },
 ] as const;
+const recoveryCases = damageCases.flatMap((damage) => [
+  { ...damage, requireOn: true },
+  { ...damage, requireOn: false },
+]);
+const fixtureSession = {
+  id: "session",
+  kind: "fixture",
+  label: "Fixture",
+  issuedAt: switched,
+  expiresAt: null,
+};
 
+// Bug covered (security review F3): a damaged file turned require mode on by itself. Since the
+// encrypted socket is served to every install, that locked owners who never chose require mode
+// out of their own server. Damage keeps require mode as it was, and never turns it off.
 it.effect.each(recoveryCases)(
-  "S1 $condition store with previous=$previous starts $expected and never turns require off",
-  ({ condition, previous, expected }) =>
+  "S1 $condition store with previous=$previous and require=$requireOn starts $expected with require unchanged",
+  ({ condition, previous, expected, knows, requireOn }) =>
     Effect.gen(function* () {
       const original = yield* seed();
       const p = yield* paths;
@@ -262,24 +279,19 @@ it.effect.each(recoveryCases)(
         Effect.gen(function* () {
           const store = yield* Devices.E2eDeviceStore;
           yield* store.updatePolicy(() => ({
-            plainSessions: [
-              {
-                id: "session",
-                kind: "fixture",
-                label: "Fixture",
-                issuedAt: switched,
-                expiresAt: null,
-              },
-            ],
+            ...(requireOn ? { require: true, requireOnAt: switched } : {}),
+            plainSessions: [fixtureSession],
           }));
         }),
       );
       const old = yield* fs.readFileString(p.previous);
-      expect(JSON.parse(old)).toMatchObject({ require: false });
+      expect(JSON.parse(old)).toMatchObject({ require: requireOn });
       if (!previous) yield* fs.remove(p.previous);
       if (condition === "missing") yield* fs.remove(p.current);
       if (condition === "corrupt") yield* fs.writeFileString(p.current, "broken JSON");
-      if (condition === "newer version") yield* fs.writeFileString(p.current, '{"v":3}');
+      if (condition === "newer version") {
+        yield* fs.writeFileString(p.current, JSON.stringify({ v: 3, require: requireOn }));
+      }
       const injected: FileSystem.FileSystem =
         condition === "unreadable"
           ? {
@@ -305,24 +317,42 @@ it.effect.each(recoveryCases)(
           const store = yield* Devices.E2eDeviceStore;
           const state = yield* store.state;
           expect(state.status).toBe(expected);
-          expect(state.require).toBe(true);
-          expect(yield* store.requireState).toBe(expected === "locked" ? "locked" : "on");
-          if (expected === "degraded") {
+          if (state.status === "locked") {
+            expect(yield* store.requireState).toBe("locked");
+            // Only what a readable copy said: no copy, no claim that require mode was on.
+            expect(state.requireWasOn).toBe(requireOn && knows);
+            const denied = yield* store
+              .withIdentity((identity) => identity.publicKey())
+              .pipe(Effect.flip);
+            expect(denied.reason).toBe("locked");
+          } else if (requireOn) {
+            // The lost copy's allow-list is unknown, so nothing issued before now stays valid.
+            expect(yield* store.requireState).toBe("on");
             expect(state).toMatchObject({
+              require: true,
               document: {
                 require: true,
-                requireOnAt: expect.any(String),
+                requireOnAt: switched,
                 notValidBefore: expect.any(String),
                 plainSessions: [],
                 plainLinks: [],
                 devices: [original],
               },
             });
+            expect(state.notice).toContain("signed out");
           } else {
-            const denied = yield* store
-              .withIdentity((identity) => identity.publicKey())
-              .pipe(Effect.flip);
-            expect(denied.reason).toBe("locked");
+            expect(yield* store.requireState).toBe("off");
+            expect(state).toMatchObject({
+              require: false,
+              document: {
+                require: false,
+                requireOnAt: null,
+                notValidBefore: null,
+                plainSessions: [fixtureSession],
+                devices: [original],
+              },
+            });
+            expect(state.notice).not.toContain("signed out");
           }
         }),
       ).pipe(Effect.provideService(FileSystem.FileSystem, injected));
@@ -395,7 +425,8 @@ it.effect.each(["missing", "unreadable", "both documents bad"] as const)(
         Effect.gen(function* () {
           const store = yield* Devices.E2eDeviceStore;
           expect(yield* store.requireState).toBe("locked");
-          expect((yield* store.state).require).toBe(true);
+          // Require mode was never on here, so the lock refuses no login (`E2eRequire.policyOf`).
+          expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: false });
         }),
       );
       expect(
@@ -453,27 +484,40 @@ it.effect("publishes S2 device and policy notices for committed state", () =>
   ).pipe(Effect.provide(layer)),
 );
 
-it.effect("explicit reset of a locked store creates a new key with require and cutoff on", () =>
-  Effect.gen(function* () {
-    yield* seed();
-    const p = yield* paths;
-    const fs = yield* FileSystem.FileSystem;
-    yield* fs.remove(p.static);
-    yield* TestClock.setTime(Date.parse(switched));
-    yield* withStore(
-      Effect.gen(function* () {
-        const store = yield* Devices.E2eDeviceStore;
-        expect(yield* store.requireState).toBe("locked");
-        expect(yield* fs.exists(p.static)).toBe(false);
-        yield* store.reset;
-        expect(yield* store.requireState).toBe("on");
-        expect(yield* store.state).toMatchObject({
-          document: { requireOnAt: switched, notValidBefore: switched, devices: [] },
-        });
-        expect(yield* fs.exists(p.static)).toBe(true);
-      }),
-    );
-  }).pipe(Effect.provide(layer)),
+it.effect.each([true, false])(
+  "explicit reset of a locked store creates a new key and keeps require mode as it was (%s)",
+  (requireOn) =>
+    Effect.gen(function* () {
+      yield* seed();
+      const p = yield* paths;
+      const fs = yield* FileSystem.FileSystem;
+      if (requireOn) {
+        yield* withStore(
+          Effect.flatMap(Devices.E2eDeviceStore, (store) =>
+            store.updatePolicy(() => ({ require: true, requireOnAt: "2025-06-01T00:00:00.000Z" })),
+          ),
+        );
+      }
+      yield* fs.remove(p.static);
+      yield* TestClock.setTime(Date.parse(switched));
+      yield* withStore(
+        Effect.gen(function* () {
+          const store = yield* Devices.E2eDeviceStore;
+          expect(yield* store.requireState).toBe("locked");
+          expect(yield* fs.exists(p.static)).toBe(false);
+          yield* store.reset;
+          // Bug covered (F3): the reset the locked notice asks for turned require mode on for
+          // an owner who never had it, refusing every login and T3 Connect from then on.
+          expect(yield* store.requireState).toBe(requireOn ? "on" : "off");
+          expect(yield* store.state).toMatchObject({
+            document: requireOn
+              ? { requireOnAt: switched, notValidBefore: switched, devices: [] }
+              : { requireOnAt: null, notValidBefore: null, devices: [] },
+          });
+          expect(yield* fs.exists(p.static)).toBe(true);
+        }),
+      );
+    }).pipe(Effect.provide(layer)),
 );
 
 it("never issues a device ID that would read as a command-line flag", () => {

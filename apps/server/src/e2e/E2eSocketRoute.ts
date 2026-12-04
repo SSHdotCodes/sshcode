@@ -1,13 +1,15 @@
 /**
- * Mounts `GET /api/e2e/ws` only while the `e2eSocket` server setting is on
+ * Mounts `GET /api/e2e/ws` unless the `e2eSocket` server setting is `false`
  * (read once at start). Off, this layer adds nothing to the router, so the
  * path answers exactly what it answered before the socket existed.
  *
  * An open main session runs the same RPC server, handlers and per-socket
  * services as `/ws` (`ws.ts`), with the E2E context in place of the
  * authenticated session: plain JSON serialization (compression lives in the
- * record layer, §5.4), no `auth_sessions` bookkeeping (§4.6), never a local
- * terminal client, and no outer request headers reach the handlers.
+ * record layer, §5.4), no `auth_sessions` bookkeeping for a device (§4.6),
+ * never a local terminal client, and no outer request headers reach the
+ * handlers. A session-mode socket runs as its login (`E2eSessionLogin.ts`)
+ * and is marked connected like that login's `/ws` socket would be.
  * `E2eSocketRoute.test.ts` fails when the `/ws` composition changes without
  * this copy.
  *
@@ -21,6 +23,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as OwnerSession from "../auth/OwnerSession.ts";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerSelfUpdate from "../cloud/selfUpdate.ts";
 import { registerRoute, ROUTER_CONFIG, RouteGate } from "../http/routeRegistry.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
@@ -34,7 +37,6 @@ import * as AgentTokenCost from "../provider/AgentTokenCost.ts";
 import * as ProviderMaintenanceRunner from "../provider/providerMaintenanceRunner.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlBuiltInDrivers from "../sourceControl/builtInDrivers.ts";
 import * as SourceControlDiscovery from "../sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -46,6 +48,8 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
 import { AllWsRpcGroup, layerWsRpc, WS_RPC_SERVER_OPTIONS } from "../ws.ts";
 import * as E2eChannels from "./E2eChannels.ts";
+import { e2eSocketEnabled } from "./E2eRequire.ts";
+import * as E2eSessionLogin from "./E2eSessionLogin.ts";
 import {
   clientAnalyticsPropsOf,
   clientOriginOf,
@@ -54,14 +58,6 @@ import {
   serveE2eSocket,
   toRpcSession,
 } from "./E2eSocket.ts";
-
-/** Whether this start mounts the socket. Absent or unreadable settings mean off. */
-export const e2eSocketEnabled = Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
-  settings.getSettings.pipe(
-    Effect.map((current) => current.e2eSocket === true),
-    Effect.orElseSucceed(() => false),
-  ),
-);
 
 /**
  * While the socket is mounted, the main routes are assembled behind the route
@@ -99,6 +95,7 @@ export const layer = Layer.unwrap(
         tables,
         router,
         routerConfig: ROUTER_CONFIG,
+        authenticateSession: E2eSessionLogin.authenticate,
         serveRpc: (context, socket) =>
           Effect.flatMap(HttpServerRequest.HttpServerRequest, (outer) => {
             // The RPC protocol copies request headers into every request's

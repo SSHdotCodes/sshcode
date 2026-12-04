@@ -13,6 +13,7 @@
 import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_SERVER_SETTINGS,
+  HeavySlots,
   ModelSelection,
   ModelRankings,
   ModelRankingsSaveError,
@@ -58,6 +59,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { migrateModelRankings } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { defaultHeavySlots } from "./heavy/slots.ts";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -85,6 +87,7 @@ export {
   resolveSourceControlWriterModelSelection,
 } from "@t3tools/shared/serverSettings";
 
+const machineSettingsDefaults = { ...DEFAULT_SERVER_SETTINGS, heavySlots: defaultHeavySlots };
 const encodeServerSettings = Schema.encodeEffect(ServerSettings);
 const encodeServerSettingsJson = Schema.encodeUnknownEffect(fromJsonStringPretty(ServerSettings));
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
@@ -317,7 +320,7 @@ const makeTest = (overrides: DeepPartial<ServerSettings> = {}) =>
   Effect.gen(function* () {
     const { automaticGitFetchInterval, providerHealthRefreshInterval, ...overridesForMerge } =
       overrides;
-    const merged = deepMerge(DEFAULT_SERVER_SETTINGS, overridesForMerge);
+    const merged = deepMerge(machineSettingsDefaults, overridesForMerge);
     const initialSettings = yield* normalizeServerSettings({
       ...merged,
       ...(automaticGitFetchInterval !== undefined
@@ -398,6 +401,7 @@ const PersistedResponseStreamingMode = Schema.Union([
 const ServerSettingsJson = fromLenientJson(
   Schema.Struct({
     ...ServerSettings.fields,
+    heavySlots: Schema.optionalKey(HeavySlots),
     defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
     responseStreamingMode: PersistedResponseStreamingMode.pipe(
       Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
@@ -783,9 +787,12 @@ const make = Effect.gen(function* () {
   );
 
   const writeSettingsAtomically = Effect.fnUntraced(
-    function* (settings: ServerSettings) {
+    function* (settings: ServerSettings, storedHeavySlots: number | undefined) {
       const sparseSettingsJson = yield* encodeServerSettingsJson(
-        stripDefaultServerSettings(settings, sparseServerSettingsDefaults) ?? {},
+        stripDefaultServerSettings(settings, {
+          ...sparseServerSettingsDefaults,
+          heavySlots: storedHeavySlots === undefined ? settings.heavySlots : undefined,
+        }) ?? {},
       );
 
       return yield* writeFileStringAtomically({
@@ -883,7 +890,8 @@ const make = Effect.gen(function* () {
   );
 
   const loadSettingsFromDisk = Effect.gen(function* () {
-    let settings = DEFAULT_SERVER_SETTINGS;
+    let settings = machineSettingsDefaults;
+    let storedHeavySlots: number | undefined;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
     let legacySourceControl: Parameters<typeof migrateLegacySourceControlSettings>[1] = {};
     let parseFailure = Option.none<unknown>();
@@ -904,7 +912,7 @@ const make = Effect.gen(function* () {
       if (decoded._tag === "Failure" || legacySettings._tag === "Failure") {
         const failure = decoded._tag === "Failure" ? decoded : legacySettings;
         // The file may hold an opt-out we can no longer read; never resume threads on a guess.
-        settings = { ...DEFAULT_SERVER_SETTINGS, continueThreadsAfterServerUpdate: false };
+        settings = { ...machineSettingsDefaults, continueThreadsAfterServerUpdate: false };
         if (failure._tag === "Failure") {
           parseFailure = Option.some(Cause.squash(failure.cause));
           yield* Effect.logWarning("failed to parse settings.json, using defaults", {
@@ -914,9 +922,11 @@ const make = Effect.gen(function* () {
           });
         }
       } else {
+        storedHeavySlots = decoded.value.heavySlots;
         hasDefaultRuntimeMode = decoded.value.defaultRuntimeMode !== undefined;
         settings = {
           ...decoded.value,
+          heavySlots: storedHeavySlots ?? defaultHeavySlots,
           defaultRuntimeMode: decoded.value.defaultRuntimeMode ?? DEFAULT_RUNTIME_MODE,
         };
       }
@@ -1049,12 +1059,12 @@ const make = Effect.gen(function* () {
       (settingsFileTrusted && legacyProviders !== undefined) ||
       hasLegacySourceControl
     ) {
-      yield* writeSettingsAtomically(migrated);
+      yield* writeSettingsAtomically(migrated, storedHeavySlots);
       for (const move of sourceControlMigration.secretMoves) {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, parseFailure, fromFile: hasSettingsFile };
+    return { settings: migrated, storedHeavySlots, parseFailure, fromFile: hasSettingsFile };
   });
 
   // A failed read is not kept: the next read retries instead of replaying the failure.
@@ -1280,13 +1290,14 @@ const make = Effect.gen(function* () {
   };
 
   const updateAndPersistSettings = <E>(
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, E>,
+    getPatch: (current: ServerSettings) => Effect.Effect<ServerSettingsPatch, E>,
+    mutation?: ProviderInstanceMutation,
   ): Effect.Effect<ServerSettings, E | ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         // Read past the cache: a file that does not parse refuses the save and
         // leaves the cached last good settings in place.
-        const { settings: current, parseFailure } = yield* loadSettingsFromDisk;
+        const { settings: current, storedHeavySlots, parseFailure } = yield* loadSettingsFromDisk;
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1294,7 +1305,10 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
-        const updated = yield* update(current);
+        const patch = yield* getPatch(current);
+        const patched = yield* applySettingsPatch(current, patch);
+        const updated = mutation ? applyProviderInstanceMutation(patched, mutation) : patched;
+        const slots = patch.heavySlots ?? storedHeavySlots;
         const persisted = yield* persistSettingsSecrets(current, updated);
         const next = yield* normalizeServerSettings(persisted.settings);
         const materialized = yield* Effect.uninterruptibleMask(() =>
@@ -1305,7 +1319,7 @@ const make = Effect.gen(function* () {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(materializedExit.cause);
             }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+            const writeExit = yield* Effect.exit(writeSettingsAtomically(next, slots));
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(writeExit.cause);
@@ -1315,6 +1329,7 @@ const make = Effect.gen(function* () {
         );
         yield* Cache.set(settingsCache, cacheKey, {
           settings: next,
+          storedHeavySlots: slots,
           parseFailure: Option.none(),
           fromFile: true,
         });
@@ -1483,25 +1498,21 @@ const make = Effect.gen(function* () {
     ),
     updateSettings: (patch, guard) =>
       updateAndPersistSettings((current) =>
-        ensureModelRankingsBase(current, patch, guard).pipe(
-          Effect.andThen(() => applySettingsPatch(current, patch)),
-        ),
+        ensureModelRankingsBase(current, patch, guard).pipe(Effect.as(patch)),
       ),
     modifySettings: (update) =>
       updateAndPersistSettings((current) =>
-        materializeSettingsSecrets(current).pipe(
-          Effect.flatMap(update),
-          Effect.flatMap((patch) => applySettingsPatch(current, patch)),
-        ),
+        materializeSettingsSecrets(current).pipe(Effect.flatMap(update)),
       ),
     updateProviderInstance: (mutation, patch = {}, guard) =>
-      updateAndPersistSettings((current) =>
-        Effect.gen(function* () {
-          yield* ensureModelRankingsBase(current, patch, guard);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = yield* applySettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
+      updateAndPersistSettings(
+        (current) =>
+          Effect.gen(function* () {
+            yield* ensureModelRankingsBase(current, patch, guard);
+            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+            return patch;
+          }),
+        mutation,
       ),
     withSettingsSnapshot,
     get streamChanges() {

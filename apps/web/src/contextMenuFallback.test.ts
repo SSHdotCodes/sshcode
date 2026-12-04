@@ -65,6 +65,10 @@ class FakeElement {
     this.listeners.set(type, existing);
   }
 
+  hasAttribute(name: string) {
+    return this.attributes.has(name);
+  }
+
   setAttribute(name: string, value: string) {
     this.attributes.set(name, value);
   }
@@ -74,6 +78,10 @@ class FakeElement {
       listener(event);
     }
     return true;
+  }
+
+  click() {
+    this.dispatchEvent(new FakeDomEvent("click"));
   }
 
   focus() {
@@ -171,6 +179,12 @@ class FakeDocument {
     const index = existing.indexOf(listener);
     if (index >= 0) {
       existing.splice(index, 1);
+    }
+  }
+
+  press(key: string) {
+    for (const listener of this.listeners.get("keydown") ?? []) {
+      listener(new FakeDomEvent("keydown", { key }));
     }
   }
 
@@ -285,6 +299,37 @@ describe("showContextMenuFallback", () => {
     childButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 
     await expect(selectionPromise).resolves.toBe("rename:project-b");
+  });
+
+  it("reaches either peer by keyboard and restores focus after selecting its action", async () => {
+    const doc = document as unknown as FakeDocument;
+    const invoker = doc.body.appendChild(doc.createElement("button"));
+    invoker.focus();
+    const selection = showContextMenuFallback([
+      { id: "disabled", label: "Unavailable", disabled: true },
+      {
+        id: "links",
+        label: "Linked chats",
+        children: ["First", "Second"].map((peer) => ({
+          id: peer,
+          label: peer,
+          children: [{ id: `open:${peer}`, label: `Open ${peer}` }],
+        })),
+      },
+    ]);
+    expect(doc.activeElement?.textContent).toBe("Linked chats");
+    doc.press("ArrowRight");
+    expect(doc.activeElement?.textContent).toBe("First");
+    doc.press("ArrowDown");
+    expect(doc.activeElement?.textContent).toBe("Second");
+    doc.press("ArrowRight");
+    expect(doc.activeElement?.textContent).toBe("Open Second");
+    doc.press("ArrowLeft");
+    expect(doc.activeElement?.textContent).toBe("Second");
+    doc.press("ArrowRight");
+    doc.activeElement?.click();
+    await expect(selection).resolves.toBe("open:Second");
+    expect(doc.activeElement).toBe(invoker);
   });
 
   it("opens and focuses nested submenus when the parent is activated", async () => {

@@ -232,7 +232,7 @@ export function GuideStop({
                           ) : (
                             <p className="px-3 py-2 text-xs text-muted-foreground">
                               {diffLoading
-                                ? "Loading the diff..."
+                                ? "Loading the diff…"
                                 : "This file is not in the loaded diff."}
                             </p>
                           )}

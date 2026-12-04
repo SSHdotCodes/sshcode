@@ -58,13 +58,59 @@ export const BOT_CHAT_TOOLS: ReadonlySet<string> = new Set([
 
 export const MESSAGE_BOT_TOOL = "message_bot";
 
+export interface ThreadLinkAndLineageCheck {
+  readonly isLinked: (threadId: string) => boolean;
+  readonly lineageOf: (threadId: string) =>
+    | {
+        readonly parentThreadId: string | null;
+        readonly relationshipToParent: string | null;
+        readonly parentEnvironmentId?: string | undefined;
+      }
+    | undefined;
+}
+
+let threadLinkCheck: ThreadLinkAndLineageCheck | null = null;
+
+export function registerThreadLinkAndLineageCheck(check: ThreadLinkAndLineageCheck | null) {
+  threadLinkCheck = check;
+}
+
+export function unregisterThreadLinkAndLineageCheck(check: ThreadLinkAndLineageCheck) {
+  if (threadLinkCheck === check) threadLinkCheck = null;
+}
+
+/** Hides message_bot for linked chats and their local subagents during tool discovery. */
+export function isChatLinkedForBot(threadId: string): boolean {
+  if (threadLinkCheck === null) return false;
+  let current: string = threadId;
+  let viaSubagents = true;
+  for (let depth = 0; depth < 64; depth++) {
+    if (viaSubagents && threadLinkCheck?.isLinked(current) === true) return true;
+    const lineage = threadLinkCheck?.lineageOf(current);
+    if (
+      lineage === undefined ||
+      lineage.parentThreadId === null ||
+      lineage.parentEnvironmentId !== undefined
+    ) {
+      return false;
+    }
+    viaSubagents &&= lineage.relationshipToParent === "subagent";
+    current = lineage.parentThreadId;
+  }
+  return true;
+}
+
 /** Whether a tool is listed for this caller, as far as Bots decide. Undefined defers to the rest. */
 export function botToolVisible(
   name: string,
   scope: Pick<McpInvocationScope, "thread"> | undefined,
 ): boolean | undefined {
   const threadId = scope?.thread?.threadId;
-  if (name === MESSAGE_BOT_TOOL) return active && threadId !== undefined && !threads.has(threadId);
+  if (name === MESSAGE_BOT_TOOL) {
+    return (
+      active && threadId !== undefined && !threads.has(threadId) && !isChatLinkedForBot(threadId)
+    );
+  }
   if (BOT_CHAT_TOOLS.has(name)) return botThreadInfo(threadId) !== undefined;
   if (MANAGE_CHAT_TOOLS.has(name)) {
     const bot = botThreadInfo(threadId);
@@ -162,6 +208,7 @@ export const showCardAvailable = () => showCard;
 export function resetBotsRuntimeForTests() {
   active = false;
   threads = new Map();
+  threadLinkCheck = null;
   routineGate = null;
   toolGuard = null;
   tools = null;

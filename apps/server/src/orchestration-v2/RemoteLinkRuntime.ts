@@ -35,20 +35,12 @@ import {
   type RemoteLinkTransportShape,
 } from "./RemoteLinkService.ts";
 
-/**
- * `RemoteLinkTransport` on L4's `LinkRuntimeService` (dialer, socket sessions, outbox, unlink),
- * and L4's `LinkMessageSeam` feeding `RemoteLinkService`. The host's invite and approval are
- * L3's guest-share commands, passed in as `host`; the file frames are L7a's and stay unconnected.
- */
-
-/**
- * L3: the host side's guest-share commands for a link share (the link id is the share id).
- * `end` stops the share when this side unlinks a link it hosts; it ignores dialer links.
- */
+/** The host manages invites and approval. Only the host can end the share for a link. */
 export type RemoteLinkHostSeam = Pick<
   RemoteLinkTransportShape,
   "createInvite" | "revokeInvite" | "approve" | "decline"
 > & {
+  readonly checkIncomingInvite?: (url: string) => Effect.Effect<void, ThreadLinkError>;
   readonly end?: (input: {
     readonly linkId: CommandId;
     readonly reason: "unlinked" | "encryption";
@@ -71,7 +63,8 @@ const encryptionRequired = new ThreadLinkError({
 });
 
 /** Errors from pasting an invite, as a screen tells them apart. */
-function pasteError(error: {
+/** The plain line a failed paste shows. Exported for tests. */
+export function pasteError(error: {
   readonly _tag: string;
   readonly reason?: string;
   readonly statusCode?: number;
@@ -88,7 +81,12 @@ function pasteError(error: {
             message: "This invite is invalid or has expired.",
             reason: "invite-invalid",
           })
-        : new ThreadLinkError({ message: "Can't reach the other computer." });
+        : error.reason === "http-error" && error.statusCode === 429
+          ? // The other computer limits tries per address; a pause clears it.
+            new ThreadLinkError({
+              message: "Too many tries. Wait a minute, then try the invite again.",
+            })
+          : new ThreadLinkError({ message: "Can't reach the other computer." });
     case "LinkRuntimeError":
       return error.reason === "encryption-required"
         ? encryptionRequired
@@ -129,19 +127,20 @@ export function makeRuntimeTransport(input: {
             ),
     decline: (request) => host?.decline(request) ?? Effect.void,
     pasteInvite: (request) =>
-      runtime
-        .acceptInvite({
-          linkId: request.linkId,
-          inviteUrl: request.inviteUrl,
-          localFacts: request.facts,
-        })
-        .pipe(
-          Effect.map((record) => ({
-            origin: record.origin ?? "",
-            ...(record.matchCode === undefined ? {} : { matchCode: record.matchCode }),
-          })),
-          Effect.mapError(pasteError),
-        ),
+      Effect.gen(function* () {
+        if (host?.checkIncomingInvite) yield* host.checkIncomingInvite(request.inviteUrl);
+        const record = yield* runtime
+          .acceptInvite({
+            linkId: request.linkId,
+            inviteUrl: request.inviteUrl,
+            localFacts: request.facts,
+          })
+          .pipe(Effect.mapError(pasteError));
+        return {
+          origin: record.origin ?? "",
+          ...(record.matchCode === undefined ? {} : { matchCode: record.matchCode }),
+        };
+      }),
     send: ({ linkId, frame }) =>
       frame.t === "facts"
         ? runtime.sendFacts(linkId, frame).pipe(
@@ -185,13 +184,6 @@ export function makeRuntimeTransport(input: {
       ),
     saveState: (linkId, state) =>
       Effect.gen(function* () {
-        if (state === undefined) {
-          seen.delete(linkId);
-          received.delete(linkId);
-        } else {
-          seen.set(linkId, state.seen);
-          received.set(linkId, state.received);
-        }
         yield* runtime
           .setInbox(
             linkId,
@@ -200,6 +192,13 @@ export function makeRuntimeTransport(input: {
               : { held: state.held, nextMessage: state.nextMessage, factsRev: state.factsRev },
           )
           .pipe(Effect.mapError(() => storeError));
+        if (state === undefined) {
+          seen.delete(linkId);
+          received.delete(linkId);
+        } else {
+          seen.set(linkId, state.seen);
+          received.set(linkId, state.received);
+        }
       }),
   };
 }
@@ -401,7 +400,7 @@ export const layerFromLinkRuntime = <E, R>(input: {
         Effect.ignore,
         Effect.forkScoped,
       );
-      // The host's link socket (GuestListener) reaches the same runtime.
+      // The host and dialer share the same runtime.
       return Context.make(RemoteLinkService, service).pipe(Context.add(LinkRuntime, runtime));
     }),
   );

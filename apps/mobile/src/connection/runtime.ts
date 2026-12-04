@@ -1,4 +1,5 @@
 import { Connection, ConnectionTimings } from "@t3tools/client-runtime/connection";
+import { HeaderSocketValidated } from "@t3tools/client-runtime/rpc";
 import { ShellSnapshotLoader } from "@t3tools/client-runtime/state/shell";
 import { PullRequestDiffLoader } from "@t3tools/client-runtime/state/pull-requests";
 import {
@@ -6,6 +7,7 @@ import {
   ThreadHistoryController,
   ThreadMediaHistory,
 } from "@t3tools/client-runtime/state/threads";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Atom } from "effect/reactivity";
 
@@ -14,12 +16,16 @@ import { hotSwappableAtomRuntime } from "../lib/hot-swappable-atom-runtime";
 import * as Runtime from "../lib/runtime";
 import { appAtomRegistry } from "../state/atom-registry";
 import * as BackgroundActivity from "./background-activity";
+import { recordValidatedHeaderSocket } from "./launch-hint";
 import * as ConnectionPlatform from "./platform";
 import { MOBILE_SERVER_CONFIG_SUBSCRIPTION_OPTIONS } from "./server-config-options";
 
 declare const module: { readonly hot?: FoundationHotModule } | undefined;
 
 const layerProvidedConnectionPlatform = ConnectionPlatform.layer.pipe(Layer.provide(Runtime.layer));
+const layerHeaderSocketValidated = Layer.succeed(HeaderSocketValidated, (input) =>
+  Effect.sync(() => recordValidatedHeaderSocket(input)),
+);
 
 const layerSnapshotLoader = Layer.mergeAll(
   PullRequestDiffLoader.layer,
@@ -34,6 +40,7 @@ type ConnectionLayerSource =
   | typeof layerSnapshotLoader
   | typeof Runtime.layer
   | typeof ConnectionPlatform.layer
+  | typeof layerHeaderSocketValidated
   | typeof BackgroundActivity.layerObserver
   | typeof BackgroundActivity.layerReporter;
 
@@ -52,6 +59,7 @@ const layerProvidedClientConnection = layerSnapshotLoader.pipe(
     Layer.mergeAll(
       Runtime.layer,
       layerProvidedConnectionPlatform,
+      layerHeaderSocketValidated,
       BackgroundActivity.layerObserver,
     ),
   ),

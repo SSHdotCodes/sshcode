@@ -28,7 +28,7 @@ describe("drag action labels", () => {
   it("names the action for each destination instead of its section", () => {
     expect(threadDragAction("active", "pinned")).toBe("Pin");
     expect(threadDragAction("pinned", "active")).toBe("Unpin");
-    expect(threadDragAction("settled", "active")).toBe("Unsettle");
+    expect(threadDragAction("settled", "active")).toBe("Un-settle");
     expect(threadDragAction("snoozed", "active")).toBe("Unsnooze");
     expect(threadDragAction("active", "settled")).toBe("Settle");
     expect(threadDragAction("pinned", "settled")).toBe("Settle");

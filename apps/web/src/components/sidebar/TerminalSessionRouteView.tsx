@@ -48,7 +48,7 @@ export function TerminalSessionRouteView(props: {
           </p>
           <div>
             <Button variant="ghost" onClick={back}>
-              Back to Terminal sessions
+              Back to Remote sessions
             </Button>
           </div>
         </div>

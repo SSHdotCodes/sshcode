@@ -15,6 +15,7 @@ export {
 } from "./server/adapter.ts";
 export { acpRegistryManagedBinaryDirectories } from "./server/AcpRegistrySupport.ts";
 export { kimiMcpDiscoveryInstructions } from "./server/kimiMcpDiscovery.ts";
+export { MINIMAX_API_KEY_ENV } from "./server/minimaxAcp.ts";
 export {
   buildModelScopeQwenHomeSettings,
   discoverModelScopeModels,

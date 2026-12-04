@@ -53,6 +53,10 @@ export interface PreviewAutomationInvokeInput {
   readonly timeoutMs?: number;
   /** Loopback QA apps must never open on a desktop on another machine. */
   readonly serverOnly?: boolean;
+  /**
+   * For linked callers and their subagents, routes only to the server browser host and confines it to isolated caller-owned tabs.
+   */
+  readonly restrictedCaller?: boolean;
   /** Background metadata reads must not change the agent's current tab. */
   readonly updateCurrentTab?: boolean;
   /** Capture the routed tab before another request changes the current assignment. */
@@ -179,8 +183,11 @@ const selectorDiagnosticsFromInput = (
   return {};
 };
 
-const hostAssignmentKey = (scope: McpInvocationContext.McpThreadInvocationScope): string =>
-  `${scope.environmentId}\u0000${scope.thread.providerSessionId}`;
+export const previewAgentSessionId = (
+  scope: McpInvocationContext.McpThreadInvocationScope,
+): string => `${scope.environmentId}\u0000${scope.thread.providerSessionId}`;
+
+const hostAssignmentKey = previewAgentSessionId;
 
 const isPreviewTabId = Schema.is(PreviewTabId);
 const decodeControlReason = Schema.decodeUnknownOption(PreviewAutomationControlReason);
@@ -554,19 +561,28 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             (!visibleOnly || tab.visible === true) &&
             (input.tabId === undefined || tab.tabId === input.tabId),
         );
-      const connection =
+      const serverOnly = input.serverOnly === true || input.restrictedCaller === true;
+      // A chat shared mid-session may already be pinned to a desktop host; ignore that pin for
+      // restricted callers and route to the isolated server browser instead of failing with
+      // NoAvailableHostError.
+      const ignorePinnedDesktop =
+        input.restrictedCaller === true &&
         hasLiveAssignment &&
+        assignedConnection.clientId !== SERVER_BROWSER_AUTOMATION_CLIENT_ID;
+      const effectiveLiveAssignment = hasLiveAssignment && !ignorePinnedDesktop;
+      const connection =
+        effectiveLiveAssignment &&
         supportsOperation(assignedConnection, input.operation) &&
-        (!input.serverOnly || assignedConnection.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID)
+        (!serverOnly || assignedConnection.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID)
           ? assignedConnection
-          : hasLiveAssignment
+          : effectiveLiveAssignment
             ? undefined
             : Array.from(current.clients.values())
                 .filter(
                   (host) =>
                     host.environmentId === input.scope.environmentId &&
                     supportsOperation(host, input.operation) &&
-                    (!input.serverOnly || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID),
+                    (!serverOnly || host.clientId === SERVER_BROWSER_AUTOMATION_CLIENT_ID),
                 )
                 .sort(
                   (left, right) =>
@@ -661,6 +677,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
             tabId: requestContext.tabId,
             tabIdExplicit: input.tabId !== undefined,
             agentSessionId: hostAssignmentKey(input.scope),
+            ...(input.restrictedCaller === true ? { restrictedCaller: true } : {}),
             operation: input.operation,
             input: input.input,
             timeoutMs,

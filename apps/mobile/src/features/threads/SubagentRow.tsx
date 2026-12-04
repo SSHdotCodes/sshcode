@@ -57,6 +57,7 @@ export function SubagentRow(props: {
   readonly elapsed: ReactNode;
   readonly statusLabel?: string;
   readonly grade?: ReactNode;
+  readonly inlineExpanded?: boolean | undefined;
 }) {
   const childEnvironmentId = props.subagent.remote?.environmentId ?? props.environmentId;
   const connection = useRemoteEnvironmentRuntime(childEnvironmentId);
@@ -96,6 +97,7 @@ export function SubagentRow(props: {
       }
       grade={props.grade}
       progress={liveProgress ? <LiveProgressCompact progress={liveProgress} /> : null}
+      inlineExpanded={props.inlineExpanded}
     />
   );
 }
@@ -113,6 +115,7 @@ export function SubagentCardRow(props: {
   readonly grade?: ReactNode;
   /** Live progress under the text (token use High). */
   readonly progress?: ReactNode;
+  readonly inlineExpanded?: boolean | undefined;
 }) {
   const { presentation } = props;
   const detail = subagentCardDetail(presentation.detail);
@@ -175,6 +178,12 @@ export function SubagentCardRow(props: {
       </View>
       {presentation.canOpenThread ? (
         <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
+      ) : props.inlineExpanded !== undefined ? (
+        <SymbolView
+          name={props.inlineExpanded ? "chevron.up" : "chevron.down"}
+          size={12}
+          tintColorClassName="accent-icon-subtle"
+        />
       ) : null}
     </View>
   );

@@ -56,6 +56,8 @@ it.each([
       'require("node:fs").writeFileSync("warmed", "");\n',
     );
     if (linksSupported) {
+      NodeFS.mkdirSync(NodePath.join(project, "infra", "relay"), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(project, "infra", "relay", ".env"), "RELAY=1\n");
       NodeFS.writeFileSync(NodePath.join(project, ".env"), "FIXTURE=1\n");
     }
     NodeFS.writeFileSync(

@@ -84,7 +84,7 @@ export type ThreadLinkRemoteShell = typeof ThreadLinkRemoteShell.Type;
 
 export const ThreadLinkRemote = Schema.Struct({
   ...threadLinkRemoteShellFields,
-  /** Host: the guest-sharing share of kind `link`. */
+  /** Host: identifier of the hosted invitation. */
   shareId: Schema.optional(Schema.String),
   /** Dialer: the invite's origin, fixed for the life of the link. */
   origin: Schema.optional(Schema.String),
@@ -181,6 +181,8 @@ export const ThreadRemoteLinkCommand = Schema.Union([
     inviteUrl: Schema.String.check(Schema.isMaxLength(2048)),
     audience: ThreadLinkRemoteAudience,
     folderWrite: Schema.optional(Schema.Boolean),
+    /** Owner-only: turn on the server's `remoteLinks` switch in the same step before redeeming. */
+    enableRemoteLinks: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     action: Schema.Literals(["revoke-invite", "approve", "decline", "list-held"]),

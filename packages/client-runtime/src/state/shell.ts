@@ -10,6 +10,7 @@ import {
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -33,6 +34,7 @@ import * as ShellSnapshotLoader from "./shellSnapshotHttp.ts";
 import type { DeferredShellSnapshot } from "./shellPullRequests.ts";
 import {
   applyShellStreamEvents,
+  carryOmittedShellDecorations,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
@@ -41,6 +43,16 @@ import {
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import { markLoad } from "../loadMarks.ts";
+
+interface GlobalShellPerfProbe {
+  readonly onShellSynchronized?: (environmentId: string) => void;
+}
+
+function notifyShellSynchronized(environmentId: string): void {
+  (
+    globalThis as { readonly __t3PerfProbe?: GlobalShellPerfProbe }
+  ).__t3PerfProbe?.onShellSynchronized?.(environmentId);
+}
 
 export type { EnvironmentShellPreview } from "../platform/persistence.ts";
 
@@ -91,28 +103,41 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
 ) {
   const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
   const cache = yield* Persistence.EnvironmentCacheStore;
+  const bootCursorStore = yield* Persistence.BootSyncCursorStore;
   const snapshotLoader = yield* ShellSnapshotLoader.ShellSnapshotLoader;
   const wakeups = yield* Effect.serviceOption(ConnectionWakeups.ConnectionWakeups);
   const environmentId = supervisor.target.environmentId;
   const cacheLoadStartedAt = performance.now();
+  const bootCursor =
+    retainedSnapshot === undefined ? bootCursorStore.readSync(environmentId) : undefined;
+  const hasBootShellCursor =
+    bootCursor?.shellSequence !== undefined && snapshotLoader.resumeCachedSnapshot === true;
+  const loadCachedShell = cache.loadShell(environmentId).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Could not load cached environment shell.").pipe(
+        Effect.annotateLogs({
+          environmentId,
+          ...safeErrorLogAttributes(error),
+        }),
+        Effect.as(Option.none<DeferredShellSnapshot>()),
+      ),
+    ),
+  );
   const cached =
-    retainedSnapshot === undefined
-      ? yield* cache.loadShell(environmentId).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("Could not load cached environment shell.").pipe(
-              Effect.annotateLogs({
-                environmentId,
-                ...safeErrorLogAttributes(error),
-              }),
-              Effect.as(Option.none<DeferredShellSnapshot>()),
-            ),
-          ),
-        )
-      : Option.some(retainedSnapshot);
-  markLoad("shell.cached", {
-    ms: Math.round(performance.now() - cacheLoadStartedAt),
-    threads: Option.match(cached, { onNone: () => 0, onSome: (value) => value.threads.length }),
-  });
+    retainedSnapshot !== undefined
+      ? Option.some(retainedSnapshot)
+      : hasBootShellCursor
+        ? Option.none<DeferredShellSnapshot>()
+        : yield* loadCachedShell;
+  if (!hasBootShellCursor) {
+    markLoad("shell.cached", {
+      ms: Math.round(performance.now() - cacheLoadStartedAt),
+      threads: Option.match(cached, { onNone: () => 0, onSome: (value) => value.threads.length }),
+    });
+  }
+  let knownProjectIdentities = bootCursor?.knownProjectIdentities;
+  const cacheHydrationDone = hasBootShellCursor ? Deferred.makeUnsafe<void>() : undefined;
+  const pendingBootCursor = yield* Ref.make(hasBootShellCursor);
   const cachedSnapshot = Option.map(cached, withoutDeferredPullRequests);
   const state = yield* SubscriptionRef.make<EnvironmentShellState>({
     ...EMPTY_SHELL_STATE,
@@ -153,6 +178,19 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       );
       if (!saved) return;
       lastPersisted = snapshot;
+      yield* bootCursorStore
+        .save(environmentId, {
+          shellSequence: snapshot.snapshotSequence,
+          ...(snapshot.decorationCursor === undefined
+            ? {}
+            : { decorationCursor: snapshot.decorationCursor }),
+          ...(snapshot.idleSubagentsOmitted === true ? { idleSubagentsOmitted: true } : {}),
+          ...(snapshot.idleAppOwnedSubagentsOmitted === true
+            ? { idleAppOwnedSubagentsOmitted: true }
+            : {}),
+          ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
+        })
+        .pipe(Effect.ignore);
       // Only lifecycle flushes chase updates that arrived during an in-flight save.
       // The regular worker leaves those updates for the next write window.
       if (!flush) return;
@@ -210,6 +248,10 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   // Server items and deferred link fills both read the snapshot and write it back; one at a
   // time, so neither can overwrite what the other wrote in between.
   const snapshotWriteLock = yield* Semaphore.make(1);
+  // Tracks whether the current incremental shell resume sent a decorationCursor
+  // without yet receiving an authoritative full snapshot; if the server finishes
+  // `synchronized` without a decorationCursor, it predates the decoration journal.
+  let awaitingIncrementalDecorationCursor = false;
 
   // Apply each received batch with one state write. The RPC client's bounded
   // buffer can split a server chunk, so a bulk action can still need several
@@ -219,99 +261,152 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     // Ids of rows whose links will fill later; they are held out of saves before one queues.
     pendingLinkIds?: ReadonlySet<ThreadId>,
   ) {
-    const initial = yield* SubscriptionRef.get(state);
-    let waiting = yield* Ref.get(awaitingCompletion);
-    let next = initial;
-    let receivedSnapshot = false;
-    for (let index = 0; index < items.length; index++) {
-      const item = items[index]!;
-      if (item.kind === "synchronized") {
-        waiting = false;
-        if (Option.isSome(next.snapshot)) {
-          markLoad("shell.live");
-          yield* Ref.set(synchronizedSnapshot, true);
-          const heldCursor = next.snapshot.value.decorationCursor;
-          const cursor = item.decorationCursor;
+    // If a boot-cursor fast-start subscribed before full cached shell hydration completed,
+    // wait for disk hydration before applying incremental deltas or completion (unless an
+    // authoritative full snapshot arrived first, which supersedes the disk cache).
+    const hasAuthoritativeSnapshot = items.some(
+      (item) => item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots === undefined,
+    );
+    if (cacheHydrationDone !== undefined && !hasAuthoritativeSnapshot) {
+      yield* Deferred.await(cacheHydrationDone);
+    }
+    yield* snapshotWriteLock.withPermit(
+      Effect.gen(function* () {
+        const initial = yield* SubscriptionRef.get(state);
+        let waiting = yield* Ref.get(awaitingCompletion);
+        let next = initial;
+        let receivedSnapshot = false;
+        let updatedIdentities: string | undefined;
+        for (let index = 0; index < items.length; index++) {
+          const item = items[index]!;
+          if (item.kind === "synchronized") {
+            waiting = false;
+            if (Option.isSome(next.snapshot)) {
+              markLoad("shell.live");
+              notifyShellSynchronized(environmentId);
+              yield* Ref.set(synchronizedSnapshot, true);
+              const heldCursor = next.snapshot.value.decorationCursor;
+              const cursor = item.decorationCursor;
+              const lostDecorationJournal =
+                awaitingIncrementalDecorationCursor &&
+                cursor === undefined &&
+                heldCursor !== undefined;
+              awaitingIncrementalDecorationCursor = false;
+              let synchronizedNextSnapshot: Option.Option<OrchestrationV2ShellSnapshot>;
+              if (lostDecorationJournal) {
+                const { decorationCursor: _dropped, ...withoutCursor } = next.snapshot.value;
+                synchronizedNextSnapshot = Option.some(withoutCursor);
+              } else if (
+                cursor === undefined ||
+                (cursor.epoch === heldCursor?.epoch && cursor.revision === heldCursor.revision)
+              ) {
+                synchronizedNextSnapshot = next.snapshot;
+              } else {
+                synchronizedNextSnapshot = Option.some(
+                  carryOmittedShellDecorations(next.snapshot.value, {
+                    ...next.snapshot.value,
+                    decorationCursor: cursor,
+                  }),
+                );
+              }
+              next = {
+                ...next,
+                snapshot: synchronizedNextSnapshot,
+                status: "live",
+                error: Option.none(),
+                generation:
+                  next.generation === 0 || lostDecorationJournal
+                    ? ++lastShellGeneration
+                    : next.generation,
+              };
+            } else {
+              awaitingIncrementalDecorationCursor = false;
+            }
+            continue;
+          }
+          const authoritative =
+            item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots === undefined;
+          if (authoritative) {
+            awaitingIncrementalDecorationCursor = false;
+          }
+          let removedAt = next.removedAt;
+          let nextSnapshot: OrchestrationV2ShellSnapshot;
+          if (item.kind === "snapshot") {
+            if (
+              item.projectIdentities !== undefined &&
+              item.projectIdentities !== knownProjectIdentities
+            ) {
+              knownProjectIdentities = item.projectIdentities;
+              updatedIdentities = item.projectIdentities;
+            }
+            nextSnapshot = mergeShellSnapshotProjects(
+              Option.getOrNull(next.snapshot),
+              item.snapshot,
+              item.resolvedRepositoryIdentityRoots === undefined
+                ? undefined
+                : {
+                    resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots,
+                  },
+            );
+          } else {
+            const events: ShellStreamEvent[] = [item];
+            while (index + 1 < items.length) {
+              const following = items[index + 1]!;
+              if (following.kind === "snapshot" || following.kind === "synchronized") break;
+              events.push(following);
+              index++;
+            }
+            if (Option.isNone(next.snapshot)) continue;
+            const snapshot = next.snapshot.value;
+            nextSnapshot = applyShellStreamEvents(snapshot, events);
+            let sequence = snapshot.snapshotSequence;
+            let removals: Map<ThreadId, number> | undefined;
+            for (const event of events) {
+              if (event.sequence <= sequence) continue;
+              sequence = event.sequence;
+              if (event.kind === "thread.removed") {
+                (removals ??= new Map(removedAt)).set(event.threadId, event.sequence);
+              }
+            }
+            removedAt = removals ?? removedAt;
+          }
+          receivedSnapshot ||= item.kind === "snapshot";
           next = {
-            ...next,
-            snapshot:
-              cursor === undefined ||
-              (cursor.epoch === heldCursor?.epoch && cursor.revision === heldCursor.revision)
-                ? next.snapshot
-                : Option.some({ ...next.snapshot.value, decorationCursor: cursor }),
-            status: "live",
+            snapshot: Option.some(nextSnapshot),
+            status: waiting ? "synchronizing" : "live",
             error: Option.none(),
-            generation: next.generation === 0 ? ++lastShellGeneration : next.generation,
+            generation: authoritative ? ++lastShellGeneration : next.generation,
+            removedAt: authoritative ? EMPTY_REMOVALS : removedAt,
           };
         }
-        continue;
-      }
-      const authoritative =
-        item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots === undefined;
-      let removedAt = next.removedAt;
-      let nextSnapshot: OrchestrationV2ShellSnapshot;
-      if (item.kind === "snapshot") {
-        nextSnapshot = mergeShellSnapshotProjects(
-          Option.getOrNull(next.snapshot),
-          item.snapshot,
-          item.resolvedRepositoryIdentityRoots === undefined
-            ? undefined
-            : {
-                resolvedRepositoryIdentityRoots: item.resolvedRepositoryIdentityRoots,
-              },
-        );
-      } else {
-        const events: ShellStreamEvent[] = [item];
-        while (index + 1 < items.length) {
-          const following = items[index + 1]!;
-          if (following.kind === "snapshot" || following.kind === "synchronized") break;
-          events.push(following);
-          index++;
+        yield* Ref.set(awaitingCompletion, waiting);
+        if (updatedIdentities !== undefined) {
+          yield* bootCursorStore
+            .save(environmentId, { knownProjectIdentities: updatedIdentities })
+            .pipe(Effect.ignore);
         }
-        if (Option.isNone(next.snapshot)) continue;
-        const snapshot = next.snapshot.value;
-        nextSnapshot = applyShellStreamEvents(snapshot, events);
-        let sequence = snapshot.snapshotSequence;
-        let removals: Map<ThreadId, number> | undefined;
-        for (const event of events) {
-          if (event.sequence <= sequence) continue;
-          sequence = event.sequence;
-          if (event.kind === "thread.removed") {
-            (removals ??= new Map(removedAt)).set(event.threadId, event.sequence);
+        if (next === initial) return;
+        if (pendingLinkIds !== undefined && Option.isSome(next.snapshot)) {
+          pendingLinkRows = new Set(
+            next.snapshot.value.threads.filter((thread) => pendingLinkIds.has(thread.id)),
+          );
+        }
+        if (Option.isSome(next.snapshot)) {
+          yield* Ref.set(latestLiveSnapshot, next.snapshot);
+        }
+        yield* SubscriptionRef.set(state, next);
+        if (receivedSnapshot) {
+          const session = yield* Ref.get(activeSubscriptionSession);
+          if (session !== null) {
+            yield* Ref.set(lastAuthoritativeSession, session);
           }
         }
-        removedAt = removals ?? removedAt;
-      }
-      receivedSnapshot ||= item.kind === "snapshot";
-      next = {
-        snapshot: Option.some(nextSnapshot),
-        status: waiting ? "synchronizing" : "live",
-        error: Option.none(),
-        generation: authoritative ? ++lastShellGeneration : next.generation,
-        removedAt: authoritative ? EMPTY_REMOVALS : removedAt,
-      };
-    }
-    yield* Ref.set(awaitingCompletion, waiting);
-    if (next === initial) return;
-    if (pendingLinkIds !== undefined && Option.isSome(next.snapshot)) {
-      pendingLinkRows = new Set(
-        next.snapshot.value.threads.filter((thread) => pendingLinkIds.has(thread.id)),
-      );
-    }
-    if (Option.isSome(next.snapshot)) {
-      yield* Ref.set(latestLiveSnapshot, next.snapshot);
-    }
-    yield* SubscriptionRef.set(state, next);
-    if (receivedSnapshot) {
-      const session = yield* Ref.get(activeSubscriptionSession);
-      if (session !== null) {
-        yield* Ref.set(lastAuthoritativeSession, session);
-      }
-    }
-    if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
-      yield* Queue.offer(persistence, next.snapshot.value);
-    }
-  }, snapshotWriteLock.withPermit);
+        if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
+          yield* Queue.offer(persistence, next.snapshot.value);
+        }
+      }),
+    );
+  });
 
   // Rows can arrive before their pull request links (see DeferredShellSnapshot), so the list
   // paints first. The links then fill into the rows that still hold the object they arrived
@@ -368,7 +463,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             return { ...thread, pullRequests: links };
           });
           if (!changed) return [Option.none(), current];
-          const next = { ...snapshot, threads };
+          const next = carryOmittedShellDecorations(snapshot, { ...snapshot, threads });
           return [Option.some(next), { ...current, snapshot: Option.some(next) }];
         },
       );
@@ -386,12 +481,63 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   if (Option.isSome(cached) && Option.isSome(cachedSnapshot)) {
     yield* fillDeferredPullRequests(cached.value, cachedSnapshot.value);
   }
+  const bootReloadRequests = yield* Queue.sliding<void>(1);
+  if (cacheHydrationDone !== undefined) {
+    yield* Effect.gen(function* () {
+      const loaded = yield* loadCachedShell;
+      markLoad("shell.cached", {
+        ms: Math.round(performance.now() - cacheLoadStartedAt),
+        threads: Option.match(loaded, { onNone: () => 0, onSome: (value) => value.threads.length }),
+      });
+      let hydratedOk = false;
+      yield* snapshotWriteLock.withPermit(
+        Effect.gen(function* () {
+          const current = yield* SubscriptionRef.get(state);
+          // Only install disk snapshot if a live authoritative snapshot did not already arrive.
+          if (Option.isNone(current.snapshot) && Option.isSome(loaded)) {
+            const plain = withoutDeferredPullRequests(loaded.value);
+            yield* SubscriptionRef.set(state, {
+              ...current,
+              snapshot: Option.some(plain),
+              status: current.status === "empty" ? "cached" : current.status,
+            });
+            yield* fillDeferredPullRequests(loaded.value, plain);
+            hydratedOk = true;
+          } else if (Option.isSome(current.snapshot)) {
+            hydratedOk = true;
+          }
+          yield* Ref.set(pendingBootCursor, false);
+        }),
+      );
+      yield* Deferred.succeed(cacheHydrationDone, undefined);
+      if (!hydratedOk) {
+        // Disk cache was empty or corrupt despite a boot cursor; trigger full subscribe.
+        yield* Queue.offer(bootReloadRequests, undefined);
+      }
+    }).pipe(Effect.forkScoped);
+  }
 
-  const foregroundResubscriptions = Option.match(wakeups, {
-    onNone: () => Stream.never,
-    onSome: (service) =>
-      service.changes.pipe(Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup)),
-  });
+  // When the supervisor exposes `leaseVerified`, wait for its wake probe to confirm the live
+  // lease before resyncing (or let the replacement session subscribe cleanly on probe failure),
+  // avoiding a resubscribe storm onto a dead suspended socket.
+  const foregroundResubscriptions: Stream.Stream<void> =
+    supervisor.leaseVerified !== undefined
+      ? supervisor.leaseVerified.pipe(
+          Stream.filterEffect((verifiedSession) =>
+            SubscriptionRef.get(supervisor.session).pipe(
+              Effect.map((current) => Option.getOrNull(current) === verifiedSession),
+            ),
+          ),
+          Stream.as(undefined),
+        )
+      : Option.match(wakeups, {
+          onNone: () => Stream.never,
+          onSome: (service) =>
+            service.changes.pipe(
+              Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+              Stream.as(undefined),
+            ),
+        });
 
   yield* setSynchronizing;
   // A defect ends the whole subscription, whether it came over the socket or
@@ -403,6 +549,61 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       ORCHESTRATION_V2_WS_METHODS.subscribeShell,
       Effect.fn("EnvironmentShellState.makeSubscribeInput")(function* (session) {
         yield* Ref.set(activeSubscriptionSession, session);
+        const isOpeningSession =
+          Option.getOrNull(yield* SubscriptionRef.get(supervisor.session)) !== session;
+        let current = yield* SubscriptionRef.get(state);
+        const useBootCursorPipeline =
+          (yield* Ref.get(pendingBootCursor)) && bootCursor?.shellSequence !== undefined;
+        if (useBootCursorPipeline) {
+          yield* Ref.set(awaitingCompletion, true);
+          yield* setSynchronizing;
+          awaitingIncrementalDecorationCursor = bootCursor!.decorationCursor !== undefined;
+          return {
+            afterSequence: bootCursor!.shellSequence!,
+            ...(bootCursor!.decorationCursor === undefined
+              ? {}
+              : { decorationCursor: bootCursor!.decorationCursor }),
+            ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
+            ...(bootCursor!.idleSubagentsOmitted === true
+              ? { omitIdleSubagents: true as const }
+              : {}),
+            ...(bootCursor!.idleAppOwnedSubagentsOmitted === true
+              ? { omitIdleAppOwnedSubagents: true as const }
+              : {}),
+            requestCompletionMarker: true as const,
+          };
+        }
+        if (
+          isOpeningSession &&
+          snapshotLoader.resumeCachedSnapshot === true &&
+          Option.isSome(current.snapshot) &&
+          current.snapshot.value.snapshotSequence > 0
+        ) {
+          const snapshot = current.snapshot.value;
+          const refreshMonitorThreadIds = snapshot.threads.flatMap((thread) =>
+            (thread.longRunningWork?.monitorCount ?? 0) > 0 ? [thread.id] : [],
+          );
+          if (refreshMonitorThreadIds.length <= SHELL_RESUME_MONITOR_THREAD_LIMIT) {
+            yield* Ref.set(awaitingCompletion, true);
+            yield* setSynchronizing;
+            awaitingIncrementalDecorationCursor = snapshot.decorationCursor !== undefined;
+            return {
+              afterSequence: snapshot.snapshotSequence,
+              ...(snapshot.decorationCursor === undefined
+                ? {}
+                : { decorationCursor: snapshot.decorationCursor }),
+              ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
+              ...(refreshMonitorThreadIds.length > 0 ? { refreshMonitorThreadIds } : {}),
+              ...(snapshot.idleSubagentsOmitted === true
+                ? { omitIdleSubagents: true as const }
+                : {}),
+              ...(snapshot.idleAppOwnedSubagentsOmitted === true
+                ? { omitIdleAppOwnedSubagents: true as const }
+                : {}),
+              requestCompletionMarker: true as const,
+            };
+          }
+        }
         const { supportsCompletionMarker, omitIdleSubagents, omitIdleAppOwnedSubagents } =
           yield* session.initialConfig.pipe(
             Effect.map((config) => ({
@@ -428,7 +629,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         // Mobile can also resume its validated disk cache. The server bounds
         // replay and replaces stale/ahead cursors with a snapshot. Require its
         // completion marker so cached rows stay synchronizing until caught up.
-        let current = yield* SubscriptionRef.get(state);
+        current = yield* SubscriptionRef.get(state);
         const matchesSelection = (snapshot: OrchestrationV2ShellSnapshot) =>
           (snapshot.idleSubagentsOmitted === true) === omitIdleSubagents &&
           (snapshot.idleAppOwnedSubagentsOmitted === true) === omitIdleAppOwnedSubagents;
@@ -505,6 +706,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           snapshot === null ||
           refreshMonitorThreadIds.length > SHELL_RESUME_MONITOR_THREAD_LIMIT
         ) {
+          awaitingIncrementalDecorationCursor = false;
           return {
             ...omission,
             ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
@@ -519,11 +721,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             error: Option.none(),
           }));
         }
+        awaitingIncrementalDecorationCursor =
+          supportsCompletionMarker && snapshot.decorationCursor !== undefined;
         return {
           afterSequence: snapshot.snapshotSequence,
           ...(snapshot.decorationCursor === undefined
             ? {}
             : { decorationCursor: snapshot.decorationCursor }),
+          ...(knownProjectIdentities === undefined ? {} : { knownProjectIdentities }),
           ...(refreshMonitorThreadIds.length > 0 ? { refreshMonitorThreadIds } : {}),
           ...omission,
           ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
@@ -532,7 +737,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       {
         onExpectedFailure: (cause) => setStreamError(Cause.squash(cause)),
         retryExpectedFailureAfter: "250 millis",
-        resubscribe: foregroundResubscriptions,
+        resubscribe: Stream.merge(foregroundResubscriptions, Stream.fromQueue(bootReloadRequests)),
+        includeOpeningSession: true,
+        holdUntilPublished: true,
       },
     ).pipe(
       Stream.runForEachArray((items) =>
@@ -557,7 +764,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
             ),
       ),
     );
-  yield* Effect.forkScoped(followShell());
+  yield* Effect.forkScoped(followShell(), { startImmediately: true });
   yield* SubscriptionRef.changes(supervisor.state).pipe(
     Stream.runForEach((connectionState) => {
       switch (connectionProjectionPhase(connectionState)) {

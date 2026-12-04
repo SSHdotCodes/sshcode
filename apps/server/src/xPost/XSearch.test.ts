@@ -68,13 +68,16 @@ const search = (
   fetch: typeof globalThis.fetch = async () => new Response("unused", { status: 500 }),
   deep?: boolean,
   reader: Layer.Layer<XPostReader.XPostReader> = unreadable,
+  balanceAccounts = false,
 ) =>
   Effect.gen(function* () {
     return yield* (yield* XSearch.XSearch).search(query, deep);
   }).pipe(
     Effect.provide(
       XSearch.layer.pipe(
-        Layer.provide(Layer.mergeAll(saved, searcher, reader, ServerSettings.layerTest())),
+        Layer.provide(
+          Layer.mergeAll(saved, searcher, reader, ServerSettings.layerTest({ balanceAccounts })),
+        ),
       ),
     ),
     Effect.provideService(FetchHttpClient.Fetch, fetch),
@@ -415,5 +418,50 @@ it.effect("without account balancing, only the first Grok account searches", () 
     const { result, calls } = yield* twoGrokAccounts(false);
     expect(Result.isFailure(result)).toBe(true);
     expect(calls).toEqual(["first"]);
+  }),
+);
+
+it.effect("tries every account and preserves each reason when none can serve a search", () =>
+  Effect.gen(function* () {
+    const accounts = Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+      listInstances: Effect.succeed(
+        ["First", "Second", "Third"].map(
+          (name) =>
+            ({
+              enabled: true,
+              displayName: name,
+              xSearch: (query: string) =>
+                query === "served" && name === "Third"
+                  ? Effect.succeed("third account result")
+                  : Effect.fail(
+                      new ProviderDriverError({
+                        driver: ProviderDriverKind.make("grok"),
+                        instanceId: ProviderInstanceId.make(name),
+                        detail:
+                          name === "Second"
+                            ? "Account is at its weekly limit until Fri 6:51 PM EST."
+                            : "Grok could not retrieve posts.",
+                      }),
+                    ),
+            }) as unknown as ProviderInstance,
+        ),
+      ),
+    });
+    expect(
+      yield* search("served", key(undefined), accounts, undefined, undefined, unreadable, true),
+    ).toContain("third account result");
+    const failure = yield* search(
+      "failed",
+      key(undefined),
+      accounts,
+      undefined,
+      undefined,
+      unreadable,
+      true,
+    ).pipe(Effect.flip);
+    expect(failure).toMatchObject({
+      detail:
+        "First: Grok could not retrieve posts. Second: Account is at its weekly limit until Fri 6:51 PM EST. Third: Grok could not retrieve posts.",
+    });
   }),
 );

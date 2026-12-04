@@ -13,6 +13,7 @@ import { resolveScaledTextRole } from "../lib/appearancePreferences";
 
 import { useAndroidControlSizing } from "./useAndroidControlSizing";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
+import { androidMenuTitleLimits } from "../lib/androidControlSizing";
 import type { MaterialMenuPopupProps } from "./MaterialMenuPopup";
 import { isAppSymbolName, SymbolView, type AppSymbolName } from "./AppSymbol";
 
@@ -63,7 +64,11 @@ export function MaterialMenuPopup(props: MaterialMenuPopupProps) {
             <MenuIcon name="arrow.left" />
           </DropdownMenuItem.LeadingIcon>
           <DropdownMenuItem.Text>
-            <Text color={foreground} style={{ typography: "bodyLarge", ...body }}>
+            <Text
+              {...androidMenuTitleLimits(props.parent.id)}
+              color={foreground}
+              style={{ typography: "bodyLarge", ...body }}
+            >
               {props.parent.title}
             </Text>
           </DropdownMenuItem.Text>
@@ -96,6 +101,7 @@ export function MaterialMenuPopup(props: MaterialMenuPopupProps) {
           <DropdownMenuItem.Text>
             <Column>
               <Text
+                {...androidMenuTitleLimits(action.id)}
                 style={{ typography: "bodyLarge", ...body }}
                 color={
                   action.attributes?.disabled

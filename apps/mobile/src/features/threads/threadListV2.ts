@@ -1,6 +1,7 @@
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
+  makeThreadSearchTitleStrength,
 } from "@t3tools/shared/threadSearch";
 import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comparison";
 import { threadHasUnseenCompletion } from "../../lib/thread-summaries";
@@ -8,7 +9,6 @@ export { threadHasUnseenCompletion };
 import {
   effectiveSnoozed,
   hasQueuedTurnStart,
-  QUEUED_TURN_START_GRACE_MS,
   resolveSnoozePresets,
   snoozeWakeLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
@@ -19,10 +19,14 @@ import {
 } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
-import { presentBackgroundWaitInThreadRow } from "@t3tools/client-runtime/state/thread-execution";
+import {
+  presentBackgroundWaitInThreadRow,
+  waitingChatProgress,
+} from "@t3tools/client-runtime/state/thread-execution";
 import { longRunningFactsForShell, pinnedWaitingLine } from "@t3tools/shared/chatControls";
 import {
   type EnvironmentThreadSearchMatch,
+  isThreadSearchMatchAbout,
   mergeThreadSearchResults,
   resolveThreadSearchActivityAt,
   threadSearchContextTerms,
@@ -109,7 +113,6 @@ export function resolveThreadListV2SwipeActions(input: {
   readonly settlementSupported?: boolean;
   readonly settled?: boolean;
   readonly snoozeSupported: boolean;
-  readonly snoozable: boolean;
   /** Row is on the snoozed shelf. */
   readonly snoozed?: boolean;
 }): {
@@ -121,7 +124,7 @@ export function resolveThreadListV2SwipeActions(input: {
   }
   return {
     primary: input.settlementSupported ? (input.settled ? "unsettle" : "settle") : "archive",
-    secondary: input.snoozeSupported && input.snoozable ? "snooze" : null,
+    secondary: input.snoozeSupported ? "snooze" : null,
   };
 }
 
@@ -139,32 +142,6 @@ export function threadListV2SwipeResetKey(input: {
 }): string {
   const { thread } = input;
   return `${thread.environmentId}:${thread.id}:${input.snoozed}:${thread.snoozedUntil}:${input.settled}`;
-}
-
-/**
- * The point at which a queued-turn snooze guard expires on its own. Rows arm
- * a one-shot timer for this boundary so Snooze appears without waiting for an
- * unrelated render. User-blocked threads return null because only fresh
- * server data can make them snoozable.
- */
-export function resolveThreadListV2SnoozeGateExpiryMs(
-  thread: Pick<
-    EnvironmentThreadShell,
-    | "hasPendingApprovals"
-    | "hasPendingUserInput"
-    | "pendingSubagentRequest"
-    | "latestRun"
-    | "latestUserMessageAt"
-    | "runtime"
-  >,
-  options: { readonly now: string },
-): number | null {
-  if (thread.hasPendingApprovals || thread.hasPendingUserInput) return null;
-  if (thread.pendingSubagentRequest != null) return null;
-  if (!hasQueuedTurnStart(thread, options)) return null;
-  const messageAtMs = Date.parse(thread.latestUserMessageAt ?? "");
-  if (Number.isNaN(messageAtMs)) return null;
-  return messageAtMs + QUEUED_TURN_START_GRACE_MS;
 }
 
 export function resolveThreadListV2Status(
@@ -222,11 +199,15 @@ function longRunningRowFacts(thread: EnvironmentThreadShell, nowMs: number) {
 
 function threadRowWaitingLine(thread: EnvironmentThreadShell, nowMs: number): string | null {
   const facts = longRunningRowFacts(thread, nowMs);
-  if (facts.needsYou || facts.working) return null;
+  if (facts.needsYou || facts.working || thread.runtime?.status === "failed") return null;
   return (
+    (thread.runtime?.activeRunId == null
+      ? waitingChatProgress(thread.pendingBackgroundTasks, nowMs)?.line
+      : null) ??
     (thread.runtime?.status === "idle"
       ? presentBackgroundWaitInThreadRow(thread.pendingBackgroundTasks)
-      : null) ?? pinnedWaitingLine(facts)
+      : null) ??
+    pinnedWaitingLine(facts)
   );
 }
 
@@ -364,6 +345,8 @@ export function getThreadListV2OrderedSection(input: {
   const threads = input.threads.filter((thread) => {
     if (thread.archivedAt !== null || thread.lineage.relationshipToParent === "subagent")
       return false;
+    const pinned = thread.pinnedAt != null;
+    if (input.section === "pinned" ? !pinned : pinned) return false;
     if (
       (input.settlementEnvironmentIds?.has(thread.environmentId) ?? true) &&
       thread.settledOverride === "settled" &&
@@ -377,8 +360,7 @@ export function getThreadListV2OrderedSection(input: {
     ) {
       return false;
     }
-    const pinned = thread.pinnedAt != null;
-    return input.section === "pinned" ? pinned : !pinned;
+    return true;
   });
   const ordered =
     input.section === "pinned"
@@ -690,6 +672,7 @@ export function mergeMobileThreadSearchResults(input: {
       matches: input.matches,
       keyOf: ({ item: { thread } }) =>
         threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      titleOf: ({ item: { thread } }) => thread.title,
       activityAt: ({ item }) => resolveThreadSearchActivityAt(item.thread),
       contextTerms: ({ item }) => input.contextOf(item.thread),
       fromMatch: (match): ThreadListV2SearchListItem => ({
@@ -706,7 +689,7 @@ export function buildThreadListV2Items(input: {
   readonly pendingOrder?: PendingThreadOrder | null;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly searchQuery: string;
-  readonly matchedThreadKeys?: Pick<ReadonlySet<string>, "has">;
+  readonly matches?: ReadonlyMap<string, EnvironmentThreadSearchMatch>;
   readonly searchContextOf?: (thread: EnvironmentThreadShell) => ReadonlyArray<string>;
   /** Environments whose server supports thread.settle/unsettle. A settled
       thread there leaves the pinned block (parity with web), matching the
@@ -746,8 +729,12 @@ export function buildThreadListV2Items(input: {
       : null;
   const query = input.searchQuery.trim();
   const matchesContext = makeThreadSearchContextMatcher(query);
+  const titleStrength = makeThreadSearchTitleStrength(query);
   const searchContextOf = input.searchContextOf ?? threadSearchContextTerms;
-  const aboutThreads = new Set<EnvironmentThreadShell>();
+  const searchOrder = new Map<
+    EnvironmentThreadShell,
+    Parameters<typeof compareThreadSearchOrder>[0]
+  >();
 
   const pinned: EnvironmentThreadShell[] = [];
   const waitingOnYou: EnvironmentThreadShell[] = [];
@@ -761,14 +748,18 @@ export function buildThreadListV2Items(input: {
   for (const thread of groupComparisonThreads(input.threads)) {
     if (thread.archivedAt !== null || thread.lineage.relationshipToParent === "subagent") continue;
     if (query.length > 0) {
-      if (searchContextOf(thread).some(matchesContext)) {
-        aboutThreads.add(thread);
-      } else if (
-        !input.matchedThreadKeys?.has(
-          threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
-        )
-      )
-        continue;
+      const match = input.matches?.get(
+        threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+      );
+      const about =
+        searchContextOf(thread).some(matchesContext) ||
+        (match !== undefined && isThreadSearchMatchAbout(match));
+      if (!about && !match) continue;
+      searchOrder.set(thread, {
+        about,
+        matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(thread.title) : 0),
+        activityAt: resolveThreadSearchActivityAt(thread),
+      });
     }
     const supportsSnooze = input.snoozeEnvironmentIds?.has(thread.environmentId) ?? true;
     // Snooze outranks pinning until the thread wakes.
@@ -823,8 +814,7 @@ export function buildThreadListV2Items(input: {
     ]
       .map((item) => ({
         item,
-        about: aboutThreads.has(item.thread),
-        activityAt: resolveThreadSearchActivityAt(item.thread),
+        ...searchOrder.get(item.thread),
       }))
       .sort(compareThreadSearchOrder)
       .map(({ item }): ThreadListV2Item => {

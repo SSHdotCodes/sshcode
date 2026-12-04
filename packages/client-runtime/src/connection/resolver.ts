@@ -54,6 +54,9 @@ import {
   E2eClient,
   e2ePreparedConnection,
   e2eRoute,
+  plaintextChoiceHostPort,
+  sessionModeConnection,
+  sessionModePin,
   type RelayAddressLookup,
 } from "../e2e/client.ts";
 import { RelayEnvironmentDiscovery } from "../relay/discovery.ts";
@@ -61,12 +64,21 @@ import { RelayEnvironmentDiscovery } from "../relay/discovery.ts";
 export class ConnectionResolver extends Context.Service<
   ConnectionResolver,
   {
+    /**
+     * `plaintext` asks for the route without session mode: the retry after its encrypted
+     * socket could not be made. It is granted on a first use and by the user's choice
+     * (`sessionModeConnection`), and never loosens a pinned environment or one whose server
+     * key this device remembers.
+     */
     readonly prepare: (
       entry: ConnectionCatalogEntry,
+      options?: { readonly plaintext?: true },
     ) => Effect.Effect<PreparedConnection, ConnectionAttemptError>;
     /**
      * Authorizes a socket without the orchestration protocol gate, for hosts
-     * too old to connect normally. Only update RPCs may run over it.
+     * too old to connect normally. Only update RPCs may run over it. That socket is not
+     * encrypted, so on T3 Connect an environment whose server key this device remembers gets
+     * it only by its user's choice; otherwise this fails with `plaintextOffer`.
      */
     readonly prepareForUpdate: (entry: ConnectionCatalogEntry) => Effect.Effect<
       {
@@ -94,6 +106,24 @@ function primarySocketUrl(
   return url.toString();
 }
 
+function toPreparedConnection(
+  authorized: RemoteEnvironmentAuthorization.AuthorizedRemoteEnvironment,
+  target: ConnectionTarget,
+): PreparedConnection & { readonly skipDescriptor?: true } {
+  return {
+    environmentId: authorized.environmentId,
+    label: authorized.label ?? target.label,
+    httpBaseUrl: authorized.httpBaseUrl,
+    socketUrl: authorized.socketUrl,
+    ...(authorized.socketHeaders === undefined ? {} : { socketHeaders: authorized.socketHeaders }),
+    httpAuthorization: authorized.httpAuthorization,
+    target,
+    ...(authorized.descriptor === undefined ? {} : { descriptor: authorized.descriptor }),
+    ...(authorized.fromCachedRelayToken === true ? { fromCachedRelayToken: true as const } : {}),
+    ...(authorized.skipDescriptor === true ? { skipDescriptor: true as const } : {}),
+  };
+}
+
 const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary")(function* () {
   const auth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const presentation = yield* ClientCapabilities.ClientPresentation;
@@ -111,7 +141,7 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
         socketUrl: primarySocketUrl(target, presentation.metadata),
         httpAuthorization: null,
         target,
-      } satisfies PreparedConnection;
+      } satisfies PreparedConnection & { readonly skipDescriptor?: true };
     }
 
     const authorized = yield* remote.authorizeBearer({
@@ -121,10 +151,7 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       bearerToken: bearerToken.value,
       connectionMethod: "direct",
     });
-    return {
-      ...authorized,
-      target,
-    } satisfies PreparedConnection;
+    return toPreparedConnection(authorized, target);
   });
 });
 
@@ -156,7 +183,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         expectedEnvironmentId: target.environmentId,
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
       });
-      return { ...authorized, target } satisfies PreparedConnection;
+      return toPreparedConnection(authorized, target);
     }
     // A learned route borrows the credential of the route it was learned from.
     const credential = yield* credentials.get(credentialConnectionId(target.connectionId)).pipe(
@@ -177,14 +204,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       bearerToken: credential.token,
       connectionMethod: "direct",
     });
-    return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      target,
-    } satisfies PreparedConnection;
+    return toPreparedConnection(authorized, target);
   });
 });
 
@@ -192,18 +212,12 @@ const makeRelayBroker = Effect.fn("clientRuntime.connection.broker.makeRelay")(f
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
 
   return Effect.fnUntraced(
-    function* (target: RelayConnectionTarget) {
+    function* (target: RelayConnectionTarget, plaintextChosen: boolean) {
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
+        ...(plaintextChosen ? { plaintextChosen } : {}),
       });
-      return {
-        environmentId: authorized.environmentId,
-        label: authorized.label,
-        httpBaseUrl: authorized.httpBaseUrl,
-        socketUrl: authorized.socketUrl,
-        httpAuthorization: authorized.httpAuthorization,
-        target,
-      } satisfies PreparedConnection;
+      return toPreparedConnection(authorized, target);
     },
     Effect.withSpan("clientRuntime.connection.broker.relay"),
     withRelayClientTracing,
@@ -260,14 +274,7 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
       bearerToken: prepared.bearerToken,
       connectionMethod: "ssh",
     });
-    return {
-      environmentId: authorized.environmentId,
-      label: authorized.label,
-      httpBaseUrl: authorized.httpBaseUrl,
-      socketUrl: authorized.socketUrl,
-      httpAuthorization: authorized.httpAuthorization,
-      target,
-    } satisfies PreparedConnection;
+    return toPreparedConnection(authorized, target);
   });
 });
 
@@ -280,6 +287,8 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const recentDescriptors = yield* Effect.serviceOption(RecentEnvironmentDescriptors);
   const e2e = yield* Effect.serviceOption(E2eClient);
+  // Session mode's login is proved per handshake by the key that authorized the route.
+  const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
   // A pinned T3 Connect route takes its address from the list discovery already fetched.
   const discovery = yield* Effect.serviceOption(RelayEnvironmentDiscovery);
   const relayAddress: RelayAddressLookup | undefined = Option.isNone(discovery)
@@ -294,8 +303,9 @@ export const make = Effect.gen(function* () {
           }),
         );
 
-  const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
+  const authorizeTarget = Effect.fn("clientRuntime.connection.broker.authorizeTarget")(function* (
     entry: ConnectionCatalogEntry,
+    plaintextChosen = false,
   ) {
     const target: ConnectionTarget = entry.target;
     if ((yield* e2eRoute(e2e, entry, relayAddress)).kind === "encrypted") {
@@ -309,37 +319,51 @@ export const make = Effect.gen(function* () {
       "connection.environment.id": target.environmentId,
       "connection.target.kind": target._tag,
     });
-    const prepared = yield* (() => {
+    return yield* (() => {
       switch (target._tag) {
         case "PrimaryConnectionTarget":
           return primary(target);
         case "BearerConnectionTarget":
           return bearer({ ...entry, target });
         case "RelayConnectionTarget":
-          return relay(target);
+          return relay(target, plaintextChosen);
         case "SshConnectionTarget":
           return ssh({ ...entry, target });
       }
     })();
+  });
+
+  const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
+    entry: ConnectionCatalogEntry,
+    plaintextChosen = false,
+  ) {
+    const { skipDescriptor: _skip, ...prepared } = yield* authorizeTarget(entry, plaintextChosen);
     // Authorizing a direct route has just read this descriptor, so reuse it
     // rather than spend another round trip before the socket opens.
-    const descriptor = yield* fetchRecentRemoteEnvironmentDescriptor(recentDescriptors, {
-      httpBaseUrl: prepared.httpBaseUrl,
-    }).pipe(
-      Effect.mapError(mapRemoteEnvironmentError),
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-    );
-    if (descriptor.environmentId !== target.environmentId) {
+    const descriptor =
+      prepared.descriptor ??
+      (yield* fetchRecentRemoteEnvironmentDescriptor(recentDescriptors, {
+        httpBaseUrl: prepared.httpBaseUrl,
+      }).pipe(
+        Effect.mapError(mapRemoteEnvironmentError),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+      ));
+    if (descriptor.environmentId !== entry.target.environmentId) {
       return yield* environmentMismatchError({
-        expected: target.environmentId,
+        expected: entry.target.environmentId,
         actual: descriptor.environmentId,
       });
     }
-    return { prepared, descriptor };
+    return {
+      prepared: { ...prepared, label: descriptor.label, descriptor } satisfies PreparedConnection,
+      descriptor,
+    };
   });
 
-  const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
+  /** The connection as its pin or its login prepares it, before session mode is considered. */
+  const prepareWithLogin = Effect.fnUntraced(function* (
     entry: ConnectionCatalogEntry,
+    plaintextChosen: boolean,
   ) {
     const route = yield* e2eRoute(e2e, entry, relayAddress);
     if (route.kind === "encrypted" && Option.isSome(e2e)) {
@@ -353,18 +377,82 @@ export const make = Effect.gen(function* () {
       }
       return e2ePreparedConnection(entry, route.address);
     }
-    const { prepared, descriptor } = yield* authorize(entry);
+    const resolved = yield* authorizeTarget(entry, plaintextChosen);
+    const { skipDescriptor, ...prepared } = resolved;
+    if (skipDescriptor === true && prepared.descriptor === undefined) {
+      return {
+        ...prepared,
+        socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      } satisfies PreparedConnection;
+    }
+    const descriptor =
+      prepared.descriptor ??
+      (yield* fetchRecentRemoteEnvironmentDescriptor(recentDescriptors, {
+        httpBaseUrl: prepared.httpBaseUrl,
+      }).pipe(
+        Effect.mapError(mapRemoteEnvironmentError),
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+      ));
+    if (descriptor.environmentId !== entry.target.environmentId) {
+      return yield* environmentMismatchError({
+        expected: entry.target.environmentId,
+        actual: descriptor.environmentId,
+      });
+    }
     const compatibilityError = orchestrationProtocolCompatibilityError(descriptor);
     if (compatibilityError !== null) {
       return yield* compatibilityError;
     }
     return {
       ...prepared,
+      label: descriptor.label,
+      descriptor,
       socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+    } satisfies PreparedConnection;
+  });
+
+  const prepare = Effect.fn("clientRuntime.connection.broker.prepare")(function* (
+    entry: ConnectionCatalogEntry,
+    options?: { readonly plaintext?: true },
+  ) {
+    if (Option.isNone(e2e)) return yield* prepareWithLogin(entry, false);
+    // Read first: a login for an unencrypted socket the user chose has to say so when it is made.
+    const pin = yield* sessionModePin(e2e.value, entry.target);
+    const plain = yield* prepareWithLogin(entry, pin.chosenHostPort !== undefined);
+    return yield* sessionModeConnection(
+      e2e.value,
+      plain,
+      remote.proveSessionHandshake,
+      pin,
+      options?.plaintext === true,
+    );
+  });
+
+  const prepareForUpdate = Effect.fnUntraced(function* (entry: ConnectionCatalogEntry) {
+    if (Option.isNone(e2e)) return yield* authorize(entry);
+    const pin = yield* sessionModePin(e2e.value, entry.target);
+    const authorized = yield* authorize(entry, pin.chosenHostPort !== undefined);
+    if (!pin.remembered) return authorized;
+    const address = authorized.prepared.httpBaseUrl;
+    // The address the user is offered the choice for (`connectWithoutEncryption`).
+    e2e.value.sessionMode.reached(entry.target.environmentId, address);
+    if (
+      pin.chosenHostPort === undefined ||
+      pin.chosenHostPort !== plaintextChoiceHostPort(address)
+    ) {
+      return yield* new ConnectionBlockedError({
+        reason: "unsupported",
+        detail: `${authorized.descriptor.label} connects encrypted over T3 Connect, and its updater can't. Update it on the Mac, or over a direct connection.`,
+        plaintextOffer: true,
+      });
+    }
+    return {
+      ...authorized,
+      prepared: { ...authorized.prepared, plaintextChosen: true as const },
     };
   });
 
-  return ConnectionResolver.of({ prepare, prepareForUpdate: authorize });
+  return ConnectionResolver.of({ prepare, prepareForUpdate });
 });
 
 export const layer = Layer.effect(ConnectionResolver, make);

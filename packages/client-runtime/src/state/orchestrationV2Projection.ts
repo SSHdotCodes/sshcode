@@ -3,6 +3,7 @@ import { isQueuedProviderThreadPlaceholder } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
+  OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
@@ -44,6 +45,14 @@ function entityIndex<T extends { readonly id: unknown }>(items: ReadonlyArray<T>
     entityIndices.set(items, (indices = next));
   }
   return indices.get(id) ?? -1;
+}
+
+/** The same roster index serves stream updates and cards reading the live subagent. */
+export function findProjectedSubagent(
+  subagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+  id: OrchestrationV2Subagent["id"],
+): OrchestrationV2Subagent | undefined {
+  return subagents?.[entityIndex(subagents, id)];
 }
 
 function visibleTurnItemIndex(rows: VisibleTurnItems, id: unknown) {
@@ -369,7 +378,7 @@ export function applyOrchestrationV2ProjectionEvent(
           base.subagents,
           restoreSubagentBodies(
             event.payload,
-            base.subagents.find((subagent) => subagent.id === event.payload.id),
+            findProjectedSubagent(base.subagents, event.payload.id),
           ),
         ),
       };

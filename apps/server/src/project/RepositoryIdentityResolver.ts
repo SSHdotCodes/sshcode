@@ -8,7 +8,9 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import { parseConfiguredRemoteUrls } from "../git/remoteRefs.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -25,6 +27,8 @@ export interface RepositoryIdentityResolverOptions {
   readonly cacheCapacity?: number;
   readonly positiveCacheTtl?: Duration.Input;
   readonly negativeCacheTtl?: Duration.Input;
+  /** Skip spawning `git` when `cwd` does not exist on disk (e.g. pruned worktrees). */
+  readonly verifyDirectoryExists?: boolean;
   readonly refine?: (
     identity: RepositoryIdentity,
   ) => Effect.Effect<RepositoryIdentity, SourceControlProviderError>;
@@ -118,7 +122,13 @@ function buildRepositoryIdentity(input: {
 }
 
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
-  function* (cwd: string) {
+  function* (cwd: string, fileSystem?: FileSystem.FileSystem) {
+    if (fileSystem !== undefined) {
+      const stat = yield* fileSystem.stat(cwd).pipe(Effect.option);
+      if (stat._tag === "None" || stat.value.type !== "Directory") {
+        return null;
+      }
+    }
     const processRunner = yield* ProcessRunner.ProcessRunner;
 
     // git is a real executable on every platform — no cmd.exe shell mode, which
@@ -177,6 +187,9 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   options: RepositoryIdentityResolverOptions = {},
 ) {
   const processRunner = yield* ProcessRunner.ProcessRunner;
+  const fileSystem = options.verifyDirectoryExists
+    ? Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem))
+    : undefined;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
   const refine = options.refine ?? Effect.succeed;
   // Git errors and timeouts resolve to null, so they use the negative TTL like
@@ -192,7 +205,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 
   const repositoryRootCache = yield* Cache.makeWith<string, string | null>(
     (cwd) =>
-      resolveRepositoryIdentityCacheKey(cwd).pipe(
+      resolveRepositoryIdentityCacheKey(cwd, fileSystem).pipe(
         Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
       ),
     { capacity: cacheCapacity, timeToLive },
@@ -232,6 +245,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   });
 });
 
-export const layer = Layer.effect(RepositoryIdentityResolver, make()).pipe(
-  Layer.provide(ProcessRunner.layer),
-);
+export const layer = Layer.effect(
+  RepositoryIdentityResolver,
+  make({ verifyDirectoryExists: true }),
+).pipe(Layer.provide(ProcessRunner.layer));

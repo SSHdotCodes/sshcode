@@ -134,6 +134,8 @@ export default mergeConfig(
       // The server suite exercises sqlite, git, temp worktrees, and orchestration
       // runtimes heavily. Running files in parallel introduces load-sensitive flakes.
       fileParallelism: false,
+      // oxlint-disable-next-line t3code/no-global-process-runtime -- Vite config runs on the test host.
+      fsModuleCache: process.platform === "linux" && !process.env.CI,
       // CI runs the suite as `--shard` runs of equal recorded duration.
       sequence: { sequencer: WeightedShardSequencer },
       // Appended to the root setup, which mergeConfig concatenates.

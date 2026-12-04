@@ -5,7 +5,10 @@ import type {
   ThreadPendingUserInput,
   ThreadUserInputQuestion,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { turnItemIsWorkspacePreparation } from "@t3tools/client-runtime/state/turn-item-presentation";
+import {
+  turnItemIsWithdrawnReply,
+  turnItemIsWorkspacePreparation,
+} from "@t3tools/client-runtime/state/turn-item-presentation";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { isLiveSubagentTurnItem } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
@@ -83,7 +86,7 @@ import {
   formatReadToolLabel,
   formatSearchToolLabel,
 } from "@t3tools/shared/toolActivity";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { formatDuration, formatWorkDuration } from "@t3tools/shared/orchestrationTiming";
 import {
   cardFromToolItem,
   resolveCardLockedState,
@@ -1487,8 +1490,8 @@ function deriveThreadFeedRunFolds(
           ? duration
             ? `You stopped after ${duration}`
             : "You stopped this response"
-          : duration
-            ? `Worked for ${duration}`
+          : elapsedMs !== null
+            ? `Worked for ${formatWorkDuration(elapsedMs)}`
             : "Worked",
     });
   }
@@ -2167,6 +2170,28 @@ export function buildPendingUserInputAnswers(
   return Object.fromEntries(entries);
 }
 
+/** Restores the wire values of a queued answer, including a multi-select custom answer. */
+export function restorePendingUserInputAnswer(
+  question: ThreadUserInputQuestion,
+  answer: unknown,
+): PendingUserInputDraftAnswer | undefined {
+  if (
+    typeof answer !== "string" &&
+    !(Array.isArray(answer) && answer.every((value): value is string => typeof value === "string"))
+  )
+    return undefined;
+  const values = typeof answer === "string" ? [answer] : answer;
+  const selectedOptionValues = normalizeSelectedOptionValues(question, values);
+  const customAnswer =
+    question.allowCustomAnswer === false
+      ? undefined
+      : values.find((value) => resolvePendingUserInputOptionValue(question, value) === null);
+  return {
+    ...(selectedOptionValues.length > 0 ? { selectedOptionValues } : {}),
+    ...(customAnswer !== undefined ? { customAnswer } : {}),
+  };
+}
+
 // Item appends keep the immutable control-plane arrays. Release their indexes with the arrays.
 function indexBy<T, K>(key: (value: T) => K) {
   const cache = new WeakMap<ReadonlyArray<T>, Map<K, T>>();
@@ -2278,7 +2303,7 @@ export function buildThreadFeed(
     if (boardNote?.routine) continue;
     const row = boardNote === undefined ? sourceRow : boardNoteRow(sourceRow, boardNote);
     const item = row.item;
-    if (turnItemIsWorkspacePreparation(item)) continue;
+    if (turnItemIsWorkspacePreparation(item) || turnItemIsWithdrawnReply(item)) continue;
     if (resumedRestartNotices.has(item.id) || repeatedSecretNotices.has(item.id)) continue;
     if (
       item.type === "user_input_request" &&

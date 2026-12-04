@@ -9,7 +9,7 @@ const state = vi.hoisted(() => ({
   perform: vi.fn(),
 }));
 
-vi.mock("~/state/entities", () => ({ useServerConfigs: () => new Map() }));
+vi.mock("~/state/entities", () => ({ useServerConfig: () => null }));
 vi.mock("~/state/pullRequests", () => ({ pullRequestEnvironment: {} }));
 vi.mock("~/hooks/useLiveRefresh", () => ({ useLiveRefresh: () => {} }));
 vi.mock("~/state/query", () => ({

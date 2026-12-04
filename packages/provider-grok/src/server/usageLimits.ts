@@ -1,3 +1,5 @@
+import type { GrokSettings } from "../settings.ts";
+import { grokProbeEnvironment, runGrokCliCommand } from "./probeEnvironment.ts";
 import { resolveGrokHomePath } from "./home.ts";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -20,7 +22,7 @@ const GrokCredentials = Schema.Record(
   Schema.Struct({
     key: Schema.optional(Schema.String),
     auth_mode: Schema.optional(Schema.String),
-    email: Schema.optional(Schema.String),
+    email: Schema.optional(Schema.NullOr(Schema.String)),
   }),
 );
 const decodeCredentials = Schema.decodeEffect(Schema.fromJsonString(GrokCredentials));
@@ -65,7 +67,15 @@ export function grokUsageResponseToLimits(
     // mid-turn windows that could have recovered it.
     return makeUsageLimits({ checkedAt, windows: [] });
   }
-  const period = response.config?.currentPeriod;
+  return subscriptionLimits(checkedAt, usedPercent, response.config?.currentPeriod);
+}
+
+function subscriptionLimits(
+  checkedAt: string,
+  usedPercent: number,
+  period: NonNullable<typeof GrokUsageResponse.Type.config>["currentPeriod"],
+  limited?: boolean,
+) {
   const periodType = period?.type?.replace(/^USAGE_PERIOD_TYPE_/, "");
   const kind = periodType === "WEEKLY" ? "weekly" : periodType === "MONTHLY" ? "monthly" : "other";
   const reset = period?.end ? DateTime.make(period.end) : Option.none();
@@ -89,6 +99,7 @@ export function grokUsageResponseToLimits(
     kind,
     label: kind === "weekly" ? "Weekly" : kind === "monthly" ? "Monthly" : "Subscription",
     usedPercent: clampPercent(usedPercent),
+    ...(limited === undefined ? {} : { limited }),
     ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
     ...(Option.isSome(reset) ? { resetsAt: DateTime.formatIso(reset.value) } : {}),
   };
@@ -164,15 +175,11 @@ const readGrokCredential = Effect.fn("readGrokCredential")(function* (
  * Reads the default grok.com login once and reports its usage limits along with
  * its email, so the email always names the account whose quota was read.
  */
-export const readGrokAccount = Effect.fn("readGrokAccount")(function* (
+export const readLegacyGrokAccount = Effect.fn("readLegacyGrokAccount")(function* (
   environment: NodeJS.ProcessEnv = process.env,
 ) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
-  const probeFailed = makeUnavailableUsageLimits({
-    checkedAt,
-    reason: "probeFailed",
-    message: "Grok could not read usage limits.",
-  });
+  const probeFailed = failedUsageLimits(checkedAt);
   const credential = yield* Effect.option(
     readGrokCredential(environment).pipe(Effect.timeout("10 seconds")),
   );
@@ -197,4 +204,83 @@ export const readGrokAccount = Effect.fn("readGrokAccount")(function* (
     Effect.orElseSucceed(() => probeFailed),
   );
   return { email, usageLimits };
+});
+
+const failedUsageLimits = (checkedAt: string) =>
+  makeUnavailableUsageLimits({
+    checkedAt,
+    reason: "probeFailed",
+    message: "Grok could not read usage limits.",
+  });
+
+const decodeCliUsage = Schema.decodeOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      status: Schema.Literals(["ok", "partial"]),
+      period: Schema.String,
+      usedPercent: Schema.Finite,
+      resetsAt: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
+  ),
+);
+
+const decodeIdentity = Schema.decodeOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      isAuthenticated: Schema.Literal(true),
+      userInfo: Schema.Struct({ email: Schema.String }),
+    }),
+  ),
+);
+
+export const readGrokAccount = Effect.fn("readGrokAccount")(function* (
+  settings: Pick<GrokSettings, "binaryPath">,
+  environment: NodeJS.ProcessEnv,
+) {
+  const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const probe = (args: ReadonlyArray<string>) =>
+    runGrokCliCommand(settings, args, grokProbeEnvironment(environment)).pipe(
+      Effect.timeout("15 seconds"),
+      Effect.option,
+    );
+  const usage = yield* probe(["usage", "--json"]);
+  if (
+    Option.isSome(usage) &&
+    usage.value.code !== 0 &&
+    /(?:unrecognized subcommand|unknown (?:sub)?command) ['"`]usage['"`]|(?:unexpected argument|unknown (?:argument|option)) ['"`]--json['"`]/i.test(
+      usage.value.stderr,
+    )
+  ) {
+    return yield* readLegacyGrokAccount(environment);
+  }
+
+  const identity = yield* probe(["whoami", "--format", "json"]);
+  const email = Option.getOrUndefined(
+    identity.pipe(
+      Option.filter((result) => result.code === 0),
+      Option.flatMap((result) => decodeIdentity(result.stdout)),
+      Option.map((body) => body.userInfo.email.trim()),
+      Option.filter((value) => value.length > 0),
+    ),
+  );
+  const quota = usage.pipe(
+    Option.filter((result) => result.code === 0),
+    Option.flatMap((result) => decodeCliUsage(result.stdout)),
+  );
+  // Pay-as-you-go and the subscription are independent. A partial billing reply
+  // can still carry a complete subscription window.
+  if (Option.isNone(quota)) return { email, usageLimits: failedUsageLimits(checkedAt) };
+  const { usedPercent, period, resetsAt } = quota.value;
+  return {
+    email,
+    usageLimits: subscriptionLimits(
+      checkedAt,
+      usedPercent,
+      {
+        type: period.toUpperCase(),
+        ...(resetsAt ? { end: resetsAt } : {}),
+      },
+      usedPercent >= 100,
+    ),
+  };
 });

@@ -508,13 +508,14 @@ describe("AgentAwarenessRelay", () => {
     }),
   );
 
-  it.effect("retries a failed final state without another thread event", () =>
+  it.effect.each([
+    () => new Response("relay unavailable", { status: 503 }),
+    () => Response.json({ ok: false, deliveries: [] }),
+  ])("retries a failed final state without another thread event (%#)", (reject) =>
     Effect.gen(function* () {
       const { relay, currentShell, shellReads, publications } = yield* makeTestRelay({
         respond: (attempt) =>
-          attempt === 2
-            ? new Response("relay unavailable", { status: 503 })
-            : Response.json({ ok: true, deliveries: [] }),
+          attempt === 2 ? reject() : Response.json({ ok: true, deliveries: [] }),
       });
       yield* relay.publishThread(THREAD_ID);
       yield* Ref.set(

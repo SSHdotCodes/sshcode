@@ -20,7 +20,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { Atom } from "effect/reactivity";
 
 import { writeFileAtomically } from "../lib/atomic-file";
@@ -219,13 +219,17 @@ function withReferencedContextFiles(
   };
 }
 
+type ComposerDraftContextHistoryFiles = Map<
+  string,
+  { attachment: FileBackedComposerAttachment; release: () => void }
+>;
+// A native cut leaves its file only in undo history; a paste must still find it there.
+const contextHistoryFiles = new Map<ComposerDraftContextHistoryFiles, EnvironmentId>();
+
 /** Retains file bytes while native text undo can restore their references. */
-export function createComposerDraftContextHistory() {
+export function createComposerDraftContextHistory(environmentId?: EnvironmentId) {
   const restoreContext = createComposerContextHistory();
-  const files = new Map<
-    string,
-    { attachment: FileBackedComposerAttachment; release: () => void }
-  >();
+  const files: ComposerDraftContextHistoryFiles = new Map();
   return {
     restore(text: string, draft: ComposerDraft) {
       for (const attachment of draft.attachments) {
@@ -243,6 +247,8 @@ export function createComposerDraftContextHistory() {
           });
         }
       }
+      if (environmentId !== undefined && files.size > 0)
+        contextHistoryFiles.set(files, environmentId);
       const limit = Math.max(COMPOSER_CONTEXT_MAX_RECORDS, draft.attachments.length);
       while (files.size > limit) {
         const oldest = files.keys().next().value!;
@@ -270,6 +276,7 @@ export function createComposerDraftContextHistory() {
     dispose() {
       for (const file of files.values()) file.release();
       files.clear();
+      contextHistoryFiles.delete(files);
     },
   };
 }
@@ -899,10 +906,22 @@ export function findLocalComposerClipboardAttachment(
     const attachment = draft.attachments.find((entry) => entry.id === id);
     if (attachment) return attachment;
   }
-  return queuedMessages
+  const queued = queuedMessages
     .filter((message) => message.environmentId === environmentId)
     .flatMap((message) => message.attachments)
     .find((attachment) => attachment.id === id);
+  if (queued) return queued;
+  for (const [files, source] of contextHistoryFiles) {
+    if (source !== environmentId) continue;
+    for (const { attachment } of files.values()) {
+      if (
+        attachment.id === id ||
+        (attachment.uploadEnvironmentId === environmentId && attachment.uploadedAttachmentId === id)
+      )
+        return attachment;
+    }
+  }
+  return undefined;
 }
 
 function composerAttachmentFileUris(attachment: DraftComposerAttachment): ReadonlyArray<string> {
@@ -2171,11 +2190,23 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
 }
 
 export function useComposerDraft(draftKey: string | null): ComposerDraft {
-  const drafts = useAtomValue(composerDraftsAtom);
+  const raw = useAtomValue(composerDraftsAtom, (drafts) =>
+    draftKey ? drafts[draftKey] : undefined,
+  );
   useEffect(() => {
     ensureComposerDraftsLoaded();
   }, []);
-  return draftKey ? normalizeDraft(drafts[draftKey]) : EMPTY_DRAFT;
+  return useMemo(() => (draftKey ? normalizeDraft(raw) : EMPTY_DRAFT), [draftKey, raw]);
+}
+
+export function useComposerDraftHasText(draftKey: string | null): boolean {
+  const hasText = useAtomValue(composerDraftsAtom, (drafts) =>
+    draftKey ? (drafts[draftKey]?.text.trim().length ?? 0) > 0 : false,
+  );
+  useEffect(() => {
+    ensureComposerDraftsLoaded();
+  }, []);
+  return hasText;
 }
 
 export function useStickyComposerModelSelection(): ModelSelection | null {

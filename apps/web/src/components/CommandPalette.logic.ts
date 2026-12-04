@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
 import type { CommandPaletteLinkedThreads } from "../commandPaletteBus";
 import {
@@ -15,6 +16,7 @@ import {
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
+  makeThreadSearchTitleStrength,
 } from "@t3tools/shared/threadSearch";
 import type { SidebarThreadSortOrder } from "@t3tools/contracts/settings";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
@@ -39,7 +41,7 @@ export function buildLinkedThreadActionItems(
   return input.threads.map((thread) => ({
     kind: "action",
     value: `thread:${input.environmentId}:${thread.id}`,
-    title: thread.title || "Untitled chat",
+    title: thread.title ? displayThreadTitle(thread.title) : "Untitled chat",
     description: thread.archivedAt === null ? "Linked chat" : "Archived chat",
     searchTerms: [input.query, thread.title],
     icon: input.icon,
@@ -131,6 +133,7 @@ export function reduceCommandPaletteUiState(
 
 export interface CommandPaletteThreadContentMatch {
   readonly about?: boolean;
+  readonly matchStrength?: number;
   readonly activityAt?: string;
   readonly messageCreatedAt?: string | null;
   readonly archived?: boolean;
@@ -409,7 +412,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
           // Last so pasted IDs never outrank title matches for shared substrings.
           thread.id,
         ],
-        title: thread.title,
+        title: displayThreadTitle(thread.title),
 
         activityAt,
         searchRecency: Date.parse(activityAt),
@@ -610,10 +613,12 @@ export function filterCommandPaletteGroups(input: {
         rank: number;
         fuzzyScore: number;
         about: boolean;
+        matchStrength: number;
         activityAt: string | null;
       }> = [];
       const matchesContext = makeThreadSearchContextMatcher(searchQuery);
       const isThreadGroup = group.value === "threads-search";
+      const titleStrength = isThreadGroup ? makeThreadSearchTitleStrength(searchQuery) : undefined;
       for (const [index, item] of group.items.entries()) {
         const data = itemSearchData(item);
         const contentMatch =
@@ -639,6 +644,9 @@ export function filterCommandPaletteGroups(input: {
           rank: contentMatch ? Math.max(literalRank, 800) : fuzzyScore === null ? literalRank : 950,
           fuzzyScore: fuzzyScore ?? 0,
           about,
+          matchStrength:
+            (contentMatch ? item.threadContentMatch?.matchStrength : undefined) ??
+            (titleStrength && about ? 1 + titleStrength(item.searchTerms[0] ?? "") : 0),
           activityAt:
             item.activityAt ??
             item.threadContentMatch?.activityAt ??
@@ -786,11 +794,11 @@ export function buildRootGroups(input: {
 export function getCommandPaletteInputPlaceholder(mode: CommandPaletteMode): string {
   switch (mode) {
     case "root":
-      return "Search commands, projects, and chats...";
+      return "Search commands, projects, and chats…";
     case "root-browse":
       return "Enter project path (e.g. ~/projects/my-app)";
     case "submenu":
-      return "Search...";
+      return "Search…";
     case "submenu-browse":
       return "Enter path (e.g. ~/projects/my-app)";
   }

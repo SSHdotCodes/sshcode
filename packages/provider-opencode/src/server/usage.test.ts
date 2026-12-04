@@ -223,6 +223,10 @@ describe("readOpenCodeUsage", () => {
       const legacy = path.join(dir, "storage", "message", message.sessionID);
       yield* fileSystem.makeDirectory(legacy, { recursive: true });
       yield* fileSystem.writeFileString(path.join(legacy, "msg-1.json"), JSON.stringify(message));
+      const mainThreadStatements = yield* Effect.acquireRelease(
+        Effect.sync(() => vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
       const first = yield* readOpenCodeUsage(dir, 0);
       assert.isFalse(first.error);
       const records = first.files.flatMap((file) => file.records);
@@ -247,6 +251,10 @@ describe("readOpenCodeUsage", () => {
         ["opencode:msg-2"],
       );
       assert.isAbove(Number((yield* fileSystem.stat(path.join(dir, "opencode.db-wal"))).size), 0);
+      assert.isFalse(
+        mainThreadStatements.mock.calls.some(([sql]) => /\bFROM message\b/i.test(sql)),
+        "WAL history reads must run off the server event loop",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

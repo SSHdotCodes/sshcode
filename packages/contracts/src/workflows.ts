@@ -236,7 +236,7 @@ export const WorkflowRun = Schema.Struct({
   /** The definition as it was at start; later edits never change a running run. */
   snapshot: WorkflowDefinition,
   task: Text(20_000),
-  /** `chat`: an existing chat used the workflow and leads it; it stays in the normal list. */
+  /** `chat`: an existing chat used the workflow and leads it. Either way the lead stays in the normal list. */
   origin: Schema.Literals(["workflows", "chat"]),
   leadThreadId: ThreadId,
   status: WorkflowRunStatus,

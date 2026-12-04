@@ -1,10 +1,40 @@
 import { expect, it } from "vite-plus/test";
 import {
+  compareThreadSearchOrder,
   findThreadSearchOccurrences,
   focusThreadSearchSnippet,
+  makeThreadSearchTitleStrength,
   splitThreadSearchExcerpt,
   splitThreadSearchText,
 } from "./threadSearch.ts";
+
+it("counts distinct folded title words, with prefixes for terms of three or more letters", () => {
+  const titleStrength = makeThreadSearchTitleStrength("FIND black hole prompt prompt");
+  expect(titleStrength("Find the Prompt for Bhbench")).toBe(2);
+  expect(titleStrength("Build a Black Hole Simulation")).toBe(2);
+  expect(titleStrength("Only prómpting and prompt")).toBe(1);
+  expect(titleStrength("Black Hole Prompt Finder")).toBe(4);
+  expect(titleStrength("Find black hole prompt prompt today")).toBe(5);
+  expect(makeThreadSearchTitleStrength("a prompt")("An introduction to prompting")).toBe(1);
+  expect(makeThreadSearchTitleStrength("prompt")("A prompt")).toBe(0);
+});
+
+it("orders about chats, title strength, keyword hits and semantic hits before recency", () => {
+  const results = [
+    { title: "AI Tracker Bot megathread", matchStrength: 0, activityAt: "2026-12-02" },
+    { title: "SSHCode megathread", matchStrength: 1, activityAt: "2026-12-02" },
+    { title: "Build a Black Hole Simulation", matchStrength: 3, activityAt: "2026-11-24" },
+    { title: "Find the Prompt for Bhbench", matchStrength: 3, activityAt: "2026-11-25" },
+    { title: "Benchmark Notes", about: true, matchStrength: 1, activityAt: "2026-11-24" },
+  ];
+  expect(results.sort(compareThreadSearchOrder).map(({ title }) => title)).toEqual([
+    "Benchmark Notes",
+    "Find the Prompt for Bhbench",
+    "Build a Black Hole Simulation",
+    "SSHCode megathread",
+    "AI Tracker Bot megathread",
+  ]);
+});
 
 it("highlights accented title words with original UTF-16 ranges", () => {
   const text = "😀 Café and Cafe\u0301";

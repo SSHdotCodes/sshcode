@@ -2483,6 +2483,8 @@ describe("AcpAdapterV2", () => {
             ? {
                 class: "authentication_error",
                 message: "Missing Authentication header",
+                summary:
+                  "The provider could not sign you in, so sign in again or check your API key before retrying.",
                 code: "-32000",
                 retryable: false,
               }

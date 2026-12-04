@@ -1,18 +1,25 @@
-import { useEffect, useMemo, useState } from "react";
-import { Pressable, View } from "react-native";
-import { ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { startTransition, useEffect, useMemo, useOptimistic, useState } from "react";
+import { Alert, Pressable, View } from "react-native";
+import { ProviderInstanceId, type ServerProvider, type ServerSettings } from "@t3tools/contracts";
 import { betterPlanTip, type PlanTip as PlanTipData } from "@t3tools/shared/planTip";
 import {
+  chatAccountTipState,
   nextPlanTipDisplay,
   planTipCopy,
   planTipKey,
   runningChatAccountTip,
+  type AccountTipThread,
   type PlanTipDisplay,
 } from "@t3tools/client-runtime/plan-tip";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
 import { useCoarseNow } from "../../lib/useCoarseNow";
+import { serverEnvironment } from "../../state/server";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
 
 const shownPairs = new Set<string>();
 
@@ -40,30 +47,32 @@ export function PlanTip(props: {
   providers: ReadonlyArray<ServerProvider>;
   selection: { instanceId: string; model: string };
   blocked: boolean;
-  /**
-   * Set for a chat that already runs. Its tip appears only when the chat's account is nearly
-   * out and another has room, stays until closed, and closing is remembered for the chat.
-   */
-  running?:
-    | {
-        readonly dismissed: boolean;
-        readonly onDismiss: () => void;
-        /** Leaves out accounts this chat could not run its model on. */
-        readonly accepts?: (provider: ServerProvider, model: string) => boolean;
-      }
-    | undefined;
+  /** Existing chats use a durable, per-chat dismissal. Draft tips are temporary. */
+  thread?: AccountTipThread | undefined;
+  settings?: ServerSettings | undefined;
   onSelect: (instanceId: ProviderInstanceId, model: string) => void;
 }) {
-  const running = props.running;
+  const { thread, settings } = props;
+  const [closingChat, setClosingChat] = useOptimistic<string | null>(null);
+  const dismissAccountTip = useAtomCommand(threadEnvironment.updateMetadata, "dismiss account tip");
+  const dismissLegacyTip = useAtomCommand(serverEnvironment.updateSettings, "dismiss account tip");
+  const config = useAtomValue(serverEnvironment.configValueAtom(thread?.environmentId ?? null));
+  const capabilities = config?.environment.capabilities;
+  const supportsMetadata = capabilities?.threadAccountTipDismissal;
+  const running = useMemo(
+    () => (thread === undefined ? null : chatAccountTipState(thread, settings)),
+    [settings, thread],
+  );
   const now = useCoarseNow();
   const tip = useMemo(
     () => (running ? null : betterPlanTip(props.providers, props.selection, { now })),
     [now, props.providers, props.selection, running],
   );
   const accepts = running?.accepts;
+  const dismissed = running?.dismissed === true || closingChat === props.chatKey;
   const runningTip = useMemo(
     () =>
-      running && !running.dismissed
+      running && !dismissed
         ? runningChatAccountTip(
             props.providers,
             props.selection,
@@ -71,7 +80,7 @@ export function PlanTip(props: {
             accepts ? (provider) => accepts(provider, props.selection.model) : undefined,
           )
         : null,
-    [accepts, now, props.providers, props.selection, running],
+    [accepts, dismissed, now, props.providers, props.selection, running],
   );
   const { visible, dismiss } = usePlanTip(props.chatKey, tip, props.blocked);
   const copy =
@@ -87,8 +96,26 @@ export function PlanTip(props: {
         : null;
   if (copy === null) return null;
   const close = () => {
-    if (runningTip !== null) running?.onDismiss();
-    else dismiss();
+    if (thread === undefined) {
+      dismiss();
+      return;
+    }
+    startTransition(async () => {
+      setClosingChat(props.chatKey);
+      const result =
+        supportsMetadata === true
+          ? await dismissAccountTip({
+              environmentId: thread.environmentId,
+              input: { threadId: thread.id, accountTipDismissed: true },
+            })
+          : await dismissLegacyTip({
+              environmentId: thread.environmentId,
+              input: { patch: { dismissAccountTipForThread: thread.id } },
+            });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        Alert.alert("Couldn't dismiss the tip");
+      }
+    });
   };
   return (
     <View className="mb-2 flex-row items-center gap-2 rounded-2xl border border-border bg-card px-3 py-1">

@@ -17,6 +17,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
   private lastChangeAt = 0;
   private saving = false;
   private disposed = false;
+  private retryFailedWrite = false;
 
   constructor(private readonly options: FileSaveCoordinatorOptions<A, E>) {}
 
@@ -31,6 +32,7 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
 
   dispose(): void {
     this.disposed = true;
+    this.retryFailedWrite = this.saving;
     this.clearTimer();
     if (this.latestRevision > 0) void this.persistLatest();
   }
@@ -67,7 +69,9 @@ export class FileSaveCoordinator<A = unknown, E = unknown> {
     }
 
     this.saving = false;
-    if (revision === this.latestRevision) {
+    const retry = this.retryFailedWrite && !succeeded;
+    this.retryFailedWrite = false;
+    if (revision === this.latestRevision && !retry) {
       if (confirmed) this.options.onPendingChange(false);
       return;
     }

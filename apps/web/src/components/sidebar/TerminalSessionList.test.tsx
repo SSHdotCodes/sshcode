@@ -251,6 +251,21 @@ it("waits for the host config before asking for sessions", async () => {
   expect(queried.sessions).toBe(0);
 });
 
+it("asks a signed-out user to sign in, and keeps other failures in the server's words", async () => {
+  queried.sessionsError = "Sign in to Claude Code in the CLI to use Remote Control.";
+  await render();
+  expect(container!.textContent).toContain("Sign in to Claude Code to see sessions");
+  expect(container!.textContent).not.toContain("Fixture Mac:");
+  expect(button("Try again")).toBeTruthy();
+  act(() => root?.unmount());
+  container?.remove();
+
+  queried.sessionsError = "Claude Remote Control returned HTTP 500. Try again.";
+  await render();
+  expect(container!.textContent).toContain("Claude Remote Control returned HTTP 500. Try again.");
+  expect(container!.textContent).not.toContain("Sign in to Claude Code to see sessions");
+});
+
 it("navigates to a full chat, renders history and streamed text, and controls the CLI", async () => {
   queried.sessionsData = [{ ...session, working: true }];
   queried.watchData = { ...transcript, working: true };
@@ -331,7 +346,7 @@ it("reloads directly into the chat, sends with Enter, and offers a way back on d
   await stream({ type: "status", phase: "disconnected", working: false });
   expect(container!.textContent).toContain("Disconnected.");
   expect(button("Send").disabled).toBe(true);
-  await act(async () => button("Back to Terminal sessions").click());
+  await act(async () => button("Back to Remote sessions").click());
   expect(router.state.location.pathname).toBe("/terminal");
   expect(container!.textContent).toContain("Choose a terminal session.");
   expect(container!.querySelector("textarea")).toBeNull();

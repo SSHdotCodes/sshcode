@@ -21,8 +21,8 @@ export function WorkspaceEmptyDetail(props: {
       {props.onAddConnection ? (
         <View className="w-full max-w-[430px]">
           <EmptyState
-            title="No environments connected"
-            detail="Add an environment to load projects and start coding sessions."
+            title="No computer connected"
+            detail="Add your Mac to see its chats."
             variant="plain"
             action={
               <MaterialFloatingActionButton

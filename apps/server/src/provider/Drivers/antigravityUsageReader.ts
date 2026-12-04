@@ -421,6 +421,43 @@ interface CachedDatabase {
   readonly data: Effect.Success<ReturnType<typeof readDatabase>>;
 }
 
+interface MergedFileEntry {
+  readonly root: string;
+  readonly path: string;
+  readonly maxTimestampMs: number;
+  readonly records: readonly UsageRecord[];
+}
+
+interface MergedCacheEntry {
+  readonly walkErrors: readonly string[];
+  readonly items: ReadonlyArray<{
+    readonly root: string;
+    readonly path: string;
+    readonly canonical: string;
+    readonly fingerprint: string;
+  }>;
+  readonly files: readonly MergedFileEntry[];
+}
+
+const nameCollator = new Intl.Collator();
+const mergedUsageCache = new WeakMap<Map<string, CachedDatabase>, MergedCacheEntry>();
+
+function filterMergedFiles(
+  mergedFiles: readonly MergedFileEntry[],
+  sinceMs: number,
+): Array<{ root: string; path: string; records: UsageRecord[] }> {
+  return mergedFiles.map((file) => {
+    if (file.records.length === 0 || file.maxTimestampMs < sinceMs) {
+      return { root: file.root, path: file.path, records: [] };
+    }
+    const records: UsageRecord[] = [];
+    for (const record of file.records) {
+      if (record.timestampMs >= sinceMs) records.push(record);
+    }
+    return { root: file.root, path: file.path, records };
+  });
+}
+
 /**
  * Parsed databases keyed by canonical path. An entry is reused only while both
  * the database and its `-wal` sidecar keep the same size, mtime and ctime: new
@@ -432,7 +469,7 @@ export const makeAntigravityUsageCache = () => new Map<string, CachedDatabase>()
 /**
  * Reads and merges aliases across every configured Antigravity store before date
  * filtering. With a cache, databases unchanged since the previous read are not
- * decoded again.
+ * decoded again, and unchanged store sets reuse their merged result directly.
  */
 export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* (
   conversationsDirectories: string | readonly string[],
@@ -445,14 +482,178 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     typeof conversationsDirectories === "string"
       ? [conversationsDirectories]
       : conversationsDirectories;
-  const files: Array<{ root: string; path: string; records: UsageRecord[] }> = [];
   const errors: string[] = [];
+  const visited = new Set<string>();
+  const discovered: Array<{
+    readonly root: string;
+    readonly path: string;
+    readonly canonical: string;
+  }> = [];
+  const readDbSemaphore = yield* Semaphore.make(4);
+  const statPair = (path: string) =>
+    Effect.tryPromise(async () => {
+      const [stat, wal] = await Promise.all([
+        NodeFSP.stat(path),
+        NodeFSP.stat(`${path}-wal`).catch(() => null),
+      ]);
+      const part = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      const walPart = wal === null ? "-" : `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
+      return { mtimeMs: stat.mtimeMs, fingerprint: `${part}/${walPart}` };
+    });
+  const readUncachedFile = Effect.fn("readAntigravityUsage.readFile")(function* (
+    path: string,
+    canonical: string,
+    fingerprint: string,
+    mtimeMs: number,
+  ) {
+    const data = yield* readDbSemaphore.withPermit(
+      readDatabase(path, pathService.basename(path, ".db"), mtimeMs).pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
+      ),
+    );
+    cache?.set(canonical, { fingerprint, data });
+    return data;
+  });
+  const walk = (directory: string, root: string): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const entries = yield* Effect.tryPromise(() =>
+        NodeFSP.readdir(directory, { withFileTypes: true }),
+      ).pipe(
+        Effect.catch((cause) => {
+          const error = cause.cause;
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+            errors.push(directory);
+          }
+          return Effect.succeed(null);
+        }),
+      );
+      if (entries === null) return;
+      const relevant = entries.filter(
+        (entry) =>
+          !entry.isSymbolicLink() &&
+          (entry.isDirectory() ||
+            (entry.isFile() && entry.name.endsWith(".db")) ||
+            (!entry.isDirectory() && !entry.isFile())),
+      );
+      relevant.sort((a, b) => nameCollator.compare(a.name, b.name));
+      // Resolve the directory once instead of running realpath() on every .db file.
+      // Symlink entries are skipped below, so joining onto canonicalDir matches realpath(file).
+      let canonicalDir: string | undefined;
+      for (const entry of relevant) {
+        const path = pathService.join(directory, entry.name);
+        let isDir = entry.isDirectory();
+        let isFile = entry.isFile();
+        if (!isDir && !isFile) {
+          // Fallback for filesystems where dirent d_type is DT_UNKNOWN.
+          const info = yield* Effect.tryPromise(() => NodeFSP.lstat(path)).pipe(
+            Effect.orElseSucceed(() => null),
+          );
+          if (info === null || info.isSymbolicLink()) continue;
+          isDir = info.isDirectory();
+          isFile = info.isFile();
+        }
+        if (isDir) {
+          yield* walk(path, root);
+        } else if (isFile && entry.name.endsWith(".db")) {
+          if (canonicalDir === undefined) {
+            canonicalDir = yield* fileSystem
+              .realPath(directory)
+              .pipe(Effect.orElseSucceed(() => directory));
+          }
+          const canonical = pathService.join(canonicalDir, entry.name);
+          if (visited.has(canonical)) continue;
+          visited.add(canonical);
+          discovered.push({ root, path, canonical });
+        }
+      }
+    });
+  for (const root of roots) yield* walk(root, root);
+  const walkErrors = errors.slice();
+  // Fingerprint and read discovered databases concurrently while preserving
+  // exact sorted discovery order for model learning and alias merging.
+  const loaded = yield* Effect.forEach(
+    discovered,
+    ({ root, path, canonical }) =>
+      Effect.gen(function* () {
+        const { mtimeMs, fingerprint } = yield* statPair(path);
+        const cached = cache?.get(canonical);
+        if (cached?.fingerprint === fingerprint) {
+          return {
+            root,
+            path,
+            canonical,
+            fingerprint: fingerprint as string | null,
+            data: cached.data,
+            fromCache: true,
+            error: null as string | null,
+          };
+        }
+        const data = yield* readUncachedFile(path, canonical, fingerprint, mtimeMs);
+        return {
+          root,
+          path,
+          canonical,
+          fingerprint: fingerprint as string | null,
+          data,
+          fromCache: false,
+          error: null as string | null,
+        };
+      }).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            root,
+            path,
+            canonical,
+            fingerprint: null as string | null,
+            data: null,
+            fromCache: false,
+            error: path as string | null,
+          }),
+        ),
+      ),
+    { concurrency: 64 },
+  );
+  if (cache !== undefined) {
+    for (const key of cache.keys()) if (!visited.has(key)) cache.delete(key);
+    const prevMerged = mergedUsageCache.get(cache);
+    if (
+      prevMerged !== undefined &&
+      prevMerged.walkErrors.length === walkErrors.length &&
+      prevMerged.walkErrors.every((entry, index) => entry === walkErrors[index]) &&
+      prevMerged.items.length === loaded.length &&
+      loaded.every((item, index) => {
+        const previous = prevMerged.items[index]!;
+        return (
+          item.fromCache &&
+          item.error === null &&
+          item.fingerprint === previous.fingerprint &&
+          item.canonical === previous.canonical &&
+          item.root === previous.root &&
+          item.path === previous.path
+        );
+      })
+    ) {
+      return { files: filterMergedFiles(prevMerged.files, sinceMs), errors };
+    }
+  }
+  const mergedFiles: Array<{
+    root: string;
+    path: string;
+    maxTimestampMs: number;
+    records: UsageRecord[];
+  }> = [];
   const models = new Map<number, string | null>();
   const pending: Array<{ data: NonNullable<CachedDatabase["data"]>; fileIndex: number }> = [];
   const identities = new Map<string, number>();
-  const groups: Array<
-    UsageCandidate & { parent: number; size: number; owner: number; fileIndex: number }
-  > = [];
+  const groups: Array<{
+    record: UsageRecord;
+    modelQuality: number;
+    timestampQuality: number;
+    parent: number;
+    size: number;
+    owner: number;
+    fileIndex: number;
+  }> = [];
   const find = (index: number): number => {
     let root = index;
     while (groups[root]!.parent !== root) root = groups[root]!.parent;
@@ -505,121 +706,47 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
     source.parent = a;
     return a;
   };
-  const append = (candidate: UsageCandidate, fileIndex: number) => {
+  const append = (
+    candidate: UsageCandidate,
+    model: string,
+    modelQuality: number,
+    fileIndex: number,
+  ) => {
     const index = groups.length;
-    groups.push({ ...candidate, parent: index, size: 1, owner: index, fileIndex });
+    const record =
+      model === candidate.record.model ? candidate.record : { ...candidate.record, model };
+    groups.push({
+      record,
+      modelQuality,
+      timestampQuality: candidate.timestampQuality,
+      parent: index,
+      size: 1,
+      owner: index,
+      fileIndex,
+    });
     for (const key of candidate.keys) {
       const existing = identities.get(key);
       if (existing !== undefined) merge(index, existing);
       identities.set(key, index);
     }
   };
-  const visited = new Set<string>();
-  const discovered: Array<{
-    readonly root: string;
-    readonly path: string;
-    readonly canonical: string;
-  }> = [];
-  const readDbSemaphore = yield* Semaphore.make(4);
-  const fingerprintOf = (file: string) =>
-    Effect.tryPromise(() => NodeFSP.stat(file)).pipe(
-      Effect.map((stat) => ({ stat, part: `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` })),
-    );
-  const readUncachedFile = Effect.fn("readAntigravityUsage.readFile")(function* (
-    path: string,
-    canonical: string,
-    fingerprint: string,
-    mtimeMs: number,
-  ) {
-    const data = yield* readDbSemaphore.withPermit(
-      readDatabase(path, pathService.basename(path, ".db"), mtimeMs).pipe(
-        Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
-      ),
-    );
-    cache?.set(canonical, { fingerprint, data });
-    return data;
-  });
-  const walk = (directory: string, root: string): Effect.Effect<void> =>
-    Effect.gen(function* () {
-      const entries = yield* Effect.tryPromise(() =>
-        NodeFSP.readdir(directory, { withFileTypes: true }),
-      ).pipe(
-        Effect.catch((cause) => {
-          const error = cause.cause;
-          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-            errors.push(directory);
-          }
-          return Effect.succeed(null);
-        }),
-      );
-      if (entries === null) return;
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      // Resolve the directory once instead of running realpath() on every .db file.
-      // Symlink entries are skipped below, so joining onto canonicalDir matches realpath(file).
-      let canonicalDir: string | undefined;
-      for (const entry of entries) {
-        if (entry.isSymbolicLink()) continue;
-        const path = pathService.join(directory, entry.name);
-        let isDir = entry.isDirectory();
-        let isFile = entry.isFile();
-        if (!isDir && !isFile) {
-          // Fallback for filesystems where dirent d_type is DT_UNKNOWN.
-          const info = yield* Effect.tryPromise(() => NodeFSP.lstat(path)).pipe(
-            Effect.orElseSucceed(() => null),
-          );
-          if (info === null || info.isSymbolicLink()) continue;
-          isDir = info.isDirectory();
-          isFile = info.isFile();
-        }
-        if (isDir) {
-          yield* walk(path, root);
-        } else if (isFile && entry.name.endsWith(".db")) {
-          if (canonicalDir === undefined) {
-            canonicalDir = yield* fileSystem
-              .realPath(directory)
-              .pipe(Effect.orElseSucceed(() => directory));
-          }
-          const canonical = pathService.join(canonicalDir, entry.name);
-          if (visited.has(canonical)) continue;
-          visited.add(canonical);
-          discovered.push({ root, path, canonical });
-        }
-      }
-    });
-  for (const root of roots) yield* walk(root, root);
-  // Fingerprint and read discovered databases concurrently while preserving
-  // exact sorted discovery order for model learning and alias merging.
-  const loaded = yield* Effect.forEach(
-    discovered,
-    ({ root, path, canonical }) =>
-      Effect.gen(function* () {
-        const [{ stat, part }, wal] = yield* Effect.all(
-          [fingerprintOf(path), fingerprintOf(`${path}-wal`).pipe(Effect.option)],
-          { concurrency: 2 },
-        );
-        const fingerprint = `${part}/${wal._tag === "Some" ? wal.value.part : "-"}`;
-        const cached = cache?.get(canonical);
-        if (cached?.fingerprint === fingerprint) {
-          return { root, path, data: cached.data, error: null };
-        }
-        const data = yield* readUncachedFile(path, canonical, fingerprint, stat.mtimeMs);
-        return { root, path, data, error: null };
-      }).pipe(Effect.catch(() => Effect.succeed({ root, path, data: null, error: path }))),
-    { concurrency: 16 },
-  );
+  let hasFileError = false;
   for (const item of loaded) {
     if (item.error !== null) {
+      hasFileError = true;
       errors.push(item.error);
       continue;
     }
     if (item.data === null) continue;
     for (const [id, model] of item.data.models) rememberModel(models, id, model);
-    const fileIndex = files.length;
-    files.push({ root: item.root, path: item.path, records: [] });
+    const fileIndex = mergedFiles.length;
+    mergedFiles.push({
+      root: item.root,
+      path: item.path,
+      maxTimestampMs: -Infinity,
+      records: [],
+    });
     pending.push({ data: item.data, fileIndex });
-  }
-  if (cache !== undefined) {
-    for (const key of cache.keys()) if (!visited.has(key)) cache.delete(key);
   }
   for (const { data, fileIndex } of pending) {
     for (const [index, candidate] of data.candidates.entries()) {
@@ -631,22 +758,35 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         fallback ||
         candidate.record.model ||
         (candidate.modelId > 0 ? `antigravity-model-${candidate.modelId}` : "antigravity-unknown");
-      append(
-        {
-          ...candidate,
-          record: { ...candidate.record, model },
-          modelQuality:
-            candidate.modelQuality === 4 ? 4 : learned ? 3 : fallback ? 2 : candidate.modelQuality,
-        },
-        fileIndex,
-      );
+      const modelQuality =
+        candidate.modelQuality === 4 ? 4 : learned ? 3 : fallback ? 2 : candidate.modelQuality;
+      append(candidate, model, modelQuality, fileIndex);
       if (index % 256 === 255) yield* Effect.yieldNow;
     }
   }
   for (const [index, group] of groups.entries()) {
-    if (group.parent === index && group.record.timestampMs >= sinceMs) {
-      files[group.fileIndex]!.records.push(withRateModel(group.record));
+    if (group.parent === index) {
+      const file = mergedFiles[group.fileIndex]!;
+      const record = withRateModel(group.record);
+      file.records.push(record);
+      if (record.timestampMs > file.maxTimestampMs) file.maxTimestampMs = record.timestampMs;
     }
   }
-  return { files, errors };
+  if (cache !== undefined) {
+    if (!hasFileError) {
+      mergedUsageCache.set(cache, {
+        walkErrors,
+        items: loaded.map((item) => ({
+          root: item.root,
+          path: item.path,
+          canonical: item.canonical,
+          fingerprint: item.fingerprint!,
+        })),
+        files: mergedFiles,
+      });
+    } else {
+      mergedUsageCache.delete(cache);
+    }
+  }
+  return { files: filterMergedFiles(mergedFiles, sinceMs), errors };
 });

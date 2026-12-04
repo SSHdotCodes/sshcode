@@ -236,6 +236,49 @@ describe("mobile thread cache encoding", () => {
       expect(yield* decodeStoredThreadSnapshot("invalid-json").pipe(Effect.isFailure)).toBe(true);
     }),
   );
+
+  it.effect("preserves forward-compatible unknown turn item filtering and fallback decoding", () =>
+    Effect.gen(function* () {
+      const compact = yield* encodeStoredThreadSnapshot(stored);
+      const parsed = JSON.parse(compact);
+      parsed.snapshot.projection.visibleTurnItems.push({
+        position: 1,
+        visibility: "local",
+        sourceThreadId: projection.thread.id,
+        sourceItemId: "future-item",
+        item: {
+          ...parsed.snapshot.projection.visibleTurnItems[0].item,
+          id: "future-item",
+          type: "future_unknown_item_kind",
+        },
+      });
+      // Unknown keys on an existing item should fall back to Effect Schema and be stripped.
+      parsed.snapshot.projection.messages[0].unknownFutureField = 123;
+      const decoded = yield* decodeStoredThreadSnapshot(JSON.stringify(parsed));
+      expect(decoded.snapshot.projection.visibleTurnItems).toHaveLength(1);
+      expect(decoded.snapshot.projection.messages[0]).not.toHaveProperty("unknownFutureField");
+
+      // Corrupt known item type still fails cleanly.
+      parsed.snapshot.projection.visibleTurnItems[0].item.ordinal = -5;
+      expect(yield* decodeStoredThreadSnapshot(JSON.stringify(parsed)).pipe(Effect.isFailure)).toBe(
+        true,
+      );
+    }),
+  );
+
+  it.effect("rejects unsafe turn item ordinals matching Schema", () =>
+    Effect.gen(function* () {
+      const invalid = Number.MAX_SAFE_INTEGER + 1;
+      const canonical = JSON.parse(yield* encodeLegacy(stored));
+      canonical.snapshot.projection.turnItems[0].ordinal = invalid;
+      expect((yield* Effect.result(decodeLegacy(JSON.stringify(canonical))))._tag).toBe("Failure");
+      const compact = JSON.parse(yield* encodeStoredThreadSnapshot(stored));
+      compact.snapshot.projection.visibleTurnItems[0].item.ordinal = invalid;
+      expect((yield* Effect.result(decodeStoredThreadSnapshot(JSON.stringify(compact))))._tag).toBe(
+        "Failure",
+      );
+    }),
+  );
 });
 
 it.effect("does not cache a projection over the JSON budget", () =>

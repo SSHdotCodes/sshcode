@@ -19,6 +19,21 @@ import { ProjectService } from "../project/ProjectService.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
 
+it("accepts the seed only in the temporary directory assigned by the sandbox host", () => {
+  const directory = "/var/folders/example/T/t3-qa-fixture";
+  const env = { TMPDIR: directory, T3CODE_QA_SANDBOX: "fixture", T3CODE_PORT: "31001" };
+  expect(Host.isSandboxSeedTarget(directory, "31001", env)).toBe(true);
+  expect(Host.isSandboxSeedTarget("/private/tmp/t3-qa-fixture", "31001", env)).toBe(false);
+  expect(Host.isSandboxSeedTarget(directory, "31002", env)).toBe(false);
+  expect(Host.isSandboxSeedTarget(directory, "31001", { ...env, T3CODE_QA_SANDBOX: "other" })).toBe(
+    false,
+  );
+  // The release smoke: the sandbox folder inside the temp folder it was given.
+  const smoke = { ...env, TMPDIR: "/private/tmp" };
+  expect(Host.isSandboxSeedTarget("/private/tmp/t3-qa-fixture", "31001", smoke)).toBe(true);
+  expect(Host.isSandboxSeedTarget("/private/tmp/x/t3-qa-fixture", "31001", smoke)).toBe(false);
+});
+
 const scope: McpThreadInvocationScope = {
   environmentId: EnvironmentId.make("qa-test"),
   capabilities: new Set(["preview"]),

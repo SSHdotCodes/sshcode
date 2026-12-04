@@ -632,7 +632,7 @@ function PairingForm({
               Need a pairing link?
             </CollapsibleTrigger>
             <Button type="submit" disabled={isPairing || pairingUrl.trim().length === 0}>
-              {isPairing ? "Pairing..." : "Pair"}
+              {isPairing ? "Pairing…" : "Pair"}
             </Button>
           </div>
           <CollapsiblePanel>
@@ -996,7 +996,7 @@ function AgentCard({
             Ready
           </span>
         ) : providerState === "checking" ? (
-          <span className="text-xs text-muted-foreground">Checking...</span>
+          <span className="text-xs text-muted-foreground">Checking…</span>
         ) : providerState === "disabled" ? (
           <span className="text-xs text-muted-foreground">Disabled</span>
         ) : providerState === "attention" ? (
@@ -1143,7 +1143,7 @@ function AgentInstallTerminal({
           ) : setupState === "openFailed" ? (
             "Could not open the setup terminal."
           ) : (
-            "Preparing command..."
+            "Preparing command…"
           )}
         </span>
         <div className="flex items-center gap-1">

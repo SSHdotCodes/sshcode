@@ -30,7 +30,10 @@ import {
   type ResolvedAppearance,
 } from "../../../lib/appearancePreferences";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../../state/preferences";
-import type { Preferences } from "../../../persistence/mobile-preferences";
+import {
+  readInitialPreferencesSync,
+  type Preferences,
+} from "../../../persistence/mobile-preferences";
 import { resolveThreadHeaderItems, type ThreadHeaderItem } from "../../../lib/threadHeaderItems";
 import { isSystemColorsAvailable, readSystemColorPalettes } from "../../../lib/materialYouPalette";
 import { materialYouPaletteToMobileThemeVariables } from "../../../lib/materialYouTheme";
@@ -95,11 +98,11 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
   const [uiMode] = useUiMode();
   const discord = uiMode === "discord";
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const [bootPreferences] = useState(() => readInitialPreferencesSync());
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
   const systemColorScheme = useColorScheme() === "dark" ? "dark" : "light";
-  const storedPreferences = AsyncResult.isSuccess(preferencesResult)
-    ? preferencesResult.value
-    : null;
+  const hasLoadedPreferences = AsyncResult.isSuccess(preferencesResult);
+  const storedPreferences = hasLoadedPreferences ? preferencesResult.value : bootPreferences;
   const preferences = useMemo(
     () => resolveAppearancePreferences(storedPreferences),
     [storedPreferences],
@@ -153,9 +156,9 @@ export function AppearancePreferencesProvider(props: { readonly children: ReactN
     () => resolveAppearance({ baseFontSize, codeFontSize, codeWordBreak, terminalFontSize }),
     [baseFontSize, codeFontSize, codeWordBreak, terminalFontSize],
   );
-  // Preference patches are optimistic. Keep controls interactive while a save is
-  // in flight so rapid theme choices can supersede one another immediately.
-  const isReady = AsyncResult.isSuccess(preferencesResult);
+  // Preference patches are optimistic. When the boot snapshot hydrated appearance
+  // synchronously on Frame 1, treat appearance as ready immediately.
+  const isReady = hasLoadedPreferences || bootPreferences !== null;
   const runtimeState = useMemo<MobileThemeRuntimeState>(
     () => ({
       baseFontSize,

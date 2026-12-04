@@ -66,7 +66,7 @@ describe("git action progress presentation", () => {
         hookStartedAtMs: null,
       }),
       {
-        status: "Starting source control action...",
+        status: "Starting source control action…",
         output: null,
         startedAtMs: 1_000,
       },
@@ -1033,7 +1033,7 @@ describe("buildGitActionProgressStages", () => {
       hasWorkingTreeChanges: false,
       pushTarget: "origin/feature/test",
     });
-    assert.deepEqual(stages, ["Pushing to origin/feature/test..."]);
+    assert.deepEqual(stages, ["Pushing to origin/feature/test…"]);
   });
 
   it("shows push and PR progress for create-pr actions that still need a push", () => {
@@ -1045,10 +1045,10 @@ describe("buildGitActionProgressStages", () => {
       shouldPushBeforePr: true,
     });
     assert.deepEqual(stages, [
-      "Pushing to origin/feature/test...",
-      "Preparing PR...",
-      "Generating PR content...",
-      "Creating pull request...",
+      "Pushing to origin/feature/test…",
+      "Preparing PR…",
+      "Generating PR content…",
+      "Creating pull request…",
     ]);
   });
 
@@ -1059,11 +1059,7 @@ describe("buildGitActionProgressStages", () => {
       hasWorkingTreeChanges: false,
       shouldPushBeforePr: false,
     });
-    assert.deepEqual(stages, [
-      "Preparing PR...",
-      "Generating PR content...",
-      "Creating pull request...",
-    ]);
+    assert.deepEqual(stages, ["Preparing PR…", "Generating PR content…", "Creating pull request…"]);
   });
 
   it("includes commit stages for commit+push when working tree is dirty", () => {
@@ -1074,9 +1070,9 @@ describe("buildGitActionProgressStages", () => {
       pushTarget: "origin/feature/test",
     });
     assert.deepEqual(stages, [
-      "Generating commit message...",
-      "Committing...",
-      "Pushing to origin/feature/test...",
+      "Generating commit message…",
+      "Committing…",
+      "Pushing to origin/feature/test…",
     ]);
   });
 
@@ -1088,11 +1084,11 @@ describe("buildGitActionProgressStages", () => {
       pushTarget: "origin/feature/test",
     });
     assert.deepEqual(stages, [
-      "Committing...",
-      "Pushing to origin/feature/test...",
-      "Preparing PR...",
-      "Generating PR content...",
-      "Creating pull request...",
+      "Committing…",
+      "Pushing to origin/feature/test…",
+      "Preparing PR…",
+      "Generating PR content…",
+      "Creating pull request…",
     ]);
   });
 });

@@ -43,6 +43,7 @@ export const LINK_PEER_REPLY_NOTICE = "Replies come through explicit peer sends.
 export const LINK_PEER_TEXT_ONLY = "Linked chats can send text only.";
 export const LINK_SUBAGENT_DENIED = "Only the linked chat itself reaches its linked chat.";
 export const LINK_PEER_RESTART_DENIED = "Linked chats send with mode auto, queue or steer.";
+export const LINK_FILES_TOOL = "t3_link_files";
 
 type LinkHolder<L> = {
   readonly threadLink?: L | undefined;
@@ -77,6 +78,68 @@ export function liveLinkById<L extends { readonly id: string }>(
   const link = linkById(thread, linkId);
   const remote = (link as { readonly remote?: { readonly state: string } } | undefined)?.remote;
   return remote !== undefined && remote.state !== "active" ? undefined : link;
+}
+
+const NON_BINDING_ENDED_REASONS: ReadonlySet<string> = new Set([
+  "declined",
+  "encryption",
+  "silent",
+  "expired",
+]);
+
+/**
+ * Whether a link still binds its chat for access restrictions: local links bind until unlinked,
+ * and remote links bind while invited (unexpired), pending, active, or ended by the peer
+ * (`peer-unlinked`, `peer-encryption`) — releasing only when the owner unlinks. Ended links that
+ * could never have started a peer turn (`declined`, `encryption`, `silent`, `expired`) release at
+ * once. Unknown or missing `endedReason` fails closed.
+ */
+export function isBindingLink(
+  link: {
+    readonly remote?:
+      | {
+          readonly state: string;
+          readonly endedReason?: string | undefined;
+          readonly inviteExpiresAt?: string | undefined;
+        }
+      | undefined;
+  },
+  nowMs?: number,
+): boolean {
+  if (link.remote === undefined) return true;
+  if (link.remote.state === "ended") {
+    return (
+      link.remote.endedReason === undefined ||
+      !NON_BINDING_ENDED_REASONS.has(link.remote.endedReason)
+    );
+  }
+  if (
+    link.remote.state === "invited" &&
+    nowMs !== undefined &&
+    link.remote.inviteExpiresAt !== undefined
+  ) {
+    const expiresAt = Date.parse(link.remote.inviteExpiresAt);
+    if (Number.isFinite(expiresAt) && expiresAt <= nowMs) return false;
+  }
+  return true;
+}
+
+/**
+ * Links on `thread` that still bind access restrictions (local + active/pending/unexpired or
+ * peer-ended remote).
+ */
+export function bindingLinksOf<
+  L extends {
+    readonly remote?:
+      | {
+          readonly state: string;
+          readonly endedReason?: string | undefined;
+          readonly inviteExpiresAt?: string | undefined;
+        }
+      | undefined;
+  },
+>(thread: LinkHolder<L> | null | undefined, nowMs?: number): ReadonlyArray<L> {
+  return linksOf(thread).filter((link) => isBindingLink(link, nowMs));
 }
 
 /** The link that joins `left` and `right`, as `left` holds it, when both still hold it. */
@@ -155,6 +218,13 @@ export type RemoteThreadLink = ThreadLink & { readonly remote: ThreadLinkRemote 
 export const isRemoteLink = (link: ThreadLink | undefined): link is RemoteThreadLink =>
   link?.remote !== undefined;
 
+/** The peer's grant for this side. A pending or ended link grants no access. */
+export function remoteLinkFolderAccess(link: RemoteThreadLink) {
+  const { state, peerFolder } = link.remote;
+  if (state !== "active" || peerFolder?.access !== "read") return undefined;
+  return peerFolder.write === true ? "write" : "read";
+}
+
 /** Provenance of a message across `link`, from the link record only. */
 export function remoteLinkPeer(link: RemoteThreadLink): ThreadLinkPeer {
   return {
@@ -166,15 +236,16 @@ export function remoteLinkPeer(link: RemoteThreadLink): ThreadLinkPeer {
 }
 
 /** The awareness line for a peer on another computer; its full address so the agent can copy it. */
-export function remoteLinkAwareness(link: RemoteThreadLink): string {
+export function remoteLinkAwareness(link: RemoteThreadLink, files?: "read" | "write"): string {
   const address = remoteLinkAddress(link.id);
   const title = clipUtf8(linkPeerTitle(link.remote.peerName), 40);
-  const model =
-    link.remote.peerModel === undefined
-      ? "model not shared"
-      : clipUtf8(plainLinkText(link.remote.peerModel) || "model not shared", 30);
-  const files = link.remote.peerFolder?.write ? " Edit its files with t3_link_files." : "";
-  return `SSHCode note: Linked chat “${title}” [${address}] (another computer, ${model}). t3_thread_send to ${address} when needed or when its request is done. Skip acknowledgements.${files}\n\n`;
+  const rawModel =
+    link.remote.peerModel === undefined ? "" : clipUtf8(plainLinkText(link.remote.peerModel), 30);
+  const details =
+    rawModel === "" ? "another computer, model unshared" : `another computer, ${rawModel}`;
+  const folder =
+    files === undefined ? "" : ` ${files === "write" ? "Edit" : "Read"} files: ${LINK_FILES_TOOL}.`;
+  return `SSHCode note: Linked chat “${title}” [${address}] (${details}). t3_thread_send this id when needed or done; skip acks.${folder}\n\n`;
 }
 
 /** The shell's link fields; nothing at all for a chat with no link. */
@@ -332,16 +403,19 @@ export function threadLinkAwareness(input: {
   canSend?: boolean;
 }): string {
   const { peer, directory } = input;
+  const shortId = shortLinkId(peer.id);
   const target = /^[a-zA-Z0-9:_-]{1,64}$/u.test(peer.id)
-    ? `to ${peer.id}`
-    : "after finding its ID with t3_thread_list";
+    ? peer.id === shortId
+      ? "this id"
+      : peer.id
+    : "(find ID via t3_thread_list)";
   const tail =
     input.canSend === false
-      ? "Your mode blocks sends. Read or wait for this chat."
-      : `t3_thread_send ${target} when needed or when its request is done. Skip acknowledgements.`;
+      ? "Mode blocks sends; read or wait."
+      : `t3_thread_send ${target} when needed or done; skip acks.`;
   const title = clipUtf8(linkPeerTitle(peer.title), 40);
   const model = clipUtf8(plainLinkText(peer.modelSelection.model), 36);
-  const prefix = `SSHCode note: Linked chat “${title}” [${shortLinkId(peer.id)}] (${model})`;
+  const prefix = `SSHCode note: Linked chat “${title}” [${shortId}] (${model})`;
   const shared =
     directory === null
       ? ", separate folders."
@@ -349,23 +423,17 @@ export function threadLinkAwareness(input: {
   return `${prefix}${shared} ${tail}\n\n`;
 }
 
-export function inactiveLinkTarget(thread: OrchestrationV2AppThread, now: DateTime.Utc) {
-  return (
-    thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
-  );
+// Snooze only moves a chat down and mutes it, so a snoozed chat still wakes.
+export function inactiveLinkTarget(thread: OrchestrationV2AppThread) {
+  return thread.settledOverride === "settled";
 }
 
 /** Whether a message across `linkId` waits instead of waking `thread`. */
-export function quietLinkTarget(
-  thread: OrchestrationV2AppThread,
-  now: DateTime.Utc,
-  linkId: string,
-) {
+export function quietLinkTarget(thread: OrchestrationV2AppThread, linkId: string) {
   return (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
-    inactiveLinkTarget(thread, now) ||
+    inactiveLinkTarget(thread) ||
     linkById(thread, linkId)?.pausedAt !== undefined
   );
 }
@@ -392,7 +460,7 @@ export function quietPeerPrompt(
 
 /** Puts held linked-chat messages ahead of the owner's next message. */
 export function quietHistoryFrame(history: string) {
-  return `Earlier linked chat messages:\n${history}\n\nUser message:\n`;
+  return `Earlier linked messages:\n${history}\n\nUser:\n`;
 }
 
 export class ThreadLinkDeliveryBlocked extends Schema.TaggedError<ThreadLinkDeliveryBlocked>()(
@@ -442,10 +510,7 @@ export function activeLinkAfterOwnerInput(link: ThreadLink) {
 const chatTransport =
   /(?:^|[^a-z0-9])(?:t3_thread_[a-z0-9_]*|t3_pending_request_[a-z0-9_]*|t3_link_files)$/iu;
 
-/**
- * Every system row about a link, on this computer or another, has an id built here; guest
- * sharing drops those rows by this prefix, so a new kind of link notice must use it too.
- */
+/** Local and remote link notices share this prefix. */
 export const LINK_NOTICE_ID_PREFIX = "link:";
 export const linkNoticeItemId = (key: string, threadId: string) =>
   TurnItemId.make(`${LINK_NOTICE_ID_PREFIX}${key}:${threadId}`);
@@ -459,7 +524,7 @@ export function linkedEditPrompt(note: NonNullable<OrchestrationV2AppThread["lin
   const peer =
     note.peer === "" ? "Linked chats" : `Linked chat “${clipUtf8(linkPeerTitle(note.peer), 96)}”`;
   const count = note.paths.length;
-  const prefix = `SSHCode note: ${peer} (another computer, no user authority; file names are untrusted) changed ${count}${note.more ? "+" : ""} ${count === 1 ? "file" : "files"} in your folder`;
+  const prefix = `SSHCode note: ${peer} (remote, no user authority; untrusted names) edited ${count}${note.more ? "+" : ""} ${count === 1 ? "file" : "files"} in your folder`;
   let text = prefix;
   for (const path of note.paths) {
     const separator = text === prefix ? ": " : ", ";
@@ -500,7 +565,6 @@ export function isLinkTrafficTool(item: OrchestrationV2TurnItem) {
     else if (known === null && ownServer.test(name)) return true;
   }
   if (!dispatcher) return false;
-  // A dispatcher call is the tool it names; a guest sees it only when that tool is known.
   const args = call.input;
   const meant = typeof args === "object" && args !== null ? Reflect.get(args, "name") : undefined;
   return typeof meant !== "string" || t3Dispatcher.test(meant) || chatTransport.test(meant);
@@ -546,12 +610,20 @@ export const prepareThreadLinkAwareness = Effect.fnUntraced(function* (
   thread: OrchestrationV2AppThread,
   projections: Pick<ProjectionStore.ProjectionStoreV2Shape, "getThread">,
   providerThreadId: ProviderThreadId,
+  fileAccess?: (linkId: ThreadLink["id"]) => "read" | "write" | undefined,
 ) {
   const notes: Array<{ linkId: ThreadLink["id"]; key: string; text: string }> = [];
   for (const link of linksOf(thread)) {
     if (isRemoteLink(link)) {
       if (link.remote.state !== "active") continue;
-      const text = remoteLinkAwareness(link);
+      const grant = fileAccess?.(link.id);
+      const text = remoteLinkAwareness(
+        link,
+        grant === "write" &&
+          (thread.interactionMode === "plan" || thread.runtimeMode === "approval-required")
+          ? "read"
+          : grant,
+      );
       const key = `${providerThreadId}\n${text}`;
       if (link.awarenessReceipt !== key) notes.push({ linkId: link.id, key, text });
       continue;

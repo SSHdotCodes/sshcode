@@ -57,6 +57,14 @@ import { nextAutomaticProviderRetry } from "./ProviderRetry.ts";
 import { providerRetryCommand, sweep } from "./ProviderRetryWorker.ts";
 import { automaticProviderRetryPresentation } from "@t3tools/shared/orchestrationV2ThreadError";
 
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { acpRegistryPromptFailure } from "@t3tools/provider-acp-registry/testing";
+import * as AcpErrors from "effect-acp/errors";
+
+const networkFailure = makeProviderFailure({
+  class: "provider_error",
+  message: "Unable to connect to API: SSL certificate hostname mismatch",
+});
 const instanceId = ProviderInstanceId.make("codex");
 const driver = ProviderDriverKind.make("codex");
 const modelSelection = { instanceId, model: "gpt-6.1" };
@@ -107,7 +115,7 @@ const send = (threadId: ThreadId, text: string, queued = false) =>
     });
   });
 
-const seedFailedRun = (key: string, queue = false) =>
+const seedFailedRun = (key: string, queue = false, terminalFailure = failure) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -131,7 +139,7 @@ const seedFailedRun = (key: string, queue = false) =>
     if (queue) yield* send(threadId, "Keep this queued steer.", true);
     const projection = yield* orchestrator.getThreadProjection(threadId);
     const run = projection.runs[0]!;
-    const automaticProviderRetry = nextAutomaticProviderRetry(failure, undefined, now)!;
+    const automaticProviderRetry = nextAutomaticProviderRetry(terminalFailure, undefined, now)!;
     const source = {
       ...run,
       status: "failed" as const,
@@ -157,7 +165,7 @@ const seedFailedRun = (key: string, queue = false) =>
       completedAt: now,
       updatedAt: now,
       type: "error" as const,
-      failure,
+      failure: terminalFailure,
       automaticProviderRetry,
     };
     const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
@@ -904,6 +912,64 @@ it.effect.each([
     }),
 );
 
+it.effect("schedules a network retry when Devin asks to reconnect", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const disconnected = acpRegistryPromptFailure(
+      "devin",
+      new AcpErrors.AcpRequestError({
+        code: -32010,
+        errorMessage: "Connection error, send a message to continue retrying",
+      }),
+    );
+    assert.deepEqual(nextAutomaticProviderRetry(disconnected, undefined, now), {
+      status: "scheduled",
+      attempt: 1,
+      scheduledAt: DateTime.formatIso(DateTime.add(now, { seconds: 5 })),
+      networkDeadline: DateTime.formatIso(DateTime.add(now, { hours: 2 })),
+    });
+  }),
+);
+
+it.effect("caps network backoff at ten minutes and keeps the original deadline", () =>
+  Effect.gen(function* () {
+    let now = yield* DateTime.now;
+    const deadline = DateTime.formatIso(DateTime.add(now, { hours: 2 }));
+    let retry = nextAutomaticProviderRetry(networkFailure, undefined, now)!;
+    for (const seconds of [5, 15, 30, 60, 120, 240, 480, 600, 600]) {
+      assert.equal(retry.networkDeadline, deadline);
+      now = DateTime.add(now, { seconds });
+      assert.equal(retry.scheduledAt, DateTime.formatIso(now));
+      retry = nextAutomaticProviderRetry(networkFailure, retry, now)!;
+    }
+  }),
+);
+
+it.effect.each(["stop", "expires"] as const)("offline retry %s", (action) =>
+  Effect.gen(function* () {
+    const { threadId, error } = yield* seedFailedRun(action + "-network", false, networkFailure);
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    assert.include(automaticProviderRetryPresentation(error)!.label, "when the connection is back");
+    yield* TestClock.adjust("5 seconds");
+    yield* sweep(() => Effect.succeed(false));
+    if (action === "stop") {
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        threadId,
+        commandId: CommandId.make("stop-offline"),
+      });
+    }
+    yield* TestClock.adjust("2 hours");
+    yield* sweep(() => Effect.die("an expired or cancelled retry must not probe"));
+    const projection = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(projection.runs, 1);
+    assert.equal(
+      projection.runs[0]?.automaticProviderRetry?.status,
+      action === "stop" ? "cancelled" : "exhausted",
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("resumes partial provider work without replaying its prompt or completed tools", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1015,7 +1081,7 @@ it.effect("resumes partial provider work without replaying its prompt or complet
                           providerTurnId,
                           runOrdinal: input.runOrdinal,
                           status: "failed",
-                          failure,
+                          failure: networkFailure,
                           failureItemOrdinal: 3,
                           threadDisposition: "reusable",
                         }
@@ -1101,7 +1167,10 @@ it.effect("resumes partial provider work without replaying its prompt or complet
           Stream.runDrain,
           Effect.forkChild({ startImmediately: true }),
         );
-        yield* orchestrator.dispatch(providerRetryCommand(source));
+        yield* sweep(() => Effect.succeed(false));
+        assert.lengthOf(starts, 1);
+        yield* TestClock.adjust("5 seconds");
+        yield* sweep(() => Effect.succeed(true));
         yield* worker.drain();
         yield* Fiber.join(completed);
         const after = yield* orchestrator.getThreadProjection(threadId);
@@ -1127,7 +1196,16 @@ it.effect("resumes partial provider work without replaying its prompt or complet
             ?.providerStartRequested,
           true,
         );
-      }).pipe(Effect.provide(runtime));
+      }).pipe(
+        Effect.provide(
+          ThreadManagement.layer.pipe(
+            Layer.provideMerge(runtime),
+            Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+            Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(database))),
+            Layer.provideMerge(ServerSettings.layerTest()),
+          ),
+        ),
+      );
     }),
   ),
 );

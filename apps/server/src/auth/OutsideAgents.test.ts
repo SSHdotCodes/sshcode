@@ -474,11 +474,13 @@ it("normalizes every spelling of a sign-in path the router would accept", () => 
     "/oauth//mcp/%72egister?x=1",
     "/oauth/mcp/register;x#y",
     "http://example.test/oauth/mcp/register",
+    "http://[bad/oauth/mcp/register",
   ]) {
     expect(McpOAuthHttp.routedPath(url)).toBe("/oauth/mcp/register");
   }
   expect(McpOAuthHttp.routedPath("/")).toBe("/");
   expect(McpOAuthHttp.routedPath("//")).toBe("/");
+  expect(McpOAuthHttp.routedPath("http://[bad")).toBe("/");
 });
 
 it.live("requires the browser code before claiming, and approves only its matching request", () =>

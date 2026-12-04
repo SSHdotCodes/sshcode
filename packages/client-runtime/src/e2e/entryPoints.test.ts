@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "@effect/vitest";
 import { startE2eClient } from "@t3tools/shared/e2e/client/socket";
-import { pseudoOrigin } from "@t3tools/shared/e2e/client/pseudoOrigin";
+import { pseudoOrigin, pseudoOriginLabel } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import type { EncryptedStream, RequestHead } from "@t3tools/shared/e2e/streams";
 import { WS_MESSAGE_MAX_DECOMPRESSED_BYTES } from "@t3tools/contracts";
 import { deflateSync } from "fflate";
@@ -11,7 +11,7 @@ import { HttpClient } from "effect/http";
 
 import { ConnectionBlockedError, ConnectionTransientError } from "../connection/model.ts";
 import * as RpcHttp from "../rpc/http.ts";
-import { E2eClient } from "./client.ts";
+import { E2eClient, makeSessionModeMemory } from "./client.ts";
 import { e2eConnectionError } from "./failures.ts";
 import { makeEnvironmentFetch, EnvironmentFetchError } from "./fetch.ts";
 import { createBodyInflater, inflateRpcBounded } from "./inflate.ts";
@@ -430,6 +430,45 @@ describe("environmentFetch (§8.3, §6.6)", () => {
     }
   });
 
+  it("keeps using the live session when a second connection opens and is dropped", async () => {
+    // Bug (12-03 2:48 PM ET, iPhone build 340 on its T3 Connect route only): a chat with no
+    // saved copy stayed on "Loading messages…". Its snapshot request never reached the
+    // server while the socket on the same encrypted session kept answering. A connection
+    // check dials a second connection beside the live one and drops it when the live one
+    // answers. The second session took the environment's place here, and its end left the
+    // environment with no session at all: every request then waited for one to open.
+    const held: SeenRequest[] = [];
+    const f = await connectedFetch((request) => {
+      if (request.head.p === "/held") held.push(request);
+      else ok(request, `answered ${request.head.p}`);
+    });
+    try {
+      f.connect();
+      expect(await (await f.environmentFetch(`${origin}/first`)).text()).toBe("answered /first");
+      const live = f.lastSession();
+      // A request in flight on the live session when the second connection opens.
+      const inFlight = f.environmentFetch(`${origin}/held`);
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+
+      const second = f.connect();
+      await vi.waitFor(() => expect(f.lastSession()).not.toBe(live));
+      f.mac.connections[1]!.drop();
+      await second.done;
+
+      ok(held[0]!, "held answer");
+      expect(await (await inFlight).text()).toBe("held answer");
+      // Asked once, on the session that stayed.
+      expect(held).toHaveLength(1);
+      const after = await f.environmentFetch(`${origin}/after`, {
+        signal: AbortSignal.timeout(2_000),
+      });
+      expect(await after.text()).toBe("answered /after");
+      expect(f.registry.isCurrent(pseudoOriginLabel(environmentId), live!)).toBe(true);
+    } finally {
+      f.close();
+    }
+  });
+
   it("a GET that fails twice is not retried a second time", async () => {
     let attempts = 0;
     const f = await connectedFetch(() => {
@@ -465,6 +504,77 @@ describe("environmentFetch (§8.3, §6.6)", () => {
       const response = await f.environmentFetch(`${origin}/a.txt`);
       await expect(response.text()).rejects.toThrow();
     } finally {
+      f.close();
+    }
+  });
+
+  it("stays readable where the platform's Response cannot hold a stream (React Native)", async () => {
+    // Bug covered (12-03, iPhone build 339 on T3 Connect only): the Mac answered the scope
+    // lookup inside the session every time and the phone could read none of the answers.
+    // React Native's `Response` (whatwg-fetch) keeps a stream body as the text
+    // "[object ReadableStream]" and has no `body`; this stand-in does the same.
+    class ReactNativeResponse {
+      readonly status: number;
+      readonly ok: boolean;
+      readonly headers: Headers;
+      private readonly bodyText: string;
+      constructor(body: unknown, init: { status?: number; headers?: Headers } = {}) {
+        this.status = init.status ?? 200;
+        this.ok = this.status >= 200 && this.status < 300;
+        this.headers = new Headers(init.headers);
+        this.bodyText =
+          body === null || body === undefined
+            ? ""
+            : typeof body === "string"
+              ? body
+              : Object.prototype.toString.call(body);
+      }
+      text = () => Promise.resolve(this.bodyText);
+      arrayBuffer = () => Promise.reject(new Error("could not read as ArrayBuffer"));
+    }
+    const json = `{"authenticated":true,"note":"${"z".repeat(3000)}"}`;
+    const f = await connectedFetch((request) => {
+      if (request.head.p === "/empty") {
+        void request.stream.respond({ s: 204 }, true);
+      } else if (request.head.p === "/session") {
+        void request.stream
+          .respond({ s: 200, h: [["content-type", "application/json"]], z: true, ul: json.length })
+          .then(() => request.stream.writeBody(deflateSync(encoder.encode(json)), true));
+      } else {
+        ok(request, "pong", [["etag", '"1"']]);
+      }
+    });
+    vi.stubGlobal("Response", ReactNativeResponse);
+    try {
+      f.connect();
+      const get = (path: string) => f.environmentFetch(`${origin}${path}`);
+      const response = await get("/ping");
+      expect([response.status, response.ok, response.headers.get("etag")]).toEqual([
+        200,
+        true,
+        '"1"',
+      ]);
+      expect(response.bodyUsed).toBe(false);
+      expect(await response.text()).toBe("pong");
+      // Read once, as any response.
+      expect(response.bodyUsed).toBe(true);
+      await expect(response.text()).rejects.toThrow(TypeError);
+      // A compressed JSON answer, as `/api/auth/session` is carried.
+      expect(await (await get("/session")).json()).toMatchObject({ authenticated: true });
+      expect(decoder.decode(await (await get("/ping")).arrayBuffer())).toBe("pong");
+      // The phone's file cache and previews read `body` themselves.
+      const reader = (await get("/ping")).body!.getReader();
+      expect(decoder.decode((await reader.read()).value)).toBe("pong");
+      expect((await reader.read()).done).toBe(true);
+      const original = await get("/ping");
+      const copy = original.clone();
+      expect([await original.text(), await copy.text()]).toEqual(["pong", "pong"]);
+      // No body to carry: the platform's own response serves.
+      const empty = await get("/empty");
+      expect([empty.status, await empty.text()]).toEqual([204, ""]);
+      expect(f.fallback).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
       f.close();
     }
   });
@@ -525,6 +635,7 @@ describe("environmentFetch (§8.3, §6.6)", () => {
               platform: undefined as never,
               clock: realClock,
               sessions: f.registry,
+              sessionMode: makeSessionModeMemory(realClock),
               fetch: f.environmentFetch,
             }),
           ),

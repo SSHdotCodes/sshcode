@@ -1,6 +1,28 @@
-import { expect, it } from "vite-plus/test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, expect, it, vi } from "vite-plus/test";
 
-import { formatCompactElapsedSeconds } from "./AgentElapsed";
+import { AgentElapsed, formatCompactElapsedSeconds } from "./AgentElapsed";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+it("renders the measured elapsed time on the first paint", () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-30T12:01:30.000Z"));
+
+  const html = renderToStaticMarkup(
+    createElement(AgentElapsed, {
+      agent: {
+        status: "running",
+        startedAt: "2026-11-30T12:00:00.000Z",
+        completedAt: null,
+      },
+    }),
+  );
+
+  expect(html).toContain("1m 30s");
+});
 
 it.each([
   [45, "45s"],

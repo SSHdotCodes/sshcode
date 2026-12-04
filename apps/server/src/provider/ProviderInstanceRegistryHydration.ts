@@ -252,8 +252,8 @@ export const layer: Layer.Layer<
             [StepCodeDriver.driverKind]: {
               driver: StepCodeDriver.driverKind,
               enabled: true,
-              // StepFun's terms grant broad rights over prompts and outputs and offer no zero-retention setting.
-              trainsOnContent: true,
+              // Step Plan does not train general models on conversations by default.
+              trainsOnContent: false,
             },
           }
         : {}),

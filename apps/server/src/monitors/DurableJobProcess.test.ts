@@ -28,13 +28,15 @@ it.live("names read and adoption failures instead of reporting a start failure",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-errors-" });
+    const regularFile = `${directory}/file`;
+    yield* fs.writeFileString(regularFile, "");
     const jobs = yield* DurableJobProcess.DurableJobProcess;
     const job = {
       pid: 2,
       startTime: "not-a-process",
-      logPath: directory,
+      logPath: `${regularFile}/log`,
       exitPath: `${directory}/missing`,
-      gatePath: `${directory}/missing/start`,
+      gatePath: `${regularFile}/start`,
       offset: 0,
       partial: "",
     };

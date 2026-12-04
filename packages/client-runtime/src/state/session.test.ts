@@ -20,7 +20,11 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createEnvironmentSessionAtoms, sessionDeniesScope } from "./session.ts";
+import {
+  createEnvironmentSessionAtoms,
+  sessionDeniesScope,
+  sessionLookupFailed,
+} from "./session.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -122,6 +126,31 @@ describe("environment session state", () => {
 
       yield* SubscriptionRef.set(harness.transport, Option.some(rpcSession()));
       expect(sessionDeniesScope(yield* harness.nextSettled(), "orchestration:read")).toBe(true);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  // A connected chat with its controls disabled and nothing said is the bug: 12-03, a phone on
+  // its T3 Connect route only, whose lookup could not be answered and kept failing.
+  it.effect("says the lookup failed when the host gave no answer, not when it said no", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness((requestNumber) => {
+        if (requestNumber === 1) return unreachable();
+        // An older host asked inside an encrypted connection has no such route.
+        if (requestNumber === 2) return Promise.resolve(new Response(null, { status: 404 }));
+        if (requestNumber === 3) return Promise.resolve(new Response(null, { status: 401 }));
+        return Promise.resolve(Response.json(SESSION));
+      });
+      expect(sessionLookupFailed(AsyncResult.initial())).toBe(false);
+      expect(sessionLookupFailed(yield* harness.nextSettled())).toBe(true);
+      for (const expected of [true, false, false]) {
+        yield* SubscriptionRef.set(harness.transport, Option.some(rpcSession()));
+        const settled = yield* harness.nextSettled();
+        expect(sessionLookupFailed(settled)).toBe(expected);
+        // The two never hold together: a refusal is the host's answer.
+        expect(
+          sessionLookupFailed(settled) && sessionDeniesScope(settled, "orchestration:read"),
+        ).toBe(false);
+      }
     }).pipe(Effect.provide(TestClock.layer())),
   );
 

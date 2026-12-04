@@ -15,6 +15,7 @@ import {
   type ProjectId,
   type ProviderOptionSelection,
   type ServerProvider,
+  type ServerProviderModel,
   type ServerProviderUsageWindow,
   type ServerSettings,
   activeProviderFailure,
@@ -93,6 +94,48 @@ export interface AccountPick {
 
 const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
 
+const modelsBySlugCache = new WeakMap<
+  ReadonlyArray<ServerProviderModel>,
+  ReadonlyMap<string, ServerProviderModel>
+>();
+
+function modelsBySlug(
+  models: ReadonlyArray<ServerProviderModel>,
+): ReadonlyMap<string, ServerProviderModel> {
+  const cached = modelsBySlugCache.get(models);
+  if (cached !== undefined) return cached;
+  const index = new Map<string, ServerProviderModel>();
+  for (const model of models) {
+    const slug = model.slug;
+    if (!index.has(slug)) index.set(slug, model);
+  }
+  modelsBySlugCache.set(models, index);
+  return index;
+}
+
+interface ProvidersIndex {
+  readonly byId: ReadonlyMap<string, ServerProvider>;
+  readonly byDriver: ReadonlyMap<string, ReadonlyArray<ServerProvider>>;
+}
+
+const providersIndexCache = new WeakMap<ReadonlyArray<ServerProvider>, ProvidersIndex>();
+
+function providersIndex(providers: ReadonlyArray<ServerProvider>): ProvidersIndex {
+  const cached = providersIndexCache.get(providers);
+  if (cached !== undefined) return cached;
+  const byId = new Map<string, ServerProvider>();
+  const byDriver = new Map<string, Array<ServerProvider>>();
+  for (const provider of providers) {
+    if (!byId.has(provider.instanceId)) byId.set(provider.instanceId, provider);
+    const list = byDriver.get(provider.driver);
+    if (list) list.push(provider);
+    else byDriver.set(provider.driver, [provider]);
+  }
+  const index: ProvidersIndex = { byId, byDriver };
+  providersIndexCache.set(providers, index);
+  return index;
+}
+
 /** A selection can come from a saved chat or from a model-only catalog row. */
 export interface AccountSelection {
   readonly instanceId: string;
@@ -108,7 +151,7 @@ export function usageWindowsForModel(
   const limits = provider.usageLimits;
   if (!limits || limits.unavailable) return [];
   const slug = normalize(model);
-  const name = normalize(provider.models.find((entry) => entry.slug === model)?.name ?? "");
+  const name = normalize(modelsBySlug(provider.models).get(model)?.name ?? "");
   return limits.windows.filter((window) => {
     if (window.informational) return false;
     // The models a limit names come before anything its label suggests. An empty list on a
@@ -203,9 +246,14 @@ export function afterReset(
   };
 }
 
-function hoursToReset(window: ServerProviderUsageWindow, now: number): number {
+function knownResetHours(window: ServerProviderUsageWindow, now: number): number | null {
   const at = window.resetsAt === undefined ? Number.NaN : Date.parse(window.resetsAt);
-  if (Number.isFinite(at) && at > now) return Math.max(1, (at - now) / HOUR);
+  return Number.isFinite(at) && at > now ? Math.max(1, (at - now) / HOUR) : null;
+}
+
+function hoursToReset(window: ServerProviderUsageWindow, now: number): number {
+  const known = knownResetHours(window, now);
+  if (known !== null) return known;
   // No reset to go by: take the window as half over.
   return Math.max(1, (window.windowDurationMins ?? WEEK_MINUTES) / 120);
 }
@@ -247,6 +295,18 @@ function standingOf(
   planSize: number,
   now: number,
 ): AccountStanding {
+  return standingDetailsOf(provider, model, planSize, now).standing;
+}
+
+function standingDetailsOf(
+  provider: ServerProvider,
+  model: string,
+  planSize: number,
+  now: number,
+): {
+  readonly standing: AccountStanding;
+  readonly resetHours: number | null;
+} {
   const windows = usageWindowsForModel(provider, model).map((window) => afterReset(window, now));
   const sessions = windows.filter(isSessionWindow);
   const long = windows.filter((window) => !isSessionWindow(window));
@@ -265,6 +325,7 @@ function standingOf(
   const session = shortSession === null ? null : percentLeft(shortSession);
   let spare = paced.length === 0 ? 0 : Number.POSITIVE_INFINITY;
   let pace: AccountStanding["pace"] = null;
+  let pacedWindow: ServerProviderUsageWindow | null = null;
   let leastPaced: ServerProviderUsageWindow | null = null;
   for (const window of paced) {
     const left = percentLeft(window) * planSize;
@@ -272,6 +333,7 @@ function standingOf(
     if (left / hours < spare) {
       spare = left / hours;
       pace = { left, hours };
+      pacedWindow = window;
     }
     if (leastPaced === null || percentLeft(window) < percentLeft(leastPaced)) leastPaced = window;
   }
@@ -304,14 +366,17 @@ function standingOf(
           : shortSession
         : null;
   return {
-    instanceId: provider.instanceId,
-    state,
-    spare,
-    limit: limitOf(leastPaced),
-    blockedBy: limitOf(blocking),
-    refusal,
-    sessionRemainingPercent: session,
-    pace,
+    standing: {
+      instanceId: provider.instanceId,
+      state,
+      spare,
+      limit: limitOf(leastPaced),
+      blockedBy: limitOf(blocking),
+      refusal,
+      sessionRemainingPercent: session,
+      pace,
+    },
+    resetHours: pacedWindow === null ? null : knownResetHours(pacedWindow, now),
   };
 }
 
@@ -325,6 +390,38 @@ function limitOf(window: ServerProviderUsageWindow | null): AccountLimit | null 
   };
 }
 
+/** Two accounts with resets this close are treated as resetting together on a near-tie. */
+const RESET_TIE_HOURS = 6;
+const naturalCollator = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
+
+const isPerInstanceContinuation = (provider: ServerProvider) =>
+  provider.continuation?.groupKey === `${provider.driver}:instance:${provider.instanceId}`;
+
+/**
+ * Whether `candidate` can share new sessions with `asked`. Drivers that share a home
+ * folder (Claude, Codex, Grok) pool only within the same continuation group so separate
+ * homes stay isolated; drivers whose continuation is strictly per-instance (Antigravity:
+ * Google Ultra and Google Pro) still pool for new sessions while keeping continuation
+ * separate for running chats. ACP registry agents stay apart.
+ */
+function sharesAccountPool(
+  asked: ServerProvider,
+  candidate: ServerProvider,
+  requireContinuation: boolean,
+): boolean {
+  if (candidate.driver !== asked.driver) return false;
+  const askedGroup = asked.continuation?.groupKey;
+  const candidateGroup = candidate.continuation?.groupKey;
+  if (askedGroup === undefined || candidateGroup === undefined) return false;
+  if (askedGroup === candidateGroup) return true;
+  if (requireContinuation) return false;
+  return (
+    asked.driver !== "acpRegistry" &&
+    isPerInstanceContinuation(asked) &&
+    isPerInstanceContinuation(candidate)
+  );
+}
+
 /**
  * The user's accounts of one provider that can run `model` in place of the
  * one asked for. The requested account leads when eligible. Empty without an eligible sibling.
@@ -333,12 +430,17 @@ export function accountPool(
   providers: ReadonlyArray<ServerProvider>,
   selection: AccountSelection,
   accepts?: (provider: ServerProvider) => boolean,
+  options?: { readonly requireContinuation?: boolean | undefined },
 ): ReadonlyArray<ServerProvider> {
-  const asked = providers.find((provider) => provider.instanceId === selection.instanceId);
+  const index = providersIndex(providers);
+  const asked = index.byId.get(selection.instanceId);
   const group = asked?.continuation?.groupKey;
   if (!asked || group === undefined) return [];
-  const askedDescriptors = asked.models.find((entry) => entry.slug === selection.model)
-    ?.capabilities?.optionDescriptors;
+  const driverProviders = index.byDriver.get(asked.driver);
+  if (!driverProviders || driverProviders.length < 2) return [];
+  const requireContinuation = options?.requireContinuation === true;
+  const askedDescriptors = modelsBySlug(asked.models).get(selection.model)?.capabilities
+    ?.optionDescriptors;
   const canStart = (provider: ServerProvider) => {
     if (
       !provider.enabled ||
@@ -350,7 +452,7 @@ export function accountPool(
       accepts?.(provider) === false
     )
       return false;
-    const model = provider.models.find((entry) => entry.slug === selection.model);
+    const model = modelsBySlug(provider.models).get(selection.model);
     if (!model || model.unavailableReason !== undefined) return false;
     const descriptors = model.capabilities?.optionDescriptors;
     // Whether a catalog offers the choice; undefined when it does not describe the option.
@@ -374,11 +476,10 @@ export function accountPool(
       ) ?? true
     );
   };
-  const others = providers.filter(
+  const others = driverProviders.filter(
     (provider) =>
       provider.instanceId !== asked.instanceId &&
-      provider.driver === asked.driver &&
-      provider.continuation?.groupKey === group &&
+      sharesAccountPool(asked, provider, requireContinuation) &&
       canStart(provider),
   );
   if (others.length === 0) return [];
@@ -410,6 +511,82 @@ function planSizes(pool: ReadonlyArray<ServerProvider>): ReadonlyArray<number> {
   return pool.map(() => 1);
 }
 
+interface PoolEntry {
+  readonly provider: ServerProvider;
+  readonly standing: AccountStanding;
+  readonly resetHours: number | null;
+  readonly planSize: number;
+}
+
+const compareExact = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
+
+/** Whether a plan's sign-in and availability are confirmed before an unpinned/scheduled move. */
+export function isConfirmedReadyProvider(provider: ServerProvider): boolean {
+  return (
+    provider.enabled &&
+    provider.installed &&
+    isProviderAvailable(provider) &&
+    provider.status === "ready" &&
+    provider.auth.status === "authenticated"
+  );
+}
+
+/** Strict total order across accounts — exact ID last so numeric-equal IDs like claude-01/claude-001 never tie. */
+function compareProvidersCanonically(left: ServerProvider, right: ServerProvider): number {
+  const leftMain = String(left.instanceId) === String(left.driver) ? 0 : 1;
+  const rightMain = String(right.instanceId) === String(right.driver) ? 0 : 1;
+  return (
+    leftMain - rightMain ||
+    naturalCollator.compare(
+      left.displayName ?? left.instanceId,
+      right.displayName ?? right.instanceId,
+    ) ||
+    naturalCollator.compare(left.instanceId, right.instanceId) ||
+    compareExact(left.instanceId, right.instanceId)
+  );
+}
+
+function compareCanonicalTotalOrder(left: PoolEntry, right: PoolEntry): number {
+  return (
+    right.planSize - left.planSize || compareProvidersCanonically(left.provider, right.provider)
+  );
+}
+
+/**
+ * Deterministic, permutation-invariant tie-breaker among near-tied accounts in the same state.
+ * Applies the 6h reset tolerance once against the earliest known reset (ignoring guessed midpoints
+ * without resetsAt), then sorts by a strict total order.
+ */
+function pickCanonicalEntry(entries: ReadonlyArray<PoolEntry>): PoolEntry {
+  let pool = entries;
+  let earliestReset = Number.POSITIVE_INFINITY;
+  for (const entry of pool) {
+    if (entry.resetHours !== null && entry.resetHours < earliestReset) {
+      earliestReset = entry.resetHours;
+    }
+  }
+  if (Number.isFinite(earliestReset)) {
+    const sooner = pool.filter(
+      (entry) => entry.resetHours === null || entry.resetHours <= earliestReset + RESET_TIE_HOURS,
+    );
+    if (sooner.length > 0) pool = sooner;
+  }
+  return pool.slice().sort(compareCanonicalTotalOrder)[0]!;
+}
+
+/**
+ * Unknown-quota fallback rank: a plan with unknown limits and confirmed sign-in ranks above
+ * `tight` (under 5% weekly / 15% session), while a plan with unknown limits AND unconfirmed
+ * sign-in (`auth.status !== "authenticated"`) never displaces a still-working `tight` plan.
+ */
+function pickStateRank(entry: Pick<PoolEntry, "provider" | "standing">): number {
+  const { state } = entry.standing;
+  if (state === "open") return 4;
+  if (state === "unknown") return isConfirmedReadyProvider(entry.provider) ? 3 : 1;
+  if (state === "tight") return 2;
+  return 0;
+}
+
 /**
  * The account a new session for `selection.model` should start on, or null
  * when the account asked for has no other to share the work with.
@@ -421,27 +598,78 @@ export function pickAccountForNewSession(
     readonly now: number;
     /** Leaves out accounts the caller could not start on. */
     readonly accepts?: ((provider: ServerProvider) => boolean) | undefined;
+    /**
+     * Keep `selection.instanceId` on a near-tie (default true: avoids moving a draft or
+     * caller unnecessarily). Pass false for order-independent picks (picker rows,
+     * standings, usage-page badges).
+     */
+    readonly preferAsked?: boolean | undefined;
+    /** Only consider accounts that can continue a running chat (same continuation group). */
+    readonly requireContinuation?: boolean | undefined;
   },
 ): AccountPick | null {
-  const pool = accountPool(providers, selection, options.accepts);
+  const pool = accountPool(providers, selection, options.accepts, {
+    requireContinuation: options.requireContinuation,
+  });
   if (pool.length === 0) return null;
   const { now } = options;
   const sizes = planSizes(pool);
-  const standings = pool.map((provider, index) =>
-    standingOf(provider, selection.model, sizes[index]!, now),
-  );
-  let best = standings[0]!;
-  for (const candidate of standings.slice(1)) {
-    const rank = STATE_RANK[candidate.state] - STATE_RANK[best.state];
-    if (rank > 0 || (rank === 0 && candidate.spare > best.spare)) best = candidate;
+  const allEntries: ReadonlyArray<PoolEntry> = pool.map((provider, index) => {
+    const details = standingDetailsOf(provider, selection.model, sizes[index]!, now);
+    return {
+      provider,
+      planSize: sizes[index]!,
+      standing: details.standing,
+      resetHours: details.resetHours,
+    };
+  });
+  const standings = allEntries.map((entry) => entry.standing);
+  // Automatic moves and new-chat picker recommendations require confirmed sign-in and
+  // availability:
+  // - For seeded launches (`preferAsked !== false`), only `asked` itself or confirmed-ready
+  //   siblings are eligible; if `asked` cannot start and no sibling is confirmed-ready, return
+  //   null rather than moving onto an unconfirmed account.
+  // - For order-independent picker/standings (`preferAsked === false`), prefer confirmed-ready
+  //   accounts whenever at least one exists so an unconfirmed sibling with cached quota is never
+  //   recommended over a confirmed plan; if none report confirmed auth, fold canonically.
+  let entries: ReadonlyArray<PoolEntry>;
+  if (options.preferAsked === false) {
+    const confirmed = allEntries.filter((entry) => isConfirmedReadyProvider(entry.provider));
+    entries = confirmed.length > 0 ? confirmed : allEntries;
+  } else {
+    const eligible = allEntries.filter(
+      (entry) =>
+        entry.standing.instanceId === selection.instanceId ||
+        isConfirmedReadyProvider(entry.provider),
+    );
+    if (eligible.length === 0) return null;
+    entries = eligible;
   }
+  let best = entries[0]!;
+  for (const candidate of entries.slice(1)) {
+    const rank = pickStateRank(candidate) - pickStateRank(best);
+    if (rank > 0 || (rank === 0 && candidate.standing.spare > best.standing.spare)) {
+      best = candidate;
+    }
+  }
+  const bestRank = pickStateRank(best);
+  const nearTied = entries.filter(
+    (entry) =>
+      pickStateRank(entry) === bestRank &&
+      (best.standing.spare === 0 || entry.standing.spare * (1 + TIE) >= best.standing.spare),
+  );
+  const canonical = pickCanonicalEntry(nearTied);
   // Apply the tie margin once, against the requested account if it can take the work.
-  const asked = standings.find((entry) => entry.instanceId === selection.instanceId);
-  if (!asked && best.state === "out") return null;
+  const asked = entries.find((entry) => entry.standing.instanceId === selection.instanceId);
+  if (!asked && best.standing.state === "out") return null;
   const keepAsked =
-    best.state === "out" || (asked?.state === best.state && best.spare <= asked.spare * (1 + TIE));
+    options.preferAsked !== false &&
+    (best.standing.state === "out" ||
+      (asked !== undefined &&
+        pickStateRank(asked) === bestRank &&
+        best.standing.spare <= asked.standing.spare * (1 + TIE)));
   return {
-    instanceId: keepAsked ? selection.instanceId : best.instanceId,
+    instanceId: keepAsked ? selection.instanceId : canonical.standing.instanceId,
     askedInstanceId: selection.instanceId,
     standings,
   };
@@ -538,7 +766,10 @@ export function accountSwitchTip(
     readonly accepts?: ((provider: ServerProvider) => boolean) | undefined;
   },
 ): AccountSwitchTip | null {
-  const pick = pickAccountForNewSession(providers, selection, options);
+  const pick = pickAccountForNewSession(providers, selection, {
+    ...options,
+    requireContinuation: true,
+  });
   if (pick === null || pick.instanceId === pick.askedInstanceId) return null;
   const current = pick.standings.find((entry) => entry.instanceId === pick.askedInstanceId);
   const best = pick.standings.find((entry) => entry.instanceId === pick.instanceId);
@@ -595,12 +826,11 @@ export function newSessionAccountKeys(
     const config = presentation.serverConfig;
     if (!config || config.settings?.balanceAccounts !== true) continue;
     const providers = config.providers ?? [];
+    const orderedProviders = providers.slice().sort(compareProvidersCanonically);
     const seen = new Set<string>();
-    for (const provider of providers) {
-      const group = provider.continuation?.groupKey;
-      if (group === undefined || !provider.enabled) continue;
-      const pool = `${provider.driver}\n${group}`;
-      if (seen.has(pool)) continue;
+    for (const provider of orderedProviders) {
+      if (provider.continuation?.groupKey === undefined || !provider.enabled) continue;
+      if (seen.has(provider.instanceId)) continue;
       const model = (
         provider.models.find((entry) => entry.isDefault) ??
         provider.models.find((entry) => entry.isLegacy !== true) ??
@@ -612,6 +842,7 @@ export function newSessionAccountKeys(
         { instanceId: provider.instanceId, model },
         {
           now,
+          preferAsked: false,
           accepts: (candidate) =>
             config.settings?.providerModelPreferences?.[
               candidate.instanceId
@@ -619,7 +850,7 @@ export function newSessionAccountKeys(
         },
       );
       if (pick === null) continue;
-      seen.add(pool);
+      for (const standing of pick.standings) seen.add(standing.instanceId);
       keys.add(`${environmentId}:${pick.instanceId}`);
     }
   }

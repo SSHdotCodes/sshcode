@@ -4,6 +4,7 @@ import {
 } from "@t3tools/shared/threadPullRequests";
 import {
   CommandId,
+  OrchestratorMcpFailure,
   pullRequestHostOf,
   type OrchestrationProjectShell,
   type OrchestrationV2ThreadShell,
@@ -25,11 +26,17 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as PullRequestReviewGuideService from "../../../pullRequest/PullRequestReviewGuideService.ts";
 import { pullRequestSyncKey } from "../../../pullRequest/pullRequestSyncKey.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import {
+  callerThreadAccess,
+  refuseLinkedSubagentPeer,
+  refuseOutsideLinkedTree,
+} from "../../threadAccess.ts";
 import {
   type ListThreadPullRequestsResult,
   PullRequestLinkFailedError,
@@ -227,6 +234,20 @@ const make = Effect.gen(function* () {
       .getThreadShell(threadId)
       .pipe(Effect.map(Option.fromNullishOr))
       .pipe(Effect.mapError((cause) => new Failure({ cause })));
+    if (scope.thread !== undefined && threadId !== scope.thread.threadId) {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const caller = yield* threads
+        .getThreadShell(scope.thread.threadId)
+        .pipe(Effect.mapError((cause) => new Failure({ cause })));
+      if (caller === null || caller.deletedAt !== null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "thread_not_found",
+          message: "The calling thread was not found.",
+        });
+      }
+      yield* refuseLinkedSubagentPeer(threads, caller, threadId);
+      yield* refuseOutsideLinkedTree(threads, caller, threadId, Option.getOrNull(thread));
+    }
     if (Option.isNone(thread) || thread.value.deletedAt !== null) {
       return yield* new PullRequestThreadNotFoundError({ threadId });
     }
@@ -317,24 +338,39 @@ const make = Effect.gen(function* () {
     targets: ReadonlyArray<Omit<PullRequestTargetInput, "threadId">>,
   ) {
     const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
-    const callerThread =
-      scope.thread === undefined
-        ? undefined
-        : yield* engine.getThreadShell(scope.thread.threadId).pipe(
-            Effect.orElseSucceed(() => null),
-            Effect.map((shell) => shell ?? undefined),
-          );
+    let callerThread: OrchestrationV2ThreadShell | undefined;
+    let restrictedToOwnProject = false;
+    if (scope.thread !== undefined) {
+      const loaded = yield* engine
+        .getThreadShell(scope.thread.threadId)
+        .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
+      if (loaded === null || loaded.deletedAt !== null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "thread_not_found",
+          message: "The calling thread was not found.",
+        });
+      }
+      callerThread = loaded;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const access = yield* callerThreadAccess(threads, callerThread);
+      restrictedToOwnProject = access.restricted;
+    }
     const known = yield* projects
       .listShells()
       .pipe(Effect.mapError((cause) => new PullRequestListFailedError({ cause })));
     const callerProject = known.find((project) => project.id === callerThread?.projectId);
+    const allowedProjects = restrictedToOwnProject
+      ? callerProject === undefined
+        ? []
+        : [callerProject]
+      : known;
     // Each target resolves on its own, so one bad URL in a batch is that entry's failure only.
     return yield* Effect.forEach(targets, (input) =>
       resolveTarget(input, callerProject).pipe(
         Effect.map((target) => ({
           input,
           target,
-          project: projectForPullRequest(known, target, callerProject),
+          project: projectForPullRequest(allowedProjects, target, callerProject),
           failure: null,
         })),
         Effect.catch((error) =>

@@ -881,4 +881,86 @@ describe("readAntigravityUsage", () => {
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "reuses cached merged records across changing sinceMs windows and invalidates on file updates",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* tempDir;
+        const file = path.join(dir, "session-1.db");
+        const db = yield* openDatabase(file);
+        yield* db.exec("PRAGMA journal_mode = WAL");
+        yield* db.exec("PRAGMA wal_autocheckpoint = 0");
+        yield* createTables(db);
+        const genAt = (responseId: string, seconds: number) =>
+          new Uint8Array(
+            protoBytes(1, [
+              ...protoBytes(4, [
+                ...protoNumber(2, 100),
+                ...protoNumber(3, 40),
+                ...protoText(11, responseId),
+              ]),
+              ...protoText(19, "Gemini 3 Pro"),
+              ...protoBytes(9, protoBytes(4, protoNumber(1, seconds))),
+            ]),
+          );
+        yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, genAt("r-old", 1780000000)]);
+        yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, genAt("r-new", 1780000500)]);
+
+        const cache = makeAntigravityUsageCache();
+        // Prime with a narrow window first, then widen on a cache hit.
+        const narrow = yield* readAntigravityUsage(dir, 1780000200000, cache);
+        assert.deepStrictEqual(
+          records(narrow).map((record) => record.dedupeKey),
+          ["antigravity:11:r-new"],
+        );
+        // Mutating the returned array must not corrupt the merged cache.
+        narrow.files[0]?.records.pop();
+
+        const wide = yield* readAntigravityUsage(dir, 0, cache);
+        assert.deepStrictEqual(
+          records(wide).map((record) => record.dedupeKey),
+          ["antigravity:11:r-old", "antigravity:11:r-new"],
+        );
+
+        const narrowAgain = yield* readAntigravityUsage(dir, 1780000200000, cache);
+        assert.deepStrictEqual(
+          records(narrowAgain).map((record) => record.dedupeKey),
+          ["antigravity:11:r-new"],
+        );
+
+        // Updating the WAL invalidates the merged cache and surfaces the new record.
+        yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [2, genAt("r-latest", 1780000900)]);
+        const updated = yield* readAntigravityUsage(dir, 1780000200000, cache);
+        assert.deepStrictEqual(
+          records(updated).map((record) => record.dedupeKey),
+          ["antigravity:11:r-new", "antigravity:11:r-latest"],
+        );
+
+        // Removing a newly added file invalidates the merged cache back to prior records.
+        const second = path.join(dir, "session-2.db");
+        yield* seedDatabase(second, (other) =>
+          Effect.gen(function* () {
+            yield* createTables(other);
+            yield* other.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              genAt("r-other", 1780000800),
+            ]);
+          }),
+        );
+        const withSecond = yield* readAntigravityUsage(dir, 1780000200000, cache);
+        assert.deepStrictEqual(
+          records(withSecond).map((record) => record.dedupeKey),
+          ["antigravity:11:r-new", "antigravity:11:r-latest", "antigravity:11:r-other"],
+        );
+        yield* fs.remove(second);
+        const afterRemove = yield* readAntigravityUsage(dir, 1780000200000, cache);
+        assert.deepStrictEqual(
+          records(afterRemove).map((record) => record.dedupeKey),
+          ["antigravity:11:r-new", "antigravity:11:r-latest"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

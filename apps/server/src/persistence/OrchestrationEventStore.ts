@@ -467,7 +467,9 @@ const makeEventStore = Effect.gen(function* () {
         input.commandId !== undefined
           ? sql`INDEXED BY idx_orch_events_command_id`
           : input.onlyAgentEvents === true
-            ? sql``
+            ? input.threadId !== undefined
+              ? sql`INDEXED BY idx_orchestration_events_agent_stream_sequence`
+              : sql``
             : sql`INDEXED BY idx_orchestration_events_application_high_water`
       }
       WHERE sequence > ${input.afterSequence}
@@ -655,7 +657,7 @@ const makeEventStore = Effect.gen(function* () {
         COALESCE(MAX(event_type = 'thread.created'), 0) AS "hasCreateEvent"
       FROM (
         SELECT ${restoredPayloadJson} AS payload_json, event_type
-        FROM orchestration_events
+        FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
         WHERE aggregate_kind = 'thread'
           AND stream_id = ${input.threadId}
           AND application_event_version = 2

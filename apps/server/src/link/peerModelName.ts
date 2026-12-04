@@ -4,7 +4,7 @@ const privateModelLook = /^\s*[[{]|[@:\\]|\/\/|\.(?:ts\.net|local|lan)\b/iu;
 export const peerModelLooksPrivate = (text: string) => privateModelLook.test(text);
 
 /**
- * The names a peer or guest may see models by: every model a connected provider lists, unless its
+ * The names a peer may see models by: every model a connected provider lists, unless its
  * name reads like a private endpoint. Keys are the lowercased id and name; the value is the name
  * to show.
  */

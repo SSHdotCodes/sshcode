@@ -1,4 +1,4 @@
-import { ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { ProviderInstanceId, type RunId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -45,6 +45,22 @@ export interface McpSessionRegistryShape {
    * credential even when it goes a long time without touching an MCP tool.
    */
   readonly touch: (threadId: ThreadId) => Effect.Effect<void>;
+  /** Binds the currently executing run onto the thread's active MCP credential. */
+  readonly bindRun?: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
+  /** Clears the active run binding if it still points to `runId`. */
+  readonly clearRun?: (threadId: ThreadId, runId: RunId) => Effect.Effect<void>;
+  /**
+   * Returns the active run currently bound to a live `providerSessionId`, if any.
+   * Kept out of `McpInvocationScope` so `resolve` preserves stable scope object identity.
+   */
+  readonly activeRunForProviderSession?: (
+    providerSessionId: string,
+  ) => Effect.Effect<RunId | undefined>;
+  /** Provider registries without an HTTP catalog have no list to use for link guidance. */
+  readonly linkFilesWereListed?: (
+    threadId: ThreadId,
+    providerInstanceId: ProviderInstanceId,
+  ) => Effect.Effect<boolean>;
   readonly revokeProviderSession: (providerSessionId: string) => Effect.Effect<void>;
   readonly revokeThread: (threadId: ThreadId) => Effect.Effect<void>;
   readonly revokeAll: Effect.Effect<void>;
@@ -64,6 +80,7 @@ interface CredentialRecord {
   readonly tokenHash: string;
   readonly scope: McpInvocationContext.McpThreadInvocationScope;
   readonly lastAliveAt: number;
+  readonly activeRunId?: RunId | undefined;
 }
 
 interface RegistryState {
@@ -148,6 +165,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
         },
         client: undefined,
+        linkFilesCatalog: {},
         capabilities: new Set<McpInvocationContext.McpCapability>([
           "orchestration",
           "worktree",
@@ -211,6 +229,53 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     },
   );
 
+  const bindRun: NonNullable<McpSessionRegistryShape["bindRun"]> = Effect.fn(
+    "McpSessionRegistry.bindRun",
+  )(function* (threadId, runId) {
+    const timestamp = yield* currentTimeMillis;
+    yield* SynchronizedRef.update(state, ({ records }) => {
+      const current = pruneDead(records, timestamp);
+      const next = new Map(current);
+      for (const [tokenHash, record] of current) {
+        if (record.scope.thread.threadId === threadId) {
+          next.set(tokenHash, { ...record, lastAliveAt: timestamp, activeRunId: runId });
+        }
+      }
+      return { records: next };
+    });
+  });
+
+  const clearRun: NonNullable<McpSessionRegistryShape["clearRun"]> = Effect.fn(
+    "McpSessionRegistry.clearRun",
+  )(function* (threadId, runId) {
+    yield* SynchronizedRef.update(state, ({ records }) => {
+      const next = new Map(records);
+      for (const [tokenHash, record] of records) {
+        if (record.scope.thread.threadId === threadId && record.activeRunId === runId) {
+          const { activeRunId: _cleared, ...rest } = record;
+          next.set(tokenHash, rest);
+        }
+      }
+      return { records: next };
+    });
+  });
+
+  const activeRunForProviderSession: NonNullable<
+    McpSessionRegistryShape["activeRunForProviderSession"]
+  > = Effect.fn("McpSessionRegistry.activeRunForProviderSession")(function* (providerSessionId) {
+    const timestamp = yield* currentTimeMillis;
+    const { records } = yield* SynchronizedRef.get(state);
+    for (const record of records.values()) {
+      if (
+        record.scope.thread.providerSessionId === providerSessionId &&
+        timestamp - record.lastAliveAt <= livenessWindowMs
+      ) {
+        return record.activeRunId;
+      }
+    }
+    return undefined;
+  });
+
   const revokeWhere = (predicate: (record: CredentialRecord) => boolean) =>
     SynchronizedRef.update(state, ({ records }) => ({
       records: new Map(Array.from(records).filter(([, record]) => !predicate(record))),
@@ -220,6 +285,23 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
     issue,
     resolve,
     touch,
+    bindRun,
+    clearRun,
+    activeRunForProviderSession,
+    linkFilesWereListed: (threadId, providerInstanceId) =>
+      SynchronizedRef.get(state).pipe(
+        Effect.map(({ records }) => {
+          let listed = false;
+          for (const { scope } of records.values()) {
+            if (scope.thread.threadId === threadId) {
+              listed =
+                scope.thread.providerInstanceId === providerInstanceId &&
+                scope.linkFilesCatalog?.latest?.inLastList === true;
+            }
+          }
+          return listed;
+        }),
+      ),
     revokeProviderSession: Effect.fn("McpSessionRegistry.revokeProviderSession")(
       function* (providerSessionId) {
         yield* revokeWhere((record) => record.scope.thread.providerSessionId === providerSessionId);
@@ -267,6 +349,16 @@ export const issueActiveMcpCredential = (
  */
 export const touchActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
   activeMcpSessionRegistry ? activeMcpSessionRegistry.touch(threadId) : Effect.void;
+
+export const bindActiveMcpRun = (threadId: ThreadId, runId: RunId): Effect.Effect<void> =>
+  activeMcpSessionRegistry?.bindRun
+    ? activeMcpSessionRegistry.bindRun(threadId, runId)
+    : Effect.void;
+
+export const clearActiveMcpRun = (threadId: ThreadId, runId: RunId): Effect.Effect<void> =>
+  activeMcpSessionRegistry?.clearRun
+    ? activeMcpSessionRegistry.clearRun(threadId, runId)
+    : Effect.void;
 
 const revokeActiveMcpThread = (threadId: ThreadId): Effect.Effect<void> =>
   activeMcpSessionRegistry ? activeMcpSessionRegistry.revokeThread(threadId) : Effect.void;

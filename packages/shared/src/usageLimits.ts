@@ -165,6 +165,76 @@ function unnamedAccountKey(provider: ServerProvider): string | null {
   return plan ? `${provider.driver}:unnamed:${provider.instanceId}:${plan}` : null;
 }
 
+/** Two readings of one plan taken minutes apart: the same windows, close percents and resets. */
+function readingsAgree(
+  first: readonly ServerProviderUsageWindow[],
+  second: readonly ServerProviderUsageWindow[],
+): boolean {
+  return first.every((window) => {
+    const other = second.find((candidate) => candidate.id === window.id);
+    if (other === undefined) return true;
+    if (Math.abs(window.usedPercent - other.usedPercent) > 10) return false;
+    const resets = [window.resetsAt, other.resetsAt].map((at) => (at ? Date.parse(at) : NaN));
+    const [firstReset = NaN, secondReset = NaN] = resets;
+    return !Number.isFinite(firstReset) || !Number.isFinite(secondReset)
+      ? true
+      : Math.abs(firstReset - secondReset) <= 60 * 60_000;
+  });
+}
+
+/**
+ * Keys for logins that name no account at all (Devin, Mistral before its key is set), by
+ * `${environmentId}:${instanceId}`. A person's computers carry the same instances, so the same
+ * instance elsewhere is the same plan: it joins that instance's account on another computer,
+ * named or not, when the two readings agree. A computer that reads nothing joins too. Readings
+ * far apart stay separate cards, since they cannot be one bucket.
+ */
+function sameInstanceKeys(
+  presentations: LimitPresentations,
+  keyOf: (provider: ServerProvider) => string | null,
+): ReadonlyMap<string, string> {
+  const byInstance = new Map<
+    string,
+    Array<{
+      readonly source: string;
+      readonly key: string | null;
+      readonly windows: readonly ServerProviderUsageWindow[];
+    }>
+  >();
+  for (const [environmentId, presentation] of presentations) {
+    for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
+      const instance = `${provider.driver}:instance:${provider.instanceId}`;
+      const entries = byInstance.get(instance) ?? [];
+      entries.push({
+        source: `${environmentId}:${provider.instanceId}`,
+        key: keyOf(provider),
+        windows: provider.usageLimits?.windows ?? [],
+      });
+      byInstance.set(instance, entries);
+    }
+  }
+  const keys = new Map<string, string>();
+  for (const [instance, entries] of byInstance) {
+    const groups = entries.flatMap((entry) =>
+      entry.key === null ? [] : [{ key: entry.key, windows: entry.windows }],
+    );
+    for (const entry of entries) {
+      if (entry.key !== null) continue;
+      const group = groups.find((candidate) => readingsAgree(candidate.windows, entry.windows));
+      if (group !== undefined) {
+        if (group.windows.length === 0) group.windows = entry.windows;
+        keys.set(entry.source, group.key);
+        continue;
+      }
+      // The first card keeps one stable key; a reading far from every other one is its own.
+      const key = groups.some((candidate) => candidate.key === instance) ? entry.source : instance;
+      groups.push({ key, windows: entry.windows });
+      keys.set(entry.source, key);
+    }
+  }
+  return keys;
+}
+
 interface AccountReport {
   readonly driver: ServerProvider["driver"];
   readonly email?: string | undefined;
@@ -430,6 +500,10 @@ export function collectLimitAccounts(
       ...(presentation.serverConfig?.usageLimitSources ?? []).flatMap((source) => source.accounts),
     ]),
   );
+  const instanceKeys = sameInstanceKeys(
+    presentations,
+    (provider) => resolveKey(nativeReport(provider)) ?? unnamedAccountKey(provider),
+  );
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     const providers = presentation.serverConfig?.providers ?? [];
@@ -462,6 +536,7 @@ export function collectLimitAccounts(
       merge(
         resolveKey(nativeReport(provider)) ??
           unnamedAccountKey(provider) ??
+          instanceKeys.get(`${environmentId}:${provider.instanceId}`) ??
           `${environmentId}:${provider.instanceId}`,
         {
           key: `${environmentId}:${provider.instanceId}`,

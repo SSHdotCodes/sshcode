@@ -77,7 +77,7 @@ export function signInResumeCommand(stop: {
     commandId: CommandId.make(identity),
     messageId: MessageId.make(identity),
     threadId: stop.threadId,
-    text: "Continue where you left off.",
+    text: "You're signed in again. Continue the task from where it stopped; this is not a request for a status update.",
     attachments: [],
     dispatchMode: { type: "queue_after_active" },
     createdBy: "user",

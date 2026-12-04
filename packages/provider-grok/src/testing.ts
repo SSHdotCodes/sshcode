@@ -26,8 +26,9 @@ export {
   grokSlashCommandsFromInitialize,
   parseGrokModelsCliOutput,
 } from "./server/status.ts";
+export { makeGrokXSearch } from "./server/xSearch.ts";
 export { makeGrokTextGeneration } from "./server/textGeneration.ts";
-export { grokUsageResponseToLimits, readGrokAccount } from "./server/usageLimits.ts";
+export { grokUsageResponseToLimits, readLegacyGrokAccount } from "./server/usageLimits.ts";
 export {
   extractXAiAcpSubagentEndNotice,
   extractXAiAcpSubagentUpdate,

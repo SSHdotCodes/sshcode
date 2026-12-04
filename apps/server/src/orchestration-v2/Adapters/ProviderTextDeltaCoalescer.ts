@@ -9,9 +9,11 @@ export interface ProviderTextDeltaUpdate {
   readonly itemId: string;
   readonly text: string;
   readonly completed: boolean;
+  readonly discarded?: true;
 }
 
 export interface ProviderTextDeltaCoalescer {
+  readonly reset: (turnId: string, itemId: string) => Effect.Effect<void>;
   readonly append: (input: {
     readonly turnId: string;
     readonly itemId: string;
@@ -23,7 +25,10 @@ export interface ProviderTextDeltaCoalescer {
     readonly finalText?: string;
     readonly emitEmpty?: boolean;
   }) => Effect.Effect<string>;
-  readonly flushTurn: (turnId: string) => Effect.Effect<void>;
+  readonly flushTurn: (
+    turnId: string,
+    discardItem?: (itemId: string) => boolean,
+  ) => Effect.Effect<void>;
 }
 
 interface BufferedProviderText {
@@ -52,6 +57,7 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
       readonly completed: boolean;
       readonly onlyDirty: boolean;
       readonly releaseSchedule?: boolean;
+      readonly discardItem?: (itemId: string) => boolean;
     }) =>
       flushLock.withPermit(
         Effect.gen(function* () {
@@ -61,11 +67,13 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
             if (!options.predicate(message) || (options.onlyDirty && !message.dirty)) {
               continue;
             }
+            const discarded = options.discardItem?.(message.itemId) === true;
             updates.push({
               turnId: message.turnId,
               itemId: message.itemId,
-              text: message.text,
+              text: discarded ? "" : message.text,
               completed: options.completed,
+              ...(discarded ? { discarded: true as const } : {}),
             });
           }
           const emitUpdates = Effect.forEach(updates, input.emit, { discard: true });
@@ -97,6 +105,15 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
     });
 
     return {
+      reset: (turnId, itemId) =>
+        flushLock.withPermit(
+          Ref.update(buffered, (current) => {
+            const key = providerTextBufferKey(turnId, itemId);
+            const previous = current.get(key);
+            if (!previous) return current;
+            return new Map(current).set(key, { ...previous, text: "", dirty: true });
+          }),
+        ),
       append: ({ turnId, itemId, delta }) =>
         delta.length === 0
           ? Effect.void
@@ -145,11 +162,12 @@ export const makeProviderTextDeltaCoalescer = Effect.fn("makeProviderTextDeltaCo
             return text;
           }),
         ),
-      flushTurn: (turnId) =>
+      flushTurn: (turnId, discardItem) =>
         drain({
           predicate: (message) => message.turnId === turnId,
           completed: true,
           onlyDirty: false,
+          ...(discardItem ? { discardItem } : {}),
         }),
     };
   },

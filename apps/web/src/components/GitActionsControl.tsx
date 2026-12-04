@@ -117,7 +117,7 @@ import {
 } from "./chat/threadDetailsPanelStyles";
 import { getSourceControlPresentation, sourceControlIcon } from "~/sourceControlPresentation";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
+import { formatDiffCount, formatDiffSummary } from "@t3tools/client-runtime/diff-count";
 import { useOpenLink } from "~/browser/useOpenLink";
 
 interface GitActionsControlProps {
@@ -889,7 +889,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                 className="flex items-center gap-2 rounded-md border border-input bg-muted/40 px-3 py-2 text-xs text-muted-foreground dark:border-transparent dark:bg-white/[0.035]"
               >
                 <Spinner size="sm" aria-hidden />
-                Publishing repository to {publishProviderLabel}...
+                Publishing repository to {publishProviderLabel}…
               </div>
             ) : null}
             {publishError && !publishRepositoryAction.isPending ? (
@@ -976,7 +976,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                   {publishRepositoryAction.isPending ? (
                     <>
                       <Spinner size="sm" aria-hidden />
-                      Publishing...
+                      Publishing…
                     </>
                   ) : (
                     "Publish"
@@ -1147,6 +1147,7 @@ export default function GitActionsControl({
   const gitStatusForActions = gitStatus;
   // Matches the diff panel's Changes view. Older servers only report uncommitted totals.
   const changesTotals = gitStatusForActions?.branchChanges ?? gitStatusForActions?.workingTree;
+  const changesSummary = isPanel && changesTotals ? formatDiffSummary(changesTotals) : undefined;
 
   const allFiles = gitStatusForActions?.workingTree.files ?? [];
   // Changed-file paths are repository-relative, so they must resolve against
@@ -1685,7 +1686,7 @@ export default function GitActionsControl({
           }}
         >
           <CloudUploadIcon />
-          <MenuItemLabel>Publish repository...</MenuItemLabel>
+          <MenuItemLabel>Publish repository…</MenuItemLabel>
         </MenuItem>
       ) : null}
       {gitStatusForActions?.refName === null && (
@@ -1718,7 +1719,7 @@ export default function GitActionsControl({
           >
             <GitBranchPlusIcon className="size-4" />
             <MenuItemLabel>
-              {initAction.isPending ? "Initializing..." : "Initialize Git"}
+              {initAction.isPending ? "Initializing…" : "Initialize Git"}
             </MenuItemLabel>
           </MenuItem>
         ) : (
@@ -1765,7 +1766,7 @@ export default function GitActionsControl({
         >
           <GitBranchPlusIcon className="size-3.5" aria-hidden />
           <span className={cn("ml-0.5", isPanel && THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-            {initAction.isPending ? "Initializing..." : "Initialize Git"}
+            {initAction.isPending ? "Initializing…" : "Initialize Git"}
           </span>
         </ThreadDetailsControl>
       ) : compact && !gitActionProgress && !visibleInlineSuccess ? null : (
@@ -1910,37 +1911,42 @@ export default function GitActionsControl({
       )}
 
       {isPanel && isRepo ? (
-        <ThreadDetailsControl
-          type="button"
-          variant="ghost"
-          size="sm"
-          part="row"
-          disabled={!onOpenChanges}
-          onClick={onOpenChanges}
-        >
-          <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-          <span className={cn("flex-1 text-left", THREAD_DETAILS_PANEL_LABEL_CLASS)}>Changes</span>
-          <span className="flex items-center gap-1 font-mono text-2xs tabular-nums">
-            {changesTotals === undefined ? null : changesTotals.insertions === 0 &&
-              changesTotals.deletions === 0 ? (
-              // A clean tree says so in words; a lone "0" read like a stray glyph.
-              <span className="font-sans text-xs text-muted-foreground/70">None</span>
-            ) : (
-              <>
-                {(changesTotals?.insertions ?? 0) > 0 ? (
-                  <span className="text-success">
-                    +{formatDiffCount(changesTotals?.insertions ?? 0)}
-                  </span>
-                ) : null}
-                {(changesTotals?.deletions ?? 0) > 0 ? (
-                  <span className="text-destructive">
-                    -{formatDiffCount(changesTotals?.deletions ?? 0)}
-                  </span>
-                ) : null}
-              </>
-            )}
-          </span>
-        </ThreadDetailsControl>
+        <Tooltip disabled={changesSummary?.full === undefined}>
+          <TooltipTrigger
+            render={
+              <ThreadDetailsControl
+                type="button"
+                variant="ghost"
+                size="sm"
+                part="row"
+                disabled={!onOpenChanges}
+                onClick={onOpenChanges}
+              />
+            }
+          >
+            <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+            <span className={cn("flex-1 text-left", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+              Changes
+            </span>
+            {changesSummary ? (
+              <span className="flex items-center gap-1 font-mono text-2xs tabular-nums">
+                {changesSummary.insertions || changesSummary.deletions ? (
+                  <>
+                    {changesSummary.insertions ? (
+                      <span className="text-success">{changesSummary.insertions}</span>
+                    ) : null}
+                    {changesSummary.deletions ? (
+                      <span className="text-destructive">{changesSummary.deletions}</span>
+                    ) : null}
+                  </>
+                ) : (
+                  <span className="font-sans text-xs text-muted-foreground/70">None</span>
+                )}
+              </span>
+            ) : null}
+          </TooltipTrigger>
+          {changesSummary?.full ? <TooltipPopup>{changesSummary.full}</TooltipPopup> : null}
+        </Tooltip>
       ) : null}
 
       <Dialog

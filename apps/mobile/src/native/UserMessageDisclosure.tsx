@@ -28,45 +28,72 @@ export function UserMessageDisclosure(
     readonly lineHeight: number;
   },
 ) {
-  const [layout, setLayout] = useState({ width: 0, height: 0 });
   const { fontScale } = useWindowDimensions();
-  const onLayout = ({ nativeEvent: { layout: next } }: LayoutChangeEvent) =>
+  return <MeasuredUserMessage {...props} key={fontScale} fontScale={fontScale} />;
+}
+
+interface MeasuredHeight {
+  readonly width: number;
+  readonly height: number;
+}
+
+function MeasuredUserMessage(
+  props: Parameters<typeof UserMessageDisclosure>[0] & {
+    readonly fontScale: number;
+  },
+) {
+  const gradientId = `message-fade-${useId().replaceAll(":", "")}`;
+  const [layout, setLayout] = useState({ width: 0, height: 0 });
+  const [natural, setNatural] = useState<MeasuredHeight>();
+  const [threshold, setThreshold] = useState<MeasuredHeight>();
+
+  const naturalHeight =
+    layout.width > 0 && natural !== undefined && natural.width === layout.width
+      ? natural.height
+      : undefined;
+  const thresholdHeight =
+    layout.width > 0 && threshold !== undefined && threshold.width === layout.width
+      ? threshold.height
+      : undefined;
+
+  // Ordinary Markdown lines use at least this much space. Most user messages need no probes.
+  const tallEnough =
+    layout.height >= props.lineHeight * props.fontScale * USER_MESSAGE_FOLDED_LINES;
+  const measured = naturalHeight !== undefined && thresholdHeight !== undefined;
+  const foldable = measured && canFoldUserMessage(naturalHeight, thresholdHeight);
+  const collapsed = foldable && !props.expanded;
+
+  const handleContainerLayout = ({ nativeEvent: { layout: next } }: LayoutChangeEvent) =>
     setLayout((previous) =>
       previous.width === next.width && previous.height === next.height
         ? previous
         : { width: next.width, height: next.height },
     );
-  return (
-    <View onLayout={onLayout} style={{ minWidth: 84 }}>
-      <MeasuredUserMessage
-        {...props}
-        key={`${layout.width}:${fontScale}`}
-        width={layout.width}
-        // Ordinary Markdown lines use at least this much space. Most user messages need no probes.
-        tallEnough={layout.height >= props.lineHeight * fontScale * USER_MESSAGE_FOLDED_LINES}
-      />
-    </View>
-  );
-}
 
-function MeasuredUserMessage(
-  props: Parameters<typeof UserMessageDisclosure>[0] & {
-    readonly width: number;
-    readonly tallEnough: boolean;
-  },
-) {
-  const gradientId = `message-fade-${useId().replaceAll(":", "")}`;
-  const [naturalHeight, setNaturalHeight] = useState<number>();
-  const [thresholdHeight, setThresholdHeight] = useState<number>();
-  const onMeasured = (setter: (height: number) => void) => (event: LayoutChangeEvent) =>
-    setter(event.nativeEvent.layout.height);
-  const measured = naturalHeight !== undefined && thresholdHeight !== undefined;
-  const foldable = measured && canFoldUserMessage(naturalHeight, thresholdHeight);
-  const collapsed = foldable && !props.expanded;
+  // Measure both unclamped and threshold heights from the same CommonMark renderer at the bubble's
+  // width while keeping `props.children` mounted across initial 0 -> width layout.
+  const probeWidth = layout.width;
+  const handleNaturalLayout = ({ nativeEvent: { layout: next } }: LayoutChangeEvent) => {
+    if (probeWidth <= 0) return;
+    setNatural((previous) =>
+      previous !== undefined && previous.width === probeWidth && previous.height === next.height
+        ? previous
+        : { width: probeWidth, height: next.height },
+    );
+  };
+
+  const handleThresholdLayout = ({ nativeEvent: { layout: next } }: LayoutChangeEvent) => {
+    if (probeWidth <= 0) return;
+    setThreshold((previous) =>
+      previous !== undefined && previous.width === probeWidth && previous.height === next.height
+        ? previous
+        : { width: probeWidth, height: next.height },
+    );
+  };
 
   return (
-    <>
-      <View style={collapsed ? { width: props.width, maxWidth: "100%" } : undefined}>
+    <View onLayout={handleContainerLayout} style={{ minWidth: 84 }}>
+      <View style={collapsed ? { width: layout.width, maxWidth: "100%" } : undefined}>
         {collapsed ? props.renderText(USER_MESSAGE_FOLDED_LINES) : props.children}
         {collapsed ? (
           <Pressable
@@ -89,16 +116,17 @@ function MeasuredUserMessage(
           </Pressable>
         ) : null}
       </View>
-      {props.width > 0 && props.tallEnough && !measured ? (
+      {layout.width > 0 && tallEnough && !measured ? (
         // Probe at the bubble's real width using the same native layout as the clamped preview.
         <View
+          key={layout.width}
           pointerEvents="none"
           accessibilityElementsHidden
           importantForAccessibility="no-hide-descendants"
-          style={{ position: "absolute", top: 0, width: props.width, opacity: 0 }}
+          style={{ position: "absolute", top: 0, width: layout.width, opacity: 0 }}
         >
-          <View onLayout={onMeasured(setNaturalHeight)}>{props.renderText(0, true)}</View>
-          <View onLayout={onMeasured(setThresholdHeight)}>
+          <View onLayout={handleNaturalLayout}>{props.renderText(0, true)}</View>
+          <View onLayout={handleThresholdLayout}>
             {props.renderText(USER_MESSAGE_THRESHOLD_LINES, true)}
           </View>
         </View>
@@ -115,6 +143,6 @@ function MeasuredUserMessage(
           </AppText>
         </Pressable>
       ) : null}
-    </>
+    </View>
   );
 }

@@ -153,6 +153,15 @@ const make = Effect.gen(function* () {
       );
 
     const projection = yield* loadThread(scope);
+    if (
+      projection.thread.runtimeMode !== "full-access" ||
+      projection.thread.interactionMode !== "default"
+    ) {
+      return yield* failure(
+        "capability_denied",
+        "t3_worktree_handoff needs a live full-access/default calling thread.",
+      );
+    }
     if (projection.thread.worktreePath !== null) {
       return yield* alreadyInWorktree(projection.thread.worktreePath);
     }
@@ -233,7 +242,7 @@ const make = Effect.gen(function* () {
     let worktreeBaseRef = baseRef;
     if (startFromOrigin) {
       yield* gitWorkflow
-        .fetchRemote({ cwd: projectCwd, remoteName: "origin" })
+        .fetchRemote({ cwd: projectCwd, remoteName: "origin", refName: baseRef })
         .pipe(asOperationFailed("Unable to fetch origin"));
       const resolvedRemoteBase = yield* gitWorkflow
         .resolveRemoteTrackingCommit({
@@ -299,6 +308,7 @@ const make = Effect.gen(function* () {
           ),
         ).pipe(Effect.ignoreCause({ log: true }));
 
+        let adoptedByThread = false;
         const recheckAndBind = Effect.gen(function* () {
           // The projection was read before the potentially slow git work
           // above; a concurrent binding (for example from the UI) could have
@@ -306,6 +316,8 @@ const make = Effect.gen(function* () {
           // the race cannot leave a second, untracked worktree.
           const recheck = yield* loadThread(scope);
           if (recheck.thread.worktreePath !== null) {
+            adoptedByThread =
+              path.resolve(recheck.thread.worktreePath) === path.resolve(worktreePath);
             return yield* alreadyInWorktree(recheck.thread.worktreePath);
           }
           // Mirror the up-front archived check: the thread may have been
@@ -315,6 +327,15 @@ const make = Effect.gen(function* () {
             return yield* failure(
               "invalid_request",
               `Thread '${scope.thread.threadId}' was archived while the worktree was being created; the handoff was rolled back.`,
+            );
+          }
+          if (
+            recheck.thread.runtimeMode !== "full-access" ||
+            recheck.thread.interactionMode !== "default"
+          ) {
+            return yield* failure(
+              "capability_denied",
+              "t3_worktree_handoff needs a live full-access/default calling thread.",
             );
           }
           yield* threadManagement
@@ -350,7 +371,7 @@ const make = Effect.gen(function* () {
           // the removal: the binding may have committed, and force-deleting a
           // worktree the thread now points at would be worse than leaking one.
           Effect.onError((cause) =>
-            Cause.hasInterruptsOnly(cause) ? Effect.void : removeCreatedWorktree,
+            adoptedByThread || Cause.hasInterruptsOnly(cause) ? Effect.void : removeCreatedWorktree,
           ),
         );
 

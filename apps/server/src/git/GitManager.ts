@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -2373,13 +2374,13 @@ export const make = Effect.gen(function* () {
   // for fresh reads (`freshGitState`) before it persists an answer.
   const prLookupGitStateByKey = new Map<
     string,
-    { readonly readAtMs: number; readonly value: string | null }
+    { readonly readAtMs: number; readonly result: Result.Result<string | null, GitCommandError> }
   >();
-  const rememberPrLookupGitState = <E>(
+  const rememberPrLookupGitState = (
     cwd: string,
     key: string,
     fresh: boolean,
-    read: Effect.Effect<string | null, E>,
+    read: Effect.Effect<string | null, GitCommandError>,
   ) =>
     Effect.gen(function* () {
       const entryKey = `${cwd}\u0000${key}`;
@@ -2390,23 +2391,28 @@ export const make = Effect.gen(function* () {
         remembered !== undefined &&
         readAtMs - remembered.readAtMs < Duration.toMillis(PR_LOOKUP_GIT_STATE_TTL)
       ) {
-        return remembered.value;
+        return yield* Effect.fromResult(remembered.result);
       }
       // invalidateStatus bumps the epoch. A read that started before a T3 git
       // action, or before a newer read finished, must not replace their state.
       const epoch = prLookupEpoch(cwd);
-      const value = yield* read;
+      const result = yield* Effect.result(read);
+      // A removed gitdir fails every branch probe on this checkout. Preserve the
+      // error (a PR may still exist) and recheck it on refresh or expiry.
+      if (Result.isFailure(result) && result.failure.reason !== "not_a_repository") {
+        return yield* Effect.fail(result.failure);
+      }
       const latest = prLookupGitStateByKey.get(entryKey);
       if (prLookupEpoch(cwd) !== epoch || (latest !== undefined && latest.readAtMs > readAtMs)) {
-        return value;
+        return yield* Effect.fromResult(result);
       }
       prLookupGitStateByKey.delete(entryKey);
       if (prLookupGitStateByKey.size >= PR_LOOKUP_CACHE_CAPACITY) {
         const oldestKey = prLookupGitStateByKey.keys().next().value;
         if (oldestKey !== undefined) prLookupGitStateByKey.delete(oldestKey);
       }
-      prLookupGitStateByKey.set(entryKey, { readAtMs, value });
-      return value;
+      prLookupGitStateByKey.set(entryKey, { readAtMs, result });
+      return yield* Effect.fromResult(result);
     });
   const settledPrLookupByBranchKey = new Map<
     string,
@@ -2493,7 +2499,7 @@ export const make = Effect.gen(function* () {
     branch: string,
     options: { readonly refresh: boolean; readonly freshGitState: boolean },
   ) {
-    const remember = <E>(key: string, read: Effect.Effect<string | null, E>) =>
+    const remember = (key: string, read: Effect.Effect<string | null, GitCommandError>) =>
       rememberPrLookupGitState(cacheCwd, key, options.freshGitState, read);
     const remotes = yield* remember(
       "remotes",
@@ -2790,7 +2796,6 @@ export const make = Effect.gen(function* () {
     };
     return yield* Effect.gen(function* () {
       const normalizedReference = normalizePullRequestReference(input.reference);
-      const rootWorktreePath = yield* canonicalizeExistingPath(input.cwd);
       const pullRequestSummary = yield* (yield* sourceControlProvider(input.cwd)).getChangeRequest({
         cwd: input.cwd,
         reference: normalizedReference,
@@ -2820,6 +2825,19 @@ export const make = Effect.gen(function* () {
           isOnPullRequestHead: yield* moveToPullRequestHead(input.cwd, pullRequestSummary.headSha),
         };
       }
+
+      // Branch worktree paths name the checkout root, which sits above a nested project's cwd.
+      // Comparing against cwd would let the shared checkout pass as another worktree.
+      const rootWorktreePath = yield* gitCore
+        .execute({
+          operation: "GitManager.preparePullRequestThread.worktreeRoot",
+          cwd: input.cwd,
+          args: ["rev-parse", "--show-toplevel"],
+          timeoutMs: 5_000,
+        })
+        .pipe(
+          Effect.flatMap((result) => canonicalizeExistingPath(result.stdout.replace(/\n$/, ""))),
+        );
 
       const ensureExistingWorktreeUpstream = Effect.fn("ensureExistingWorktreeUpstream")(function* (
         worktreePath: string,

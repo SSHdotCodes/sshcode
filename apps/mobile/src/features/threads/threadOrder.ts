@@ -143,17 +143,39 @@ export function computeThreadMoveAvailability(input: {
   // and the map/filter/spread chains it replaces dominated it with garbage.
   const orderedIds: string[] = [];
   const indexById = new Map<string, number>();
+  const keysById = new Map<string, string | null>();
+  const trackedRawIds = new Set<string>();
+  const writableIds = new Set<string>();
   for (const row of rows) {
     const id = rowId(row);
     indexById.set(id, orderedIds.length);
     orderedIds.push(id);
-  }
-  const keysById = new Map<string, string | null>();
-  const writableIds = new Set<string>();
-  for (const row of input.allThreads ?? input.ordered) {
-    const id = rowId(row);
+    trackedRawIds.add(row.id);
     keysById.set(id, rowOrder(row, input.section).key);
     if (input.reorderableEnvironmentIds.has(row.environmentId)) writableIds.add(id);
+  }
+  if (input.allThreads !== undefined && input.allThreads !== rows) {
+    for (const row of input.allThreads) {
+      const key = rowOrder(row, input.section).key;
+      // Fast path: 99%+ of unpinned shells carry no pinOrderKey and are not in
+      // `ordered`, so avoid string allocation (`${env}:${id}`) unless keyed or
+      // overriding an already-recorded id.
+      if (key == null) {
+        if (!trackedRawIds.has(row.id)) continue;
+        const id = rowId(row);
+        if (keysById.has(id)) {
+          keysById.set(id, null);
+          if (input.reorderableEnvironmentIds.has(row.environmentId)) writableIds.add(id);
+        }
+        continue;
+      }
+      const id = rowId(row);
+      trackedRawIds.add(row.id);
+      keysById.set(id, key);
+      if (indexById.has(id) && input.reorderableEnvironmentIds.has(row.environmentId)) {
+        writableIds.add(id);
+      }
+    }
   }
   // Read after the loop so a duplicate id reserves only its final key.
   const reservedKeys = new Set<string>();
@@ -335,6 +357,6 @@ export function threadDragAction(source: ThreadDragSection, destination: ThreadD
   if (source === destination) return "Reorder";
   if (destination === "pinned") return "Pin";
   if (source === "pinned") return "Unpin";
-  if (source === "settled") return "Unsettle";
+  if (source === "settled") return "Un-settle";
   return "Unsnooze";
 }

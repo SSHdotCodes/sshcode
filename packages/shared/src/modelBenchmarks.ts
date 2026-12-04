@@ -497,6 +497,21 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
       },
     },
     {
+      id: "gpt-6-sol",
+      label: "GPT-6 Sol",
+      aaSlug: "gpt-6-sol",
+      scores: {},
+      outputTokensPerSecond: 116.1,
+      outputTokensPerTask: 53890,
+      efforts: {
+        max: {
+          aaSlug: "gpt-6-sol",
+          outputTokensPerSecond: 116.1,
+          outputTokensPerTask: 53890,
+        },
+      },
+    },
+    {
       id: "gpt-6-astra",
       label: "GPT-6 Astra",
       aaSlug: "gpt-6-astra",
@@ -856,7 +871,15 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
     {
       id: "qwen3.8-flash-next",
       label: "Qwen 3.8 Flash Next",
+      aaSlug: "qwen3-8-flash-next",
       scores: {},
+      outputTokensPerTask: 147911,
+      efforts: {
+        default: {
+          aaSlug: "qwen3-8-flash-next",
+          outputTokensPerTask: 147911,
+        },
+      },
       price: {
         inputPerMTok: 0.15,
         outputPerMTok: 0.47,
@@ -1292,6 +1315,188 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
         aaIntelligenceIndex: 60,
       },
       outputTokensPerTask: 90188,
+    },
+    {
+      id: "claude-opus-5",
+      label: "Claude Opus 5",
+      aaSlug: "claude-opus-5",
+      scores: {},
+      outputTokensPerSecond: 80.4,
+      outputTokensPerTask: 118068,
+      efforts: {
+        max: {
+          aaSlug: "claude-opus-5",
+          outputTokensPerSecond: 80.4,
+          outputTokensPerTask: 118068,
+        },
+        xhigh: {
+          aaSlug: "claude-opus-5-xhigh",
+          outputTokensPerSecond: 79.5,
+        },
+        high: {
+          aaSlug: "claude-opus-5-high",
+          outputTokensPerSecond: 79.4,
+        },
+        medium: {
+          aaSlug: "claude-opus-5-medium",
+          outputTokensPerSecond: 78.5,
+        },
+        low: {
+          aaSlug: "claude-opus-5-low",
+          outputTokensPerSecond: 77.3,
+        },
+      },
+    },
+    {
+      id: "claude-fable-5-1",
+      label: "Claude Fable 5.1",
+      aaSlug: "claude-fable-5-1",
+      scores: {},
+      outputTokensPerSecond: 88,
+      outputTokensPerTask: 117941,
+      efforts: {
+        max: {
+          aaSlug: "claude-fable-5-1",
+          outputTokensPerSecond: 88,
+          outputTokensPerTask: 117941,
+        },
+        xhigh: {
+          aaSlug: "claude-fable-5-1-xhigh",
+          outputTokensPerSecond: 86.3,
+          outputTokensPerTask: 97059,
+        },
+        high: {
+          aaSlug: "claude-fable-5-1-high",
+          outputTokensPerSecond: 85.1,
+          outputTokensPerTask: 66031,
+        },
+        medium: {
+          aaSlug: "claude-fable-5-1-medium",
+          outputTokensPerSecond: 83.8,
+          outputTokensPerTask: 48545,
+        },
+        low: {
+          aaSlug: "claude-fable-5-1-low",
+          outputTokensPerSecond: 83.6,
+          outputTokensPerTask: 37837,
+        },
+      },
+    },
+    {
+      id: "gpt-5.6-terra",
+      label: "GPT-5.6 Terra",
+      aaSlug: "gpt-5-6-terra",
+      scores: {},
+      outputTokensPerSecond: 104.1,
+      outputTokensPerTask: 66249,
+      efforts: {
+        max: {
+          aaSlug: "gpt-5-6-terra",
+          outputTokensPerSecond: 104.1,
+          outputTokensPerTask: 66249,
+        },
+        xhigh: {
+          aaSlug: "gpt-5-6-terra-xhigh",
+          outputTokensPerSecond: 97.3,
+        },
+        high: {
+          aaSlug: "gpt-5-6-terra-high",
+          outputTokensPerSecond: 94.8,
+        },
+        medium: {
+          aaSlug: "gpt-5-6-terra-medium",
+          outputTokensPerSecond: 93.2,
+        },
+        low: {
+          aaSlug: "gpt-5-6-terra-low",
+          outputTokensPerSecond: 95.6,
+        },
+        none: {
+          aaSlug: "gpt-5-6-terra-non-reasoning",
+          outputTokensPerSecond: 81.9,
+        },
+      },
+    },
+    {
+      id: "gpt-5.6-luna",
+      label: "GPT-5.6 Luna",
+      aaSlug: "gpt-5-6-luna",
+      scores: {},
+      outputTokensPerSecond: 102.9,
+      outputTokensPerTask: 59003,
+      efforts: {
+        max: {
+          aaSlug: "gpt-5-6-luna",
+          outputTokensPerSecond: 102.9,
+          outputTokensPerTask: 59003,
+        },
+        xhigh: {
+          aaSlug: "gpt-5-6-luna-xhigh",
+          outputTokensPerSecond: 108,
+        },
+        high: {
+          aaSlug: "gpt-5-6-luna-high",
+          outputTokensPerSecond: 103,
+        },
+        medium: {
+          aaSlug: "gpt-5-6-luna-medium",
+          outputTokensPerSecond: 94.9,
+        },
+        low: {
+          aaSlug: "gpt-5-6-luna-low",
+          outputTokensPerSecond: 93.2,
+        },
+        none: {
+          aaSlug: "gpt-5-6-luna-non-reasoning",
+          outputTokensPerSecond: 99.2,
+        },
+      },
+    },
+    {
+      id: "qwen3.8-27b",
+      label: "Qwen3.8 27B",
+      aaSlug: "qwen3-8-27b",
+      scores: {},
+      outputTokensPerSecond: 67.9,
+      outputTokensPerTask: 110016,
+      efforts: {
+        xhigh: {
+          aaSlug: "qwen3-8-27b",
+          outputTokensPerSecond: 67.9,
+          outputTokensPerTask: 110016,
+        },
+        medium: {
+          aaSlug: "qwen3-8-27b-medium",
+          outputTokensPerSecond: 64.9,
+          outputTokensPerTask: 88431,
+        },
+        low: {
+          aaSlug: "qwen3-8-27b-low",
+          outputTokensPerSecond: 68.4,
+          outputTokensPerTask: 80176,
+        },
+        none: {
+          aaSlug: "qwen3-8-27b-non-reasoning",
+          outputTokensPerSecond: 56.3,
+          outputTokensPerTask: 44867,
+        },
+      },
+    },
+    {
+      id: "step-5",
+      label: "Step 5",
+      aaSlug: "step-5",
+      scores: {},
+      outputTokensPerSecond: 109.1,
+      outputTokensPerTask: 53184,
+    },
+    {
+      id: "step-5-preview",
+      label: "Step 5 Preview",
+      aaSlug: "step-5-preview",
+      scores: {},
+      outputTokensPerSecond: 80.1,
+      outputTokensPerTask: 113473,
     },
   ],
 };

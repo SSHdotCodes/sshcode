@@ -12,15 +12,19 @@ export function parseTimeOfDay(value: string): { hour: number; minute: number } 
 export function nextScheduledRunAt(
   schedule: ScheduledTaskSchedule,
   from: DateTime.DateTime,
+  intervalDueAt?: DateTime.DateTime,
 ): DateTime.DateTime | null {
   if (schedule.type === "webhook") return null;
   if (schedule.type === "once") return DateTime.makeUnsafe(schedule.runAt);
   if (schedule.type === "interval") {
     // Persisted rows created before the one-minute floor remain readable, but
     // they must not retain their old high-frequency execution rate.
-    return DateTime.add(from, {
-      milliseconds: Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS),
-    });
+    const interval = Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
+    if (intervalDueAt === undefined) return DateTime.add(from, { milliseconds: interval });
+    // Skip elapsed slots after a late poll or restart, keeping the original cadence.
+    const elapsed = DateTime.toEpochMillis(from) - DateTime.toEpochMillis(intervalDueAt);
+    if (elapsed < 0) return intervalDueAt;
+    return DateTime.add(from, { milliseconds: interval - (elapsed % interval) });
   }
 
   const time = parseTimeOfDay(schedule.timeOfDay);

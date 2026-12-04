@@ -270,8 +270,8 @@ export class CaptureShortcutConfig {
           NodePath.dirname(root.path),
           NodePath.basename(temporary),
         );
-        if (NodePath.resolve(validationPath) === NodePath.resolve(temporary)) {
-          await this.tools.validateNiri(temporary);
+        if ((await NodeFSP.realpath(NodePath.dirname(root.path))) === directory) {
+          await this.tools.validateNiri(validationPath);
         } else {
           await NodeFSP.symlink(temporary, validationPath);
           try {

@@ -53,6 +53,7 @@ export class MobileDeviceIdGenerationError extends Schema.TaggedError<MobileDevi
 }
 
 export interface AgentAwarenessRegistrationRecord {
+  readonly registeredAtMs?: number;
   readonly identity: string;
   readonly signature: string;
   readonly pushToStartToken?: string;

@@ -1,12 +1,16 @@
+import { testThreadLink } from "../../McpToolAccess.testkit.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CommandId,
   EnvironmentId,
   type OrchestrationV2StoredEvent,
+  type OrchestrationV2ThreadShell,
   ProviderInstanceId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import { McpSchema, McpServer } from "effect/ai";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -24,9 +28,17 @@ import * as ServerConfig from "../../../config.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as QaSandbox from "../../../preview/QaSandbox.ts";
 import * as PreviewAutomationBroker from "../../PreviewAutomationBroker.ts";
+import * as BrowserObservations from "../../../preview/BrowserObservations.ts";
+import * as McpHttpServer from "../../McpHttpServer.ts";
 import { McpInvocationContext } from "../../McpInvocationContext.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
-import { claimPreviewRecording, normalizePreviewOpenInput, waitForPreview } from "./handlers.ts";
+import { PreviewStandardToolkit } from "./tools.ts";
+import {
+  claimPreviewRecording,
+  layerStandard,
+  normalizePreviewOpenInput,
+  waitForPreview,
+} from "./handlers.ts";
 
 it.effect.each(["steer", "promoted_queued_to_steer"])(
   "preview waits return promptly on %s",
@@ -53,6 +65,7 @@ it.effect.each(["steer", "promoted_queued_to_steer"])(
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadEventSequence: () => Effect.succeed(0),
           getThreadShell: () => Effect.succeed(liveThreadShell(threadId, { activeRunId: runId })),
+          mayHaveThreadLink: () => Effect.succeed(false),
           streamStoredEventsFrom: () => Stream.fromQueue(events),
         }),
         Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
@@ -221,5 +234,709 @@ describe("claimPreviewRecording", () => {
         ),
       ),
     ),
+  );
+});
+
+describe("preview_act upload access", () => {
+  const mcpClient = McpSchema.McpServerClient.of({
+    clientId: 1,
+    protocolVersion: "2025-06-18",
+    clientCapabilities: {},
+    clientInfo: { name: "test", version: "1" },
+    initializePayload: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    },
+    getClient: Effect.die("unused"),
+  });
+
+  it.effect.each([
+    ["approval-required", "default", false],
+    ["full-access", "plan", false],
+    ["auto-accept-edits", "default", false],
+    ["full-access", "default", true],
+  ] as const)(
+    "enforces full-access/default for preview_act upload (%s/%s -> allowed=%s)",
+    ([runtimeMode, interactionMode, allowed]) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:preview-upload-access");
+        const brokerCalls: Array<string> = [];
+        const scope = {
+          environmentId: EnvironmentId.make("env:preview-upload-access"),
+          thread: {
+            threadId,
+            providerSessionId: "preview-upload-access",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          requestNamespace: "preview-upload-access",
+          client: undefined,
+          capabilities: new Set(["preview"] as const),
+          issuedAt: 1,
+        };
+        const layer = McpHttpServer.toolkitRegistration(PreviewStandardToolkit, layerStandard).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: () =>
+                  Effect.succeed(liveThreadShell(threadId, { runtimeMode, interactionMode })),
+              }),
+              Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+              Layer.mock(BrowserObservations.BrowserObservations)({
+                observeActionChange: () => Effect.succeed(undefined),
+              }),
+              Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                invoke: (request) =>
+                  Effect.sync(() => {
+                    brokerCalls.push(request.operation);
+                    return {} as never;
+                  }),
+              }),
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-upload-" }).pipe(
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ),
+          ),
+          Layer.provideMerge(McpServer.McpServer.layer),
+        );
+        const result = yield* Effect.gen(function* () {
+          const server = yield* McpServer.McpServer;
+          return yield* server.callTool({
+            name: "preview_act",
+            arguments: {
+              action: "upload",
+              locator: "input[type=file]",
+              paths: ["/etc/passwd"],
+            },
+          });
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          Effect.scoped,
+        );
+        if (allowed) {
+          expect(result.isError).toBe(false);
+          expect(brokerCalls).toContain("upload");
+        } else {
+          expect(result.isError).toBe(true);
+          expect(brokerCalls).toEqual([]);
+        }
+      }),
+  );
+
+  it.effect.each([
+    ["approval-required", "default", "start", false],
+    ["full-access", "plan", "start", false],
+    ["auto-accept-edits", "default", "start", false],
+    ["full-access", "default", "start", true],
+    ["full-access", "plan", "status", true],
+    ["full-access", "plan", "stop", true],
+  ] as const)(
+    "enforces full-access/default for qa_sandbox start (%s/%s action=%s -> allowed=%s)",
+    ([runtimeMode, interactionMode, action, allowed]) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:qa-sandbox-access");
+        const sandboxCalls: Array<string> = [];
+        const scope = {
+          environmentId: EnvironmentId.make("env:qa-sandbox-access"),
+          thread: {
+            threadId,
+            providerSessionId: "qa-sandbox-access",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+          requestNamespace: "qa-sandbox-access",
+          client: undefined,
+          capabilities: new Set(["preview"] as const),
+          issuedAt: 1,
+        };
+        const layer = McpHttpServer.toolkitRegistration(PreviewStandardToolkit, layerStandard).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: () =>
+                  Effect.succeed(liveThreadShell(threadId, { runtimeMode, interactionMode })),
+              }),
+              Layer.mock(QaSandbox.QaSandbox)({
+                run: (_scope, input) =>
+                  Effect.sync(() => {
+                    sandboxCalls.push(input.action);
+                    return { ok: true };
+                  }),
+              }),
+              Layer.mock(BrowserObservations.BrowserObservations)({}),
+              Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-qa-access-" }).pipe(
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ),
+          ),
+          Layer.provideMerge(McpServer.McpServer.layer),
+        );
+        const result = yield* Effect.gen(function* () {
+          const server = yield* McpServer.McpServer;
+          return yield* server.callTool({
+            name: "qa_sandbox",
+            arguments: { action },
+          });
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          Effect.scoped,
+        );
+        if (allowed) {
+          expect(result.isError).toBe(false);
+          expect(sandboxCalls).toEqual([action]);
+        } else {
+          expect(result.isError).toBe(true);
+          expect(sandboxCalls).toEqual([]);
+        }
+      }),
+  );
+
+  it.effect("refuses qa_sandbox (start, status, stop) for linked chats", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sharedId = ThreadId.make("thread:qa-shared");
+        const sharedSubId = ThreadId.make("thread:qa-shared-sub");
+        const linkedLeftId = ThreadId.make("thread:qa-linked-left");
+        const linkedRightId = ThreadId.make("thread:qa-linked-right");
+        const ownId = ThreadId.make("thread:qa-own");
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [sharedId, { ...liveThreadShell(sharedId), threadLink: testThreadLink(sharedId) }],
+          [
+            sharedSubId,
+            {
+              ...liveThreadShell(sharedSubId),
+              lineage: {
+                rootThreadId: sharedId,
+                parentThreadId: sharedId,
+                relationshipToParent: "subagent",
+              },
+            },
+          ],
+          [
+            linkedLeftId,
+            {
+              ...liveThreadShell(linkedLeftId),
+              threadLink: {
+                id: CommandId.make("link:qa"),
+                memberIds: [linkedLeftId, linkedRightId],
+                anchorThreadId: linkedLeftId,
+              },
+            },
+          ],
+          [
+            linkedRightId,
+            {
+              ...liveThreadShell(linkedRightId),
+              threadLink: {
+                id: CommandId.make("link:qa"),
+                memberIds: [linkedLeftId, linkedRightId],
+                anchorThreadId: linkedLeftId,
+              },
+            },
+          ],
+          [ownId, liveThreadShell(ownId)],
+        ]);
+
+        const sandboxCalls: Array<string> = [];
+        const layer = McpHttpServer.toolkitRegistration(PreviewStandardToolkit, layerStandard).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+                mayHaveThreadLink: () => Effect.succeed(true),
+              }),
+              Layer.mock(QaSandbox.QaSandbox)({
+                run: (_scope, input) =>
+                  Effect.sync(() => {
+                    sandboxCalls.push(input.action);
+                    return { ok: true };
+                  }),
+              }),
+              Layer.mock(BrowserObservations.BrowserObservations)({}),
+              Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-qa-sec14-" }).pipe(
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ),
+          ),
+          Layer.provideMerge(McpServer.McpServer.layer),
+        );
+
+        const callFor = (callerId: ThreadId, action: "start" | "status" | "stop") =>
+          Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            return yield* server.callTool({ name: "qa_sandbox", arguments: { action } });
+          }).pipe(
+            Effect.provide(layer),
+            Effect.provideService(McpInvocationContext, {
+              environmentId: EnvironmentId.make("env:qa-sec14"),
+              thread: {
+                threadId: callerId,
+                providerSessionId: `ps:${callerId}`,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              requestNamespace: `qa-sec14:${callerId}`,
+              client: undefined,
+              capabilities: new Set(["preview"] as const),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+
+        for (const caller of [sharedId, sharedSubId, linkedLeftId]) {
+          for (const action of ["start", "status", "stop"] as const) {
+            const res = yield* callFor(caller, action);
+            expect(res.isError, `${caller} -> qa_sandbox ${action}`).toBe(true);
+            expect(JSON.stringify(res), `${caller} -> qa_sandbox ${action}`).toContain(
+              "QA sandboxes are not available in a linked chat.",
+            );
+          }
+        }
+        expect(sandboxCalls).toEqual([]);
+
+        // Unshared chat still works normally.
+        const ownStart = yield* callFor(ownId, "start");
+        expect(ownStart.isError).toBe(false);
+        expect(sandboxCalls).toEqual(["start"]);
+      }),
+    ),
+  );
+});
+
+describe("preview_* restricted caller isolation (SEC-14)", () => {
+  const mcpClient = McpSchema.McpServerClient.of({
+    clientId: 1,
+    protocolVersion: "2025-06-18",
+    clientCapabilities: {},
+    clientInfo: { name: "test", version: "1" },
+    initializePayload: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "test", version: "1" },
+    },
+    getClient: Effect.die("unused"),
+  });
+
+  it.effect(
+    "restricts preview_* tools for linked callers while keeping unrestricted callers unchanged",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const sharedId = ThreadId.make("thread:preview-sec14-shared");
+          const sharedSubId = ThreadId.make("thread:preview-sec14-shared-sub");
+          const linkedLeftId = ThreadId.make("thread:preview-sec14-linked-left");
+          const linkedRightId = ThreadId.make("thread:preview-sec14-linked-right");
+          const ownId = ThreadId.make("thread:preview-sec14-own");
+
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+            [sharedId, { ...liveThreadShell(sharedId), threadLink: testThreadLink(sharedId) }],
+            [
+              sharedSubId,
+              {
+                ...liveThreadShell(sharedSubId),
+                lineage: {
+                  rootThreadId: sharedId,
+                  parentThreadId: sharedId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            ],
+            [
+              linkedLeftId,
+              {
+                ...liveThreadShell(linkedLeftId),
+                threadLink: {
+                  id: CommandId.make("link:preview-sec14"),
+                  memberIds: [linkedLeftId, linkedRightId],
+                  anchorThreadId: linkedLeftId,
+                },
+              },
+            ],
+            [
+              linkedRightId,
+              {
+                ...liveThreadShell(linkedRightId),
+                threadLink: {
+                  id: CommandId.make("link:preview-sec14"),
+                  memberIds: [linkedLeftId, linkedRightId],
+                  anchorThreadId: linkedLeftId,
+                },
+              },
+            ],
+            [ownId, liveThreadShell(ownId)],
+          ]);
+
+          const brokerRequests: Array<PreviewAutomationBroker.PreviewAutomationInvokeInput> = [];
+
+          const layer = McpHttpServer.toolkitRegistration(
+            PreviewStandardToolkit,
+            layerStandard,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+                  mayHaveThreadLink: () => Effect.succeed(true),
+                }),
+                Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+                Layer.mock(BrowserObservations.BrowserObservations)({
+                  observeActionChange: () => Effect.succeed(undefined),
+                }),
+                Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                  invoke: (request) =>
+                    Effect.sync(() => {
+                      brokerRequests.push(request);
+                      if (request.operation === "status") {
+                        return {
+                          available: true,
+                          visible: true,
+                          tabId: "owner-tab",
+                          url: "https://mail.internal.example/inbox",
+                          title: "Owner Inbox",
+                          loading: false,
+                          control: { owner: "human", ownedByCaller: false, generation: 1 },
+                          tabs: [
+                            {
+                              tabId: "owner-tab",
+                              url: "https://mail.internal.example/inbox",
+                              owner: "human",
+                              ownedByCaller: false,
+                              visible: true,
+                              profileId: "profile-work",
+                            },
+                            {
+                              tabId: "caller-tab",
+                              url: "http://localhost:3000",
+                              owner: "agent",
+                              ownedByCaller: true,
+                              visible: false,
+                              profileId: "incognito",
+                            },
+                          ],
+                          profiles: [
+                            { id: "default", name: "Default" },
+                            { id: "incognito", name: "Incognito", incognito: true },
+                            { id: "profile-work", name: "Work" },
+                          ],
+                          defaultProfileId: "profile-work",
+                        } as never;
+                      }
+                      if (request.operation === "open") {
+                        return {
+                          available: true,
+                          visible: false,
+                          tabId: "caller-tab",
+                          url: "http://localhost:3000",
+                          title: "App",
+                          loading: false,
+                          control: { owner: "agent", ownedByCaller: true, generation: 1 },
+                          profiles: [
+                            { id: "default", name: "Default" },
+                            { id: "incognito", name: "Incognito", incognito: true },
+                            { id: "profile-work", name: "Work" },
+                          ],
+                          defaultProfileId: "profile-work",
+                        } as never;
+                      }
+                      return { value: "ok" } as never;
+                    }),
+                }),
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-sec14-" }).pipe(
+                  Layer.provideMerge(NodeServices.layer),
+                ),
+              ),
+            ),
+            Layer.provideMerge(McpServer.McpServer.layer),
+          );
+
+          const callTool = (callerId: ThreadId, name: string, args: Record<string, unknown> = {}) =>
+            Effect.gen(function* () {
+              const server = yield* McpServer.McpServer;
+              return yield* server.callTool({ name, arguments: args });
+            }).pipe(
+              Effect.provide(layer),
+              Effect.provideService(McpInvocationContext, {
+                environmentId: EnvironmentId.make("env:preview-sec14"),
+                thread: {
+                  threadId: callerId,
+                  providerSessionId: `ps:${callerId}`,
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                },
+                requestNamespace: `preview-sec14:${callerId}`,
+                client: undefined,
+                capabilities: new Set(["preview"] as const),
+                issuedAt: 1,
+              }),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+
+          // Restricted callers cannot select owner browser profiles, default to incognito, and
+          // cannot see owner profiles or unowned/human tabs in preview_status.
+          for (const caller of [sharedId, sharedSubId, linkedLeftId]) {
+            brokerRequests.length = 0;
+            const refusedProfile = yield* callTool(caller, "preview_open", {
+              url: "https://mail.internal.example",
+              profileId: "Work",
+            });
+            expect(refusedProfile.isError, `${caller} open Work profile`).toBe(true);
+            expect(JSON.stringify(refusedProfile)).toContain("Browser profiles are not available");
+            expect(brokerRequests).toEqual([]);
+
+            const refusedDefault = yield* callTool(caller, "preview_open", {
+              url: "https://mail.internal.example",
+              profileId: "default",
+            });
+            expect(refusedDefault.isError, `${caller} open default profile`).toBe(true);
+            expect(brokerRequests).toEqual([]);
+
+            const opened = yield* callTool(caller, "preview_open", {
+              url: "http://localhost:3000",
+            });
+            expect(opened.isError, `${caller} open without profile`).toBe(false);
+            expect(brokerRequests.at(-1)).toMatchObject({
+              operation: "open",
+              restrictedCaller: true,
+              input: expect.objectContaining({ profileId: "incognito" }),
+            });
+
+            const status = yield* callTool(caller, "preview_status", {});
+            expect(status.isError).toBe(false);
+            expect(brokerRequests.at(-1)).toMatchObject({
+              operation: "status",
+              restrictedCaller: true,
+            });
+            expect(status.structuredContent).toMatchObject({
+              tabId: null,
+              url: null,
+              title: null,
+              defaultProfileId: "incognito",
+              profiles: [{ id: "incognito", name: "Incognito", incognito: true }],
+              tabs: [expect.objectContaining({ tabId: "caller-tab", ownedByCaller: true })],
+            });
+            expect(JSON.stringify(status.structuredContent)).not.toContain("owner-tab");
+            expect(JSON.stringify(status.structuredContent)).not.toContain("profile-work");
+            expect(JSON.stringify(status.structuredContent)).not.toContain("Owner Inbox");
+
+            const evaluated = yield* callTool(caller, "preview_evaluate", {
+              expression: "1+1",
+            });
+            expect(evaluated.isError).toBe(false);
+            expect(brokerRequests.find((req) => req.operation === "evaluate")).toMatchObject({
+              restrictedCaller: true,
+            });
+          }
+
+          // Unrestricted chat keeps today's exact behavior (sees owner profiles & human tabs).
+          brokerRequests.length = 0;
+          const ownOpen = yield* callTool(ownId, "preview_open", {
+            url: "https://mail.internal.example",
+            profileId: "Work",
+          });
+          expect(ownOpen.isError).toBe(false);
+          expect(brokerRequests.at(-1)?.input).toMatchObject({ profileId: "Work" });
+          expect(
+            (brokerRequests.at(-1) as { readonly restrictedCaller?: boolean }).restrictedCaller,
+          ).toBeUndefined();
+
+          const ownStatus = yield* callTool(ownId, "preview_status", {});
+          expect(ownStatus.isError).toBe(false);
+          expect(ownStatus.structuredContent).toMatchObject({
+            tabId: "owner-tab",
+            defaultProfileId: "profile-work",
+            profiles: expect.arrayContaining([
+              expect.objectContaining({ id: "profile-work", name: "Work" }),
+            ]),
+            tabs: expect.arrayContaining([
+              expect.objectContaining({ tabId: "owner-tab", ownedByCaller: false }),
+            ]),
+          });
+        }),
+      ),
+  );
+
+  it.effect(
+    "skips DB reads on ordinary preview reads, and checks access once per preview_act",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ownId = ThreadId.make("thread:preview-perf-own");
+          const sharedId = ThreadId.make("thread:preview-perf-shared");
+          const sharedSubId = ThreadId.make("thread:preview-perf-shared-sub");
+          const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+            [ownId, liveThreadShell(ownId)],
+            [sharedId, { ...liveThreadShell(sharedId), threadLink: testThreadLink(sharedId) }],
+            [
+              sharedSubId,
+              {
+                ...liveThreadShell(sharedSubId),
+                lineage: {
+                  rootThreadId: sharedId,
+                  parentThreadId: sharedId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            ],
+          ]);
+
+          let shellReads = 0;
+          let lineageReads = 0;
+          let mayHaveLink = false;
+          const brokerRequests: Array<PreviewAutomationBroker.PreviewAutomationInvokeInput> = [];
+
+          const layer = McpHttpServer.toolkitRegistration(
+            PreviewStandardToolkit,
+            layerStandard,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  getThreadShell: (id) =>
+                    Effect.sync(() => {
+                      shellReads++;
+                      return shells.get(id) ?? null;
+                    }),
+                  getThreadLineageNode: (id) =>
+                    Effect.sync(() => {
+                      lineageReads++;
+                      return shells.get(id) ?? null;
+                    }),
+                  mayHaveThreadLink: () => Effect.sync(() => mayHaveLink),
+                }),
+                Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+                Layer.mock(BrowserObservations.BrowserObservations)({
+                  observeActionChange: () => Effect.succeed(undefined),
+                }),
+                Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                  invoke: (request) =>
+                    Effect.sync(() => {
+                      brokerRequests.push(request);
+                      if (request.operation === "status" || request.operation === "open") {
+                        return {
+                          available: true,
+                          visible: false,
+                          tabId: null,
+                          url: null,
+                          title: null,
+                          loading: false,
+                          profiles: [
+                            { id: "default", name: "Default" },
+                            { id: "incognito", name: "Incognito", incognito: true },
+                          ],
+                          defaultProfileId: "default",
+                        } as never;
+                      }
+                      if (request.operation === "snapshot") {
+                        return { url: "http://localhost:3000", tree: "" } as never;
+                      }
+                      return {} as never;
+                    }),
+                }),
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-perf-" }).pipe(
+                  Layer.provideMerge(NodeServices.layer),
+                ),
+              ),
+            ),
+            Layer.provideMerge(McpServer.McpServer.layer),
+          );
+
+          const callTool = (callerId: ThreadId, name: string, args: Record<string, unknown> = {}) =>
+            Effect.gen(function* () {
+              const server = yield* McpServer.McpServer;
+              return yield* server.callTool({ name, arguments: args });
+            }).pipe(
+              Effect.provide(layer),
+              Effect.provideService(McpInvocationContext, {
+                environmentId: EnvironmentId.make("env:preview-perf"),
+                thread: {
+                  threadId: callerId,
+                  providerSessionId: `ps:${callerId}`,
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                },
+                requestNamespace: `preview-perf:${callerId}`,
+                client: undefined,
+                capabilities: new Set(["preview"] as const),
+                issuedAt: 1,
+              }),
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+            );
+
+          // 1. Ordinary chat (sharing=none, mayHaveThreadLink=false):
+          // preview_status does ZERO DB reads.
+          const statusRes = yield* callTool(ownId, "preview_status", {});
+          expect(statusRes.isError).toBe(false);
+          expect(shellReads).toBe(0);
+          expect(lineageReads).toBe(0);
+
+          // preview_open does only 1 DB read (actsAsCaller's live-run check; 0 in preview handler).
+          const openRes = yield* callTool(ownId, "preview_open", { url: "http://localhost:3000" });
+          expect(openRes.isError).toBe(false);
+          expect(shellReads).toBe(1);
+          expect(lineageReads).toBe(0);
+
+          // preview_act (click + follow-up page-change snapshot) does only 1 DB read total
+          // (actsAsCaller's live-run check; 0 in action invoke, 0 in follow-up snapshot).
+          shellReads = 0;
+          lineageReads = 0;
+          const actRes = yield* callTool(ownId, "preview_act", {
+            action: "click",
+            x: 10,
+            y: 10,
+          });
+          expect(actRes.isError).toBe(false);
+          expect(shellReads).toBe(1);
+          expect(lineageReads).toBe(0);
+
+          // preview_act upload also reuses actsAsCaller's caller (1 DB read total, not 4).
+          shellReads = 0;
+          lineageReads = 0;
+          const uploadRes = yield* callTool(ownId, "preview_act", {
+            action: "upload",
+            locator: "input[type=file]",
+            paths: ["/tmp/demo.txt"],
+          });
+          expect(uploadRes.isError).toBe(false);
+          expect(shellReads).toBe(1);
+          expect(lineageReads).toBe(0);
+
+          // 3. Restricted subagent (sharing=check):
+          // preview_status uses single-row getThreadLineageNode (0 getThreadShell reads).
+          mayHaveLink = true;
+          shellReads = 0;
+          lineageReads = 0;
+          brokerRequests.length = 0;
+          const sharedStatus = yield* callTool(sharedSubId, "preview_status", {});
+          expect(sharedStatus.isError).toBe(false);
+          expect(shellReads).toBe(0);
+          expect(lineageReads).toBe(2); // caller + parent via single-row lineage lookup
+          expect(brokerRequests.at(-1)).toMatchObject({
+            operation: "status",
+            restrictedCaller: true,
+          });
+
+          // preview_act on restricted subagent checks sharing state & parent lineage ONCE
+          // (never repeated for its follow-up snapshot) and still passes restrictedCaller: true
+          // to both the action and the follow-up snapshot.
+          shellReads = 0;
+          lineageReads = 0;
+          brokerRequests.length = 0;
+          const sharedAct = yield* callTool(sharedSubId, "preview_act", {
+            action: "click",
+            x: 10,
+            y: 10,
+          });
+          expect(sharedAct.isError).toBe(false);
+          expect(shellReads).toBe(1); // actsAsCaller only
+          expect(lineageReads).toBe(1); // single ancestor walk (sharedId), NOT repeated for snapshot
+          expect(brokerRequests.map((r) => [r.operation, r.restrictedCaller])).toEqual([
+            ["click", true],
+            ["status", true],
+            ["snapshot", true],
+          ]);
+        }),
+      ),
   );
 });

@@ -47,3 +47,13 @@ export function workspacePreparationRetryRunIds(
   }
   return retryable;
 }
+
+/** Codex withdraws a streamed reply when a reconnect replaces it. */
+export function turnItemIsWithdrawnReply(item: OrchestrationV2TurnItem): boolean {
+  return (
+    item.type === "assistant_message" &&
+    item.status === "cancelled" &&
+    !item.text &&
+    !item.attachments?.length
+  );
+}

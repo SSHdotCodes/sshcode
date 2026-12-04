@@ -50,6 +50,10 @@ it("treats an overloaded numeric 429 as a usage limit", () => {
         code: 429,
         errorMessage: "The model is overloaded. Please try again later.",
       }),
-    ).class,
-  ).toBe("usage_limit");
+    ),
+  ).toMatchObject({
+    class: "usage_limit",
+    retryable: false,
+    summary: "The provider’s rate limit was reached, so wait before retrying.",
+  });
 });

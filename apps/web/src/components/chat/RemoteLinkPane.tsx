@@ -6,7 +6,11 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { linkWriteWarning, remoteLinkErrorText } from "@t3tools/client-runtime/thread-links";
+import {
+  linkWriteWarning,
+  pendingRemoteLinkMatchCode,
+  remoteLinkErrorText,
+} from "@t3tools/client-runtime/thread-links";
 import { randomUUID } from "~/lib/utils";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -18,7 +22,7 @@ import { QRCodeSvg } from "../ui/qr-code";
 import { Radio, RadioGroup } from "../ui/radio-group";
 import { toastManager } from "../ui/toast";
 
-function failureText(result: AtomCommandResult<unknown, unknown>) {
+export function remoteLinkFailureText(result: AtomCommandResult<unknown, unknown>) {
   if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return null;
   const cause = squashAtomCommandFailure(result);
   if (cause instanceof Error) {
@@ -28,7 +32,7 @@ function failureText(result: AtomCommandResult<unknown, unknown>) {
   return "Could not link to the other computer.";
 }
 
-function AudienceChoice({
+export function AudienceChoice({
   value,
   onChange,
   writing,
@@ -84,17 +88,20 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
   const [showQr, setShowQr] = useState(false);
   const [copied, setCopied] = useState(false);
   const [inviteUrl, setInviteUrl] = useState("");
-  const [matchCode, setMatchCode] = useState<string | null>(null);
+  const [pasted, setPasted] = useState<{
+    readonly linkId: string | null;
+    readonly matchCode: string | null;
+  } | null>(null);
+  // Older hosts send the code a moment later, on the link itself.
+  const matchCode =
+    pasted === null ? null : pendingRemoteLinkMatchCode(source, pasted.linkId, pasted.matchCode);
   const [busy, setBusy] = useState<"create" | "revoke" | "paste" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const remoteCommand = useAtomCommand(serverEnvironment.threadLinksRemote);
-  // The server says whether it can invite: a guest address, and no required encryption.
+  // The server says whether it can invite: a T3 Connect address, and no required encryption.
   const capabilities = useServerConfigs().get(source.environmentId)?.environment.capabilities;
   const invites = capabilities?.threadLinksRemoteInvites;
   const writing = capabilities?.threadLinksWrite === true;
-  // Read via an optional shape so builds whose capabilities omit guestSharing still typecheck.
-  const canHost =
-    (capabilities as { readonly guestSharing?: boolean } | undefined)?.guestSharing === true;
 
   useEffect(() => {
     if (!copied) return;
@@ -111,7 +118,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
     const result = await remoteCommand({ environmentId: source.environmentId, input });
     setBusy(null);
     if (result._tag === "Success") return result.value;
-    const text = failureText(result);
+    const text = remoteLinkFailureText(result);
     if (text !== null) setError(text);
     return null;
   };
@@ -159,7 +166,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
       ...(writing ? { folderWrite: true } : {}),
     });
     if (value !== null) {
-      setMatchCode(value.matchCode ?? null);
+      setPasted({ linkId: value.linkId ?? null, matchCode: value.matchCode?.trim() || null });
       setInviteUrl("");
     }
   };
@@ -191,9 +198,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
           <p className="text-xs text-muted-foreground">
             {invites === "encryption-required"
               ? 'Turn off "require end-to-end encryption" to link with another computer.'
-              : canHost
-                ? "This computer needs a guest address before it can invite another computer."
-                : "To invite someone, use a computer with a public address."}
+              : "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below."}
           </p>
         ) : invite === null ? (
           <div>
@@ -240,7 +245,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
 
       <section className="grid gap-2 rounded-lg border border-border/70 p-3">
         <h3 className="text-sm font-medium">Paste an invite from the other computer</h3>
-        {matchCode === null ? (
+        {pasted === null ? (
           <div className="grid gap-2">
             <Input
               value={inviteUrl}
@@ -263,7 +268,7 @@ export function RemoteLinkPane({ source }: { readonly source: EnvironmentThreadS
         ) : (
           <div className="grid gap-1 text-sm">
             <p>
-              Waiting for approval. Match code <strong>{matchCode}</strong>
+              Waiting for approval. Match code <strong>{matchCode ?? "…"}</strong>
             </p>
             <p className="text-muted-foreground">Tell the other person this code.</p>
           </div>

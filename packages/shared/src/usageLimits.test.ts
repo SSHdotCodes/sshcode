@@ -333,18 +333,90 @@ describe("pools", () => {
     expect(
       collectLimitAccounts(onTwo({ ...muse, instanceId: ProviderInstanceId.make("muse_2") })),
     ).toHaveLength(2);
-    const unnamed = { ...muse, auth: { status: "authenticated" as const } };
+  });
+
+  it("shows the same instance with no account name once when its readings agree (Devin, Mistral)", () => {
+    const devin = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      auth: { status: "authenticated" },
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { ...window, id: "daily", usedPercent: 0 },
+          { ...window, id: "weekly", kind: "weekly", usedPercent: 76 },
+        ],
+      },
+    });
+    const onTwo = (mac: ServerProvider, tower: ServerProvider) =>
+      new Map([
+        [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [mac] } }],
+        [
+          EnvironmentId.make("env-b"),
+          { entry: { target: { label: "Tower" } }, serverConfig: { providers: [tower] } },
+        ],
+      ]);
+    const same = collectLimitAccounts(
+      onTwo(devin, {
+        ...devin,
+        usageLimits: { ...devin.usageLimits!, checkedAt: "2026-09-03T11:05:00.000Z" },
+      }),
+    );
+    expect(same).toHaveLength(1);
+    expect(same[0]?.environments.map((environment) => environment.label)).toEqual([
+      "Laptop",
+      "Tower",
+    ]);
+    // Readings far apart cannot be one bucket, so each keeps its card.
+    const apart = {
+      ...devin,
+      usageLimits: {
+        checkedAt,
+        windows: [
+          { ...window, id: "daily", usedPercent: 0 },
+          { ...window, id: "weekly", kind: "weekly" as const, usedPercent: 20 },
+        ],
+      },
+    };
+    expect(collectLimitAccounts(onTwo(devin, apart))).toHaveLength(2);
+    // Another instance stays its own account.
     expect(
       collectLimitAccounts(
-        new Map([
-          [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [unnamed] } }],
-          [
-            EnvironmentId.make("env-b"),
-            { entry: { target: { label: "Desktop" } }, serverConfig: { providers: [unnamed] } },
-          ],
-        ]),
+        onTwo(devin, { ...devin, instanceId: ProviderInstanceId.make("acpRegistry_devin_2") }),
       ),
     ).toHaveLength(2);
+
+    // Mistral without a key on either computer: one "needs a key" card, not two.
+    const keyless = provider({
+      driver: ProviderDriverKind.make("acpRegistry"),
+      instanceId: ProviderInstanceId.make("acpRegistry_mistral"),
+      auth: { status: "authenticated" },
+      usageLimits: {
+        checkedAt,
+        windows: [],
+        unavailable: {
+          reason: "unsupported",
+          message: "A Mistral API key is needed to report limits.",
+        },
+        requiredApiKey: "MISTRAL_API_KEY",
+      },
+    });
+    const notices = collectLimitAccounts(onTwo(keyless, keyless), { withNotices: true });
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.environments).toHaveLength(2);
+    // With the key on one computer, its reading stands for both.
+    const keyed = {
+      ...keyless,
+      usageLimits: {
+        checkedAt,
+        credentialFingerprint: "mistral-key",
+        windows: [{ ...window, id: "vibe", usedPercent: 12 }],
+      },
+    };
+    const joined = collectLimitAccounts(onTwo(keyed, keyless), { withNotices: true });
+    expect(joined).toHaveLength(1);
+    expect(joined[0]?.notice).toBeUndefined();
+    expect(joined[0]?.limits.windows[0]?.usedPercent).toBe(12);
   });
 
   it("merges OpenCode Go limits from machines with the same API key", () => {

@@ -36,6 +36,7 @@ export function openCodeProviderFailure(input: {
       class: "provider_error",
       code: "vertex_capacity",
       message: "Vertex AI is temporarily out of capacity. Try again later.",
+      summary: "Vertex AI is temporarily out of capacity, so try again in a moment.",
       // OpenCode has already attempted this request with its own retry policy.
       retryable: false,
     });

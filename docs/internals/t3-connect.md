@@ -55,12 +55,108 @@ The relay holds the signing authority for mint requests. DPoP protects an honest
 exchange from credential reuse; it does not make a compromised relay signing
 key harmless. Keep that trust assumption explicit when changing the protocol.
 
+Key agreement on each network hop is that hop's TLS, and signatures are
+classical; the [encrypted session](#managed-routes-carry-an-encrypted-session)
+runs inside those hops. The connector starts cloudflared in its post-quantum mode unless the
+server's environment sets `TUNNEL_POST_QUANTUM` itself, so the tunnel refuses a
+classical handshake with the edge instead of keeping P-256 as a fallback
+([command builder](../../apps/server/src/cloud/tunnelConfinement.ts)). That
+mode narrows the key-exchange list only; QUIC and HTTP/2 both keep working.
+Clients and the server's outbound requests use their platform's TLS. Clients
+sign DPoP proofs with ES256, so replacing it needs every client and server
+version to follow. Relay and environment JWTs are Ed25519 between the relay and
+the server ([`relayJwt.ts`](../../packages/shared/src/relayJwt.ts)), so
+replacing it moves those two together.
+
 Managed tunnels expose only a validated loopback HTTP origin. Link proof checks
 reject forwarded authority headers, and the relay resolves endpoints from its
 own managed allocations rather than a caller-supplied URL. Health and mint
 requests must not follow redirects. These restrictions keep endpoint discovery
 from turning into arbitrary relay egress or exposing another service on the
 environment host.
+
+## Managed routes carry an encrypted session
+
+The relay and the tunnel edge both end TLS, so each hop alone lets them read
+what passes. A client on a managed route therefore opens the server's encrypted
+socket and sends its ordinary login inside the handshake
+([session mode](../../apps/server/src/e2e/E2eSocket.ts)). RPC, HTTP, uploads
+and media then reach the relay as ciphertext. Nothing is enrolled and nothing
+is set up; the server setting `"e2eSocket": false` turns the route and its
+`e2eSession` capability off.
+
+What this protects, between an updated client and an updated server:
+
+- A relay or edge that only reads or records sees ciphertext.
+- A recording stays closed to a later quantum computer: protocol version 2 adds
+  ML-KEM-768 to X25519 and mixes both secrets into one key derivation
+  ([pattern](../../packages/shared/src/e2e/noise.ts)). Enrolment stays on
+  version 1.
+- Two peers that can both run version 2 cannot be held on version 1. The
+  client's offer is part of the handshake prologue, the server's newest version
+  comes back sealed in message 2, and each side drops a peer that could have
+  run a newer one. A later version has to keep both bindings.
+- After a device's first encrypted connection, the carrier cannot move it back
+  to plaintext (below).
+
+What it does not protect:
+
+- The first connection of a device trusts whoever answers. The client remembers
+  the server key it first sees and refuses a different one later; that is all
+  the identity check there is. Static keys authenticate with X25519 alone, so
+  the quantum protection covers recordings, not a live impersonation.
+- Until a device has connected encrypted, the route is opportunistic. The client
+  goes by the `e2eSession` capability, and a client that opens its socket before
+  any descriptor (the phone, the desktop app) learns it from its first
+  `ServerConfig`, so that first connection is plaintext. A carrier that hides
+  the capability or blocks the socket keeps such a device on plaintext.
+- The relay holds the signing authority for logins, so its operator can mint a
+  login of its own and connect as a client.
+- Sign-in and ticket requests, the public descriptor, Device panel streams, the
+  server browser preview (`plainConnection`), and Link stay outside
+  the session, as do sizes and timing.
+
+An enrolled device with require mode closes the first three and has to stay
+available. Require mode is the only thing that locks an owner out: damaged key
+files lock the server only when require mode was on
+([store](../../apps/server/src/e2e/E2eDeviceStore.ts)).
+
+### No way back to plaintext through the carrier
+
+Everything that could tell a client to drop the encryption reaches it through
+the relay: the descriptor, a refused or cut socket, a refused login. So once a
+device remembers an environment's server key, its managed route has no
+unencrypted form of its own
+([policy](../../packages/client-runtime/src/e2e/client.ts)). The capability,
+resting and the plaintext retry apply only before that. An unreadable key store
+counts as a remembered key. A failed encrypted socket fails the connection, and
+when the environment still answers the failure carries `plaintextOffer`.
+
+The one way past it is the user's `PlaintextChoice`, stored on the device and
+bound to the tunnel's host. With it the client still tries the encrypted socket
+first and connects without it only when that fails, and the plaintext socket's
+DPoP proof carries the claim `t3plain`. The phone saves no launch hint from such
+a socket. The updater for an outdated host opens a bare plaintext socket, so it
+follows the same rule.
+
+The server holds the other half. A proof key that has logged in inside a
+handshake is refused on the plain RPC socket at the same address unless its
+proof carries that claim, and both outcomes are logged
+([check](../../apps/server/src/auth/EnvironmentAuth.ts)). The claim is signed by
+the device, so the carrier cannot add it. This memory lasts as long as the
+server process, and it is keyed by the address the proof names, so a LAN or
+tailnet address is unaffected. The client rule is the guard; the server rule
+catches a client that breaks it.
+
+### The login belongs to one handshake
+
+Message 3 is encrypted to whoever answered message 2, which on a first
+connection may be the carrier with a key of its own. The login it carries is
+therefore useless anywhere else: its DPoP proof names the encrypted socket and
+the handshake's transcript hash, the server refuses any other proof there, and
+a proof that names a handshake is refused on `/ws`
+([login check](../../apps/server/src/e2e/E2eSessionLogin.ts)). Only DPoP-bound
+logins can do this, so no other kind is accepted inside a handshake.
 
 ## A link outlives a connector process
 

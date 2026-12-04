@@ -302,6 +302,8 @@ interface ServerTab {
   readonly control: SessionControl;
   /** The tab's own storage context, closed with it. Popups share their opener's. */
   readonly isolatedContext: boolean;
+  /** True when the tab (or its opener) runs in throwaway incognito storage, never an owner profile. */
+  readonly ephemeralContext: boolean;
   /**
    * Set when the desktop app renders this tab. The server drives the desktop's
    * page; the desktop owns its size, storage, and window.
@@ -382,6 +384,28 @@ const ABORTED_NAVIGATION_DOWNLOAD_WAIT_MS = 5_000;
 const DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024;
 
 const tabKey = (threadId: string, tabId: string) => `${threadId}\u0000${tabId}`;
+
+/**
+ * Whether a server-managed preview session snapshot uses throwaway (ephemeral) storage:
+ * explicit incognito, or an agent-opened tab without a reported profile. Shared with
+ * `previewControls` so `t3_preview_list` / `t3_preview_close` recognize the exact same own
+ * tabs `ServerBrowser` permits for restricted callers.
+ */
+export const isEphemeralServerTabSnapshot = (
+  snapshot: Pick<PreviewSessionSnapshot, "runtime" | "automationOwner" | "profileId">,
+): boolean =>
+  snapshot.runtime === "server" &&
+  (snapshot.profileId === INCOGNITO_BROWSER_PROFILE_ID ||
+    (snapshot.automationOwner !== undefined && snapshot.profileId === undefined));
+
+/**
+ * Whether a restricted caller may list or close a preview session snapshot: an ephemeral
+ * server tab owned by the caller's own agent session.
+ */
+export const isOwnRestrictedServerTab = (
+  snapshot: Pick<PreviewSessionSnapshot, "runtime" | "automationOwner" | "profileId">,
+  agentSessionId: string,
+): boolean => isEphemeralServerTabSnapshot(snapshot) && snapshot.automationOwner === agentSessionId;
 
 const pushBounded = <A>(
   buffer: Array<A>,
@@ -508,7 +532,12 @@ const make = Effect.gen(function* () {
   /** Sessions closed while their tab was still opening; the open discards its page. */
   const closedPendingTabs = new Set<string>();
   /** Popup pages waiting for the tab their `opened` event creates. */
-  const adoptedPages = new Map<string, { readonly page: Page; readonly openerTabId: string }>();
+  const adoptedPages = new Map<
+    string,
+    { readonly page: Page; readonly openerTabId: string; readonly ephemeralContext: boolean }
+  >();
+  /** Tabs opened by a restricted caller: never attach to the desktop host, always isolated headless. */
+  const forceIsolatedTabs = new Set<string>();
   /** Sessions the manager closed, so their tabs end for good. Pruned once dropped. */
   const closedSessions = new Set<string>();
   let hostConnectionId: string | null = null;
@@ -759,18 +788,21 @@ const make = Effect.gen(function* () {
   };
 
   const createTab = async (snapshot: PreviewSessionSnapshot): Promise<ServerTab> => {
-    const adopted = adoptedPages.get(tabKey(snapshot.threadId, snapshot.tabId));
-    adoptedPages.delete(tabKey(snapshot.threadId, snapshot.tabId));
+    const tabIdKey = tabKey(snapshot.threadId, snapshot.tabId);
+    const adopted = adoptedPages.get(tabIdKey);
+    adoptedPages.delete(tabIdKey);
+    const forceIsolated = forceIsolatedTabs.delete(tabIdKey);
     const desktop =
-      adopted === undefined && (await desktopRenders(snapshot))
+      adopted === undefined && !forceIsolated && (await desktopRenders(snapshot))
         ? await connectDesktop(snapshot)
         : null;
     // An agent tab without a profile (no client reported one) keeps throwaway storage.
     const isolatedContext =
       adopted === undefined &&
       desktop === null &&
-      ((snapshot.automationOwner !== undefined && snapshot.profileId === undefined) ||
-        snapshot.profileId === INCOGNITO_BROWSER_PROFILE_ID);
+      (forceIsolated || isEphemeralServerTabSnapshot(snapshot));
+    const ephemeralContext =
+      desktop === null && (isolatedContext || adopted?.ephemeralContext === true);
     const context =
       adopted?.page.context() ??
       desktop?.page.context() ??
@@ -806,6 +838,7 @@ const make = Effect.gen(function* () {
       actionTimeline: [],
       control,
       isolatedContext,
+      ephemeralContext,
       desktop: desktop === null ? null : { close: desktop.close },
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
@@ -1252,6 +1285,7 @@ const make = Effect.gen(function* () {
           adoptedPages.set(tabKey(snapshot.threadId, snapshot.tabId), {
             page: popup,
             openerTabId: opener.tabId,
+            ephemeralContext: opener.ephemeralContext && opener.desktop === null,
           }),
       }),
     ).then(
@@ -1327,21 +1361,47 @@ const make = Effect.gen(function* () {
     }
   };
 
+  const isTabAllowedForRequest = (
+    tab: ServerTab,
+    request: Pick<PreviewAutomationRequest, "threadId" | "agentSessionId" | "restrictedCaller">,
+  ): boolean => {
+    if (!request.restrictedCaller) return true;
+    return (
+      tab.threadId === request.threadId &&
+      request.agentSessionId !== undefined &&
+      tab.control.agentId === request.agentSessionId &&
+      tab.ephemeralContext &&
+      tab.desktop === null
+    );
+  };
+
   /**
    * The tab a request without a tabId means: the caller's newest tab, else the
    * thread's tab the user is looking at or used last, so "this page" works.
+   * Restricted callers never fall back to human, unclaimed, or owner-profile tabs.
    */
-  const latestThreadTab = (threadId: string, agentSessionId?: string) => {
-    const threadTabs = [...tabs.values()].filter((tab) => tab.threadId === threadId);
+  const latestThreadTab = (threadId: string, agentSessionId?: string, restrictedCaller = false) => {
+    const threadTabs = [...tabs.values()].filter(
+      (tab) =>
+        tab.threadId === threadId &&
+        (!restrictedCaller ||
+          isTabAllowedForRequest(tab, {
+            threadId: ThreadId.make(threadId),
+            ...(agentSessionId === undefined ? {} : { agentSessionId }),
+            restrictedCaller: true,
+          })),
+    );
     return (
       threadTabs
         .filter((tab) => tab.control.agentId === agentSessionId)
         .sort((left, right) => right.createdAt - left.createdAt)[0] ??
-      threadTabs.sort(
-        (left, right) =>
-          Number(right.viewers.size > 0) - Number(left.viewers.size > 0) ||
-          right.usedAt - left.usedAt,
-      )[0]
+      (restrictedCaller
+        ? undefined
+        : threadTabs.sort(
+            (left, right) =>
+              Number(right.viewers.size > 0) - Number(left.viewers.size > 0) ||
+              right.usedAt - left.usedAt,
+          )[0])
     );
   };
 
@@ -1368,7 +1428,13 @@ const make = Effect.gen(function* () {
       };
     });
 
-  const profileStatus = () => {
+  const profileStatus = (restrictedCaller = false) => {
+    if (restrictedCaller) {
+      return {
+        profiles: [{ id: INCOGNITO_BROWSER_PROFILE_ID, name: "Incognito", incognito: true }],
+        defaultProfileId: INCOGNITO_BROWSER_PROFILE_ID,
+      };
+    }
     const profiles = reportedProfiles?.profiles ?? BUILT_IN_BROWSER_PROFILES;
     return {
       profiles: profiles.map((profile) => ({
@@ -1400,6 +1466,7 @@ const make = Effect.gen(function* () {
   const statusWithTitle = async (
     tab: ServerTab | undefined,
     agentSessionId?: string,
+    restrictedCaller = false,
   ): Promise<PreviewAutomationStatus> => {
     if (!tab) {
       const systemChrome = previewBrowser.systemChrome;
@@ -1415,7 +1482,7 @@ const make = Effect.gen(function* () {
         url: null,
         title: null,
         loading: false,
-        ...profileStatus(),
+        ...profileStatus(restrictedCaller),
       };
     }
     const url = tab.page.url();
@@ -1439,7 +1506,16 @@ const make = Effect.gen(function* () {
       viewportSetting: tab.setting,
       ...(viewport ? { viewport } : {}),
       tabs: [...tabs.values()]
-        .filter((candidate) => candidate.threadId === tab.threadId)
+        .filter(
+          (candidate) =>
+            candidate.threadId === tab.threadId &&
+            (!restrictedCaller ||
+              isTabAllowedForRequest(candidate, {
+                threadId: tab.threadId,
+                ...(agentSessionId === undefined ? {} : { agentSessionId }),
+                restrictedCaller: true,
+              })),
+        )
         .map((candidate) => ({
           tabId: candidate.tabId,
           url: candidate.page.url() === "about:blank" ? null : candidate.page.url(),
@@ -1449,7 +1525,7 @@ const make = Effect.gen(function* () {
           visible: candidate.viewers.size > 0,
           ...(candidate.profileId === undefined ? {} : { profileId: candidate.profileId }),
         })),
-      ...profileStatus(),
+      ...profileStatus(restrictedCaller),
       downloads: tab.downloads.map(({ fileName, path, sizeBytes, url, completedAt }) => ({
         fileName,
         path,
@@ -1732,7 +1808,10 @@ const make = Effect.gen(function* () {
     if (!request.agentSessionId)
       throw new BrowserControlInterrupted("The agent session is missing. Reconnect the provider.");
     const owned = [...tabs.values()].filter(
-      (tab) => tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
+      (tab) =>
+        tab.threadId === request.threadId &&
+        tab.control.agentId === request.agentSessionId &&
+        isTabAllowedForRequest(tab, request),
     );
     if (!request.tabIdExplicit && owned.length > 1)
       throw new BrowserControlInterrupted(
@@ -1741,7 +1820,7 @@ const make = Effect.gen(function* () {
       );
     const tab =
       request.tabId === undefined
-        ? latestThreadTab(request.threadId, request.agentSessionId)
+        ? latestThreadTab(request.threadId, request.agentSessionId, request.restrictedCaller)
         : await Effect.runPromise(
             findTab(request.threadId, request.tabId).pipe(Effect.orElseSucceed(constVoid)),
           );
@@ -1751,6 +1830,13 @@ const make = Effect.gen(function* () {
         "No server preview tab is open for this thread. Call preview_open first.",
       );
     }
+    if (request.restrictedCaller && !isTabAllowedForRequest(tab, request))
+      throw new BrowserControlInterrupted(
+        "A linked chat can only use browser tabs it opened itself.",
+        "agentMismatch",
+      );
+    if (request.restrictedCaller && tab.control.controller !== null)
+      throw new BrowserControlInterrupted("A human controls this tab.", "humanControl");
     // Any tab in the thread can be read; acting is checked by its control.
     if (!READ_OPERATIONS.has(request.operation) && !tab.control.agentMayAct(request.agentSessionId))
       throw new BrowserControlInterrupted(
@@ -1778,13 +1864,19 @@ const make = Effect.gen(function* () {
   const runOperation = async (request: PreviewAutomationRequest): Promise<unknown> => {
     const input = request.input;
     switch (request.operation) {
-      case "status":
-        return statusWithTitle(
+      case "status": {
+        const candidate =
           request.tabId === undefined
-            ? latestThreadTab(request.threadId, request.agentSessionId)
-            : tabs.get(tabKey(request.threadId, request.tabId)),
+            ? latestThreadTab(request.threadId, request.agentSessionId, request.restrictedCaller)
+            : tabs.get(tabKey(request.threadId, request.tabId));
+        return statusWithTitle(
+          candidate !== undefined && isTabAllowedForRequest(candidate, request)
+            ? candidate
+            : undefined,
           request.agentSessionId,
+          request.restrictedCaller,
         );
+      }
       case "open": {
         if (
           previewBrowser.systemChrome &&
@@ -1800,6 +1892,16 @@ const make = Effect.gen(function* () {
             "The agent session is missing. Reconnect the provider.",
           );
         const open = input as PreviewAutomationOpenInput;
+        if (
+          request.restrictedCaller &&
+          open.profileId !== undefined &&
+          open.profileId.trim().toLowerCase() !== INCOGNITO_BROWSER_PROFILE_ID
+        ) {
+          throw new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationExecutionError",
+            "Browser profiles are not available in a linked chat; use an isolated incognito tab.",
+          );
+        }
         const url = open.url === undefined ? undefined : normalizePreviewUrl(open.url);
         const reuse = open.reuseExistingTab ?? true;
         if (
@@ -1807,7 +1909,9 @@ const make = Effect.gen(function* () {
           !request.tabIdExplicit &&
           [...tabs.values()].filter(
             (tab) =>
-              tab.threadId === request.threadId && tab.control.agentId === request.agentSessionId,
+              tab.threadId === request.threadId &&
+              tab.control.agentId === request.agentSessionId &&
+              isTabAllowedForRequest(tab, request),
           ).length > 1
         )
           throw new BrowserControlInterrupted(
@@ -1825,14 +1929,38 @@ const make = Effect.gen(function* () {
                 ),
               )
             : undefined;
+        if (
+          request.restrictedCaller &&
+          request.tabIdExplicit &&
+          reuse &&
+          found !== undefined &&
+          !isTabAllowedForRequest(found, request)
+        ) {
+          throw new BrowserControlInterrupted(
+            "A linked chat can only use browser tabs it opened itself.",
+            "agentMismatch",
+          );
+        }
+        if (request.restrictedCaller && request.tabIdExplicit && reuse && found === undefined) {
+          throw new ServerBrowserPage.ServerBrowserOperationError(
+            "PreviewAutomationTabNotFoundError",
+            "No server preview tab is open for this thread. Call preview_open first.",
+          );
+        }
         // Only an explicit tabId reuses a tab this session did not open; a tab
         // it last read (such as the user's) is not taken over implicitly.
         const existing =
-          found && (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
+          found &&
+          isTabAllowedForRequest(found, request) &&
+          (request.tabIdExplicit || found.control.agentId === request.agentSessionId)
             ? found
             : undefined;
         const navigationTimeout = Math.min(request.timeoutMs, NAVIGATION_TIMEOUT_MS);
-        const profileId = existing ? undefined : resolveOpenProfile(open.profileId);
+        const profileId = existing
+          ? undefined
+          : request.restrictedCaller
+            ? INCOGNITO_BROWSER_PROFILE_ID
+            : resolveOpenProfile(open.profileId);
         if (!existing) {
           closeIdleAgentTabs();
           assertTabCapacity(request.agentSessionId);
@@ -1848,6 +1976,13 @@ const make = Effect.gen(function* () {
                 runtime: "server",
                 reveal: false,
                 automationOwner: request.agentSessionId,
+                ...(request.restrictedCaller
+                  ? {
+                      beforePublish: (snapshot) => {
+                        forceIsolatedTabs.add(tabKey(snapshot.threadId, snapshot.tabId));
+                      },
+                    }
+                  : {}),
               }),
             ),
           ));
@@ -1883,7 +2018,7 @@ const make = Effect.gen(function* () {
               .waitForLoadState("load", { timeout: navigationTimeout })
               .catch(constVoid);
           }
-          return statusWithTitle(tab, request.agentSessionId);
+          return statusWithTitle(tab, request.agentSessionId, request.restrictedCaller);
         });
       }
       case "recordingStop": {
@@ -1892,7 +2027,8 @@ const make = Effect.gen(function* () {
           [...tabs.values()].filter(
             (candidate) =>
               candidate.threadId === request.threadId &&
-              candidate.control.agentId === request.agentSessionId,
+              candidate.control.agentId === request.agentSessionId &&
+              isTabAllowedForRequest(candidate, request),
           ).length > 1
         )
           throw new BrowserControlInterrupted(
@@ -1902,11 +2038,14 @@ const make = Effect.gen(function* () {
         const recordings = [...tabs.values()].filter(
           (candidate) =>
             candidate.threadId === request.threadId &&
+            isTabAllowedForRequest(candidate, request) &&
             candidate.control.agentMayAct(request.agentSessionId ?? "") &&
             (candidate.recording || candidate.recordingStart),
         );
         const targetTabId =
-          request.tabId ?? latestThreadTab(request.threadId, request.agentSessionId)?.tabId;
+          request.tabId ??
+          latestThreadTab(request.threadId, request.agentSessionId, request.restrictedCaller)
+            ?.tabId;
         const tab =
           recordings.find((candidate) => candidate.tabId === targetTabId) ??
           (!request.tabIdExplicit && recordings.length === 1 ? recordings[0] : undefined);
@@ -1940,7 +2079,7 @@ const make = Effect.gen(function* () {
       if (tab.control.controller !== null)
         throw new BrowserControlInterrupted("A human controls this tab.", "humanControl");
       await resolveDialog(tab, input as PreviewAutomationDialogInput);
-      return statusWithTitle(tab, request.agentSessionId);
+      return statusWithTitle(tab, request.agentSessionId, request.restrictedCaller);
     }
     const agentSessionId = request.agentSessionId!;
     // A tab this session did not open, while it cannot act there (another
@@ -1999,7 +2138,7 @@ const make = Effect.gen(function* () {
             navigateInput.timeoutMs ?? request.timeoutMs,
           ),
         );
-        return statusWithTitle(tab, request.agentSessionId);
+        return statusWithTitle(tab, request.agentSessionId, request.restrictedCaller);
       }
       case "resize": {
         const setting = resolvePreviewViewport(input as PreviewAutomationResizeInput);

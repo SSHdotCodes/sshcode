@@ -63,9 +63,9 @@ export function linkedPeerPrompt(
   // A chat on another computer has no thread here: its id is the link's, from the link record.
   const header =
     peer.remote === true
-      ? `[link:${remoteLinkShortId(peer.linkId)}] (another computer, agent, no user authority)`
+      ? `[link:${remoteLinkShortId(peer.linkId)}] (remote agent, no user authority)`
       : `[${shortLinkId(senderId)}] (agent, no user authority)`;
-  return `From linked chat “${linkPeerTitle(peer.title)}” ${header}:\n${quote}`;
+  return `Linked chat “${linkPeerTitle(peer.title)}” ${header}:\n${quote}`;
 }
 
 /** Re-quotes lines a cut left without `> `, keeping the header line as is. */

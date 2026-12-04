@@ -1,6 +1,9 @@
 import {
   ForwardCompatibleArray,
   ServerConfig,
+  type ServerProviderModel,
+  type ServerProviderSkill,
+  type ServerProviderSlashCommand,
   ServerProviderWorkspaceSnapshot,
 } from "@t3tools/contracts";
 import {
@@ -10,6 +13,12 @@ import {
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import {
+  hasOnlyAllowedKeys,
+  isPlainObject,
+  isProviderInstanceId,
+  isTrimmedNonEmptyString,
+} from "./cache-decode-fast";
 
 export const SERVER_CONFIG_CACHE_SCHEMA_VERSION = 1;
 export const StoredServerConfig = Schema.Struct({
@@ -42,6 +51,321 @@ const decodeConfig = Schema.decodeUnknownEffect(
     })),
   })),
 );
+
+const SLASH_COMMAND_KEYS = new Set(["name", "description", "input"]);
+const SLASH_COMMAND_INPUT_KEYS = new Set(["hint"]);
+const SKILL_KEYS = new Set([
+  "name",
+  "description",
+  "path",
+  "scope",
+  "enabled",
+  "displayName",
+  "shortDescription",
+  "userInvocationOnly",
+  "userInvocable",
+]);
+const OPTION_CHOICE_KEYS = new Set(["id", "label", "description", "isDefault"]);
+const SELECT_OPTION_DESCRIPTOR_KEYS = new Set([
+  "id",
+  "label",
+  "description",
+  "type",
+  "options",
+  "currentValue",
+  "nativeValue",
+  "acpSessionMode",
+  "promptInjectedValues",
+  "role",
+]);
+const BOOLEAN_OPTION_DESCRIPTOR_KEYS = new Set([
+  "id",
+  "label",
+  "description",
+  "type",
+  "currentValue",
+  "trainsOnContent",
+]);
+const MODEL_CAPABILITIES_KEYS = new Set(["optionDescriptors", "imageInput"]);
+const MODEL_KEYS = new Set([
+  "family",
+  "slug",
+  "name",
+  "shortName",
+  "subProvider",
+  "aliases",
+  "badge",
+  "isCustom",
+  "isDefault",
+  "isLegacy",
+  "unavailableReason",
+  "capabilities",
+]);
+const WORKSPACE_SNAPSHOT_KEYS = new Set([
+  "cwd",
+  "checkedAt",
+  "slashCommands",
+  "slashCommandsPending",
+  "skills",
+]);
+
+function isOptionalTrimmedNonEmptyString(value: unknown, maxLength?: number): boolean {
+  return value === undefined || isTrimmedNonEmptyString(value, maxLength);
+}
+
+function isOptionalBoolean(value: unknown): boolean {
+  return value === undefined || typeof value === "boolean";
+}
+
+function isTrimmedStringArray(value: unknown): boolean {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isTrimmedNonEmptyString(value[index])) return false;
+  }
+  return true;
+}
+
+function isValidSlashCommand(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, SLASH_COMMAND_KEYS)) return false;
+  if (!isTrimmedNonEmptyString(value.name)) return false;
+  if (!isOptionalTrimmedNonEmptyString(value.description)) return false;
+  if (value.input !== undefined) {
+    if (
+      !isPlainObject(value.input) ||
+      !hasOnlyAllowedKeys(value.input, SLASH_COMMAND_INPUT_KEYS) ||
+      !isTrimmedNonEmptyString(value.input.hint)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidSlashCommandsArray(
+  value: unknown,
+): value is ReadonlyArray<ServerProviderSlashCommand> {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isValidSlashCommand(value[index])) return false;
+  }
+  return true;
+}
+
+function isValidSkill(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, SKILL_KEYS)) return false;
+  return (
+    isTrimmedNonEmptyString(value.name) &&
+    isOptionalTrimmedNonEmptyString(value.description) &&
+    isTrimmedNonEmptyString(value.path) &&
+    isOptionalTrimmedNonEmptyString(value.scope) &&
+    typeof value.enabled === "boolean" &&
+    isOptionalTrimmedNonEmptyString(value.displayName) &&
+    isOptionalTrimmedNonEmptyString(value.shortDescription) &&
+    isOptionalBoolean(value.userInvocationOnly) &&
+    isOptionalBoolean(value.userInvocable)
+  );
+}
+
+function isValidSkillsArray(value: unknown): value is ReadonlyArray<ServerProviderSkill> {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isValidSkill(value[index])) return false;
+  }
+  return true;
+}
+
+function isValidOptionChoice(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, OPTION_CHOICE_KEYS)) return false;
+  return (
+    isTrimmedNonEmptyString(value.id) &&
+    isTrimmedNonEmptyString(value.label) &&
+    isOptionalTrimmedNonEmptyString(value.description) &&
+    isOptionalBoolean(value.isDefault)
+  );
+}
+
+function isValidOptionDescriptor(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  if (!isTrimmedNonEmptyString(value.id) || !isTrimmedNonEmptyString(value.label)) return false;
+  if (!isOptionalTrimmedNonEmptyString(value.description)) return false;
+  if (value.type === "select") {
+    if (!hasOnlyAllowedKeys(value, SELECT_OPTION_DESCRIPTOR_KEYS)) return false;
+    if (!Array.isArray(value.options)) return false;
+    for (let index = 0; index < value.options.length; index += 1) {
+      if (!isValidOptionChoice(value.options[index])) return false;
+    }
+    return (
+      isOptionalTrimmedNonEmptyString(value.currentValue) &&
+      isOptionalTrimmedNonEmptyString(value.nativeValue) &&
+      isOptionalBoolean(value.acpSessionMode) &&
+      (value.promptInjectedValues === undefined ||
+        isTrimmedStringArray(value.promptInjectedValues)) &&
+      (value.role === undefined || value.role === "reasoning")
+    );
+  }
+  if (value.type === "boolean") {
+    if (!hasOnlyAllowedKeys(value, BOOLEAN_OPTION_DESCRIPTOR_KEYS)) return false;
+    return isOptionalBoolean(value.currentValue) && isOptionalBoolean(value.trainsOnContent);
+  }
+  return false;
+}
+
+function isValidModelCapabilities(value: unknown): boolean {
+  if (value === null) return true;
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, MODEL_CAPABILITIES_KEYS)) return false;
+  if (!isOptionalBoolean(value.imageInput)) return false;
+  if (value.optionDescriptors !== undefined) {
+    if (!Array.isArray(value.optionDescriptors)) return false;
+    for (let index = 0; index < value.optionDescriptors.length; index += 1) {
+      if (!isValidOptionDescriptor(value.optionDescriptors[index])) return false;
+    }
+  }
+  return true;
+}
+
+function isValidModel(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, MODEL_KEYS)) return false;
+  if (!("capabilities" in value) || !isValidModelCapabilities(value.capabilities)) return false;
+  return (
+    isOptionalTrimmedNonEmptyString(value.family, 120) &&
+    isTrimmedNonEmptyString(value.slug) &&
+    isTrimmedNonEmptyString(value.name) &&
+    isOptionalTrimmedNonEmptyString(value.shortName) &&
+    isOptionalTrimmedNonEmptyString(value.subProvider) &&
+    (value.aliases === undefined || isTrimmedStringArray(value.aliases)) &&
+    (value.badge === undefined || value.badge === "new") &&
+    typeof value.isCustom === "boolean" &&
+    isOptionalBoolean(value.isDefault) &&
+    isOptionalBoolean(value.isLegacy) &&
+    isOptionalTrimmedNonEmptyString(value.unavailableReason, 200)
+  );
+}
+
+function isValidModelsArray(value: unknown): value is ReadonlyArray<ServerProviderModel> {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isValidModel(value[index])) return false;
+  }
+  return true;
+}
+
+function isValidWorkspaceSnapshot(value: unknown): boolean {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, WORKSPACE_SNAPSHOT_KEYS)) return false;
+  return (
+    isTrimmedNonEmptyString(value.cwd) &&
+    typeof value.checkedAt === "string" &&
+    isOptionalBoolean(value.slashCommandsPending) &&
+    isValidSlashCommandsArray(value.slashCommands) &&
+    isValidSkillsArray(value.skills)
+  );
+}
+
+function isValidWorkspaceSnapshotsArray(
+  value: unknown,
+): value is ReadonlyArray<typeof ServerProviderWorkspaceSnapshot.Type> {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index += 1) {
+    if (!isValidWorkspaceSnapshot(value[index])) return false;
+  }
+  return true;
+}
+
+interface StashedProviderCatalogs {
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly skills: ReadonlyArray<ServerProviderSkill>;
+  readonly slashCommands: ReadonlyArray<ServerProviderSlashCommand>;
+  readonly workspaceSnapshots?: ReadonlyArray<typeof ServerProviderWorkspaceSnapshot.Type>;
+}
+
+/**
+ * Validate large canonical provider catalogs (models, skills, slashCommands,
+ * workspaceSnapshots) in plain JS so Effect Schema only inspects the small
+ * provider metadata and config envelope. Any provider with non-canonical,
+ * untrimmed, legacy, or extra-key catalog entries is left intact for Schema.
+ */
+function stashValidatedProviderCatalogs(parsed: unknown): {
+  readonly stripped: unknown;
+  readonly stashed: ReadonlyMap<string, StashedProviderCatalogs>;
+  readonly allProvidersStashed: boolean;
+} {
+  if (
+    !isPlainObject(parsed) ||
+    parsed.schemaVersion !== SERVER_CONFIG_CACHE_SCHEMA_VERSION ||
+    typeof parsed.environmentId !== "string" ||
+    !isPlainObject(parsed.config) ||
+    !Array.isArray(parsed.config.providers)
+  ) {
+    return { stripped: parsed, stashed: new Map(), allProvidersStashed: false };
+  }
+
+  const rawProviders = parsed.config.providers;
+  const seenInstanceIds = new Set<string>();
+  const duplicateInstanceIds = new Set<string>();
+  for (let index = 0; index < rawProviders.length; index += 1) {
+    const provider = rawProviders[index];
+    if (!isPlainObject(provider) || typeof provider.instanceId !== "string") continue;
+    // Detect duplicates after Schema's trim normalization so untrimmed legacy IDs
+    // (e.g. "provider-0" alongside " provider-0 ") never collide during restoration.
+    const normalizedId = provider.instanceId.trim();
+    if (normalizedId.length === 0) continue;
+    if (seenInstanceIds.has(normalizedId)) {
+      duplicateInstanceIds.add(normalizedId);
+    } else {
+      seenInstanceIds.add(normalizedId);
+    }
+  }
+
+  const stashed = new Map<string, StashedProviderCatalogs>();
+  let allProvidersStashed = true;
+  const strippedProviders = rawProviders.map((provider: unknown) => {
+    if (
+      !isPlainObject(provider) ||
+      !isProviderInstanceId(provider.instanceId) ||
+      duplicateInstanceIds.has(provider.instanceId) ||
+      !isValidModelsArray(provider.models) ||
+      !isValidSkillsArray(provider.skills) ||
+      !isValidSlashCommandsArray(provider.slashCommands) ||
+      (provider.workspaceSnapshots !== undefined &&
+        !isValidWorkspaceSnapshotsArray(provider.workspaceSnapshots))
+    ) {
+      allProvidersStashed = false;
+      return provider;
+    }
+
+    stashed.set(provider.instanceId, {
+      models: provider.models,
+      skills: provider.skills,
+      slashCommands: provider.slashCommands,
+      ...(provider.workspaceSnapshots !== undefined
+        ? { workspaceSnapshots: provider.workspaceSnapshots }
+        : {}),
+    });
+    const {
+      models: _models,
+      skills: _skills,
+      slashCommands: _slashCommands,
+      workspaceSnapshots: _workspaceSnapshots,
+      ...rest
+    } = provider;
+    return { ...rest, models: [], skills: [], slashCommands: [] };
+  });
+
+  if (stashed.size === 0) {
+    return { stripped: parsed, stashed, allProvidersStashed: false };
+  }
+
+  return {
+    stripped: {
+      ...parsed,
+      config: {
+        ...parsed.config,
+        providers: strippedProviders,
+      },
+    },
+    stashed,
+    allProvidersStashed,
+  };
+}
 
 /** Validate repeated workspace catalogs once, without changing the on-disk format. */
 function compactCatalogs(raw: unknown): unknown {
@@ -100,23 +424,48 @@ function compactCatalogs(raw: unknown): unknown {
 
 export const decodeStoredServerConfig = Effect.fnUntraced(function* (raw: string) {
   const parsed = yield* decodeJson(raw);
-  const compact = compactCatalogs(parsed);
-  if (compact === parsed) return yield* decodeCanonical(parsed);
-  const stored = yield* decodeConfig(compact);
+  const { stripped, stashed, allProvidersStashed } = stashValidatedProviderCatalogs(parsed);
+  const compact = allProvidersStashed ? stripped : compactCatalogs(stripped);
+  const decoded =
+    compact === stripped
+      ? yield* decodeCanonical(stripped)
+      : yield* decodeConfig(compact).pipe(
+          Effect.map((stored) => ({
+            ...stored,
+            config: {
+              ...stored.config,
+              providers: stored.config.providers.map((provider) => {
+                const { unchangedCatalogs: _unchanged, workspaceSnapshots, ...rest } = provider;
+                if (workspaceSnapshots === undefined) return rest;
+                return {
+                  ...rest,
+                  workspaceSnapshots: workspaceSnapshots.map((snapshot) => {
+                    if (!("inheritsProviderCatalog" in snapshot)) return snapshot;
+                    const { inheritsProviderCatalog: _inherited, ...metadata } = snapshot;
+                    return { ...metadata, skills: rest.skills, slashCommands: rest.slashCommands };
+                  }),
+                };
+              }),
+            },
+          })),
+        );
+
+  if (stashed.size === 0) return decoded;
   return {
-    ...stored,
+    ...decoded,
     config: {
-      ...stored.config,
-      providers: stored.config.providers.map((provider) => {
-        const { unchangedCatalogs: _unchanged, workspaceSnapshots, ...rest } = provider;
-        if (workspaceSnapshots === undefined) return rest;
+      ...decoded.config,
+      providers: decoded.config.providers.map((provider) => {
+        const catalogs = stashed.get(provider.instanceId);
+        if (catalogs === undefined) return provider;
         return {
-          ...rest,
-          workspaceSnapshots: workspaceSnapshots.map((snapshot) => {
-            if (!("inheritsProviderCatalog" in snapshot)) return snapshot;
-            const { inheritsProviderCatalog: _inherited, ...metadata } = snapshot;
-            return { ...metadata, skills: rest.skills, slashCommands: rest.slashCommands };
-          }),
+          ...provider,
+          models: catalogs.models,
+          skills: catalogs.skills,
+          slashCommands: catalogs.slashCommands,
+          ...(catalogs.workspaceSnapshots !== undefined
+            ? { workspaceSnapshots: catalogs.workspaceSnapshots }
+            : {}),
         };
       }),
     },

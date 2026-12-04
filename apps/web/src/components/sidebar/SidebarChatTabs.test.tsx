@@ -61,18 +61,14 @@ it("navigates tabs with a roving tab stop and opens actions from the keyboard", 
   }
   await act(() => root.render(<App />));
   const buttons = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-  expect(buttons.map((button) => button.textContent)).toEqual(["All", "one", "two", "Terminal"]);
-  expect(buttons.map((button) => button.tabIndex)).toEqual([0, -1, -1, -1]);
+  expect(buttons.map((button) => button.textContent)).toEqual(["All", "one", "two"]);
+  expect(buttons.map((button) => button.tabIndex)).toEqual([0, -1, -1]);
   buttons[0]!.focus();
   await act(() =>
     buttons[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })),
   );
-  expect(document.activeElement).toBe(buttons[3]);
-  expect(buttons.map((button) => button.tabIndex)).toEqual([-1, -1, -1, 0]);
-  await act(() =>
-    buttons[3]!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })),
-  );
   expect(document.activeElement).toBe(buttons[2]);
+  expect(buttons.map((button) => button.tabIndex)).toEqual([-1, -1, 0]);
   await act(() =>
     buttons[2]!.dispatchEvent(
       new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true }),
@@ -84,14 +80,13 @@ it("navigates tabs with a roving tab stop and opens actions from the keyboard", 
   vi.unstubAllGlobals();
 });
 
-it("keeps Terminal last, outside tab actions and chat drop targets", async () => {
+it("has no Terminal tab: every tab takes dropped chats and End reaches the last named tab", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("CSS", { escape: (value: string) => value });
   HTMLElement.prototype.scrollIntoView = vi.fn();
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  const menu = vi.fn();
   const tabs = [
     {
       key: "mine",
@@ -109,28 +104,19 @@ it("keeps Terminal last, outside tab actions and chat drop targets", async () =>
     dropTarget: null,
     renaming: null,
     onSelect: vi.fn(),
-    onContextMenu: menu,
+    onContextMenu: vi.fn(),
     onRename: vi.fn(),
     onRenameEnd: vi.fn(),
   };
   await act(() => root.render(<SidebarChatTabs {...props} />));
   const buttons = [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-  expect(buttons.map((button) => button.textContent)).toEqual(["All", "My chats", "Terminal"]);
-  const terminal = buttons.at(-1)!;
-  expect(terminal.hasAttribute("data-chat-tab-drop")).toBe(false);
-  await act(() =>
-    terminal.dispatchEvent(new KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true })),
-  );
-  expect(menu).not.toHaveBeenCalled();
+  expect(buttons.map((button) => button.textContent)).toEqual(["All", "My chats"]);
+  expect(buttons.every((button) => button.hasAttribute("data-chat-tab-drop"))).toBe(true);
   buttons[0]!.focus();
   await act(() =>
     buttons[0]!.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })),
   );
-  expect(document.activeElement).toBe(terminal);
-  await act(() => root.render(<SidebarChatTabs {...props} tabs={[]} />));
-  expect(
-    [...container.querySelectorAll('[role="tab"]')].map((button) => button.textContent),
-  ).toEqual(["All", "Terminal"]);
+  expect(document.activeElement).toBe(buttons[1]);
   await act(() => root.unmount());
   container.remove();
   vi.unstubAllGlobals();

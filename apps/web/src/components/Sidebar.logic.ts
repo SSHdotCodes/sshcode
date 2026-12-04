@@ -3,6 +3,7 @@ import {
   type EnvironmentConnectionPhase,
 } from "@t3tools/client-runtime/connection";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
+import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
 import { failureNeedsYou } from "@t3tools/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -707,6 +708,25 @@ export function filterSidebarV2VisibleThreads<
       (scopedProjectKeys === null ||
         scopedProjectKeys.has(`${thread.environmentId}:${thread.projectId}`)),
   );
+}
+
+/** Archived chats are searchable from All Chats, within its machine filter. */
+export function filterSidebarSearchArchives<
+  T extends Pick<SidebarThreadSummary, "archivedAt" | "lineage">,
+>(
+  threads: readonly T[],
+  selectedTab: string,
+  selectedMachine: string,
+  machineForThread: (thread: T) => string,
+): T[] {
+  return selectedTab === ALL_CHATS_TAB
+    ? threads.filter(
+        (thread) =>
+          thread.archivedAt !== null &&
+          !isSidebarSubagentThread(thread) &&
+          (selectedMachine === "all" || machineForThread(thread) === selectedMachine),
+      )
+    : [];
 }
 
 export function getSidebarForkParentThreadId(
@@ -1524,6 +1544,7 @@ export function formatWorkingDurationLabel(elapsedMs: number): string {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
+/** The legacy sidebar's pills, on the same theme tokens as the default sidebar's status labels. */
 export function resolveThreadStatusPill(input: {
   thread: ThreadStatusInput;
 }): ThreadStatusPill | null {
@@ -1532,8 +1553,8 @@ export function resolveThreadStatusPill(input: {
   if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
     return {
       label: "Pending Approval",
-      colorClass: "text-amber-600 dark:text-amber-300/90",
-      dotClass: "bg-amber-500 dark:bg-amber-300/90",
+      colorClass: "text-warning-foreground",
+      dotClass: "bg-warning",
       pulse: false,
     };
   }
@@ -1541,8 +1562,8 @@ export function resolveThreadStatusPill(input: {
   if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
     return {
       label: "Awaiting Input",
-      colorClass: "text-indigo-600 dark:text-indigo-300/90",
-      dotClass: "bg-indigo-500 dark:bg-indigo-300/90",
+      colorClass: "text-attention-foreground",
+      dotClass: "bg-attention-foreground",
       pulse: false,
     };
   }
@@ -1550,8 +1571,8 @@ export function resolveThreadStatusPill(input: {
   if (thread.runtime?.status === "running" || thread.runtime?.status === "waiting") {
     return {
       label: "Working",
-      colorClass: "text-sky-600 dark:text-sky-300/80",
-      dotClass: "bg-sky-500 dark:bg-sky-300/80",
+      colorClass: "text-info-foreground/80",
+      dotClass: "bg-info",
       pulse: true,
     };
   }
@@ -1563,8 +1584,8 @@ export function resolveThreadStatusPill(input: {
   ) {
     return {
       label: "Connecting",
-      colorClass: "text-sky-600 dark:text-sky-300/80",
-      dotClass: "bg-sky-500 dark:bg-sky-300/80",
+      colorClass: "text-info-foreground/80",
+      dotClass: "bg-info",
       pulse: true,
     };
   }
@@ -1595,8 +1616,8 @@ export function resolveThreadStatusPill(input: {
   if (hasUnseenCompletion(thread)) {
     return {
       label: "Completed",
-      colorClass: "text-emerald-600 dark:text-emerald-300/90",
-      dotClass: "bg-emerald-500 dark:bg-emerald-300/90",
+      colorClass: "text-success-foreground",
+      dotClass: "bg-success",
       pulse: false,
     };
   }
@@ -1852,8 +1873,55 @@ export function rankSidebarSearchResults<
     matches: input.matches,
     keyOf: (thread) =>
       threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
+    titleOf: (thread) => thread.title,
     activityAt: resolveThreadSearchActivityAt,
     contextTerms: (thread) => threadSearchContextTerms(thread, input.projectOf?.(thread)),
     fromMatch: (match) => match,
   });
+}
+
+export interface SidebarThreadCapabilities {
+  readonly threadSettlement: boolean;
+  readonly threadSnooze: boolean;
+  readonly threadActiveReorder: boolean;
+  readonly threadPinning: boolean;
+  readonly threadPinReorder: boolean;
+}
+
+export function deriveSidebarThreadCapabilitiesSignature(
+  serverConfigs: ReadonlyMap<
+    EnvironmentId,
+    { readonly environment: { readonly capabilities: Partial<SidebarThreadCapabilities> } }
+  >,
+): string {
+  const entries: Array<readonly [EnvironmentId, number]> = [];
+  for (const [envId, config] of serverConfigs) {
+    const c = config.environment.capabilities;
+    const mask =
+      (c.threadSettlement ? 1 : 0) |
+      (c.threadSnooze ? 2 : 0) |
+      (c.threadActiveReorder ? 4 : 0) |
+      (c.threadPinning ? 8 : 0) |
+      (c.threadPinReorder ? 16 : 0);
+    entries.push([envId, mask]);
+  }
+  return entries.length === 0 ? "" : JSON.stringify(entries);
+}
+
+export function parseSidebarThreadCapabilities(
+  signature: string,
+): ReadonlyMap<EnvironmentId, SidebarThreadCapabilities> {
+  const map = new Map<EnvironmentId, SidebarThreadCapabilities>();
+  if (!signature) return map;
+  const entries = JSON.parse(signature) as ReadonlyArray<readonly [EnvironmentId, number]>;
+  for (const [envId, mask] of entries) {
+    map.set(envId, {
+      threadSettlement: (mask & 1) !== 0,
+      threadSnooze: (mask & 2) !== 0,
+      threadActiveReorder: (mask & 4) !== 0,
+      threadPinning: (mask & 8) !== 0,
+      threadPinReorder: (mask & 16) !== 0,
+    });
+  }
+  return map;
 }

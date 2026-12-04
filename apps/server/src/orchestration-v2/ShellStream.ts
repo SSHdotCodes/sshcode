@@ -21,6 +21,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Synchronous SHA-256 digest of resolved project identities.
+import * as NodeCrypto from "node:crypto";
 
 /** Build the regular navigation shell without duplicating the archive dataset. */
 export function buildActiveShellSnapshot(input: {
@@ -272,16 +274,38 @@ export function shellStreamItemFromEnrichmentRefresh(input: {
 type ShellSnapshotItem = Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }>;
 
 /**
+ * Stable digest of resolved project repository identities so caught-up shell resumes can
+ * omit the redundant project metadata snapshot frame when identities have not changed.
+ */
+export function projectIdentitiesDigest(
+  projects: ReadonlyArray<
+    Pick<OrchestrationProjectShell, "id" | "workspaceRoot" | "repositoryIdentity">
+  >,
+): string {
+  const normalized = projects
+    .map((project) => [project.id, project.workspaceRoot, project.repositoryIdentity ?? null])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])));
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(normalized))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+/**
  * Initial subscribe frames: always emit the unmarked authoritative snapshot,
  * then a same-sequence enrichment frame only when some roots already resolved.
  */
 export function shellStreamItemsFromInitialSnapshot(input: {
   readonly snapshot: OrchestrationV2ShellSnapshot;
   readonly resolvedRepositoryIdentityRoots: ReadonlyArray<string>;
+  readonly projectIdentities?: string;
 }): readonly [ShellSnapshotItem, ...Array<ShellSnapshotItem>] {
+  const identities =
+    input.projectIdentities === undefined ? {} : { projectIdentities: input.projectIdentities };
   const authoritative = {
     kind: "snapshot" as const,
     snapshot: input.snapshot,
+    ...identities,
   };
   if (input.resolvedRepositoryIdentityRoots.length === 0) {
     return [authoritative];
@@ -299,6 +323,7 @@ export function shellStreamItemsFromInitialSnapshot(input: {
         archivedThreads: [],
       },
       resolvedRepositoryIdentityRoots: [...new Set(input.resolvedRepositoryIdentityRoots)],
+      ...identities,
     },
   ];
 }
@@ -307,6 +332,7 @@ export function shellStreamItemsFromInitialSnapshot(input: {
 export function shellStreamItemsFromResumeSnapshot(input: {
   readonly snapshot: OrchestrationV2ShellSnapshot;
   readonly resolvedRepositoryIdentityRoots: ReadonlyArray<string>;
+  readonly projectIdentities?: string;
 }): ReadonlyArray<Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }>> {
   return shellStreamItemsFromInitialSnapshot(input).filter(
     (item) => item.resolvedRepositoryIdentityRoots !== undefined,

@@ -1861,7 +1861,7 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
               isDisabled: (member) =>
                 !readEnvironmentScope(member.environmentId, AuthOrchestrationOperateScope),
             }),
-            buildTargetedItem("grouping", "Group into..."),
+            buildTargetedItem("grouping", "Group into…"),
             buildTargetedItem("copy-path", "Copy Path"),
             { id: "project-settings", label: "Project settings", icon: "settings" },
             buildTargetedItem("delete", "Remove", {
@@ -2391,7 +2391,6 @@ const SidebarProjectItem = memo(function SidebarProjectItem(props: SidebarProjec
         thread.environmentId,
         AuthOrchestrationOperateScope,
       );
-      // This layout has no guest sharing item, so Link follows Open beside.
       const capabilities = serverConfigs.get(thread.environmentId)?.environment.capabilities;
       const supportsLink = capabilities?.threadLinks === true;
       const linkItems = threadLinkActionMenuItems({

@@ -1180,6 +1180,145 @@ it.effect(
   },
 );
 
+it.effect(
+  "filters restricted t3_thread_search once per call without per-row getThreadShell lookups",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-search-perf");
+      const leftId = ThreadId.make("thread:search-left");
+      const rightId = ThreadId.make("thread:search-right");
+      const leftSubId = ThreadId.make("thread:search-left-sub");
+      const rightSubId = ThreadId.make("thread:search-right-sub");
+      const rightLinkedSubId = ThreadId.make("thread:search-right-linked-sub");
+      const otherPeerId = ThreadId.make("thread:search-other-peer");
+      const linkId = CommandId.make("link:search-perf");
+      const nestedLinkId = CommandId.make("link:search-perf-nested");
+
+      const left: OrchestrationV2ThreadShell = {
+        ...McpToolAccessTestkit.liveThreadShell(leftId),
+        projectId,
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const right: OrchestrationV2ThreadShell = {
+        ...McpToolAccessTestkit.liveThreadShell(rightId),
+        projectId,
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const leftSub: OrchestrationV2ThreadShell = {
+        ...McpToolAccessTestkit.liveThreadShell(leftSubId),
+        projectId,
+        lineage: { rootThreadId: leftId, parentThreadId: leftId, relationshipToParent: "subagent" },
+      };
+      const rightSub: OrchestrationV2ThreadShell = {
+        ...McpToolAccessTestkit.liveThreadShell(rightSubId),
+        projectId,
+        lineage: {
+          rootThreadId: rightId,
+          parentThreadId: rightId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const rightLinkedSub: OrchestrationV2ThreadShell = {
+        ...McpToolAccessTestkit.liveThreadShell(rightLinkedSubId),
+        projectId,
+        lineage: {
+          rootThreadId: rightId,
+          parentThreadId: rightId,
+          relationshipToParent: "subagent",
+        },
+        threadLink: {
+          id: nestedLinkId,
+          memberIds: [rightLinkedSubId, otherPeerId],
+          anchorThreadId: rightLinkedSubId,
+        },
+      };
+      const outsiders = Array.from({ length: 20 }, (_, i) => ({
+        ...McpToolAccessTestkit.liveThreadShell(ThreadId.make(`thread:search-outsider-${i}`)),
+        projectId,
+      }));
+      const all = [left, right, leftSub, rightSub, rightLinkedSub, ...outsiders];
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>(all.map((s) => [s.id, s]));
+
+      let shellReads = 0;
+      let snapshotReads = 0;
+      const layer = McpHttpServer.layerThreadToolkit.pipe(
+        Layer.provide(
+          Layer.mock(ThreadSearch.ThreadSearch)({
+            search: () =>
+              Effect.succeed({
+                matches: all.map((shell) => ({
+                  threadId: shell.id,
+                  projectId,
+                  source: "assistant" as const,
+                  snippet: "secret",
+                  messageCreatedAt: null,
+                })),
+              }),
+          }),
+        ),
+        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.sync(() => {
+                shellReads += 1;
+                return shells.get(id) ?? null;
+              }),
+            mayHaveThreadLink: () => Effect.succeed(true),
+            getShellSnapshot: (options) =>
+              Effect.sync(() => {
+                snapshotReads += 1;
+                const rootId = options?.subagentFamilyOf
+                  ? shells.get(options.subagentFamilyOf)?.lineage.rootThreadId
+                  : undefined;
+                const matching = Array.from(shells.values()).filter(
+                  (s) =>
+                    s.lineage.relationshipToParent === "subagent" &&
+                    (rootId === undefined || s.lineage.rootThreadId === rootId),
+                );
+                return {
+                  schemaVersion: 1,
+                  snapshotSequence: 1,
+                  threads: matching,
+                  archivedThreads: [],
+                };
+              }),
+          }),
+        ),
+      );
+
+      const result = yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        return yield* server.callTool({
+          name: "t3_thread_search",
+          arguments: { query: "secret", projectId },
+        });
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          ...scope,
+          thread: {
+            threadId: leftId,
+            providerSessionId: "ps:search-left",
+            providerInstanceId: ProviderInstanceId.make("codex"),
+          },
+        }),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+
+      expect(result.isError).toBe(false);
+      const matchIds = (
+        result.structuredContent as { matches: ReadonlyArray<{ threadId: string }> }
+      ).matches.map((m) => m.threadId);
+      expect(matchIds).toEqual([leftId, rightId, leftSubId, rightSubId]);
+      // Only 1 getThreadShell call to load the caller itself; 0 per-row lookups for the 25 matches.
+      expect(shellReads).toBe(1);
+      expect(snapshotReads).toBe(2);
+    }),
+);
+
 it("list tools clamp an oversized limit instead of rejecting the call", () => {
   for (const [tool, maximum] of [
     [ProjectToolkit.tools.t3_project_list, 100],

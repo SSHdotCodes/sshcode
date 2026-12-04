@@ -179,4 +179,12 @@ describe("preferSiblingAccount", () => {
       ),
     ).toEqual(["claudeAgent_max2", "Started on Max-2: Claude is signed out."]);
   });
+
+  it("does not move a signed-out seed onto a sibling with unconfirmed sign-in", () => {
+    expect(
+      pick(account("claudeAgent", [fable(20)], { auth: { status: "unauthenticated" } }), [
+        account("claudeAgent_work", [fable(5)], { auth: { status: "unknown" } }),
+      ]),
+    ).toBeNull();
+  });
 });

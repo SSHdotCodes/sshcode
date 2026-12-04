@@ -80,7 +80,7 @@ describe("available cloud environment presentation", () => {
       connectionError: null,
       connectionErrorTraceId: null,
       connectionState: "available",
-      statusText: "Available · Checking relay status...",
+      statusText: "Available · Checking relay status…",
     });
   });
 

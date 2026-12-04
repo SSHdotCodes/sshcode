@@ -373,4 +373,74 @@ describe("applyServerConfigProjection storage", () => {
     const downgraded = applyServerConfigProjection(withStorage, fullSnapshot);
     expect(Option.getOrThrow(downgraded).config.storage).toBeUndefined();
   });
+
+  it("hydrates snapshotUnchanged frames from cachedSnapshot and updates environment", () => {
+    const updatedEnv = { ...config.environment, serverVersion: "1.2.3" };
+    const unchangedWire = wireRoundTrip({
+      version: 1,
+      type: "snapshot",
+      snapshotUnchanged: true,
+      configDigest: "digest-1",
+      environment: updatedEnv,
+    });
+    expect(Option.isNone(applyServerConfigProjection(Option.none(), unchangedWire))).toBe(true);
+
+    const hydrated = Option.getOrThrow(
+      applyServerConfigProjection(Option.none(), unchangedWire, [], config),
+    );
+    expect(hydrated.config).toEqual({ ...config, environment: updatedEnv });
+    expect(hydrated.latestEvent).toEqual({
+      version: 1,
+      type: "snapshot",
+      config: { ...config, environment: updatedEnv },
+    });
+
+    const next = Option.getOrThrow(
+      applyServerConfigProjection(
+        Option.some(hydrated),
+        wireRoundTrip({
+          version: 1,
+          type: "providerStatuses",
+          configDigest: "digest-2",
+          payload: {
+            providers: [{ ...withSnapshots, checkedAt: "2026-10-18T00:10:00.000Z" }],
+            removedProviderIds: [],
+            providerOrder: [provider.instanceId],
+          },
+        }),
+      ),
+    );
+    expect(next.config.providers[0]?.checkedAt).toBe("2026-10-18T00:10:00.000Z");
+  });
+
+  it("refreshes provider checkedAt from snapshotUnchanged providerCheckedAt without mutating other fields", () => {
+    const freshCheckedAt = "2026-10-18T05:30:00.000Z";
+    const unchangedWire = wireRoundTrip({
+      version: 1,
+      type: "snapshot",
+      snapshotUnchanged: true,
+      configDigest: "digest-1",
+      environment: config.environment,
+      providerCheckedAt: { [provider.instanceId]: freshCheckedAt },
+    });
+    const hydrated = Option.getOrThrow(
+      applyServerConfigProjection(Option.none(), unchangedWire, [], config),
+    );
+    expect(hydrated.config.providers[0]?.checkedAt).toBe(freshCheckedAt);
+    expect(hydrated.config.providers[0]?.models).toBe(config.providers[0]?.models);
+
+    // Identical checkedAt preserves provider list reference identity.
+    const sameWire = wireRoundTrip({
+      version: 1,
+      type: "snapshot",
+      snapshotUnchanged: true,
+      configDigest: "digest-1",
+      environment: config.environment,
+      providerCheckedAt: { [provider.instanceId]: freshCheckedAt },
+    });
+    const rehydrated = Option.getOrThrow(
+      applyServerConfigProjection(Option.some(hydrated), sameWire),
+    );
+    expect(rehydrated.config.providers).toBe(hydrated.config.providers);
+  });
 });

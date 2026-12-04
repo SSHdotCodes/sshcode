@@ -90,7 +90,6 @@ export interface ThreadActionMenuState {
   /** False while the user has turned automatic settlement off for this thread. */
   readonly autoSettleEnabled: boolean;
   readonly isSnoozed: boolean;
-  readonly canSnoozeNow: boolean;
   readonly move?: { readonly label: string; readonly reason: string | null };
   readonly isRegeneratingTitle: boolean;
   /** Archive rejects a thread with an attached provider, so disable it here rather than let the action fail. */
@@ -140,8 +139,8 @@ export function buildThreadActionMenuItems(
     ...(state.supports.pinning
       ? [
           state.isPinned
-            ? { id: "unpin" as const, label: "Unpin chat", icon: "pin-off" }
-            : { id: "pin" as const, label: "Pin chat", icon: "pin" },
+            ? { id: "unpin" as const, label: "Unpin", icon: "pin-off" }
+            : { id: "pin" as const, label: "Pin", icon: "pin" },
         ]
       : []),
     // Both lifecycle actions stay available on pinned threads: settling
@@ -150,8 +149,8 @@ export function buildThreadActionMenuItems(
     ...(state.supports.settlement
       ? [
           state.isSettled
-            ? { id: "unsettle" as const, label: "Un-settle chat", icon: "circle-check" }
-            : { id: "settle" as const, label: "Settle chat", icon: "circle-check" },
+            ? { id: "unsettle" as const, label: "Un-settle", icon: "circle-check" }
+            : { id: "settle" as const, label: "Settle", icon: "circle-check" },
         ]
       : []),
     ...(state.supports.snooze
@@ -162,7 +161,6 @@ export function buildThreadActionMenuItems(
                 id: "snooze" as const,
                 label: "Snooze",
                 icon: "clock",
-                disabled: !state.canSnoozeNow,
                 children: [
                   ...state.snoozePresets.map((preset) => ({
                     id: `snooze:${preset.id}` as const,
@@ -173,14 +171,16 @@ export function buildThreadActionMenuItems(
               },
         ]
       : []),
-    { id: "rename", label: "Rename chat", icon: "pencil", separatorBefore: true },
+    { id: "rename", label: "Rename", icon: "pencil", separatorBefore: true },
     ...(state.supports.titleRegeneration
       ? [
           {
             id: "regenerate-title" as const,
             label: state.isRegeneratingTitle ? "Regenerating…" : "Regenerate title",
             icon: "refresh-cw",
-            disabled: state.isRegeneratingTitle,
+            ...(state.isRegeneratingTitle
+              ? { disabled: true, sublabel: "Wait for the new title." }
+              : {}),
           },
         ]
       : []),
@@ -204,7 +204,7 @@ export function buildThreadActionMenuItems(
       ? [
           {
             id: "auto-settle" as const,
-            label: "Auto-settle behavior",
+            label: "Auto-settle",
             icon: "timer",
             children: [
               {
@@ -254,9 +254,9 @@ export function buildThreadActionMenuItems(
         ]),
     {
       id: "archive",
-      label: "Archive chat",
+      label: "Archive",
       icon: "archive",
-      disabled: state.isRunning,
+      ...(state.isRunning ? { disabled: true, sublabel: "Stop the agent session first." } : {}),
       separatorBefore: state.move === undefined,
     },
     {
@@ -264,6 +264,7 @@ export function buildThreadActionMenuItems(
       label: "Delete",
       destructive: true,
       icon: "trash",
+      separatorBefore: true,
     },
   ];
   return state.canOperate
@@ -273,6 +274,7 @@ export function buildThreadActionMenuItems(
           ? {
               ...item,
               disabled: true,
+              sublabel: "This connection cannot change chats.",
               ...(item.children
                 ? { children: item.children.map((child) => ({ ...child, disabled: true })) }
                 : {}),

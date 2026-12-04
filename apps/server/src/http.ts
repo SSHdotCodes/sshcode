@@ -50,6 +50,7 @@ import {
 } from "./assets/AttachmentUpload.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as E2eRequire from "./e2e/E2eRequire.ts";
 import { traceRelayRequest } from "./cloud/traceRelayRequest.ts";
 import {
   annotateEnvironmentRequest,
@@ -310,17 +311,13 @@ export const layerBrowserApiCors = routeMiddleware(
         (app) =>
           Effect.gen(function* () {
             const request = yield* HttpServerRequest.HttpServerRequest;
+            const path = routedPath(request.url);
             // Token-only capture accepts browser posts without the app's credentials, and MCP
             // refuses every browser Origin itself.
-            if (
-              request.url.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) ||
-              request.url.split("?", 1)[0] === MCP_HTTP_PATH
-            ) {
+            if (path.startsWith(`${DEBUG_LOG_ROUTE_PREFIX}/`) || path === MCP_HTTP_PATH) {
               return yield* app;
             }
-            return yield* routedPath(request.url).startsWith(MCP_OAUTH_PATH_PREFIX)
-              ? mcpOAuthCors(app)
-              : cors(app);
+            return yield* path.startsWith(MCP_OAUTH_PATH_PREFIX) ? mcpOAuthCors(app) : cors(app);
           }),
         { global: true },
       );
@@ -363,11 +360,13 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   "metadata",
   Effect.fnUntraced(function* (handlers) {
     const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    // Read once, as the socket route is mounted once: the two must agree until a restart.
+    const withSessionCapability = yield* E2eRequire.sessionCapability;
     return handlers.handle(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        return withSessionCapability(yield* serverEnvironment.getDescriptor);
       }, traceRelayRequest),
     );
   }),

@@ -1,3 +1,5 @@
+import { defaultHeavySlots } from "./heavy/slots.ts";
+import { readHeavySettings } from "./heavy/queue.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DEFAULT_RUNTIME_MODE,
@@ -105,6 +107,24 @@ const recordProviderUsage = (provider: string, instanceId: string | null = provi
   });
 
 it.layer(NodeServices.layer)("server settings", (it) => {
+  it.effect("shares machine-sized slots with the CLI and preserves explicit choices", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const { baseDir, settingsPath } = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      assert.equal((yield* service.getSettings).heavySlots, defaultHeavySlots);
+      assert.equal(readHeavySettings(baseDir).heavySlots, defaultHeavySlots);
+      yield* service.updateSettings({ heavyRemote: "runner" });
+      assert.isUndefined(JSON.parse(yield* fs.readFileString(settingsPath)).heavySlots);
+      for (const slots of [2, defaultHeavySlots]) {
+        yield* service.updateSettings({ heavySlots: slots });
+        yield* service.updateSettings({ heavyRemote: "other runner" });
+        assert.equal(JSON.parse(yield* fs.readFileString(settingsPath)).heavySlots, slots);
+        assert.equal(readHeavySettings(baseDir).heavySlots, slots);
+      }
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("initializes a fresh server with the build's new-chat default", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

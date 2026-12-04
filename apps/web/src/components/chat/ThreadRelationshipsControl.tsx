@@ -365,10 +365,12 @@ export function ThreadRelationshipsPanel(props: {
     { id: "previous", label: "Previous agents", rows: previous, expanded: false },
   ];
   // Subagents without a child thread yet have no row, so count them separately.
-  const runningCount =
+  const activeCount =
     (projection?.subagents.filter(
-      (agent) => agent.childThreadId === null && agent.status === "running",
-    ).length ?? 0) + active.filter(({ edge }) => edge.status === "running").length;
+      (agent) =>
+        agent.childThreadId === null &&
+        (agent.status === "pending" || agent.status === "running" || agent.status === "waiting"),
+    ).length ?? 0) + active.length;
 
   // A subagent reports to a turn of the chat: a chat that never ran has none to report to.
   const newSubagentProviders =
@@ -422,7 +424,7 @@ export function ThreadRelationshipsPanel(props: {
 
   if (
     relationshipRows.length === 0 &&
-    runningCount === 0 &&
+    activeCount === 0 &&
     newSubagent === null &&
     subagentsSwitch === null
   ) {
@@ -524,7 +526,7 @@ export function ThreadRelationshipsPanel(props: {
   return (
     <ThreadDetailsSection
       headingId="thread-details-lineage-heading"
-      title={runningCount > 0 ? `Lineage · ${runningCount} running` : "Lineage"}
+      title={activeCount > 0 ? `Lineage · ${activeCount} active` : "Lineage"}
       data-thread-relationships-panel
       actions={
         canDetach || subagentsSwitch !== null ? (
@@ -676,7 +678,8 @@ export function ThreadRelationshipsPanel(props: {
                     >
                       <AgentElapsed agent={agent} compact />
                     </span>
-                  ) : !isMergeTarget ? (
+                  ) : !isMergeTarget && rowStatus !== null ? (
+                    // No status to show (a chat on the other computer): no "Unknown" label.
                     <span
                       className={
                         workflowGroup
@@ -744,7 +747,11 @@ export function ThreadRelationshipsPanel(props: {
                               size="sm"
                               variant="ghost"
                               part="primary"
-                              aria-label={`${threadTitle} ${threadRelationshipStatusLabel(rowStatus)}`}
+                              aria-label={
+                                rowStatus === null
+                                  ? threadTitle
+                                  : `${threadTitle} ${threadRelationshipStatusLabel(rowStatus)}`
+                              }
                               disabled={node?.missing === true}
                               onClick={() => openThread(threadId)}
                             />

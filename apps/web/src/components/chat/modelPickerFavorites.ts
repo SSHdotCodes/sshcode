@@ -14,7 +14,7 @@ export function pickerFavoriteRefs(
   const exactKeys = new Set<string>();
   const allRefs: ModelRouteRef[] = [];
   for (const source of sources) {
-    const key = favoriteIdentity(source.driver, source.slug);
+    const key = favoriteIdentity(source.driver, source.slug, source.instanceId);
     if (!favorites.has(key)) continue;
     const ref = { instanceId: source.instanceId, slug: source.slug };
     if (!routeKeys.has(key)) routeKeys.set(key, ref);

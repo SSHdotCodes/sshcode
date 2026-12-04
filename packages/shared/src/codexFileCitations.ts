@@ -18,8 +18,20 @@ function citationLabel(path: string): string {
   return normalized.slice(normalized.lastIndexOf("/") + 1) || normalized || "File";
 }
 
-function markdownDestinationPath(path: string): string {
-  return path.replaceAll("%", "%25").replaceAll("#", "%23").replaceAll("?", "%3F");
+const FILE_URL_PATTERN = /^file:\//i;
+
+function decodeFileUrl(path: string): string | null {
+  if (!FILE_URL_PATTERN.test(path)) return null;
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return null;
+  }
+}
+
+function markdownDestinationPath(path: string, isEncoded: boolean): string {
+  const destination = isEncoded ? path : path.replaceAll("%", "%25");
+  return destination.replaceAll("#", "%23").replaceAll("?", "%3F");
 }
 
 export function resolveCodexFileCitationLink(
@@ -29,11 +41,12 @@ export function resolveCodexFileCitationLink(
   if (!path) return null;
 
   const lineRangeStart = positiveInteger(attributes?.line_range_start);
-  const destinationPath = markdownDestinationPath(path);
+  const decoded = decodeFileUrl(path);
+  const destinationPath = markdownDestinationPath(path, decoded !== null);
   return {
     path,
     href: lineRangeStart === undefined ? destinationPath : `${destinationPath}#L${lineRangeStart}`,
-    label: citationLabel(path),
+    label: citationLabel(decoded ?? path),
     ...(lineRangeStart === undefined ? {} : { lineRangeStart }),
   };
 }

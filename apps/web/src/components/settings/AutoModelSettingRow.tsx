@@ -39,7 +39,7 @@ function AutoModelDecisionRow() {
     <SettingsRow
       serverScoped
       {...searchableSetting("auto-model-decision")}
-      description="Auto also asks a decision model on OpenRouter about the first message you type, with zero data retention, and weighs its answer with the model on this Mac. Needs an OpenRouter key saved for all sessions. Off: nothing you type leaves this Mac for Auto."
+      description="Auto also sends your first message to a model on OpenRouter for a second opinion. Nothing is stored there. Needs an OpenRouter key. When off, Auto decides on this Mac only."
       settingKeys={["autoModelDecision"]}
       control={
         <ScopedSwitch

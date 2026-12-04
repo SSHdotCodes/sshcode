@@ -3,11 +3,15 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { expect, it } from "@effect/vitest";
+import * as Option from "effect/Option";
+import { HttpServerRequest } from "effect/http";
 import {
   hasDirectLocalHost,
+  httpRequestProvenance,
   isDirectLocalRequest,
   requestProvenance,
 } from "./requestProvenance.ts";
+import { sessionCookieOptions } from "./httpSecurity.ts";
 
 const local = { hostname: "localhost", remoteAddress: "127.0.0.1", protocol: "http:", headers: {} };
 it("requires both local host and socket for local capabilities", () => {
@@ -80,4 +84,38 @@ it("pins the direct-local checks to §9.2's rows", () => {
     "secrets/ApiKeyHttp.ts",
   ]);
   expect(using(/hasDirectLocalHost\(/)).toEqual(["httpSecurity.ts"]);
+});
+
+const incomingRequest = (url: string, headers: Record<string, string>) =>
+  HttpServerRequest.fromWeb(new Request("http://remote.example:3774/", { headers })).modify({
+    url,
+    remoteAddress: Option.some("127.0.0.1"),
+  });
+
+it.each([
+  "//localhost/api/auth/session",
+  "http://localhost/api/auth/session",
+  "http://127.0.0.1:3774/api/auth/session",
+  "//[::1]/api/auth/session",
+])(
+  "does not let request target %s spoof loopback Host or downgrade cookie Secure",
+  (requestUrl) => {
+    const req = incomingRequest(requestUrl, { host: "remote.example:3774" });
+    const provenance = httpRequestProvenance(req);
+    expect(provenance.hostLocal).toBe(false);
+    expect(provenance.localhostHost).toBe(false);
+    expect(isDirectLocalRequest(provenance)).toBe(false);
+    expect(hasDirectLocalHost(provenance)).toBe(false);
+    expect(sessionCookieOptions(req).secure).toBe(true);
+  },
+);
+
+it("does not let http:// request target downgrade https:// transport protocol", () => {
+  const req = incomingRequest("http://localhost:3774/cookie", {
+    host: "localhost:3774",
+    "x-forwarded-proto": "https",
+  });
+  const provenance = httpRequestProvenance(req);
+  expect(provenance.protocol).toBe("https:");
+  expect(sessionCookieOptions(req).secure).toBe(true);
 });

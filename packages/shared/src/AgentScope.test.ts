@@ -1,12 +1,23 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { describe, expect, it } from "@effect/vitest";
 
-import { AGENT_OOM_SCORE_ADJ, agentScopeCommand } from "./AgentScope.ts";
+import { AGENT_OOM_SCORE_ADJ, agentExitWasSigkill, agentScopeCommand } from "./AgentScope.ts";
 import * as HostProcess from "./HostProcess.ts";
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("agentScopeCommand", () => {
+  it.effect("recognizes the Node spawner's SIGKILL exit", () =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const child = yield* spawner.spawn(ChildProcess.make("/bin/sh", ["-c", "kill -KILL $$"]));
+      expect(agentExitWasSigkill(yield* Effect.flip(child.exitCode))).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it("raises the OOM score and execs the command with its arguments in the same process", () => {
     const launch = agentScopeCommand({
       command: "/bin/sh",

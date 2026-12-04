@@ -11,19 +11,20 @@ export interface HomeEmptyState {
  * true once a thread list has arrived: before that the list is still
  * loading, or failed to load, and saying it is empty would be wrong.
  */
-export function deriveHomeEmptyState(state: WorkspaceState): HomeEmptyState {
+export function deriveHomeEmptyState(state: WorkspaceState, computer = "your Mac"): HomeEmptyState {
+  const offlineDetail = `${computer === "your Mac" ? "Your Mac" : computer} is offline. Open SSHCode on it, then try again.`;
   if (state.isLoadingConnections) {
     return {
-      title: "Loading environments",
-      detail: "Checking saved environments on this device.",
+      title: "Finding your computers",
+      detail: "",
       loading: true,
     };
   }
 
   if (!state.hasConnections) {
     return {
-      title: "No environments connected",
-      detail: "Add an environment to load its chats and start new chats.",
+      title: "No computer connected",
+      detail: "Add your Mac to see its chats.",
       loading: false,
     };
   }
@@ -39,10 +40,8 @@ export function deriveHomeEmptyState(state: WorkspaceState): HomeEmptyState {
         title:
           state.connectionState === "unsupported"
             ? "Client not supported"
-            : "Environment unavailable",
-        detail:
-          state.connectionError ??
-          "The saved environment is offline. Check the URL or start the environment, then retry.",
+            : `Can't reach ${computer}`,
+        detail: state.connectionError ?? offlineDetail,
         loading: false,
       };
     }
@@ -53,10 +52,10 @@ export function deriveHomeEmptyState(state: WorkspaceState): HomeEmptyState {
       // A reconnect that keeps failing retries in the background for as long
       // as the machine is unreachable; say why instead of spinning forever.
       return state.connectionError !== null
-        ? { title: "Environment unavailable", detail: state.connectionError, loading: false }
+        ? { title: `Can't reach ${computer}`, detail: state.connectionError, loading: false }
         : {
-            title: "Connecting to environment",
-            detail: "Loading chats from the saved environment.",
+            title: `Connecting to ${computer}`,
+            detail: "",
             loading: true,
           };
     }

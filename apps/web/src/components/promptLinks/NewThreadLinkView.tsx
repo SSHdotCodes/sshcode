@@ -262,7 +262,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
 
   switch (state.status) {
     case "opening":
-      return <LinkPage title="Opening the link..." />;
+      return <LinkPage title="Opening the link…" />;
     case "opened":
       return (
         <LinkPage title="This link is open">

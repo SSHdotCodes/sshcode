@@ -13,6 +13,7 @@ import * as Crypto from "effect/Crypto";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -198,6 +199,18 @@ function makePiDriver(
               "auth.json",
             )
           : undefined;
+        const home =
+          processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
+        const agentDir = processEnv.PI_CODING_AGENT_DIR?.trim();
+        const modelsPath = stepCode
+          ? undefined
+          : pathService.resolve(
+              agentDir ? expandHomePath(agentDir, home) : pathService.join(home, ".pi", "agent"),
+              "models.json",
+            );
+        const watchedFiles = [authPath, modelsPath].filter(
+          (file): file is string => file !== undefined,
+        );
         const checkProvider = fileSystem.makeDirectory(probeCwd, { recursive: true }).pipe(
           Effect.ignore,
           Effect.andThen(checkPiProviderStatus(effectiveConfig, processEnv, probeCwd, flavor)),
@@ -227,7 +240,7 @@ function makePiDriver(
               Effect.map(stampIdentity),
             ),
           checkProvider,
-          ...(authPath ? { signInFiles: [authPath] } : {}),
+          ...(watchedFiles.length > 0 ? { signInFiles: watchedFiles } : {}),
           enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>
             resolveMaintenance().pipe(
               Effect.flatMap((maintenanceCapabilities) =>

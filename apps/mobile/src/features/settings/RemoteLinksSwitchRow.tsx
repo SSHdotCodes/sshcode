@@ -12,10 +12,7 @@ const LABEL = "Link chats with other computers";
 const DESCRIPTION =
   "Lets a chat here join a chat on another computer by invite. Off until you turn it on.";
 
-/**
- * Per-environment `remoteLinks` switch in that computer's Connection settings. Shown whenever the
- * server reports `settings.remoteLinks`, whether or not guest sharing exists. Whole row tappable.
- */
+/** Show the switch whenever the server recognizes the setting, including while links are off. */
 export function RemoteLinksSwitchRow({
   environmentId,
   connected = true,

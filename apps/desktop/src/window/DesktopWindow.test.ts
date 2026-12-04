@@ -1401,6 +1401,7 @@ describe("DesktopWindow", () => {
         const preventDefault = vi.fn();
         attach({ preventDefault }, preferences, { partition: "persist:t3code-preview-test" });
         assert.equal(preventDefault.mock.calls.length, 0);
+        assert.equal(preferences.zoomMode, "isolated");
         assert.equal(
           preferences.preload,
           "/repo/apps/desktop/dist-electron/preview-pick-preload.cjs",

@@ -1,3 +1,4 @@
+import { omittedShellDecorationSequence } from "./shellReducer.ts";
 import {
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -1889,5 +1890,145 @@ describe("environment shell synchronization", () => {
       );
       expect(filled).toEqual([link(2)]);
     }),
+  );
+
+  it.effect(
+    "preserves omitted decoration sequence across replay, cursor and deferred links, resets on full snapshot, and invalidates generation when a legacy server drops decorationCursor",
+    () =>
+      Effect.gen(function* () {
+        const root = v2ThreadShell;
+        const child = {
+          ...root,
+          id: ThreadId.make("omitted-child"),
+          lineage: {
+            ...root.lineage,
+            parentThreadId: root.id,
+            rootThreadId: root.id,
+            relationshipToParent: "subagent" as const,
+          },
+          boxName: "Updated child",
+        };
+        const cached: OrchestrationV2ShellSnapshot = {
+          ...v2ShellSnapshot,
+          threads: [root],
+          snapshotSequence: 5,
+          idleSubagentsOmitted: true,
+          decorationCursor: { epoch: "e1", revision: 1 },
+        };
+        const link: ThreadPullRequestLink = {
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number: 4,
+          url: "https://github.com/pingdotgg/t3code/pull/4",
+          source: "agent",
+          linkedAt: "2026-06-20T00:00:00.000Z",
+          snapshot: null,
+          stack: null,
+        };
+        const links = yield* Deferred.make<void>();
+        const events = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const subscribeInputs = yield* Queue.unbounded<OrchestrationV2SubscribeShellInput>();
+        const client = {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (
+            input: OrchestrationV2SubscribeShellInput,
+          ) =>
+            Stream.fromEffect(Queue.offer(subscribeInputs, input)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(events)),
+            ),
+        } as unknown as WsRpcProtocolClient;
+        const familySession = (): RpcSession.RpcSession => ({
+          ...session(client),
+          initialConfig: Effect.succeed({
+            shellResumeCompletionMarker: true,
+            shellThreadFamilies: true,
+          } as never),
+        });
+        const activeSession = yield* SubscriptionRef.make(Option.some(familySession()));
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+          session: activeSession,
+          prepared: yield* SubscriptionRef.make(Option.some(PREPARED)),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const cache = Persistence.EnvironmentCacheStore.of({
+          loadShell: () =>
+            Effect.succeedSome({
+              ...cached,
+              loadPullRequests: Deferred.await(links).pipe(Effect.as(new Map([[root.id, [link]]]))),
+            }),
+          saveShell: () => Effect.void,
+          loadThread: () => Effect.succeedNone,
+          saveThread: () => Effect.void,
+          removeThread: () => Effect.void,
+          loadServerConfig: () => Effect.succeedNone,
+          saveServerConfig: () => Effect.void,
+          loadVcsRefs: () => Effect.succeedNone,
+          saveVcsRefs: () => Effect.void,
+          removeVcsRefs: () => Effect.void,
+          clearVcsRefs: () => Effect.void,
+          clear: () => Effect.void,
+        });
+        const loader = ShellSnapshotLoader.ShellSnapshotLoader.of({
+          load: () => Effect.succeedNone,
+        });
+        const state = yield* makeEnvironmentShellState().pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.provideService(Persistence.EnvironmentCacheStore, cache),
+          Effect.provideService(ShellSnapshotLoader.ShellSnapshotLoader, loader),
+        );
+        const wait = (
+          predicate: (snapshot: OrchestrationV2ShellSnapshot, generation: number) => boolean,
+        ) =>
+          SubscriptionRef.changes(state).pipe(
+            Stream.filter(
+              (next) =>
+                Option.isSome(next.snapshot) && predicate(next.snapshot.value, next.generation),
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        yield* Queue.take(subscribeInputs);
+        yield* Queue.offer(events, {
+          kind: "snapshot",
+          snapshot: { ...cached, threads: [child], projects: [] },
+          resolvedRepositoryIdentityRoots: [],
+        });
+        const patched = yield* wait((s) => omittedShellDecorationSequence(s) > 0);
+        const revision = omittedShellDecorationSequence(Option.getOrThrow(patched.snapshot));
+        yield* Queue.offer(events, { kind: "project.updated", sequence: 6, project: v2Project });
+        const advanced = yield* wait((s) => s.snapshotSequence === 6);
+        expect(omittedShellDecorationSequence(Option.getOrThrow(advanced.snapshot))).toBe(revision);
+        yield* Queue.offer(events, {
+          kind: "synchronized",
+          decorationCursor: { epoch: "e1", revision: 3 },
+        });
+        const synced = yield* wait((s) => s.decorationCursor?.revision === 3);
+        expect(omittedShellDecorationSequence(Option.getOrThrow(synced.snapshot))).toBe(revision);
+        yield* Deferred.succeed(links, undefined);
+        const filled = yield* wait((s) => s.threads[0]?.pullRequests?.[0]?.number === 4);
+        expect(omittedShellDecorationSequence(Option.getOrThrow(filled.snapshot))).toBe(revision);
+        yield* Queue.offer(events, {
+          kind: "snapshot",
+          snapshot: { ...cached, snapshotSequence: 10 },
+        });
+        const reset = yield* wait(
+          (s, generation) => s.snapshotSequence === 10 && generation > synced.generation,
+        );
+        expect(omittedShellDecorationSequence(Option.getOrThrow(reset.snapshot))).toBe(0);
+
+        // Reconnect to an older server that resumes incrementally without returning decorationCursor.
+        yield* SubscriptionRef.set(activeSession, Option.some(familySession()));
+        const resumedInput = yield* Queue.take(subscribeInputs);
+        expect(resumedInput.decorationCursor).toEqual(cached.decorationCursor);
+        yield* Queue.offer(events, { kind: "synchronized" });
+        const downgraded = yield* wait(
+          (s, generation) => s.decorationCursor === undefined && generation > reset.generation,
+        );
+        expect(Option.getOrThrow(downgraded.snapshot).decorationCursor).toBeUndefined();
+      }).pipe(Effect.scoped),
   );
 });

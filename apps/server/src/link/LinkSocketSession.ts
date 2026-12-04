@@ -121,6 +121,10 @@ export const LINK_SOCKET_REPLACED_CLOSE_CODE = 4001;
 export const LINK_INBOUND_QUEUE_CAPACITY = 64;
 /** Time an inbound queue may stay full or an outbound buffer > 1 MiB without progress before closing 1008 (H5). */
 export const LINK_INBOUND_BACKPRESSURE_TIMEOUT_MS = LINK_BACKPRESSURE_TIMEOUT_MS;
+/** Idle silence before sending a keepalive `ping` (below Cloudflare's 100 s idle WS timeout and 3x `pingIntervalMs`). */
+export const LINK_DEFAULT_KEEPALIVE_INTERVAL_MS = 30_000;
+/** Time to wait for a `pong` (or any valid inbound frame) after a keepalive `ping` before closing a zombie socket. */
+export const LINK_DEFAULT_KEEPALIVE_TIMEOUT_MS = 10_000;
 
 let nextSessionId = 1;
 
@@ -203,6 +207,10 @@ export interface RunLinkSocketSessionOptions {
   readonly inboundQueueCapacity?: number;
   readonly backpressureTimeoutMs?: number;
   readonly outboundHighWaterBytes?: number;
+  /** When set (> 0), sends `ping` after this much inbound silence and closes half-open sockets if unanswered. */
+  readonly keepaliveIntervalMs?: number;
+  /** Time to wait for any valid inbound frame after sending a keepalive `ping` (default 10 s). */
+  readonly keepaliveTimeoutMs?: number;
 }
 
 const evalBool = (result: boolean | Effect.Effect<boolean>): Effect.Effect<boolean> =>
@@ -241,6 +249,8 @@ export const runLinkSocketSession = (
         options.backpressureTimeoutMs ?? LINK_INBOUND_BACKPRESSURE_TIMEOUT_MS;
       const outboundHighWaterBytes =
         options.outboundHighWaterBytes ?? LINK_OUTBOUND_BUFFER_HIGH_WATER_BYTES;
+      const keepaliveIntervalMs = options.keepaliveIntervalMs;
+      const keepaliveTimeoutMs = options.keepaliveTimeoutMs ?? LINK_DEFAULT_KEEPALIVE_TIMEOUT_MS;
 
       const pendingFrames: Array<{
         readonly data: string | Uint8Array;
@@ -248,6 +258,7 @@ export const runLinkSocketSession = (
       }> = [];
       const wakeup = yield* Queue.sliding<void>(1);
       const backpressureTrigger = yield* Queue.sliding<void>(1);
+      const inboundActivity = yield* Queue.sliding<void>(1);
       const closedDeferred = yield* Deferred.make<{
         readonly closeCode: number;
         readonly closeReason: string;
@@ -261,6 +272,9 @@ export const runLinkSocketSession = (
       let inboundOverflow = false;
       let currentDrained: Deferred.Deferred<void> | undefined;
       let closeResult: { readonly closeCode: number; readonly closeReason: string } | undefined;
+      let lastInboundAt = yield* Clock.currentTimeMillis;
+      let inboundSeq = 0;
+      const getInboundSeq = () => inboundSeq;
 
       const notifyDrained = () => {
         if (currentDrained !== undefined) {
@@ -280,6 +294,7 @@ export const runLinkSocketSession = (
           yield* Deferred.succeed(closedDeferred, closeResult);
           Queue.offerUnsafe(wakeup, undefined);
           Queue.offerUnsafe(backpressureTrigger, undefined);
+          Queue.offerUnsafe(inboundActivity, undefined);
           yield* options.socket.close(code, reason).pipe(Effect.catchCause(() => Effect.void));
         });
 
@@ -404,11 +419,63 @@ export const runLinkSocketSession = (
         Deferred.doneUnsafe(closedDeferred, Exit.succeed(closeResult));
         Queue.offerUnsafe(wakeup, undefined);
         Queue.offerUnsafe(backpressureTrigger, undefined);
+        Queue.offerUnsafe(inboundActivity, undefined);
       });
 
       yield* options.registry.replace(options.linkId, handle);
       if (options.onRegistered) {
         yield* options.onRegistered(handle);
+      }
+
+      if (keepaliveIntervalMs !== undefined && keepaliveIntervalMs > 0) {
+        let pingSeq = 0;
+        const keepaliveLoop = Effect.gen(function* () {
+          while (!isClosed()) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const waitMs = keepaliveIntervalMs - (nowMs - lastInboundAt);
+            if (waitMs > 0) {
+              const outcome = yield* Effect.raceFirst(
+                Effect.sleep(Duration.millis(waitMs)).pipe(Effect.as("idle" as const)),
+                Deferred.await(closedDeferred).pipe(Effect.as("closed" as const)),
+              );
+              if (outcome === "closed" || isClosed()) break;
+              continue;
+            }
+            const linkState = options.getLinkState();
+            if (linkState !== "pending" && linkState !== "active") break;
+            const seqBeforePing = getInboundSeq();
+            const pingSentAt = yield* Clock.currentTimeMillis;
+            pingSeq += 1;
+            const sent = yield* sendFrame({ t: "ping", n: pingSeq }).pipe(
+              Effect.as(true),
+              Effect.catchCause(() => Effect.succeed(false)),
+            );
+            if (!sent) {
+              yield* closeLocal(1001, "Keepalive send failed");
+              yield* Deferred.succeed(forceAbort, undefined);
+              break;
+            }
+            const deadline = pingSentAt + keepaliveTimeoutMs;
+            while (!isClosed() && getInboundSeq() === seqBeforePing) {
+              const remainingMs = deadline - (yield* Clock.currentTimeMillis);
+              if (remainingMs <= 0) break;
+              const outcome = yield* Effect.raceFirst(
+                Queue.take(inboundActivity).pipe(Effect.as("activity" as const)),
+                Effect.raceFirst(
+                  Effect.sleep(Duration.millis(remainingMs)).pipe(Effect.as("timeout" as const)),
+                  Deferred.await(closedDeferred).pipe(Effect.as("closed" as const)),
+                ),
+              );
+              if (outcome === "closed" || outcome === "timeout" || isClosed()) break;
+            }
+            if (!isClosed() && getInboundSeq() === seqBeforePing) {
+              yield* closeLocal(1001, "Keepalive timeout");
+              yield* Deferred.succeed(forceAbort, undefined);
+              break;
+            }
+          }
+        }).pipe(Effect.catchCause(() => Effect.void));
+        yield* Effect.forkScoped(keepaliveLoop);
       }
 
       const frameTimestamps: Array<number> = [];
@@ -537,6 +604,10 @@ export const runLinkSocketSession = (
             }
             welcomeReceived = true;
           }
+
+          lastInboundAt = nowMs;
+          inboundSeq += 1;
+          Queue.offerUnsafe(inboundActivity, undefined);
 
           if (options.callbacks.onActivity) {
             yield* options.callbacks.onActivity().pipe(Effect.catchCause(() => Effect.void));

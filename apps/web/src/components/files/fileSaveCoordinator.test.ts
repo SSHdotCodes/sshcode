@@ -5,9 +5,9 @@ import { AsyncResult } from "effect/reactivity";
 
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 
-function deferred() {
-  let resolve!: (result: AtomCommandResult<void, never>) => void;
-  const promise = new Promise<AtomCommandResult<void, never>>((resolvePromise) => {
+function deferred<E = never>() {
+  let resolve!: (result: AtomCommandResult<void, E>) => void;
+  const promise = new Promise<AtomCommandResult<void, E>>((resolvePromise) => {
     resolve = resolvePromise;
   });
   return { promise, resolve };
@@ -188,6 +188,32 @@ describe("FileSaveCoordinator", () => {
 
     expect(persist).toHaveBeenCalledTimes(2);
     expect(persist).toHaveBeenLastCalledWith("latest");
+  });
+
+  it("retries once when the editor closes while a failing write is in flight", async () => {
+    vi.useFakeTimers();
+    const inFlight = deferred<Error>();
+    const persist = vi
+      .fn<(contents: string) => Promise<AtomCommandResult<void, Error>>>()
+      .mockReturnValueOnce(inFlight.promise)
+      .mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("write failed"))));
+    const onPendingChange = vi.fn();
+    const coordinator = new FileSaveCoordinator({
+      debounceMs: 500,
+      persist,
+      onPendingChange,
+      onConfirmed: vi.fn(),
+    });
+
+    coordinator.change("latest");
+    await vi.advanceTimersByTimeAsync(500);
+    coordinator.dispose();
+    inFlight.resolve(AsyncResult.failure(Cause.fail(new Error("write failed"))));
+    await vi.runAllTimersAsync();
+
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(persist).toHaveBeenLastCalledWith("latest");
+    expect(onPendingChange).not.toHaveBeenCalledWith(false);
   });
 
   it("leaves the file pending when the latest write fails", async () => {

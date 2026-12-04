@@ -2,6 +2,8 @@ import { x25519 } from "@noble/curves/ed25519";
 import { hkdf } from "@noble/hashes/hkdf";
 import { sha256 } from "@noble/hashes/sha2";
 
+import type { NoiseKem } from "./kem.ts";
+
 export const KEY_BYTES = 32;
 export const TAG_BYTES = 16;
 const ZERO_KEY = new Uint8Array(KEY_BYTES);
@@ -47,6 +49,8 @@ export interface NoisePrimitives {
   ) => Uint8Array;
   readonly equal: (left: Uint8Array, right: Uint8Array) => boolean;
   readonly importAeadKey: ImportAeadKey;
+  /** ML-KEM-768 for the hybrid handshake. Absent: only the X25519 handshake can run. */
+  readonly kem?: NoiseKem;
 }
 
 export function checkAeadKeyLength(key: Uint8Array): void {

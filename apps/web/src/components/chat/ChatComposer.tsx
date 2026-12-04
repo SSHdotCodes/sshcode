@@ -176,6 +176,7 @@ import { useComposerMenuState } from "./useComposerMenuState";
 import { useComposerTriggerState } from "./useComposerTriggerState";
 import { useComposerFocusState } from "./useComposerFocusState";
 import { useComposerMultilinePrompt } from "./useComposerMultilinePrompt";
+import { useCommittedRef } from "../../hooks/useCommittedRef";
 import {
   ComposerTasksBadge,
   ComposerTasksContent,
@@ -188,7 +189,7 @@ import {
   reconcileAttachmentContextReferences,
   type RetainedAttachmentContextPayloads,
 } from "./composerContextUndo";
-import type { ThreadSyncPhase } from "../../threadSync";
+import { THREAD_SYNC_SHOW_DELAY_MS, type ThreadSyncPhase } from "../../threadSync";
 import { ComposerBanner } from "./ComposerBanner";
 import { RemoteLinkComposerCards } from "./RemoteLinkCards";
 import { ComposerSurface } from "./ComposerSurface";
@@ -327,6 +328,7 @@ import { useDebouncedValue, useThreadSearch } from "~/state/queries";
 import { formatRelativeTimeLabel } from "~/timestampFormat";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { PlanTip } from "./PlanTip";
+import type { AccountTipThread } from "@t3tools/client-runtime/plan-tip";
 import { resolveModelPickerSelectedModel } from "./ModelPickerContent";
 import {
   type ComposerCommandItem,
@@ -533,7 +535,7 @@ function useComposerRestingTransition(
   animationDurationMs: number,
 ) {
   const elementRef = useRef<HTMLDivElement>(null);
-  const isCollapsedRef = useRef(isCollapsed);
+  const isCollapsedRef = useCommittedRef(isCollapsed);
   const previousCollapsedRef = useRef(isCollapsed);
   const previousRestingRef = useRef(isResting);
   const previousHeightRef = useRef<number | null>(null);
@@ -607,8 +609,6 @@ function useComposerRestingTransition(
     }
     clearOverlayPin();
   }, [clearOverlayPin]);
-
-  isCollapsedRef.current = isCollapsed;
 
   const transitionToCurrentGeometry = useCallback(
     (stateChanged: boolean) => {
@@ -985,6 +985,7 @@ function useComposerRestingTransition(
       animationDurationMs,
       animationsActive,
       clearTransitionStyles,
+      isCollapsedRef,
       onOverlayHeightChange,
       restingControlsRef,
     ],
@@ -1294,8 +1295,7 @@ function useRestingComposerControlsLayout(
     controlsRef.current = element;
     setControls(element);
   }, []);
-  const hostRef = useRef(host);
-  hostRef.current = host;
+  const hostRef = useCommittedRef(host);
   const [layout, setLayout] = useState<RestingComposerControlsLayout>({
     hiddenCount: 0,
     visible: true,
@@ -1338,7 +1338,7 @@ function useRestingComposerControlsLayout(
         ? current
         : next;
     });
-  }, [controls, useControlsAsHost, blockSpecsById]);
+  }, [controls, hostRef, useControlsAsHost, blockSpecsById]);
 
   useLayoutEffect(measure, [measure, host]);
   useEffect(() => {
@@ -1720,14 +1720,7 @@ export interface ChatComposerProps {
   /** Includes optimistic sends for ArrowUp prompt recall. */
   readPromptHistoryMessages: () => ReadonlyArray<ComposerPromptHistoryMessage>;
   isServerThread: boolean;
-  /** The running chat's "use your other account" tip: whether it was closed, and closing it. */
-  accountTip?:
-    | {
-        readonly dismissed: boolean;
-        readonly onDismiss: () => void;
-        readonly accepts?: (provider: ServerProvider, model: string) => boolean;
-      }
-    | undefined;
+  accountTipThread?: AccountTipThread | undefined;
   isLocalDraftThread: boolean;
   forceExpandedOnMobile: boolean;
   projectSelectionRequired: boolean;
@@ -1912,6 +1905,27 @@ export interface ChatComposerProps {
   onFileOpen: (attachment: ChatFileAttachment) => void;
 }
 
+async function runAsyncFinally<T>(work: () => Promise<T>, onFinally: () => void): Promise<T> {
+  try {
+    return await work();
+  } finally {
+    onFinally();
+  }
+}
+
+async function fetchAttachmentBlob(
+  fetcher: (url: string, init: RequestInit) => Promise<Response>,
+  url: string,
+): Promise<Blob | null> {
+  try {
+    const response = await fetcher(url, { signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) return null;
+    return await response.blob();
+  } catch {
+    return null;
+  }
+}
+
 // --------------------------------------------------------------------------
 // Component
 // --------------------------------------------------------------------------
@@ -2072,10 +2086,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isLiteralPendingAnswer =
     activePendingProgress?.activeQuestion?.initialAnswer !== undefined &&
     activePendingDraftAnswers[activePendingProgress.activeQuestion.id]?.keepComposerEditor !== true;
-  // Opening a running thread resyncs for a few frames. Show the sync row, and
-  // hide the tasks row for it, only when the sync lasts. Logic that depends on
-  // the real phase keeps reading `props.threadSyncPhase`.
-  const shownSyncPhase = useDelayedStatus(composerDraftTargetKey, props.threadSyncPhase);
+  // Opening a chat resyncs it, often for a few hundred ms while its messages
+  // already show. Show the sync row, and hide the tasks row for it, only when
+  // the sync lasts past THREAD_SYNC_SHOW_DELAY_MS. Logic that depends on the
+  // real phase keeps reading `props.threadSyncPhase`.
+  const shownSyncPhase = useDelayedStatus(
+    composerDraftTargetKey,
+    props.threadSyncPhase,
+    THREAD_SYNC_SHOW_DELAY_MS,
+  );
   const activeTasksProgress = shownSyncPhase === null ? props.activeTasksProgress : null;
   const activeTaskSteps = shownSyncPhase === null ? props.activeTaskSteps : null;
   const isEditingQueuedMessage = editingQueuedAttachments !== null;
@@ -2085,8 +2104,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerDraft = useComposerThreadDraft(composerDraftTarget);
   // Live target key, for async flows that must notice a thread switch that
   // happened while they awaited.
-  const composerDraftTargetKeyRef = useRef("");
-  composerDraftTargetKeyRef.current = composerDraftTargetKey;
+  const composerDraftTargetKeyRef = useCommittedRef(composerDraftTargetKey);
   const [scheduleMessageOpen, setScheduleMessageOpen] = useState(false);
   const openScheduleMessageStable = useStableCallback(() => setScheduleMessageOpen(true));
   const closeScheduleMessageStable = useStableCallback(() => setScheduleMessageOpen(false));
@@ -2114,8 +2132,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // An import that finishes after a draft change must compare against the draft open *now*, not
   // the one captured in the closure that started it.
   const preparingImages = usePreparingComposerImages(attachmentTargetKey);
-  const attachmentTargetKeyRef = useRef(attachmentTargetKey);
-  attachmentTargetKeyRef.current = attachmentTargetKey;
+  const attachmentTargetKeyRef = useCommittedRef(attachmentTargetKey);
   const questionPreparations = useQuestionAttachmentPreparation((state) => state.counts);
   const prompt = composerDraft.prompt;
   const composerImages = attachmentDraft.images;
@@ -2209,6 +2226,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onExpandImage,
       openPrLink,
       routeThreadRef,
+      setPreviewFileId,
     ],
   );
   const composerContextRecords = useMemo(
@@ -2667,11 +2685,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
   const selectedPromptEffort = composerProviderState.promptEffort;
   const selectedModelOptionsForDispatch = composerProviderState.modelOptionsForDispatch;
-  const { enabled: planModeUiEnabled, interactionMode } = resolveComposerInteractionMode({
+  const resolvedComposerInteractionMode = resolveComposerInteractionMode({
     planModeEnabled: settings.planModeEnabled,
     provider: selectedProviderStatus,
     interactionMode: requestedInteractionMode,
   });
+  const planModeUiEnabled = Boolean(resolvedComposerInteractionMode.enabled);
+  const interactionMode = resolvedComposerInteractionMode.interactionMode;
   const workflowsBeta = useWorkflowsBeta(environmentId);
   const workflowTargetKey = composerDraftTargetKey;
   const { pending: pendingWorkflow, pickerOpen: workflowPickerOpen } =
@@ -2843,8 +2863,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
    * the next draft.
    */
   const pendingThreadImportsRef = useRef<Map<string, number>>(new Map());
-  const isRevertingCheckpointRef = useRef(isRevertingCheckpoint);
-  isRevertingCheckpointRef.current = isRevertingCheckpoint;
+  const isRevertingCheckpointRef = useCommittedRef(isRevertingCheckpoint);
 
   useEffect(() => {
     const armPasteAsTextShortcut = () => {
@@ -3330,9 +3349,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerMenuSearchKey,
   ]);
 
-  composerMenuOpenRef.current = composerMenuOpen;
-  composerMenuItemsRef.current = composerMenuItems;
-  activeComposerMenuItemRef.current = activeComposerMenuItem;
+  useLayoutEffect(() => {
+    composerMenuOpenRef.current = composerMenuOpen;
+    composerMenuItemsRef.current = composerMenuItems;
+    activeComposerMenuItemRef.current = activeComposerMenuItem;
+  });
 
   const nonPersistedComposerImageIdSet = useMemo(
     () => new Set(nonPersistedComposerImageIds),
@@ -3850,12 +3871,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         fail("The original attachment is no longer available.");
         return;
       }
-      let blob: Blob;
-      try {
-        const response = await environmentFetch(url, { signal: AbortSignal.timeout(60_000) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        blob = await response.blob();
-      } catch {
+      const blob = await fetchAttachmentBlob(environmentFetch, url);
+      if (!blob) {
         fail("Downloading it from the source failed.");
         return;
       }
@@ -3946,12 +3963,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // attachment behind it, and so bytes for an abandoned draft never enter the next one.
     const importTargetKey = attachmentTargetKey;
     pendingDraftWork.begin(importTargetKey);
-    try {
-      await runAttachmentImport(record, localId, sourceEnvironmentId, importTargetKey);
-    } finally {
-      pendingDraftWork.end(importTargetKey);
-    }
+    await runAsyncFinally(
+      () => runAttachmentImport(record, localId, sourceEnvironmentId, importTargetKey),
+      () => pendingDraftWork.end(importTargetKey),
+    );
   };
+  const importDroppedThreadRef = useRef<
+    ((ref: ScopedThreadRef, isActive: () => boolean) => Promise<void>) | null
+  >(null);
   /**
    * Brings records into this draft (paste, stash restore). Binaries are transferred only
    * when `sourceEnvironmentId` is given; the stash restores its own images and files.
@@ -4060,7 +4079,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           // as its transcript.
           if (record.environmentId !== environmentId) {
             const targetKey = attachmentTargetKey;
-            void importDroppedThread(
+            void importDroppedThreadRef.current?.(
               { environmentId: record.environmentId, threadId: record.threadId },
               () => attachmentTargetKeyRef.current === targetKey,
             );
@@ -4828,7 +4847,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         });
         if (applied) {
           const targetKey = attachmentTargetKey;
-          void importDroppedThread(item.thread, () => attachmentTargetKeyRef.current === targetKey);
+          void importDroppedThreadRef.current?.(
+            item.thread,
+            () => attachmentTargetKeyRef.current === targetKey,
+          );
           setComposerHighlightedItemId(null);
         }
         return;
@@ -4907,6 +4929,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return showPlanFollowUpPrompt || composerSendState.hasSendableContent;
   };
 
+  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const composerTopDrawerScopeKey = composerTargetKey(routeThreadRef);
+  const [sendClearGhost, setSendClearGhost] = useState<{
+    readonly id: number;
+    readonly scopeKey: string;
+    readonly text: string;
+  } | null>(null);
   const submitComposer = (
     event?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
@@ -5673,153 +5702,156 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
 
     const stashTarget = composerDraftTarget;
     const entryId = randomUUID();
-    try {
-      // Persist the text-only entry *first*, then clear. Ordering matters in
-      // both directions: writing before clearing means a crash or closed tab
-      // mid-encode still leaves the prompt recoverable, while clearing before
-      // the async image work means edits typed during encoding are not wiped.
-      // Images are appended to the stored entry as they finish encoding.
-      const { evicted, written, durable } = stashEntryToQueue({
-        id: entryId,
-        createdAt: new Date().toISOString(),
-        prompt,
-        attachments: [],
-        ...(stashedFiles.length > 0 ? { files: stashedFiles } : {}),
-        droppedImageNames: [],
-        unreadableImageNames: [],
-        pendingImageCount: images.length,
-        ...(stashedRecords.length > 0 ? { records: stashedRecords } : {}),
-      });
-
-      // Clearing the composer is only safe once the write actually landed.
-      // If it was rejected (quota) the store has already rolled itself back,
-      // so leave the composer untouched rather than making it the second
-      // casualty of a reload.
-      if (!written) {
-        toastManager.add({
-          type: "error",
-          title: "Could not stash this prompt",
-          description:
-            "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again.",
-          data: { hideCopyButton: true },
+    await runAsyncFinally(
+      async () => {
+        // Persist the text-only entry *first*, then clear. Ordering matters in
+        // both directions: writing before clearing means a crash or closed tab
+        // mid-encode still leaves the prompt recoverable, while clearing before
+        // the async image work means edits typed during encoding are not wiped.
+        // Images are appended to the stored entry as they finish encoding.
+        const { evicted, written, durable } = stashEntryToQueue({
+          id: entryId,
+          createdAt: new Date().toISOString(),
+          prompt,
+          attachments: [],
+          ...(stashedFiles.length > 0 ? { files: stashedFiles } : {}),
+          droppedImageNames: [],
+          unreadableImageNames: [],
+          pendingImageCount: images.length,
+          ...(stashedRecords.length > 0 ? { records: stashedRecords } : {}),
         });
-        return;
-      }
-      // Written but only into the in-memory fallback (localStorage blocked):
-      // the entry is visible and restorable this session, so proceed with the
-      // clear, but say it won't survive a reload.
-      if (!durable) {
-        toastManager.add({
-          type: "warning",
-          title: "Stashed prompt will not survive a reload",
-          description:
-            "Browser storage is unavailable, so this stash is kept in memory only for this session.",
-          data: { hideCopyButton: true },
-        });
-      }
 
-      // Everything the entry carries leaves the draft with it.
-      promptRef.current = "";
-      clearComposerDraftPromptAndImages(stashTarget);
-      clearComposerDraftTerminalContexts(stashTarget);
-      for (const comment of composerReviewComments) {
-        removeComposerDraftReviewComment(stashTarget, comment.id);
-      }
-      for (const annotation of composerPreviewAnnotations) {
-        releaseAttachmentUpload(annotation.id);
-        removeComposerDraftPreviewAnnotation(stashTarget, annotation.id);
-      }
-      setComposerDraftPrompt(stashTarget, "");
-      for (const image of images) {
-        releaseAttachmentUpload(image.id);
-      }
-      setComposerCursor(0);
-      setComposerTrigger(null);
-      pulseStashBadge();
-
-      if (evicted) {
-        for (const file of evicted.files ?? []) {
-          releasePersistedAttachmentUpload({
-            id: file.id,
-            environmentId: file.environmentId,
-            attachmentId: file.attachmentId,
+        // Clearing the composer is only safe once the write actually landed.
+        // If it was rejected (quota) the store has already rolled itself back,
+        // so leave the composer untouched rather than making it the second
+        // casualty of a reload.
+        if (!written) {
+          toastManager.add({
+            type: "error",
+            title: "Could not stash this prompt",
+            description:
+              "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again.",
+            data: { hideCopyButton: true },
           });
+          return;
         }
-        toastManager.add({
-          type: "warning",
-          title: "Oldest stashed prompt discarded",
-          description: `The stash holds ${MAX_STASH_ENTRIES} prompts; the oldest was removed to make room.`,
-          data: { hideCopyButton: true },
-        });
-      }
-
-      // Images are re-encoded for the stash rather than stored verbatim: the
-      // composer allows up to 10MB per image, but localStorage gives the whole
-      // origin ~5MB. Only the stashed copy shrinks; the live attachment (and
-      // anything sent without stashing) keeps the original file.
-      const candidateAttachments: PersistedComposerImageAttachment[] = [];
-      const oversizedImageNames: string[] = [];
-      const unreadableImageNames: string[] = [];
-      for (const image of images) {
-        const result = await compressImageForStash(image.file);
-        if (!result.ok) {
-          // "too large" and "could not be read" are distinct outcomes; the
-          // menu and restore toast report them separately.
-          (result.reason === "too-large" ? oversizedImageNames : unreadableImageNames).push(
-            image.name,
-          );
-          continue;
-        }
-        candidateAttachments.push({
-          id: image.id,
-          name: image.name,
-          mimeType: result.image.mimeType,
-          sizeBytes: result.image.sizeBytes,
-          dataUrl: result.image.dataUrl,
-          ...(image.source
-            ? { source: resizeSnapShotSource(image.source, result.image.imageSize) }
-            : {}),
-        });
-      }
-      const { kept, droppedNames } = partitionStashAttachments(candidateAttachments);
-
-      const { attached, durable: imagesDurable } = finalizeStashEntryImages(entryId, {
-        attachments: kept,
-        droppedImageNames: [...oversizedImageNames, ...droppedNames],
-        unreadableImageNames,
-      });
-      if (attached) {
-        // The second phase can be rejected on its own: the text-only entry
-        // fit, but adding image payloads pushed past the quota. Disk would
-        // then still hold the phase-one entry with pendingImageCount set,
-        // which reads as an orphan after reload — so say so now. Gated on the
-        // entry write having been durable: on the in-memory fallback nothing
-        // is ever durable, and the session-only warning already covered it.
-        if (!imagesDurable && durable && images.length > 0) {
+        // Written but only into the in-memory fallback (localStorage blocked):
+        // the entry is visible and restorable this session, so proceed with the
+        // clear, but say it won't survive a reload.
+        if (!durable) {
           toastManager.add({
             type: "warning",
-            title: "Stashed images were not saved",
+            title: "Stashed prompt will not survive a reload",
             description:
-              "The prompt was stashed, but browser storage rejected its images. They will be missing if you reload.",
+              "Browser storage is unavailable, so this stash is kept in memory only for this session.",
             data: { hideCopyButton: true },
           });
         }
-      } else if (kept.length > 0) {
-        // The entry was restored or deleted before its images finished
-        // encoding, so they have nowhere to land. Say so rather than letting
-        // them evaporate.
-        toastManager.add({
-          type: "warning",
-          title: "Stashed images did not attach",
-          description: `That prompt was restored or deleted before ${kept.length} image${kept.length === 1 ? "" : "s"} finished saving. Re-attach ${kept.length === 1 ? "it" : "them"} if you still need ${kept.length === 1 ? "it" : "them"}.`,
-          data: { hideCopyButton: true },
+
+        // Everything the entry carries leaves the draft with it.
+        promptRef.current = "";
+        clearComposerDraftPromptAndImages(stashTarget);
+        clearComposerDraftTerminalContexts(stashTarget);
+        for (const comment of composerReviewComments) {
+          removeComposerDraftReviewComment(stashTarget, comment.id);
+        }
+        for (const annotation of composerPreviewAnnotations) {
+          releaseAttachmentUpload(annotation.id);
+          removeComposerDraftPreviewAnnotation(stashTarget, annotation.id);
+        }
+        setComposerDraftPrompt(stashTarget, "");
+        for (const image of images) {
+          releaseAttachmentUpload(image.id);
+        }
+        setComposerCursor(0);
+        setComposerTrigger(null);
+        pulseStashBadge();
+
+        if (evicted) {
+          for (const file of evicted.files ?? []) {
+            releasePersistedAttachmentUpload({
+              id: file.id,
+              environmentId: file.environmentId,
+              attachmentId: file.attachmentId,
+            });
+          }
+          toastManager.add({
+            type: "warning",
+            title: "Oldest stashed prompt discarded",
+            description: `The stash holds ${MAX_STASH_ENTRIES} prompts; the oldest was removed to make room.`,
+            data: { hideCopyButton: true },
+          });
+        }
+
+        // Images are re-encoded for the stash rather than stored verbatim: the
+        // composer allows up to 10MB per image, but localStorage gives the whole
+        // origin ~5MB. Only the stashed copy shrinks; the live attachment (and
+        // anything sent without stashing) keeps the original file.
+        const candidateAttachments: PersistedComposerImageAttachment[] = [];
+        const oversizedImageNames: string[] = [];
+        const unreadableImageNames: string[] = [];
+        for (const image of images) {
+          const result = await compressImageForStash(image.file);
+          if (!result.ok) {
+            // "too large" and "could not be read" are distinct outcomes; the
+            // menu and restore toast report them separately.
+            (result.reason === "too-large" ? oversizedImageNames : unreadableImageNames).push(
+              image.name,
+            );
+            continue;
+          }
+          candidateAttachments.push({
+            id: image.id,
+            name: image.name,
+            mimeType: result.image.mimeType,
+            sizeBytes: result.image.sizeBytes,
+            dataUrl: result.image.dataUrl,
+            ...(image.source
+              ? { source: resizeSnapShotSource(image.source, result.image.imageSize) }
+              : {}),
+          });
+        }
+        const { kept, droppedNames } = partitionStashAttachments(candidateAttachments);
+
+        const { attached, durable: imagesDurable } = finalizeStashEntryImages(entryId, {
+          attachments: kept,
+          droppedImageNames: [...oversizedImageNames, ...droppedNames],
+          unreadableImageNames,
         });
-      }
-    } finally {
-      // Must clear on every path: a throw that left this set would wedge this
-      // snapshot's ⌘S until the composer remounts.
-      stashInFlightRef.current.delete(snapshotKey);
-    }
+        if (attached) {
+          // The second phase can be rejected on its own: the text-only entry
+          // fit, but adding image payloads pushed past the quota. Disk would
+          // then still hold the phase-one entry with pendingImageCount set,
+          // which reads as an orphan after reload — so say so now. Gated on the
+          // entry write having been durable: on the in-memory fallback nothing
+          // is ever durable, and the session-only warning already covered it.
+          if (!imagesDurable && durable && images.length > 0) {
+            toastManager.add({
+              type: "warning",
+              title: "Stashed images were not saved",
+              description:
+                "The prompt was stashed, but browser storage rejected its images. They will be missing if you reload.",
+              data: { hideCopyButton: true },
+            });
+          }
+        } else if (kept.length > 0) {
+          // The entry was restored or deleted before its images finished
+          // encoding, so they have nowhere to land. Say so rather than letting
+          // them evaporate.
+          toastManager.add({
+            type: "warning",
+            title: "Stashed images did not attach",
+            description: `That prompt was restored or deleted before ${kept.length} image${kept.length === 1 ? "" : "s"} finished saving. Re-attach ${kept.length === 1 ? "it" : "them"} if you still need ${kept.length === 1 ? "it" : "them"}.`,
+            data: { hideCopyButton: true },
+          });
+        }
+      },
+      () => {
+        // Must clear on every path: a throw that left this set would wedge this
+        // snapshot's ⌘S until the composer remounts.
+        stashInFlightRef.current.delete(snapshotKey);
+      },
+    );
   };
   const stashCurrentPromptStable = useStableCallback(stashCurrentPrompt);
 
@@ -5992,14 +6024,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) : null;
   const { active: panelAnimationsActive, durationMs: panelAnimationDurationMs } =
     usePanelAnimationSettings();
-  const prefersReducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
   const paneHidden = useKeptChatPaneHidden();
-  const composerTopDrawerScopeKey = composerTargetKey(routeThreadRef);
-  const [sendClearGhost, setSendClearGhost] = useState<{
-    readonly id: number;
-    readonly scopeKey: string;
-    readonly text: string;
-  } | null>(null);
   const sendClearGhostId = sendClearGhost?.id ?? null;
   useEffect(() => {
     if (sendClearGhostId === null) return;
@@ -6105,7 +6130,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // Scrolling only has something to collapse while the composer is expanded,
   // focused or not, so the wheel handler keys off the resting state rather
   // than editor focus.
-  composerScrollCollapseEligibleRef.current = canScrollCollapseComposer && !isComposerResting;
+  useLayoutEffect(() => {
+    composerScrollCollapseEligibleRef.current = canScrollCollapseComposer && !isComposerResting;
+  });
 
   useEffect(() => {
     if (!canScrollCollapseComposer) {
@@ -6888,92 +6915,96 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     const pendingInsertion = imageAttachmentsGetChips
       ? composerEditorRef.current?.captureAttachmentInsertion()
       : undefined;
-    try {
-      const prepared: Array<
-        {
-          id: string;
-          file: File;
-        } & ReturnType<typeof compressedImageOriginalFields>
-      > = [];
-      const errors = new Map<string, string>();
-      for (const image of placeholders) {
-        const compressed = await prepareImageWhileActive(attachmentTargetKey, image, (file) =>
-          prepareImageForAttachment(file, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES),
-        );
-        if (!compressed) continue;
-        if (!compressed.ok) {
-          errors.set(
-            image.id,
-            compressed.reason === "unreadable"
-              ? `'${image.name}' could not be read as an image.`
-              : `'${image.name}' is too large to attach, even after compression.`,
+    const preparedOutcome = await runAsyncFinally(
+      async () => {
+        const prepared: Array<
+          {
+            id: string;
+            file: File;
+          } & ReturnType<typeof compressedImageOriginalFields>
+        > = [];
+        const errors = new Map<string, string>();
+        for (const image of placeholders) {
+          const compressed = await prepareImageWhileActive(attachmentTargetKey, image, (file) =>
+            prepareImageForAttachment(file, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES),
           );
-          continue;
+          if (!compressed) continue;
+          if (!compressed.ok) {
+            errors.set(
+              image.id,
+              compressed.reason === "unreadable"
+                ? `'${image.name}' could not be read as an image.`
+                : `'${image.name}' is too large to attach, even after compression.`,
+            );
+            continue;
+          }
+          // The draft dedupes images by their bytes, so read them before publishing.
+          await readComposerImageBytes(compressed.file);
+          prepared.push({
+            id: image.id,
+            file: compressed.file,
+            ...compressedImageOriginalFields(compressed),
+          });
         }
-        // The draft dedupes images by their bytes, so read them before publishing.
-        await readComposerImageBytes(compressed.file);
-        prepared.push({
-          id: image.id,
-          file: compressed.file,
-          ...compressedImageOriginalFields(compressed),
-        });
-      }
-      pendingInsertion?.dispose();
-      const questionDiscarded =
-        questionAttachmentTarget !== null &&
-        !useQuestionAttachmentPreparation.getState().counts[questionAttachmentTarget];
-      const activeIds = removePreparingComposerImages(
-        attachmentTargetKey,
-        new Set(placeholders.map((image) => image.id)),
-      );
-      if (questionDiscarded) return false;
-      const nextImages = prepared
-        .filter((image) => activeIds.has(image.id))
-        .map((image) => ({
-          type: "image" as const,
-          id: image.id,
-          name: image.file.name || "image",
-          mimeType: image.file.type,
-          sizeBytes: image.file.size,
-          previewUrl: URL.createObjectURL(image.file),
-          file: image.file,
-          ...(image.originalFile ? { originalFile: image.originalFile } : {}),
-          ...(image.original ? { original: image.original } : {}),
-          ...(image.sentSize ? { sentSize: image.sentSize } : {}),
-        }));
-      const storedImageIds = new Set(
-        nextImages.length === 1 && nextImages[0]
-          ? addComposerImage(nextImages[0])
-          : nextImages.length > 1
-            ? addComposerImagesToDraft(nextImages)
-            : [],
-      );
-      const storedImages = nextImages.filter((image) => storedImageIds.has(image.id));
-      if (
-        storedImages.length > 0 &&
-        typeof attachmentDraftTarget === "string" &&
-        attachmentDraftTarget.startsWith("queued-edit:")
-      ) {
-        void persistQueuedEditImages(attachmentDraftTarget);
-      }
-      if (storedImages.length > 0 && imageAttachmentsGetChips) {
-        insertedAny =
-          insertAttachmentReferences(
-            storedImages.map(imageContextReference),
-            undefined,
-            pendingInsertion,
-          ) || insertedAny;
-      }
-      const compressionError = [...errors].find(([id]) => activeIds.has(id))?.[1];
-      if (compressionError) setThreadError(threadId, compressionError);
-    } finally {
-      pendingInsertion?.dispose();
-      removePreparingComposerImages(
-        attachmentTargetKey,
-        new Set(placeholders.map((image) => image.id)),
-      );
-    }
-    return insertedAny;
+        pendingInsertion?.dispose();
+        const questionDiscarded =
+          questionAttachmentTarget !== null &&
+          !useQuestionAttachmentPreparation.getState().counts[questionAttachmentTarget];
+        const activeIds = removePreparingComposerImages(
+          attachmentTargetKey,
+          new Set(placeholders.map((image) => image.id)),
+        );
+        if (questionDiscarded) return false;
+        const nextImages = prepared
+          .filter((image) => activeIds.has(image.id))
+          .map((image) => ({
+            type: "image" as const,
+            id: image.id,
+            name: image.file.name || "image",
+            mimeType: image.file.type,
+            sizeBytes: image.file.size,
+            previewUrl: URL.createObjectURL(image.file),
+            file: image.file,
+            ...(image.originalFile ? { originalFile: image.originalFile } : {}),
+            ...(image.original ? { original: image.original } : {}),
+            ...(image.sentSize ? { sentSize: image.sentSize } : {}),
+          }));
+        const storedImageIds = new Set(
+          nextImages.length === 1 && nextImages[0]
+            ? addComposerImage(nextImages[0])
+            : nextImages.length > 1
+              ? addComposerImagesToDraft(nextImages)
+              : [],
+        );
+        const storedImages = nextImages.filter((image) => storedImageIds.has(image.id));
+        if (
+          storedImages.length > 0 &&
+          typeof attachmentDraftTarget === "string" &&
+          attachmentDraftTarget.startsWith("queued-edit:")
+        ) {
+          void persistQueuedEditImages(attachmentDraftTarget);
+        }
+        if (storedImages.length > 0 && imageAttachmentsGetChips) {
+          insertedAny =
+            insertAttachmentReferences(
+              storedImages.map(imageContextReference),
+              undefined,
+              pendingInsertion,
+            ) || insertedAny;
+        }
+        const compressionError = [...errors].find(([id]) => activeIds.has(id))?.[1];
+        if (compressionError) setThreadError(threadId, compressionError);
+        return insertedAny;
+      },
+      () => {
+        pendingInsertion?.dispose();
+        removePreparingComposerImages(
+          attachmentTargetKey,
+          new Set(placeholders.map((image) => image.id)),
+        );
+      },
+    );
+    return preparedOutcome;
   };
 
   /**
@@ -7292,6 +7323,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ensureLeadingBoundary: true,
     });
   const insertContextReferencesAtCaretStable = useStableCallback(insertContextReferencesAtCaret);
+  const onComposerCommandKeyStable = useStableCallback(onComposerCommandKey);
+  const onComposerPasteStable = useStableCallback(onComposerPaste);
+  const isPathQueryActiveStable = useStableCallback(
+    () => resolveActiveComposerTrigger().trigger?.kind === "path",
+  );
   useEffect(() => {
     return setContextInsertionHandler(composerDraftTarget, insertContextReferencesAtCaretStable);
   }, [composerDraftTarget, insertContextReferencesAtCaretStable, setContextInsertionHandler]);
@@ -7299,8 +7335,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // File-tree drags land as mentions. Handled in the capture phase so the
   // editor never sees the drop; the load-bearing rules (native stop, "move"
   // effect, no eager focus) live in makeComposerMentionDragHandlers.
+  const insertMentionAtEndStable = useStableCallback((text: string) =>
+    insertComposerTextAtEnd(text, { ensureLeadingBoundary: true }),
+  );
   const composerMentionDragHandlers = makeComposerMentionDragHandlers({
-    insertMentionAtEnd: (text) => insertComposerTextAtEnd(text, { ensureLeadingBoundary: true }),
+    insertMentionAtEnd: insertMentionAtEndStable,
     setDragActive: setIsDragOverComposer,
     onInsertRejected: () => {
       toastManager.add({
@@ -7324,53 +7363,61 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         timeout: 0,
         data: { threadRef: routeThreadRef, hideCopyButton: true },
       });
-      try {
-        await importComposerThreadAttachment({
-          targetKey,
-          pendingImports: pendingThreadImportsRef.current,
-          countReservedAttachments: countReservedAttachmentsStable,
-          load: async () => {
-            const result = await loadThreadTranscript({
-              environmentId: ref.environmentId,
-              input: { threadId: ref.threadId },
+      await runAsyncFinally(
+        async () => {
+          try {
+            await importComposerThreadAttachment({
+              targetKey,
+              pendingImports: pendingThreadImportsRef.current,
+              countReservedAttachments: countReservedAttachmentsStable,
+              load: async () => {
+                const result = await loadThreadTranscript({
+                  environmentId: ref.environmentId,
+                  input: { threadId: ref.threadId },
+                });
+                if (result._tag !== "Success") {
+                  throw squashAtomCommandFailure(result);
+                }
+                return threadContextAttachment(
+                  ref.environmentId,
+                  result.value,
+                  otherEnvironmentLabel(ref.environmentId) ?? undefined,
+                );
+              },
+              isActive,
+              attach: attachDroppedThreadFile,
+              onLimitReached: () => {
+                if (activeThreadId) {
+                  setThreadError(
+                    activeThreadId,
+                    `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`,
+                  );
+                }
+              },
             });
-            if (result._tag !== "Success") {
-              throw squashAtomCommandFailure(result);
-            }
-            return threadContextAttachment(
-              ref.environmentId,
-              result.value,
-              otherEnvironmentLabel(ref.environmentId) ?? undefined,
-            );
-          },
-          isActive,
-          attach: attachDroppedThreadFile,
-          onLimitReached: () => {
-            if (activeThreadId) {
-              setThreadError(
-                activeThreadId,
-                `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`,
-              );
-            }
-          },
-        });
-      } catch (error) {
-        if (!isActive()) return;
-        toastManager.add({
-          type: "error",
-          title: "Unable to read the dropped chat",
-          description:
-            isEnvironmentRequestInvalidError(error) &&
-            error.reason === "thread_transcript_too_large"
-              ? "This chat exceeds the attachment size limit. Try a shorter chat."
-              : "Check that its environment is connected and up to date, then try again.",
-        });
-      } finally {
-        toastManager.close(loadingToast);
-        pendingDraftWork.end(targetKey);
-      }
+          } catch (error) {
+            if (!isActive()) return;
+            toastManager.add({
+              type: "error",
+              title: "Unable to read the dropped chat",
+              description:
+                isEnvironmentRequestInvalidError(error) &&
+                error.reason === "thread_transcript_too_large"
+                  ? "This chat exceeds the attachment size limit. Try a shorter chat."
+                  : "Check that its environment is connected and up to date, then try again.",
+            });
+          }
+        },
+        () => {
+          toastManager.close(loadingToast);
+          pendingDraftWork.end(targetKey);
+        },
+      );
     },
   );
+  useLayoutEffect(() => {
+    importDroppedThreadRef.current = importDroppedThread;
+  }, [importDroppedThread]);
 
   useThreadContextDrop(composerFormRef, environmentId, attachmentTargetKey, (refs, isActive) => {
     const records = refs.flatMap((ref) => {
@@ -7896,9 +7943,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           surfaceRef={composerSurfaceRef}
           // A chat that already runs is only offered its other account when this one is
           // nearly out: moving it costs a full re-read. Closed once, it stays closed.
-          running={props.isServerThread ? props.accountTip : undefined}
+          thread={props.accountTipThread}
+          settings={props.settings}
           blocked={
-            (props.isServerThread && props.accountTip === undefined) ||
+            (props.isServerThread && props.accountTipThread === undefined) ||
             !canOperateThread ||
             isComposerModelPickerOpen ||
             isComposerApprovalState ||
@@ -8224,9 +8272,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       ? "Choose an option above"
                       : activePendingProgress.customAnswer || pendingAnswerPlaceholder
                     : prompt.trim() ||
-                      (showProviderUnavailable
-                        ? "Enable a provider in Settings"
-                        : "Ask anything...")}
+                      (showProviderUnavailable ? "Enable a provider in Settings" : "Ask anything…")}
                 </button>
                 {collapsedComposerImagePreviews}
                 <button
@@ -8292,8 +8338,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 {composerSuggestionsVisible && composerMenuItems.length === 0
                   ? isComposerMenuLoading
                     ? composerTriggerKind === "pull-request"
-                      ? "Finding pull request..."
-                      : "Searching workspace files..."
+                      ? "Finding pull request…"
+                      : "Searching workspace files…"
                     : composerMenuEmptyState
                   : ""}
               </div>
@@ -8799,9 +8845,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     editorRef={composerEditorRef}
                     richTextEnabled={settings.composerRichTextEnabled}
                     literalText={isLiteralPendingAnswer}
-                    isPathQueryActive={() =>
-                      resolveActiveComposerTrigger().trigger?.kind === "path"
-                    }
+                    isPathQueryActive={isPathQueryActiveStable}
                     value={
                       isComposerApprovalBlocked
                         ? ""
@@ -8827,13 +8871,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     )}
                     onChange={onPromptChangeStable}
                     onVisibleSelectionChange={expandComposerForEditorChangeStable}
-                    onCommandKeyDown={onComposerCommandKey}
+                    onCommandKeyDown={onComposerCommandKeyStable}
                     onPageScrollKeyDown={onPageScrollKeyDown}
                     onPageScrollKeyUp={onPageScrollKeyUp}
                     onPageScrollRelease={onPageScrollRelease}
                     onCitationSubmitAndSend={submitCitationAndSendStable}
                     onCitationDraftSave={saveCitationDraftToPromptStable}
-                    onPaste={onComposerPaste}
+                    onPaste={onComposerPasteStable}
                     placeholder={
                       isComposerApprovalBlocked
                         ? "Resolve this request to continue"

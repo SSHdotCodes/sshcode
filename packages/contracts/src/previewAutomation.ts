@@ -867,6 +867,11 @@ export const PreviewAutomationRequest = Schema.Struct({
   tabIdExplicit: Schema.optional(Schema.Boolean),
   /** Supplied by the broker from authenticated scope, never from tool input. */
   agentSessionId: Schema.optional(Schema.String),
+  /**
+   * Set by the server for linked callers and their subagents. Hosts confine the caller to tabs its own session opened in isolated
+   * incognito storage, hiding owner browser profiles and user-driven tabs.
+   */
+  restrictedCaller: Schema.optional(Schema.Boolean),
   operation: PreviewAutomationOperation,
   input: Schema.Unknown,
   timeoutMs: Schema.Int.check(Schema.isGreaterThan(0)),

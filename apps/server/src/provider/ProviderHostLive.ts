@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
+import { ServerActivation } from "../serverActivation.ts";
 import * as ChatTemp from "./ChatTemp.ts";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
@@ -26,6 +27,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const activation = yield* ServerActivation;
     const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
     const apiKeys = Option.getOrUndefined(yield* Effect.serviceOption(ApiKeyStore.ApiKeyStore));
@@ -46,6 +48,7 @@ export const layer = Layer.effect(
         changes: serverSettings.streamChanges,
         subscribe: serverSettings.subscribeChanges,
       },
+      ...(activation ? { initialProbeReady: activation } : {}),
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       savedApiKey: (name) =>
         apiKeys?.shared(name).pipe(Effect.orElseSucceed(() => undefined)) ?? Effect.undefined,

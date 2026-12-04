@@ -436,4 +436,49 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       ),
     ),
   );
+
+  it.effect(
+    "skips spawning git for missing directories when verifyDirectoryExists is enabled",
+    () => {
+      const calls: Array<ReadonlyArray<string>> = [];
+      const layerProcessRunner = Layer.succeed(ProcessRunner.ProcessRunner, {
+        run: (input) =>
+          Effect.sync(() => {
+            calls.push(input.args);
+            return {
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(1),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      });
+      const layerResolver = Layer.effect(
+        RepositoryIdentityResolver.RepositoryIdentityResolver,
+        RepositoryIdentityResolver.make({ verifyDirectoryExists: true }),
+      ).pipe(Layer.provide(layerProcessRunner));
+
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const base = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-repository-identity-missing-dir-",
+        });
+        const missingDir = path.join(base, "pruned-worktree");
+        const resolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
+
+        expect(yield* resolver.resolve(missingDir)).toBeNull();
+        expect(calls).toEqual([]);
+
+        // Once the directory exists on disk, a refresh reaches git normally.
+        yield* fileSystem.makeDirectory(missingDir);
+        expect(yield* resolver.resolve(missingDir, { refresh: true })).toBeNull();
+        expect(calls).toEqual([["-C", missingDir, "rev-parse", "--show-toplevel"]]);
+      }).pipe(Effect.provide(layerResolver));
+    },
+  );
 });

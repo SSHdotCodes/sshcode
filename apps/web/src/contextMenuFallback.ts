@@ -300,6 +300,7 @@ export function showContextMenuFallback<T extends string>(
   items: readonly ContextMenuItem<T>[],
   position?: { x: number; y: number },
 ): Promise<T | null> {
+  dismissContextMenu();
   return new Promise<T | null>((resolve) => {
     const previouslyFocusedElement =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -335,7 +336,41 @@ export function showContextMenuFallback<T extends string>(
       if (event.key === "Escape") {
         event.preventDefault();
         cleanup(null);
+        return;
       }
+      if (event.key === "Tab") {
+        cleanup(null);
+        return;
+      }
+      const focused = document.activeElement;
+      const level = menuStack.findIndex((menu) => isNodeWithinMenuStack(focused, [menu]));
+      if (level < 0) return;
+      const buttons = [...menuStack[level]!.querySelectorAll("button")].filter((b) => !b.disabled);
+      const index = buttons.findIndex((b) => b === focused);
+      if (index < 0) return;
+      switch (event.key) {
+        case "ArrowDown":
+        case "ArrowUp": {
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          buttons[(index + step + buttons.length) % buttons.length]!.focus();
+          closeMenusFromLevel(level + 1);
+          break;
+        }
+        case "ArrowRight":
+          if (buttons[index]!.hasAttribute("aria-haspopup")) buttons[index]!.click();
+          break;
+        case "ArrowLeft": {
+          const parent = submenuTriggerStack[level];
+          if (parent) {
+            closeMenusFromLevel(level);
+            parent.focus();
+          }
+          break;
+        }
+        default:
+          return;
+      }
+      event.preventDefault();
     };
 
     const onPointerDown = (event: PointerEvent) => {
@@ -373,10 +408,12 @@ export function showContextMenuFallback<T extends string>(
       menu.className =
         "dropdown-glass fixed z-[10000] min-w-32 max-w-sm overflow-hidden rounded-lg bg-clip-padding text-popover-foreground outline-none [-webkit-app-region:no-drag]";
       menu.style.cssText =
-        "position:fixed;z-index:10000;min-width:8rem;max-width:24rem;overflow:hidden;border-radius:var(--radius-lg);background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
+        "position:fixed;z-index:10000;min-width:min(8rem,calc(100vw - 8px));max-width:min(24rem,calc(100vw - 8px));overflow:hidden;border-radius:var(--radius-lg);background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
       menu.style.left = `${preferredLeft}px`;
       menu.style.top = `${preferredTop}px`;
       menu.dataset.level = String(level);
+      menu.setAttribute("role", "menu");
+      if (parentTrigger?.textContent) menu.setAttribute("aria-label", parentTrigger.textContent);
 
       const inner = document.createElement("div");
       // Fit the viewport (minus clampMenuPosition's 4px margins) so menus only
@@ -411,6 +448,8 @@ export function showContextMenuFallback<T extends string>(
 
         const button = document.createElement("button");
         button.type = "button";
+        button.tabIndex = -1;
+        button.setAttribute("role", "menuitem");
         const isDisabled = item.disabled === true;
         button.disabled = isDisabled;
         const rowBase =
@@ -576,13 +615,8 @@ export function showContextMenuFallback<T extends string>(
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("contextmenu", onContextMenu, true);
     openMenu(items, position?.x ?? 0, position?.y ?? 0, 0);
-    // Only one fallback menu can be open at a time: a new show must dismiss
-    // any prior one, or its DOM and listeners leak and close() can only ever
-    // reach the newest menu.
-    if (activeContextMenuDismiss) {
-      activeContextMenuDismiss();
-    }
     activeContextMenuDismiss = dismiss;
+    [...menuStack[0]!.querySelectorAll("button")].find((button) => !button.disabled)?.focus();
 
     requestAnimationFrame(() => {
       canDismissFromPointer = true;

@@ -83,8 +83,10 @@ vi.mock("../state/threads", () => ({
 }));
 vi.mock("../state/entities", () => ({
   readEnvironmentSupportsServerBrowser: () => false,
+  readServerConfigs: () => new Map([[threadRef.environmentId, serverConfig]]),
   useServerConfigs: () => new Map([[threadRef.environmentId, serverConfig]]),
   readThreadShell: () => ({ linkedPullRequest: state.linkedPullRequest }),
+  readProjects: () => [{ id: linkedPullRequest.projectId, environmentId: threadRef.environmentId }],
   useProjects: () => [{ id: linkedPullRequest.projectId, environmentId: threadRef.environmentId }],
 }));
 vi.mock("../rightPanelStore", () => ({

@@ -25,7 +25,12 @@ it.effect(
                       name: "FAKE_API_KEY",
                       value: Redacted.make("obviously-fake-secret-value"),
                     })
-                  : Effect.fail(new ApiKeyError({ reason: "invalid_ticket" }));
+                  : Effect.fail(
+                      new ApiKeyError({
+                        reason: "invalid_ticket",
+                        ...(ticket === "fake-used-ticket" ? { used: true } : {}),
+                      }),
+                    );
               },
             }),
           ),
@@ -60,6 +65,12 @@ it.effect(
         headers: { authorization: "Bearer fake-invalid-ticket" },
       });
       expect(bad.status).toBe(403);
+      // A used ticket is told apart, so the CLI can say so.
+      const used = yield* client.post("/mcp/api-key", {
+        headers: { authorization: "Bearer fake-used-ticket" },
+      });
+      expect(used.status).toBe(410);
+      expect(yield* used.text).toBe("");
       expect(yield* bad.text).not.toContain("obviously-fake-secret-value");
       const good = yield* client.post("/mcp/api-key", {
         headers: { authorization: "Bearer fake-valid-ticket" },

@@ -63,15 +63,13 @@ const MAX_CONTINUATION_CHAIN = 3;
 function restartContinuationBlocked(
   projection: Pick<ProjectionRuntimeRecoveryState, "thread" | "providerTurns" | "turnItems">,
   source: OrchestrationV2Run,
-  now: DateTime.Utc,
   settled: boolean,
 ): boolean {
   const { thread } = projection;
   if (
     thread.archivedAt !== null ||
     thread.deletedAt !== null ||
-    thread.settledOverride === "settled" ||
-    (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+    thread.settledOverride === "settled"
   )
     return true;
   const turn = latestProviderTurnForAttempt(projection.providerTurns, source.activeAttemptId);
@@ -157,7 +155,8 @@ export function restartContinuationRun(
     | "turnItems"
     | "attempts"
   >,
-  now: DateTime.Utc,
+  // Kept for callers; snooze no longer blocks a continuation, so nothing reads the clock.
+  _now: DateTime.Utc,
 ): OrchestrationV2Run | undefined {
   const run = latestExecutedRun(projection.runs);
   if (!run) return;
@@ -166,7 +165,7 @@ export function restartContinuationRun(
     (run.status === "preparing" || run.status === "starting" || run.status === "running") &&
     neverReachedProvider(run, projection.attempts, projection.providerTurns)
   )
-    return restartContinuationBlocked(projection, run, now, false) ||
+    return restartContinuationBlocked(projection, run, false) ||
       projection.thread.providerInstanceId !== run.providerInstanceId
       ? undefined
       : run;
@@ -174,7 +173,7 @@ export function restartContinuationRun(
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
   if (run.status !== "running" && !preparedContinuation && !settled) return;
-  if (restartContinuationBlocked(projection, run, now, settled)) return;
+  if (restartContinuationBlocked(projection, run, settled)) return;
   const liveTurnRequired = !preparedContinuation && !settled;
   if (projection.thread.providerInstanceId !== run.providerInstanceId) return;
   const providerThread = projection.providerThreads.find(
@@ -259,7 +258,6 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
           restartContinuationBlocked(
             projection,
             source,
-            yield* DateTime.now,
             isRestartNoteSource(source, projection.providerTurns),
           ))
     )

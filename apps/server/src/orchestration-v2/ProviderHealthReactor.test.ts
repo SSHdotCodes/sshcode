@@ -318,6 +318,7 @@ function errorItem(
     message?: string;
     code?: string;
     usageLimitWindowIds?: ReadonlyArray<string>;
+    usageLimitScope?: "model";
   },
   status: "running" | "failed" = "failed",
 ): OrchestrationV2DomainEvent {
@@ -349,6 +350,7 @@ function errorItem(
         message: failure.message ?? "  You've hit your limit\n  · resets 5:40pm ",
         code: failure.code ?? null,
         retryable: null,
+        ...(failure.usageLimitScope ? { usageLimitScope: failure.usageLimitScope } : {}),
         ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
         ...(failure.usageLimitWindowIds === undefined
           ? {}
@@ -387,6 +389,12 @@ it.effect("keeps processing provider health after one failed run lookup", () =>
       usageLimitWindowIds: ["model-window"],
     });
     const next = errorItem({ class: "authentication_error", message: "Please sign in" });
+    const modelLimit = errorItem({
+      class: "usage_limit",
+      code: "-32010",
+      message: "Rate limit exceeded for model model-b.",
+      usageLimitScope: "model",
+    });
     const outputRunId = RunId.make("run-streaming");
     const output = {
       ...limit,
@@ -428,9 +436,14 @@ it.effect("keeps processing provider health after one failed run lookup", () =>
     const reads: ThreadId[] = [];
     const dependencies = Layer.mergeAll(
       Layer.mock(Orchestrator.OrchestratorV2)({
-        streamDomainEvents: Stream.fromIterable([output, limit, limit, next]).pipe(
-          Stream.ensuring(Deferred.succeed(done, undefined)),
-        ),
+        streamDomainEvents: Stream.fromIterable([
+          output,
+          limit,
+          limit,
+          next,
+          runUpdated("running", "model-b"),
+          modelLimit,
+        ]).pipe(Stream.ensuring(Deferred.succeed(done, undefined))),
         getThreadRecords: (id) =>
           Effect.sync(() => reads.push(id)).pipe(
             Effect.andThen(
@@ -454,8 +467,14 @@ it.effect("keeps processing provider health after one failed run lookup", () =>
       "usage_limit",
       "usage_limit",
       "authentication_error",
+      "usage_limit",
     ]);
-    expect(failures.map(({ modelIds }) => modelIds)).toEqual([["model-a"], ["model-a"], undefined]);
+    expect(failures.map(({ modelIds }) => modelIds)).toEqual([
+      ["model-a"],
+      ["model-a"],
+      undefined,
+      ["model-b"],
+    ]);
   }),
 );
 

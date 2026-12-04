@@ -2063,7 +2063,7 @@ describe("deriveMessagesTimelineRows", () => {
 
     const folds = rows.filter((row) => row.kind === "turn-fold");
     expect(folds).toEqual([
-      expect.objectContaining({ runId: run1, label: "Worked for 198ms" }),
+      expect.objectContaining({ runId: run1, label: "Worked for under 1s" }),
       expect.objectContaining({ runId: run2, label: "You stopped after 47s" }),
     ]);
   });
@@ -5454,6 +5454,121 @@ describe("linked timeline resources", () => {
       expect(visibleTools).not.toContain("delegate-b");
     },
   );
+
+  it("draws a subagent's notice as a repeat only when its card shows earlier in the same turn", () => {
+    const wakeRunId = RunId.make("wake-run");
+    const laterRunId = RunId.make("later-run");
+    const card = {
+      ...event("card-a", "subagent"),
+      projectedItem: {
+        item: {
+          id: "card-a",
+          type: "subagent",
+          runId,
+          subagentId: "task-a",
+          childThreadId: ThreadId.make("child-a"),
+        },
+      } as OrchestrationV2ProjectedTurnItem,
+    };
+    const user = (id: string, at: string): TimelineEntry => ({
+      id,
+      kind: "message",
+      createdAt: at,
+      message: {
+        id: MessageId.make(id),
+        role: "user",
+        text: id,
+        runId: null,
+        streaming: false,
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    const notice = (id: string, noticeRunId: RunId, childThreadId: string, at: string) =>
+      ({
+        id,
+        kind: "work",
+        createdAt: at,
+        entry: {
+          id,
+          runId: noticeRunId,
+          createdAt: at,
+          label: "Subagent finished",
+          tone: "info",
+          itemType: "notification",
+          projectedItem: {
+            item: {
+              id,
+              runId: noticeRunId,
+              type: "notification",
+              source: { kind: "subagent", childThreadId: ThreadId.make(childThreadId) },
+              outcome: "completed",
+            },
+          } as OrchestrationV2ProjectedTurnItem,
+        },
+      }) satisfies TimelineEntry;
+    const rows = deriveMessagesTimelineRows({
+      ...common,
+      timelineEntries: [
+        user("ask", "2026-09-08T10:00:00Z"),
+        card,
+        notice("finished-a", wakeRunId, "child-a", "2026-09-08T10:00:04Z"),
+        notice("finished-other", wakeRunId, "child-other", "2026-09-08T10:00:05Z"),
+        user("again", "2026-09-08T10:00:06Z"),
+        notice("finished-a-later", laterRunId, "child-a", "2026-09-08T10:00:07Z"),
+      ],
+      expandedRunIds: new Set([runId, wakeRunId, laterRunId]),
+    });
+    const repeats = new Map(
+      rows.flatMap((row) =>
+        row.kind === "work" || row.kind === "work-live"
+          ? row.groupedEntries.map((entry) => [entry.id, entry.repeatsSubagentCard === true])
+          : [],
+      ),
+    );
+    expect(repeats.get("finished-a")).toBe(true);
+    // No card for that subagent in this turn: the notice keeps its own card.
+    expect(repeats.get("finished-other")).toBe(false);
+    // After the user's next message, the card is a turn back: the notice is drawn in full.
+    expect(repeats.get("finished-a-later")).toBe(false);
+
+    // The card's turn finished with a reply and folded away: the notice is the card again.
+    const reply = {
+      id: "reply",
+      kind: "message",
+      createdAt: "2026-09-08T10:00:03Z",
+      message: {
+        id: MessageId.make("reply"),
+        role: "assistant",
+        text: "Started a subagent.",
+        runId,
+        streaming: false,
+        createdAt: "2026-09-08T10:00:03Z",
+        updatedAt: "2026-09-08T10:00:03Z",
+      },
+    } satisfies TimelineEntry;
+    const foldedEntries = [
+      user("ask", "2026-09-08T10:00:00Z"),
+      card,
+      reply,
+      notice("finished-a", wakeRunId, "child-a", "2026-09-08T10:00:04Z"),
+    ];
+    const foldedRepeat = (expandedRunIds: ReadonlySet<RunId>) =>
+      deriveMessagesTimelineRows({ ...common, timelineEntries: foldedEntries, expandedRunIds })
+        .flatMap((row) =>
+          row.kind === "work" || row.kind === "work-live" ? row.groupedEntries : [],
+        )
+        .find((entry) => entry.id === "finished-a")?.repeatsSubagentCard === true;
+    const folded = deriveMessagesTimelineRows({
+      ...common,
+      timelineEntries: foldedEntries,
+      expandedRunIds: new Set([wakeRunId]),
+    });
+    expect(folded.some((row) => row.id === "card-a")).toBe(false);
+    expect(foldedRepeat(new Set([wakeRunId]))).toBe(false);
+    // Opening the fold shows the card, and the notice is a repeat again.
+    expect(foldedRepeat(new Set([runId, wakeRunId]))).toBe(true);
+  });
 
   it("keeps created-chat summaries after the final answer without folding earlier prose", () => {
     const timelineEntries = [

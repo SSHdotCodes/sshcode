@@ -8,6 +8,21 @@ export const DpopPublicJwk = Schema.Struct({
 });
 export type DpopPublicJwk = typeof DpopPublicJwk.Type;
 
+/**
+ * The claim of a proof made for one end-to-end handshake: the handshake's hash, base64url.
+ * A login sent inside that handshake carries such a proof, so whoever decrypts the login
+ * cannot use the proof anywhere else (`verifyDpopProof`, `expectedHandshake`).
+ */
+export const DPOP_HANDSHAKE_CLAIM = "t3hs";
+
+/**
+ * The claim of a socket proof from a client that has connected to this server encrypted and
+ * whose user has since chosen to connect without encryption. The proof is signed by the
+ * client's key, so nobody carrying the connection can add or remove it: a server that knows
+ * the key connects encrypted takes an unencrypted login from it only with this claim.
+ */
+export const DPOP_PLAINTEXT_CLAIM = "t3plain";
+
 export function normalizeDpopHtu(url: string): string | null {
   try {
     const parsed = new URL(url);

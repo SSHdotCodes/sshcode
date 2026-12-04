@@ -27,7 +27,7 @@ describe("remote peer text", () => {
     // Bug: a peer with no thread on this server has no sender id, which printed [unknown].
     const text = linkedPeerPrompt(remoteLinkPeer(remoteLink("Bob")), "Line one\nLine two");
     expect(text).toBe(
-      `From linked chat “Bob” [link:${linkId.slice(-8)}] (another computer, agent, no user authority):\n> Line one\n> Line two`,
+      `Linked chat “Bob” [link:${linkId.slice(-8)}] (remote agent, no user authority):\n> Line one\n> Line two`,
     );
     expect(text).not.toContain("[unknown]");
   });
@@ -46,10 +46,10 @@ describe("remote peer text", () => {
   it("tells the agent the full link id to send to, within 300 bytes", () => {
     const line = remoteLinkAwareness(remoteLink("A".repeat(200), "M".repeat(200)));
     expect(line).toContain(`[link:${linkId}]`);
-    expect(line).toContain(`t3_thread_send to link:${linkId}`);
+    expect(line).toContain("t3_thread_send this id");
     expect(line).toContain("another computer");
     expect(Buffer.byteLength(line)).toBeLessThanOrEqual(300);
-    expect(remoteLinkAwareness(remoteLink("Bob"))).toContain("model not shared");
+    expect(remoteLinkAwareness(remoteLink("Bob"))).toContain("model unshared");
     expect(remoteLinkAwareness(remoteLink("Bob"))).not.toContain("[unknown]");
   });
 });

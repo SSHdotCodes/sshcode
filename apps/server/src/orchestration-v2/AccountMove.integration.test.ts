@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import { RESTART_CONTINUE_PROMPT } from "./RestartBackgroundNote.ts";
 import {
   CommandId,
   EventId,
@@ -701,7 +702,7 @@ it.live.each(cases)("moves an account through the replay harness · %s", (scenar
         nativeResumes[0],
         "the destination must receive a prompt after an explicit interrupt",
       );
-      if (scenario === "running") assert.include(first!.text, "Continue where you left off.");
+      if (scenario === "running") assert.include(first!.text, RESTART_CONTINUE_PROMPT);
 
       if (scenario !== "fallback" && !beforeStart)
         assert.equal(first?.nativeThreadId, native.nativeThreadRef?.nativeId);
@@ -710,7 +711,7 @@ it.live.each(cases)("moves an account through the replay harness · %s", (scenar
         assert.isTrue(after.contextHandoffs.some((h) => h.targetRunId === continued.id));
       if (scenario === "waiting" || scenario === "completed-awaiting") {
         assert.include(first!.text, "watch a build");
-        assert.notInclude(first!.text, "Continue where you left off.");
+        assert.notInclude(first!.text, RESTART_CONTINUE_PROMPT);
         assert.isEmpty(
           after.providerThreads.find((row) => row.id === native.id)?.pendingBackgroundTasks ?? [],
         );

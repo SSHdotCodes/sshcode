@@ -510,7 +510,9 @@ it.live(
           }),
         );
         const ready = yield* Effect.promise(() => enrolled.control("ready"));
-        expect(ready).toMatchObject({ t: "ready", v: 1, vmax: 1, require: false, mixed: false });
+        // Enrollment itself runs version 1; `vmax` is the newest this server runs, so the
+        // device's later reconnects can use it.
+        expect(ready).toMatchObject({ t: "ready", v: 1, vmax: 2, require: false, mixed: false });
         const deviceId = String(ready?.deviceId);
         enrolled.close();
 
@@ -739,7 +741,12 @@ it.live("a locked store refuses every mode before message 2", () =>
   live(
     Effect.gen(function* () {
       const locked = Layer.mock(Devices.E2eDeviceStore)({
-        state: Effect.succeed({ status: "locked", require: true, notice: "locked" } as const),
+        state: Effect.succeed({
+          status: "locked",
+          require: true,
+          requireWasOn: false,
+          notice: "locked",
+        } as const),
         requireState: Effect.succeed("locked" as const),
         withIdentity: () => Effect.fail(new Devices.DeviceStoreError({ reason: "locked" })),
         changes: Effect.never as never,
@@ -916,24 +923,21 @@ it.live(
           Effect.provideService(Clock.Clock, holdingLongSleeps(clock)),
         );
         const { identity } = yield* addPhone(server);
-        const idle = Array.from({ length: 200 }, () => openSocket(server.url));
-        const closed = idle.map(() => false);
-        // The milestone: the 136th eviction has reached its client.
-        yield* Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              let count = 0;
-              idle.forEach((socket, index) =>
-                socket.closed.then(() => {
-                  closed[index] = true;
-                  if (++count === 136) resolve();
-                }),
-              );
-            }),
+        // Complete each WebSocket upgrade before the next admission. This leaves the
+        // first message pending and gives the clients the same order as the server table.
+        const idle = yield* Effect.forEach(Array.from({ length: 200 }), () =>
+          Effect.gen(function* () {
+            const socket = openSocket(server.url);
+            expect(yield* Effect.promise(() => socket.opened)).toBe(true);
+            return socket;
+          }),
         );
+        const oldest = idle.slice(0, 136);
+        yield* Effect.promise(() => Promise.all(oldest.map((socket) => socket.closed)));
         expect(server.tables.size("loopback")).toBe(64);
-        // 136 were closed to make room, oldest admitted first; 64 are still open.
-        expect(closed.filter(Boolean)).toHaveLength(136);
+        expect(idle.slice(136).every((socket) => socket.ws.readyState === WebSocket.OPEN)).toBe(
+          true,
+        );
         const loopback = yield* Effect.promise(() =>
           connect(server.url, { identity, pin: server.serverKey }),
         );

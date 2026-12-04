@@ -112,12 +112,27 @@ export type DeviceChange = {
 
 const LOCKED_NOTICE =
   "End-to-end keys can't be read. Remote access is off until you reset end-to-end identity.";
+/** Locked with require mode off: logins keep working, only encrypted connections stop. */
+const LOCKED_OPEN_NOTICE =
+  "End-to-end keys can't be read. Encrypted connections are off until you reset end-to-end identity.";
 const DEGRADED_NOTICE =
   "End-to-end settings were restored from a backup copy. Unencrypted logins on this Mac were signed out.";
+const RESTORED_NOTICE = "End-to-end settings were restored from a backup copy.";
 
 export type StoreState = State;
 type State =
-  | { readonly status: "locked"; readonly require: true; readonly notice: string }
+  | {
+      readonly status: "locked";
+      readonly require: true;
+      /**
+       * Whether the owner had require mode on, as far as this server can tell: from any copy
+       * of the settings it could still read, or from its state when it locked. Only then does
+       * a locked store refuse logins (`E2eRequire.policyOf`); with require mode off, unreadable
+       * keys stop encrypted connections and nothing else.
+       */
+      readonly requireWasOn: boolean;
+      readonly notice: string;
+    }
   | {
       readonly status: "normal" | "degraded";
       readonly require: boolean;
@@ -187,6 +202,21 @@ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unkno
 const encodeDocument = Schema.encodeOption(Schema.fromJsonString(Document));
 const isDevice = Schema.is(Device);
 const isPolicy = Schema.is(Policy);
+
+/** Whether a stored copy says require mode is on, read even from one this build cannot use. */
+function readRequire(raw: Uint8Array | undefined): boolean {
+  if (raw === undefined) return false;
+  try {
+    const value = Option.getOrUndefined(
+      decodeJson(new TextDecoder("utf-8", { fatal: true }).decode(raw)),
+    );
+    return typeof value === "object" && value !== null && "require" in value
+      ? value.require === true
+      : false;
+  } catch {
+    return false;
+  }
+}
 
 function readDocument(raw: Uint8Array | undefined) {
   if (raw === undefined) return undefined;
@@ -281,16 +311,25 @@ const make = Effect.gen(function* () {
   const changes = yield* PubSub.sliding<DeviceChange>(128);
   const stateChanges = yield* PubSub.sliding<void>(1);
   let identity: NoiseIdentity | undefined;
-  let state: State = { status: "locked", require: true, notice: LOCKED_NOTICE };
+  const lockedState = (requireWasOn: boolean): State => ({
+    status: "locked",
+    require: true,
+    requireWasOn,
+    notice: requireWasOn ? LOCKED_NOTICE : LOCKED_OPEN_NOTICE,
+  });
+  let state: State = lockedState(false);
   const setState = (next: State) => {
     state = next;
     PubSub.publishUnsafe(stateChanges, undefined);
   };
-  const lock = () => {
+  /** `requireOn`: require mode in the settings a failed write was replacing or installing. */
+  const lock = (requireOn = false) => {
     const wasUnlocked = state.status !== "locked";
+    const requireWasOn =
+      requireOn || (state.status === "locked" ? state.requireWasOn : state.require);
     identity?.close();
     identity = undefined;
-    setState({ status: "locked", require: true, notice: LOCKED_NOTICE });
+    setState(lockedState(requireWasOn));
     // Locked keys mean require is on: listeners (remote links) act at once, not on their next pass.
     if (wasUnlocked)
       PubSub.publishUnsafe(changes, {
@@ -301,7 +340,7 @@ const make = Effect.gen(function* () {
       });
   };
   yield* Effect.addFinalizer(() =>
-    Effect.sync(lock).pipe(
+    Effect.sync(() => lock()).pipe(
       Effect.andThen(PubSub.shutdown(changes)),
       Effect.andThen(PubSub.shutdown(stateChanges)),
     ),
@@ -338,7 +377,9 @@ const make = Effect.gen(function* () {
       },
     });
     return yield* Effect.gen(function* () {
-      const at = reset ? yield* nowIso : null;
+      // A reset of unreadable keys starts require mode again only where it was on: the
+      // logins issued under the lost settings are unknown, so none of them stay valid.
+      const at = reset && state.status === "locked" && state.requireWasOn ? yield* nowIso : null;
       const staticKeyId = keyId(generated);
       const replacement =
         state.status === "locked"
@@ -367,6 +408,13 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // Require mode as any stored copy shows it, including one this start cannot otherwise use.
+  let requireSeen = false;
+  const readStored = (name: string) =>
+    Effect.map(read(name, MAX_DOCUMENT_BYTES), (bytes) => {
+      requireSeen ||= readRequire(bytes);
+      return readDocument(bytes);
+    });
   yield* Effect.gen(function* () {
     const raw = yield* read(STATIC, 32);
     if (raw) {
@@ -378,12 +426,12 @@ const make = Effect.gen(function* () {
         raw.fill(0);
       }
     }
-    const main = readDocument(yield* read(CURRENT, MAX_DOCUMENT_BYTES));
+    const main = yield* readStored(CURRENT);
     if (identity && main && main !== "newer" && main.staticKeyId === keyId(identity)) {
       setState({ status: "normal", require: main.require, document: main });
       return;
     }
-    const previous = readDocument(yield* read(PREVIOUS, MAX_DOCUMENT_BYTES));
+    const previous = yield* readStored(PREVIOUS);
     if (raw === undefined && main === undefined && previous === undefined) {
       yield* writeNewIdentity(false);
     } else if (
@@ -396,22 +444,38 @@ const make = Effect.gen(function* () {
       previous.staticKeyId === keyId(identity)
     ) {
       const at = yield* nowIso;
-      const recovered: Document = {
-        ...previous,
-        generation: previous.generation + 1,
-        require: true,
-        requireOnAt: previous.requireOnAt ?? at,
-        notValidBefore: at,
-        plainSessions: [],
-        plainLinks: [],
-      };
+      // The backup can lag the lost copy by one write. Where require mode was on, the logins
+      // that copy allowed are unknown, so everything issued before now is refused again.
+      // Where it was off there is nothing to refuse: the backup comes back as it is, and a
+      // damaged file never turns require mode on by itself.
+      const recovered: Document = requireSeen
+        ? {
+            ...previous,
+            generation: previous.generation + 1,
+            require: true,
+            requireOnAt: previous.requireOnAt ?? at,
+            notValidBefore: at,
+            plainSessions: [],
+            plainLinks: [],
+          }
+        : { ...previous, generation: previous.generation + 1 };
       const document = yield* persist(recovered);
-      setState({ status: "degraded", require: true, notice: DEGRADED_NOTICE, document });
+      setState({
+        status: "degraded",
+        require: document.require,
+        notice: document.require ? DEGRADED_NOTICE : RESTORED_NOTICE,
+        document,
+      });
     } else {
-      lock();
+      lock(requireSeen);
     }
   }).pipe(
-    Effect.catch(() => Effect.sync(lock)),
+    Effect.catch(() =>
+      // One copy failing to read leaves the other to say whether require mode was on.
+      Effect.forEach([CURRENT, PREVIOUS], (name) => Effect.ignore(readStored(name)), {
+        discard: true,
+      }).pipe(Effect.andThen(Effect.sync(() => lock(requireSeen)))),
+    ),
     Effect.uninterruptible,
   );
 
@@ -442,7 +506,10 @@ const make = Effect.gen(function* () {
       { ...next, generation: current.document.generation + 1 },
       DateTime.toEpochMillis(now),
     );
-    const document = yield* persist(pruned).pipe(Effect.onError(() => Effect.sync(lock)));
+    // A write that would have turned require mode on locks as if it had.
+    const document = yield* persist(pruned).pipe(
+      Effect.onError(() => Effect.sync(() => lock(pruned.require))),
+    );
     setState({ ...current, require: document.require, document });
     return DateTime.formatIso(now);
   });

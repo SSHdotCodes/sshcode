@@ -27,6 +27,15 @@ export class ContextHandoffBudgetError extends Schema.TaggedError<ContextHandoff
   }
 }
 
+export class ProviderModelOptionError extends Schema.TaggedError<ProviderModelOptionError>()(
+  "ProviderModelOptionError",
+  { option: Schema.String, cause: Schema.optional(Schema.Defect()) },
+) {
+  override get message() {
+    return `The selected ${this.option} is unavailable for this model, so choose a supported value and retry.`;
+  }
+}
+
 export const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH = 4_096;
 export const MAX_PROVIDER_FAILURE_CODE_LENGTH = 128;
 
@@ -75,7 +84,7 @@ export function acpRequestErrorMessage(cause: {
 }
 
 /** Upstream HTTP errors may be nested inside a JSON-RPC Internal error. */
-function rpcReports429(cause: Record<string, unknown>): boolean {
+function rpcHttpStatus(cause: Record<string, unknown>): number | undefined {
   const data = cause.data;
   const nested = field(data, "error");
   return [
@@ -85,7 +94,10 @@ function rpcReports429(cause: Record<string, unknown>): boolean {
     field(data, "code"),
     field(nested, "code"),
     field(nested, "statusCode"),
-  ].some((status) => status === 429 || status === "429");
+    field(nested, "status"),
+  ]
+    .map((status) => httpStatusCode(typeof status === "number" ? String(status) : status))
+    .find((status) => status !== undefined);
 }
 
 /** Translate known categories without exposing arbitrary provider defect text. */
@@ -94,7 +106,8 @@ function causeDetails(
   knownOnly = false,
 ): {
   readonly message: string | undefined;
-  readonly usageLimit?: boolean;
+  readonly statusCode?: number;
+  readonly invalidSelection?: boolean;
 } {
   const seen = new Set<unknown>();
   let message: string | undefined;
@@ -112,13 +125,19 @@ function causeDetails(
         case "ContextHandoffBudgetError":
           return { message: new ContextHandoffBudgetError().message };
         case "ProviderCompactionUnsupportedError":
-        case "AcpModelSelectionError":
         case "ClaudeBackgroundWorkBlocksQueryReplacementError":
         case "ClaudeMcpRegistrationTimeoutError":
           return { message: stringField(cause, "message") };
+        case "AcpModelSelectionError":
+        case "ProviderModelOptionError":
+          return { message: stringField(cause, "message"), invalidSelection: true };
         case "CodexAppServerRequestError":
           if (record.operation === "receive-response") {
-            return { message: stringField(cause, "message"), usageLimit: rpcReports429(record) };
+            const statusCode = rpcHttpStatus(record);
+            return {
+              message: stringField(cause, "message"),
+              ...(statusCode === undefined ? {} : { statusCode }),
+            };
           }
           break;
         case "AcpRequestError": {
@@ -127,8 +146,9 @@ function causeDetails(
               errorMessage: record.errorMessage,
               data: record.data,
             });
-            if (rpcReports429(record) || classifyProviderFailure(detail, null) === "usage_limit")
-              return { message: detail, usageLimit: true };
+            const statusCode = rpcHttpStatus(record);
+            if (statusCode !== undefined) return { message: detail, statusCode };
+            if (classifyProviderFailure(detail, null) !== undefined) return { message: detail };
           }
           if (record.code === -32000)
             return {
@@ -318,6 +338,36 @@ const PROVIDER_BUSY =
 const OWN_ALLOWANCE =
   /usage limit|usageLimitExceeded|rate limit|too many requests|quota|per (?:minute|hour|day)|\b(?:daily|weekly|monthly|session|5 hour)\b|resets? (?:at|in|on)\b|\bupgrade\b|\bplan\b|\bcredits?\b|billing/iu;
 
+function httpStatusCode(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = /^(?:api_error_)?([45]\d{2})$/iu.exec(value);
+  return match === null ? undefined : Number(match[1]);
+}
+
+function providerHttpStatus(message: string, code: string | null): number | undefined {
+  return (
+    httpStatusCode(code) ??
+    httpStatusCode(message.trim()) ??
+    httpStatusCode(
+      /(?:\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?|API Error|error (?:code|response))[: =]*|"(?:status(?:Code)?|code)"\s*:\s*"?)([45]\d{2})\b|^([45]\d{2})[ :]/iu
+        .exec(message.trimStart())
+        ?.slice(1)
+        .find(Boolean),
+    )
+  );
+}
+
+const CONTEXT_LIMIT =
+  /\b(?:contextWindowExceeded|contextOverflowError|context(?: window| length)? (?:limit |length )?(?:exceeded|overflow)|(?:maximum|max) context length|(?:prompt|input|conversation) (?:is )?too long|prompt exceeds (?:the )?(?:model|maximum|context)|exceeds? (?:the )?(?:model'?s? )?(?:maximum |available )?context (?:window|limit|length))\b/iu;
+const CONNECTION_FAILURE =
+  /\b(?:ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|fetch failed|socket (?:hang up|timed out)|connection (?:failed|closed|reset|refused|timed out|error, send a message to continue retrying)|network error|(?:unable to connect to|can[’']t reach) (?:the )?API|(?:sign[ -]?in|auth(?:entication)?[ _-]refresh)(?: request)?[ _-](?:timed[ _-]out|timeout)|sent nothing for \d+ minutes?|(?:SSL|TLS)[^\n]{0,48}(?:hostname|certificate)|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|self[ -]signed certificate|certificate (?:verification failed|has expired|hostname mismatch))\b/iu;
+export function isProviderConnectionFailure(message: string, code: string | null): boolean {
+  return CONNECTION_FAILURE.test(`${code ?? ""} ${message}`);
+}
+
+const TECHNICAL_FAILURE =
+  /[\r\n]|(?:^|[\s:])(?:\{\s*"|\[\s*\{)|^\s*(?:[\w.-]*(?:Error|Exception)\s*:|(?:HTTP|API|RPC|[45]\d{2})\b|(?:internal|unknown) error[.!]?\s*$|request (?:failed|rejected)[.!]?\s*$|[\w.-]+[.!]?\s*$)/iu;
+
 /**
  * Capacity wording alone can describe a transient outage. The HTTP status
  * and native limit codes take precedence when classifying a failure.
@@ -342,14 +392,7 @@ function providerFailureTitle(failure: OrchestrationV2ProviderFailure): string {
 /** Classifies provider API text at the adapter boundary, before generic fallbacks hide it. */
 export function classifyProviderFailure(message: string, code: string | null, statusCode?: number) {
   const text = `${code ?? ""} ${message}`.replaceAll(/[_-]/gu, " ");
-  const status =
-    statusCode ??
-    Number(
-      /^(?:api_error_)?(401|402|403|429)$/u.exec(code ?? "")?.[1] ??
-        /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?|API Error|error (?:code|response))[: =]*(401|402|403|429)\b/iu.exec(
-          message,
-        )?.[1],
-    );
+  const status = statusCode ?? providerHttpStatus(message, code);
   if (
     status === 429 ||
     /^429\b/u.test(message.trimStart()) ||
@@ -440,6 +483,77 @@ export function isModelGoneFailure(
   return MODEL_GONE.test(`${failure.code ?? ""} ${failure.message}`);
 }
 
+function providerFailureSummary(
+  message: string,
+  code: string | null,
+  kind: OrchestrationV2ProviderFailureClass,
+  status: number | undefined,
+): string {
+  const text = `${code ?? ""} ${message}`.replaceAll(/[_-]/gu, " ");
+  switch (kind) {
+    case "usage_limit":
+      if (/\bavailable credits given your current in-flight requests\b/iu.test(message)) {
+        return "Other requests are using the available credits. Retry after they finish or add credits.";
+      }
+      if (
+        /\b(?:quota|budget|sessionBudgetExceeded|provider.go.limit|daily|weekly|monthly)\b/iu.test(
+          text,
+        )
+      ) {
+        return "The provider’s quota is exhausted, so wait for it to reset or choose another provider.";
+      }
+      return "The provider’s rate limit was reached, so wait before retrying.";
+    case "billing_error":
+      return "The provider’s spending limit or credit balance blocked this turn, so add credits or raise the limit before retrying.";
+    case "subscription_error":
+      return "Your plan does not include access to this model, so choose another model or change your plan.";
+    case "authentication_error":
+      if (message.startsWith("Claude could not authenticate.")) {
+        return "Claude could not sign you in, so run `claude auth login` or check your API key before retrying.";
+      }
+      if (/\bexpir(?:ed|ation)\b|\brevoked\b|oauth.{0,60}could not be refreshed/iu.test(text)) {
+        return "The provider’s sign-in expired, so sign in again and retry.";
+      }
+      return "The provider could not sign you in, so sign in again or check your API key before retrying.";
+    case "permission_error":
+      return "The provider denied access to this request, so check your account permissions before retrying.";
+  }
+  if (CONTEXT_LIMIT.test(text)) {
+    return "This conversation exceeds the model’s context limit, so shorten it or choose a model with a larger context window.";
+  }
+  if (isModelGoneFailure({ class: kind, message, code })) {
+    return "The provider reported an unknown model, so choose another model and retry.";
+  }
+  if (
+    /\b(?:safeguards flagged|flagged as potentially violating|violat\w* (?:our |the )?usage polic)/iu.test(
+      message,
+    )
+  ) {
+    return "The provider flagged this request under its usage policy, so revise it before retrying.";
+  }
+  if (kind === "transport_error" && /\bcertificate hostname mismatch\b/iu.test(message)) {
+    return "The certificate does not match the provider’s hostname. Check the provider URL and network connection.";
+  }
+  if (
+    CONNECTION_FAILURE.test(text) ||
+    (kind === "transport_error" && TECHNICAL_FAILURE.test(message))
+  ) {
+    return "The connection to the provider was interrupted, so retry the turn.";
+  }
+  if (
+    kind === "provider_error" &&
+    (status === 503 || status === 529 || isProviderBusyMessage(message))
+  ) {
+    return "The provider is temporarily unavailable, so retry in a moment.";
+  }
+  // An unrecognized failure that reads as a sentence is clearer in the provider's own words
+  // than a generic line with the real cause folded away.
+  if (!TECHNICAL_FAILURE.test(message)) return message;
+  return kind === "validation_error" || (status !== undefined && status < 500 && status !== 408)
+    ? "The provider rejected this request, so check the error details before retrying."
+    : "The provider could not complete this turn, so retry or open the error details.";
+}
+
 /** The action needed before an account can serve another run. */
 export function providerAccountFailureReason(kind: OrchestrationV2ProviderFailureClass) {
   switch (kind) {
@@ -473,6 +587,7 @@ const formatResetAt = Option.liftThrowable((resetAt: string) => {
 export function makeProviderFailure(input: {
   readonly cause?: unknown;
   readonly message?: string | undefined;
+  readonly summary?: string | undefined;
   readonly code?: string | null | undefined;
   readonly class?: OrchestrationV2ProviderFailureClass;
   readonly retryable?: boolean | null;
@@ -481,22 +596,41 @@ export function makeProviderFailure(input: {
 }): OrchestrationV2ProviderFailure {
   const details = input.cause == null ? undefined : causeDetails(input.cause);
   const rawMessage = input.message ?? details?.message ?? DEFAULT_PROVIDER_FAILURE_MESSAGE;
-  const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
+  const message =
+    boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH) ||
+    DEFAULT_PROVIDER_FAILURE_MESSAGE;
   const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   // Only API failures are inferred. Validation, transport and local startup
   // failures retain their own categories; arbitrary cause text stays private.
-  const failureClass =
-    details?.usageLimit || input.statusCode === 429
-      ? "usage_limit"
-      : input.class !== undefined &&
-          input.class !== "usage_limit" &&
-          input.class !== "transport_error" &&
-          input.class !== "validation_error" &&
-          input.class !== "unknown"
-        ? (classifyProviderFailure(message, code, input.statusCode) ?? input.class)
-        : (input.class ?? "unknown");
+  const status = input.statusCode ?? details?.statusCode ?? providerHttpStatus(rawMessage, code);
+  const connection = isProviderConnectionFailure(message, code);
+  let failureClass = input.class ?? "unknown";
+  if (details?.invalidSelection) {
+    failureClass = "validation_error";
+  } else if (status === 429) {
+    failureClass = "usage_limit";
+  } else if (
+    failureClass === "provider_error" ||
+    (connection && (failureClass === "transport_error" || failureClass === "unknown")) ||
+    providerAccountFailureReason(failureClass) !== undefined ||
+    (failureClass === "unknown" && details?.statusCode !== undefined)
+  ) {
+    failureClass = classifyProviderFailure(rawMessage, code, status) ?? failureClass;
+  }
+  const rejected =
+    /\b(?:invalid request|bad request|policy (?:block(?:ed)?|violation)|blocked by policy|request refused|refusal|content policy|safeguards flagged)\b/iu.test(
+      `${code ?? ""} ${message}`.replaceAll(/[_-]/gu, " "),
+    ) ||
+    (status !== undefined && status >= 400 && status < 500 && status !== 408);
+  const network =
+    !rejected &&
+    (failureClass === "provider_error" ||
+      failureClass === "transport_error" ||
+      failureClass === "unknown") &&
+    connection;
+  if (network) failureClass = "transport_error";
   const accountFailure = providerAccountFailureReason(failureClass) !== undefined;
   const usageLimit = failureClass === "usage_limit";
   // Only absolute, zoned timestamps identify a reset across server time zones.
@@ -504,18 +638,37 @@ export function makeProviderFailure(input: {
     input.resetAt ??
     (usageLimit
       ? /\bresets? at\s+(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}| UTC))\b/iu.exec(
-          message,
+          rawMessage,
         )?.[1]
       : undefined);
 
   const reset =
     (usageLimit || accountFailure) && resetAt != null ? formatResetAt(resetAt) : Option.none();
 
+  const summary =
+    input.summary === undefined
+      ? providerFailureSummary(message, code, failureClass, status)
+      : boundedText(input.summary, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
+  const contextLimit = CONTEXT_LIMIT.test(`${code ?? ""} ${rawMessage}`.replaceAll(/[_-]/gu, " "));
+  const retryable =
+    usageLimit ||
+    accountFailure ||
+    rejected ||
+    contextLimit ||
+    failureClass === "validation_error" ||
+    status === 404 ||
+    status === 501
+      ? false
+      : network
+        ? true
+        : (input.retryable ??
+          (status === 408 || (status !== undefined && status >= 500) ? true : null));
   return {
     class: failureClass,
-    message: message || DEFAULT_PROVIDER_FAILURE_MESSAGE,
+    message,
+    ...(summary.length > 0 && summary !== message ? { summary } : {}),
     code,
-    retryable: usageLimit || accountFailure ? false : (input.retryable ?? null),
+    retryable,
     ...(Option.isSome(reset) ? { resetAt: reset.value } : {}),
   };
 }
@@ -558,9 +711,7 @@ export function makeProviderFailureTurnItem(input: {
 }
 
 /**
- * Longest a turn may stay in provider retries before the adapter stops it as
- * failed. A hung Claude request can take many minutes per attempt, so counting
- * attempts alone never ends it.
+ * Codex bounds the whole retry window. Claude bounds silence since its latest attempt.
  */
 export const PROVIDER_RETRY_BUDGET_MS = 10 * 60 * 1000;
 

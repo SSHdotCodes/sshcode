@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import ExpoModulesCore
 import Security
 import UIKit
@@ -10,8 +11,13 @@ public final class T3NativeControlsModule: Module {
   private let presentationSources = T3PresentationSources()
   private var videoPresentation: T3NativeVideoPresentation?
   private var filePresentation: T3NativeFilePresentation?
+  private lazy var webSocketManager = T3WebSocketManager { [weak self] eventName, body in
+    self?.sendEvent(eventName, body)
+  }
 
   public func definition() -> ModuleDefinition {
+    Events("wsOpen", "wsMessage", "wsError", "wsClose")
+
     Constants {
       if #available(iOS 26.0, *) {
         return [
@@ -23,6 +29,78 @@ public final class T3NativeControlsModule: Module {
     View(T3LayoutMetricsView.self) {
       ViewName("LayoutMetrics")
       Events("onMetricsChange")
+    }
+
+    AsyncFunction("generateDpopKey") { () -> Data in
+      T3DpopKeys.generate()
+    }
+
+    AsyncFunction("dpopKeyMatches") { (privateKey: Data, publicKey: Data) -> Bool in
+      try T3DpopKeys.matches(privateKey: privateKey, publicKey: publicKey)
+    }
+
+    AsyncFunction("signDpop") { (privateKey: Data, signingInput: Data) -> Data in
+      try T3DpopKeys.sign(privateKey: privateKey, signingInput: signingInput)
+    }
+
+    // On the JS thread: a launch connect signs before the UI modules load. P-256 is well under 1 ms.
+    Function("dpopKeyMatchesSync") { (privateKey: Data, publicKey: Data) -> Bool in
+      try T3DpopKeys.matches(privateKey: privateKey, publicKey: publicKey)
+    }
+
+    Function("signDpopSync") { (privateKey: Data, signingInput: Data) -> Data in
+      try T3DpopKeys.sign(privateKey: privateKey, signingInput: signingInput)
+    }
+
+    Function("launchURLNow") { () -> String? in
+      T3LaunchState.shared.launchURLNow()
+    }
+
+    Function("isProtectedDataAvailableSync") { () -> Bool in
+      T3LaunchState.shared.isProtectedDataAvailableSync()
+    }
+
+    Function("wsConnect") { (url: URL, protocols: [String]) -> Int in
+      T3EarlySocket.shared.markJsActive()
+      return self.webSocketManager.startTask(url: url, protocols: protocols, headers: [:])
+    }
+
+    // The credential rides in the upgrade headers, so the app skips a ticket request.
+    Function("wsConnectWithHeaders") { (url: URL, protocols: [String], headers: [String: String]) -> Int in
+      T3EarlySocket.shared.markJsActive()
+      return self.webSocketManager.startTask(url: url, protocols: protocols, headers: headers)
+    }
+
+    Function("wsHasMatchingEarlySocket") { (url: String, protocols: [String], authorization: String?) -> Bool in
+      T3EarlySocket.shared.hasMatchingEarlySocket(url: url, protocols: protocols, authorization: authorization)
+    }
+
+    Function("wsClaimEarlyConnection") { (url: String, protocols: [String], headers: [String: String]) -> [String: Any]? in
+      self.webSocketManager.claimEarly(url: url, protocols: protocols, headers: headers)
+    }
+
+    Function("wsEarlyConnectionStatus") { () -> [String: Any] in
+      T3EarlySocket.shared.status()
+    }
+
+    Function("wsSetLaunchHint") { (hint: String) in
+      T3EarlySocket.saveHint(hint)
+    }
+
+    Function("wsForgetLaunchHint") { (environmentId: String) in
+      T3EarlySocket.forgetHint(environmentId: environmentId)
+    }
+
+    Function("wsSendText") { (id: Int, text: String) in
+      self.webSocketManager.sendText(id: id, text: text)
+    }
+
+    Function("wsSendBinary") { (id: Int, bytes: Uint8Array) in
+      self.webSocketManager.sendBinary(id: id, bytes: bytes)
+    }
+
+    Function("wsClose") { (id: Int, code: Int, reason: String) in
+      self.webSocketManager.close(id: id, code: code, reason: reason)
     }
 
     AsyncFunction("presentVideo") { (url: URL, title: String, sourceIdentifier: String, identifier: String, promise: Promise) in
@@ -53,6 +131,7 @@ public final class T3NativeControlsModule: Module {
     }.runOnQueue(.main)
 
     OnDestroy {
+      self.webSocketManager.invalidate()
       let presentation = self.videoPresentation
       let file = self.filePresentation
       DispatchQueue.main.async {
@@ -376,4 +455,313 @@ private func exportAttachmentVideo(from source: URL, preset: String) async throw
     "sizeBytes": size,
     "durationSeconds": duration.isFinite ? duration : 0,
   ]
+}
+
+/// P-256 keys for DPoP proofs, as 32-byte private scalars and 65-byte uncompressed public points.
+private enum T3DpopKeys {
+  /// The private scalar followed by the public point.
+  static func generate() -> Data {
+    let key = P256.Signing.PrivateKey()
+    return key.rawRepresentation + key.publicKey.x963Representation
+  }
+
+  static func matches(privateKey: Data, publicKey: Data) throws -> Bool {
+    try P256.Signing.PrivateKey(rawRepresentation: privateKey).publicKey.x963Representation == publicKey
+  }
+
+  /// ES256 over the JWS signing input, as the raw `r‖s` pair JWS uses.
+  static func sign(privateKey: Data, signingInput: Data) throws -> Data {
+    try P256.Signing.PrivateKey(rawRepresentation: privateKey).signature(for: signingInput).rawRepresentation
+  }
+}
+
+private final class T3WebSocketConnection {
+  let id: Int
+  var task: URLSessionWebSocketTask?
+  var finished = false
+  var requestedCloseCode: Int?
+  var failure: String?
+
+  init(id: Int) {
+    self.id = id
+  }
+}
+
+/// URLSession-backed WebSocket manager hosted on `T3NativeControls` so iOS gets
+/// permessage-deflate, upgrade headers with HTTP refusal status, and `T3EarlySocket` claim
+/// without adding a new pod or `.swift` file.
+private final class T3WebSocketManager: @unchecked Sendable {
+  private var connections: [Int: T3WebSocketConnection] = [:]
+  private var nextId = 1
+  private let lock = NSLock()
+  private var session: URLSession?
+  private let emitEvent: (String, [String: Any?]) -> Void
+  private let delegateQueue: OperationQueue = {
+    let queue = OperationQueue()
+    queue.maxConcurrentOperationCount = 1
+    return queue
+  }()
+
+  init(emitEvent: @escaping (String, [String: Any?]) -> Void) {
+    self.emitEvent = emitEvent
+  }
+
+  func startTask(url: URL, protocols: [String], headers: [String: String]) -> Int {
+    let connection = withLock { () -> T3WebSocketConnection in
+      let connection = T3WebSocketConnection(id: nextId)
+      nextId += 1
+      connections[connection.id] = connection
+      return connection
+    }
+    let session = withLock { () -> URLSession in
+      if let existing = self.session { return existing }
+      let created = makeSession()
+      self.session = created
+      return created
+    }
+    let task: URLSessionWebSocketTask
+    if headers.isEmpty {
+      task = protocols.isEmpty
+        ? session.webSocketTask(with: url)
+        : session.webSocketTask(with: url, protocols: protocols)
+    } else {
+      // A request-based task takes its subprotocols from this header, as Apple documents.
+      var request = URLRequest(url: url)
+      for (name, value) in headers {
+        request.setValue(value, forHTTPHeaderField: name)
+      }
+      if !protocols.isEmpty {
+        request.setValue(protocols.joined(separator: ", "), forHTTPHeaderField: "Sec-WebSocket-Protocol")
+      }
+      task = session.webSocketTask(with: request)
+    }
+    task.maximumMessageSize = 128 * 1024 * 1024
+    withLock { connection.task = task }
+    task.resume()
+    receive(on: connection, task: task)
+    return connection.id
+  }
+
+  func claimEarly(url: String, protocols: [String], headers: [String: String]) -> [String: Any]? {
+    // A DPoP proof differs on each mint, so the credential is the access token in this header.
+    let authorization = headers.first { $0.key.lowercased() == "authorization" }?.value
+    let connection = withLock { () -> T3WebSocketConnection in
+      let connection = T3WebSocketConnection(id: nextId)
+      nextId += 1
+      connections[connection.id] = connection
+      return connection
+    }
+    guard let snapshot = T3EarlySocket.shared.claim(
+      url: url,
+      protocols: protocols,
+      authorization: authorization,
+      sink: { [weak self] event in
+        guard let self else { return }
+        switch event {
+        case .open:
+          self.didOpen(connection: connection)
+        case .message(.string(let text)):
+          self.emitEvent("wsMessage", ["id": connection.id, "text": text])
+        case .message(.data(let data)):
+          self.emitEvent("wsMessage", ["id": connection.id, "data": data])
+        case .message:
+          break
+        case .receiveFailed(let task, let error):
+          self.fail(connection, task: task, error: error)
+        case .closed(let code, let reason):
+          self.didClose(connection: connection, code: code, reason: reason)
+        case .completed(let task, let error):
+          self.didComplete(connection: connection, task: task, error: error)
+        }
+      }
+    ) else {
+      withLock { _ = connections.removeValue(forKey: connection.id) }
+      return nil
+    }
+    withLock {
+      if snapshot.alreadyClosed {
+        connection.finished = true
+        connections.removeValue(forKey: connection.id)
+      } else if !connection.finished {
+        connection.task = snapshot.task
+      }
+    }
+    var result: [String: Any] = [
+      "id": connection.id,
+      "alreadyOpen": snapshot.alreadyOpen,
+      "alreadyClosed": snapshot.alreadyClosed,
+      "sentBootstrapFrames": snapshot.sentBootstrapFrames,
+      "sentBootstrapFramePayloads": snapshot.sentBootstrapFramePayloads,
+      "bufferedMessages": snapshot.bufferedMessages.map(\.dictionary),
+      "bufferOverflowed": snapshot.bufferOverflowed,
+    ]
+    if let closeCode = snapshot.closeCode {
+      result["closeCode"] = closeCode
+    }
+    if let closeReason = snapshot.closeReason {
+      result["closeReason"] = closeReason
+    }
+    return result
+  }
+
+  func sendText(id: Int, text: String) {
+    guard let connection = connection(id), let task = withLock({ connection.task }) else { return }
+    task.send(.string(text)) { [weak self] error in
+      if let error { self?.fail(connection, task: task, error: error) }
+    }
+  }
+
+  func sendBinary(id: Int, bytes: Uint8Array) {
+    guard let connection = connection(id), let task = withLock({ connection.task }) else { return }
+    let data = Data(bytes: bytes.rawPointer, count: bytes.byteLength)
+    task.send(.data(data)) { [weak self] error in
+      if let error { self?.fail(connection, task: task, error: error) }
+    }
+  }
+
+  func close(id: Int, code: Int, reason: String) {
+    guard let connection = connection(id) else { return }
+    let closeCode = URLSessionWebSocketTask.CloseCode(rawValue: code)
+      .flatMap { $0 == .invalid ? nil : $0 } ?? .normalClosure
+    let task = withLock { () -> URLSessionWebSocketTask? in
+      connection.requestedCloseCode = closeCode.rawValue
+      return connection.task
+    }
+    task?.cancel(with: closeCode, reason: reason.isEmpty ? nil : reason.data(using: .utf8))
+  }
+
+  func invalidate() {
+    let (tasks, existingSession) = withLock { () -> ([URLSessionWebSocketTask], URLSession?) in
+      let tasks = connections.values.compactMap(\.task)
+      connections.removeAll()
+      let existingSession = session
+      session = nil
+      return (tasks, existingSession)
+    }
+    tasks.forEach { $0.cancel() }
+    T3EarlySocket.shared.invalidateOnModuleDestroy()
+    existingSession?.invalidateAndCancel()
+  }
+
+  private func makeSession() -> URLSession {
+    let configuration = URLSessionConfiguration.default
+    // Dev clients register URLProtocol classes that intercept the upgrade and drop the socket.
+    configuration.protocolClasses = []
+    return URLSession(
+      configuration: configuration,
+      delegate: T3WebSocketSessionDelegate(manager: self),
+      delegateQueue: delegateQueue
+    )
+  }
+
+  private func connection(_ id: Int) -> T3WebSocketConnection? {
+    withLock { connections[id] }
+  }
+
+  private func connection(for task: URLSessionTask) -> T3WebSocketConnection? {
+    withLock { connections.values.first { $0.task === task } }
+  }
+
+  private func withLock<T>(_ body: () -> T) -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return body()
+  }
+
+  private func receive(on connection: T3WebSocketConnection, task: URLSessionWebSocketTask) {
+    task.receive { [weak self] result in
+      guard let self else { return }
+      switch result {
+      case .success(.string(let text)):
+        self.emitEvent("wsMessage", ["id": connection.id, "text": text])
+        self.receive(on: connection, task: task)
+      case .success(.data(let data)):
+        self.emitEvent("wsMessage", ["id": connection.id, "data": data])
+        self.receive(on: connection, task: task)
+      case .success:
+        self.receive(on: connection, task: task)
+      case .failure(let error):
+        self.fail(connection, task: task, error: error)
+      }
+    }
+  }
+
+  /// Every ending is reported once, from the delegate. A receive or send failure on a task that is
+  /// still running gets no delegate callback until it is cancelled.
+  private func fail(_ connection: T3WebSocketConnection, task: URLSessionWebSocketTask, error: Error) {
+    let live = withLock { () -> Bool in
+      guard !connection.finished else { return false }
+      if connection.failure == nil { connection.failure = error.localizedDescription }
+      return true
+    }
+    guard live, task.state == .running else { return }
+    task.cancel()
+  }
+
+  fileprivate func didOpen(task: URLSessionWebSocketTask) {
+    guard let connection = connection(for: task) else { return }
+    didOpen(connection: connection)
+  }
+
+  private func didOpen(connection: T3WebSocketConnection) {
+    emitEvent("wsOpen", ["id": connection.id])
+  }
+
+  fileprivate func didClose(task: URLSessionWebSocketTask, code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    guard let connection = connection(for: task) else { return }
+    didClose(connection: connection, code: code, reason: reason)
+  }
+
+  private func didClose(connection: T3WebSocketConnection, code: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    finish(connection, code: code.rawValue, reason: reason.flatMap { String(data: $0, encoding: .utf8) } ?? "", clean: true)
+  }
+
+  fileprivate func didComplete(task: URLSessionTask, error: Error?) {
+    guard let connection = connection(for: task) else { return }
+    didComplete(connection: connection, task: task, error: error)
+  }
+
+  private func didComplete(connection: T3WebSocketConnection, task: URLSessionTask?, error: Error?) {
+    let (requested, failure) = withLock { (connection.requestedCloseCode, connection.failure) }
+    if requested == nil, let message = failure ?? error?.localizedDescription {
+      // A refused upgrade keeps the server's answer, so the app can tell it from a network failure.
+      if let status = (task?.response as? HTTPURLResponse)?.statusCode, status != 101 {
+        emitEvent("wsError", ["id": connection.id, "message": message, "status": status])
+      } else {
+        emitEvent("wsError", ["id": connection.id, "message": message])
+      }
+    }
+    finish(connection, code: requested ?? (error == nil && failure == nil ? 1005 : 1006), reason: "", clean: requested != nil)
+  }
+
+  private func finish(_ connection: T3WebSocketConnection, code: Int, reason: String, clean: Bool) {
+    let first = withLock { () -> Bool in
+      if connection.finished { return false }
+      connection.finished = true
+      connections.removeValue(forKey: connection.id)
+      return true
+    }
+    guard first else { return }
+    emitEvent("wsClose", ["id": connection.id, "code": code, "reason": reason, "wasClean": clean])
+  }
+}
+
+private final class T3WebSocketSessionDelegate: NSObject, URLSessionWebSocketDelegate {
+  weak var manager: T3WebSocketManager?
+
+  init(manager: T3WebSocketManager) {
+    self.manager = manager
+  }
+
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+    manager?.didOpen(task: webSocketTask)
+  }
+
+  func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    manager?.didClose(task: webSocketTask, code: closeCode, reason: reason)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    manager?.didComplete(task: task, error: error)
+  }
 }

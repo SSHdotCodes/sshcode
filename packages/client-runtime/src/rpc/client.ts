@@ -7,11 +7,15 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
+import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -314,6 +318,106 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
   /** Called after subscription setup, immediately before starting the stream. */
   readonly onSubscribe?: () => void;
+  /** Start subscribing while the socket is synchronizing initial config, before `session` publishes. */
+  readonly includeOpeningSession?: boolean;
+  /**
+   * With `includeOpeningSession`, holds what an opening session sends until `session`
+   * publishes it. For a caller that does not check the session's config itself.
+   */
+  readonly holdUntilPublished?: boolean;
+}
+
+/**
+ * Lets nothing from an opening session through before the supervisor publishes
+ * it, so a session that fails validation never reaches cached state.
+ *
+ * Keeps draining upstream while waiting for publication: Effect's RPC socket
+ * reader delivers chunks into each stream's bounded queue on its single read
+ * loop, so stalling an opening subscription before `subscribeServerConfig`
+ * arrives deadlocks the entire socket (including config snapshot and pongs).
+ */
+function holdUntilPublished<A, E>(
+  published: SubscriptionRef.SubscriptionRef<Option.Option<RpcSession>>,
+  session: RpcSession,
+  stream: Stream.Stream<A, E>,
+): Stream.Stream<A, E> {
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      const current = yield* SubscriptionRef.get(published);
+      if (Option.isSome(current) && current.value === session) {
+        return stream;
+      }
+
+      const pull = yield* Stream.toPull(stream);
+      const buffered: Array<Arr.NonEmptyReadonlyArray<A>> = [];
+      let bufferedIndex = 0;
+      let terminal: Cause.Cause<E | Cause.Done> | undefined;
+      let drainerDone = false;
+      const released = yield* Deferred.make<void>();
+
+      yield* SubscriptionRef.changes(published).pipe(
+        Stream.filter((next) => Option.isSome(next) && next.value === session),
+        Stream.runHead,
+        Effect.andThen(Deferred.succeed(released, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      const drainer = yield* Effect.gen(function* () {
+        while (!Deferred.isDoneUnsafe(released)) {
+          const exit = yield* Effect.exit(pull);
+          if (Exit.isSuccess(exit)) {
+            buffered.push(exit.value);
+          } else {
+            terminal = exit.cause;
+            return;
+          }
+        }
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            drainerDone = true;
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      const takeBuffered = (): Arr.NonEmptyReadonlyArray<A> | undefined => {
+        if (bufferedIndex >= buffered.length) return undefined;
+        const next = buffered[bufferedIndex]!;
+        bufferedIndex += 1;
+        if (bufferedIndex === buffered.length) {
+          buffered.length = 0;
+          bufferedIndex = 0;
+        }
+        return next;
+      };
+
+      return Stream.fromPull(
+        Effect.succeed(
+          Effect.gen(function* () {
+            if (!Deferred.isDoneUnsafe(released)) {
+              yield* Deferred.await(released);
+            }
+            const next = takeBuffered();
+            if (next !== undefined) {
+              return next;
+            }
+            if (!drainerDone) {
+              yield* Fiber.join(drainer);
+              const drained = takeBuffered();
+              if (drained !== undefined) {
+                return drained;
+              }
+            }
+            if (terminal !== undefined) {
+              return yield* Effect.failCause(terminal);
+            }
+            return yield* pull;
+          }),
+        ),
+      );
+    }),
+  );
 }
 
 export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
@@ -333,7 +437,26 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
     Effect.gen(function* () {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
       const observer = yield* EnvironmentRpcSubscriptionObserver;
-      const sessionChanges = SubscriptionRef.changes(supervisor.session);
+      const openingSession =
+        options?.includeOpeningSession === true ? supervisor.openingSession : undefined;
+      const readSession = () =>
+        openingSession === undefined
+          ? SubscriptionRef.get(supervisor.session)
+          : SubscriptionRef.get(supervisor.session).pipe(
+              Effect.filterOrElse(Option.isSome, () => SubscriptionRef.get(openingSession)),
+            );
+      const sessionChanges =
+        openingSession === undefined
+          ? SubscriptionRef.changes(supervisor.session)
+          : Stream.merge(
+              SubscriptionRef.changes(supervisor.session),
+              SubscriptionRef.changes(openingSession),
+            ).pipe(
+              Stream.mapEffect(readSession),
+              Stream.changesWith(
+                (previous, next) => Option.getOrNull(previous) === Option.getOrNull(next),
+              ),
+            );
       let lastSubscribedAtMs = Number.NEGATIVE_INFINITY;
       const sessions =
         options?.resubscribe === undefined
@@ -346,7 +469,7 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
                     Effect.map((now) => now - lastSubscribedAtMs >= RESUBSCRIBE_SETTLE_MS),
                   ),
                 ),
-                Stream.mapEffect(() => SubscriptionRef.get(supervisor.session)),
+                Stream.mapEffect(readSession),
               ),
             );
       return sessions.pipe(
@@ -379,7 +502,13 @@ export function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTa
                         input,
                       });
                       if (options?.onSubscribe) yield* Effect.sync(options.onSubscribe);
-                      const stream = mapStream(session, method(input)).pipe(
+                      const sent = Stream.suspend(() => method(input));
+                      const stream = mapStream(
+                        session,
+                        options?.holdUntilPublished === true
+                          ? holdUntilPublished(supervisor.session, session, sent)
+                          : sent,
+                      ).pipe(
                         Stream.onFirst(() =>
                           Effect.sync(() => {
                             expectedFailureRetries = 0;

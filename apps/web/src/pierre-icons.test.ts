@@ -8,6 +8,12 @@ import {
 } from "./pierre-icons";
 
 describe("Pierre file icons", () => {
+  it.each(["constructor", "__proto__"])("names %s fences as an ordinary file extension", (id) => {
+    const fileName = syntheticFileNameForLanguageId(id);
+    assert.equal(fileName, `file.${id}`);
+    assert.equal(resolvePierreIconForEntry(fileName, "file")?.token, "default");
+    assert.isFalse(hasSpecificPierreIconForFileName(fileName));
+  });
   it("uses detected types for extensionless files while keeping known filename icons", () => {
     assert.equal(
       resolvePierreIconForEntry("custom-script", "file", "text/x-python")?.token,

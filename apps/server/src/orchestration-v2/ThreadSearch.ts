@@ -548,9 +548,15 @@ export const make = Effect.gen(function* () {
         semanticMatches,
         keyword.matches.length + semanticMatches.length,
       ).map((match) => {
-        // Ranking belongs to the chat. Keep its topic match when fusion picks a different excerpt.
-        const about = keywordById.get(match.threadId)?.about;
-        return about === undefined || match.about === about ? match : { ...match, about };
+        // Ranking belongs to the chat even when fusion selects a different excerpt.
+        const keywordMatch = keywordById.get(match.threadId);
+        return keywordMatch && keywordMatch !== match
+          ? {
+              ...match,
+              about: keywordMatch.about ?? false,
+              matchStrength: keywordMatch.matchStrength ?? 1,
+            }
+          : match;
       });
       return {
         ...keyword,

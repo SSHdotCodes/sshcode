@@ -29,6 +29,46 @@ export function isReasoningOptionId(id: string): boolean {
   return REASONING_SELECT_IDS.has(id);
 }
 
+const THINKING_LEVELS = [
+  "off",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+
+export function isThinkingLevel(value: string): boolean {
+  return THINKING_LEVELS.includes(value);
+}
+
+/** Order advertised choices by the fallback policy for a saved thinking level. */
+export function thinkingLevelCandidates(requested: string, supported: readonly string[]): string[] {
+  const index = THINKING_LEVELS.indexOf(requested);
+  const ranked: string[] = [];
+  if (index >= 0) {
+    for (let lower = index - 1; lower >= 0; lower--) ranked.push(THINKING_LEVELS[lower]!);
+    ranked.push(...THINKING_LEVELS.slice(index + 1));
+  }
+  // Turning thinking off is never a fallback for a level that asked for some.
+  const offLevels = ["off", "none"];
+  const allowOff = offLevels.includes(requested);
+  return [...new Set([requested, ...ranked, ...supported])].filter(
+    (level) => supported.includes(level) && (allowOff || !offLevels.includes(level)),
+  );
+}
+
+export function thinkingFallbackNotice(
+  requested: string,
+  actual: string | undefined,
+  harness: string,
+) {
+  return `Thinking level ${requested} isn't available on ${harness} here. Using ${actual ?? "the session default"}.`;
+}
+
 /** The model's reasoning control: a known effort id, or a select marked as reasoning. */
 export function isReasoningSelectDescriptor(
   descriptor: ProviderOptionDescriptor,
@@ -139,13 +179,8 @@ function canonicalModelSelectionOptions(
         selection.value,
       ],
     ),
-    (
-      [leftId, leftValue]: readonly [id: string, value: string | boolean],
-      [rightId, rightValue]: readonly [id: string, value: string | boolean],
-    ) => {
-      const idOrder = leftId.localeCompare(rightId);
-      return idOrder !== 0 ? idOrder : String(leftValue).localeCompare(String(rightValue));
-    },
+    // Stable sort: readers use the first entry for an id, so same-id order must survive.
+    ([leftId], [rightId]) => (leftId < rightId ? -1 : leftId > rightId ? 1 : 0),
   );
 }
 

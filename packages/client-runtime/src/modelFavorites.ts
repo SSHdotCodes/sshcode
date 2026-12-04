@@ -10,8 +10,10 @@ type ModelFavorite = typeof ModelFavoriteSchema.Type;
 
 type FavoriteConfig = Pick<ServerConfig, "providers" | "settings">;
 
-export function favoriteIdentity(driver: string, model: string): string {
-  return JSON.stringify([driver, model]);
+export function favoriteIdentity(driver: string, model: string, instanceId?: string): string {
+  // ACP registry agents are separate harnesses (e.g. Devin vs Goose), not plans of one provider.
+  const scope = driver === "acpRegistry" && instanceId ? instanceId : driver;
+  return JSON.stringify([scope, model]);
 }
 
 export function favoritesByIdentity(
@@ -37,7 +39,7 @@ export function favoritesByIdentity(
       const driver =
         drivers.get(favorite.provider) ?? settings.providerInstances[favorite.provider]?.driver;
       // Older favorites used the driver's default instance id, which equals the driver slug.
-      const key = favoriteIdentity(driver ?? favorite.provider, favorite.model);
+      const key = favoriteIdentity(driver ?? favorite.provider, favorite.model, favorite.provider);
       const source = { environmentId, favorite };
       const matches = byIdentity.get(key);
       if (matches) matches.push(source);
@@ -64,7 +66,13 @@ export function favoriteModelOptions<T extends FavoriteOption>(
   const rank = new Map([...favorites.keys()].map((key, index) => [key, index]));
   return options
     .flatMap((option, index) => {
-      const saved = rank.get(favoriteIdentity(option.providerDriver, option.selection.model));
+      const saved = rank.get(
+        favoriteIdentity(
+          option.providerDriver,
+          option.selection.model,
+          option.selection.instanceId,
+        ),
+      );
       return saved === undefined ? [] : [{ option, saved, index }];
     })
     .sort((left, right) => left.saved - right.saved || left.index - right.index)
@@ -85,7 +93,7 @@ export function planModelFavoriteToggle(input: {
   if (!currentSettings) return patches;
   const { instanceId: provider, model } = option.selection;
   const matches = favoritesByIdentity(configs, pickerEnvironmentId, legacyFavorites).get(
-    favoriteIdentity(option.providerDriver, model),
+    favoriteIdentity(option.providerDriver, model, provider),
   );
   const changes = new Map<EnvironmentId, Array<ModelFavorite & { favorite: boolean }>>();
   const favorite = input.favorite ?? matches === undefined;

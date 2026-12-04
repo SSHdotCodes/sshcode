@@ -11,7 +11,6 @@ import {
   projectionFor,
 } from "../shared.ts";
 
-const AUTH_ERROR_TEXT = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
 const AUTH_FAILURE_TEXT =
   "Claude could not authenticate. For subscription login, run `claude auth login` on this environment's machine, then send your message again. For API-key authentication, check this instance's configured credentials.";
 
@@ -53,13 +52,11 @@ export function assertClaudeResultIsErrorOutput(
   assert.equal(errorItem.failure.code, "api_error_401");
   assert.equal(errorItem.failure.class, "authentication_error");
 
-  // The SDK's synthetic assistant message still surfaces as ordinary
-  // assistant text (that is what the stream contained), but the error text
-  // must not be duplicated a second time via the result-text fallback.
+  // The terminal error item carries the SDK authentication failure once.
   const run1AssistantTexts = projection.turnItems.flatMap((item) =>
     item.runId === failedRun?.id && item.type === "assistant_message" ? [item.text] : [],
   );
-  assert.deepEqual(run1AssistantTexts, [AUTH_ERROR_TEXT]);
+  assert.deepEqual(run1AssistantTexts, []);
 
   // The failed turn must not poison the thread: the follow-up run reuses the
   // same open query and completes.

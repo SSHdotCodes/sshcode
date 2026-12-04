@@ -1425,7 +1425,7 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         displayName: "Devin",
         enabled: true,
         environment: [{ name: "XDG_CACHE_HOME", value: directory, sensitive: false }],
-        config: decodeSettings({ agentId: "devin" }),
+        config: decodeSettings({ source: "local", commandPath: "devin", agentId: "devin" }),
       }).pipe(
         Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
           ...catalogWithInspection({
@@ -1616,6 +1616,74 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
     );
   });
 
+  it.effect("reads the MiniMax plan's windows with the key the instance signs in with", () => {
+    const calls: Array<string | null> = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      expect(String(input)).toBe("https://www.minimax.io/v1/token_plan/remains");
+      expect(init?.redirect).toBe("error");
+      calls.push(new Headers(init?.headers).get("authorization"));
+      return Response.json({
+        model_remains: [
+          {
+            model_name: "general",
+            start_time: 1796332946029,
+            end_time: 1796350946029,
+            current_interval_remaining_percent: 80,
+            weekly_start_time: 1796332946029,
+            weekly_end_time: 1796937746029,
+            current_weekly_remaining_percent: 95,
+          },
+        ],
+        base_resp: { status_code: 0, status_msg: "success" },
+      });
+    };
+    return Effect.gen(function* () {
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: ProviderInstanceId.make("acpRegistry_minimax"),
+        displayName: "MiniMax Code",
+        enabled: true,
+        environment: [{ name: "MCODE_PROVIDER_API_KEY", value: "fake-plan-key", sensitive: true }],
+        config: decodeSettings({ agentId: "minimax-code" }),
+      });
+      const pending = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter(({ usageLimits }) => usageLimits?.windows.length === 2),
+        Stream.runHead,
+        Effect.map((snapshot) => Option.getOrThrow(snapshot).usageLimits),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const current = (yield* instance.snapshot.getSnapshot).usageLimits;
+      const live = current?.windows.length === 2 ? current : yield* Fiber.join(pending);
+      expect(live?.windows.map(({ id, kind, usedPercent }) => ({ id, kind, usedPercent }))).toEqual(
+        [
+          { id: "general:session", kind: "session", usedPercent: 20 },
+          { id: "general:weekly", kind: "weekly", usedPercent: 5 },
+        ],
+      );
+      expect(calls).toEqual(["Bearer fake-plan-key"]);
+      // Its data folder is SSHCode's own, with data contribution off before mcode first runs.
+      const host = yield* ProviderHost.ProviderHost;
+      const fs = yield* FileSystem.FileSystem;
+      expect(
+        yield* fs.readFileString(
+          `${host.paths.stateDir}/minimax-code/acpRegistry_minimax/config.yaml`,
+        ),
+      ).toBe("dataContribution:\n  enabled: false\n");
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provide(TestProviderHost.layer({ runBackgroundWork: false })),
+      Effect.provideService(
+        AcpRegistrySupport.AcpRegistryCatalog,
+        catalogWithInspection({
+          agentId: "minimax-code",
+          version: "0.8.2",
+          distribution: "npx",
+          status: "missing_runner",
+          runner: "npx",
+        }),
+      ),
+    );
+  });
+
   it.effect("reports the Mistral key requirement without making a billing request", () =>
     Effect.gen(function* () {
       const instance = yield* AcpRegistryDriver.create({
@@ -1623,7 +1691,11 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
         displayName: "Mistral Vibe",
         enabled: true,
         environment: [{ name: "MISTRAL_API_KEY", value: "", sensitive: true }],
-        config: decodeSettings({ agentId: "mistral-vibe" }),
+        config: decodeSettings({
+          source: "local",
+          commandPath: "vibe-acp",
+          agentId: "mistral-vibe",
+        }),
       });
       const pending = yield* instance.snapshot.streamChanges.pipe(
         Stream.filter((snapshot) => snapshot.usageLimits?.requiredApiKey !== undefined),

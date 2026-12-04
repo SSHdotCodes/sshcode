@@ -19,6 +19,12 @@ import { EnvironmentRpcUnavailableError, request } from "../rpc/client.ts";
 import { arrayElementsEqual } from "./entities.ts";
 import { createEnvironmentQueryAtomFamily } from "./runtime.ts";
 import type { EnvironmentShellState } from "./shell.ts";
+import {
+  applyThreadDecoration,
+  omittedShellDecorations,
+  omittedShellDecorationSequence,
+  type OmittedShellDecorations,
+} from "./shellReducer.ts";
 
 const FamilyKeyJson = Schema.fromJsonString(Schema.Tuple([EnvironmentId, Schema.NullOr(ThreadId)]));
 const decodeFamilyKey = Schema.decodeSync(FamilyKeyJson);
@@ -67,6 +73,25 @@ export function threadFamilyRowsMissingFromShell(input: {
   return Array.from(missing.values(), ({ thread }) => thread);
 }
 
+const familyReadDecorationSeq = new WeakMap<OrchestrationV2ThreadFamily, number>();
+
+function applyOmittedDecorationsToFamily(
+  family: OrchestrationV2ThreadFamily,
+  decorations: OmittedShellDecorations,
+  startedAtSequence: number,
+): OrchestrationV2ThreadFamily {
+  if (decorations.sequence <= startedAtSequence || family.threads.length === 0) return family;
+  let changed = false;
+  const threads = family.threads.map((thread) => {
+    const entry = decorations.entries.get(thread.id);
+    if (entry === undefined || entry.sequence <= startedAtSequence) return thread;
+    const patched = applyThreadDecoration(thread, entry.thread);
+    if (patched !== thread) changed = true;
+    return patched;
+  });
+  return changed ? { ...family, threads } : family;
+}
+
 /**
  * Shells that omit idle subagent children (`omitIdleSubagents`) leave those rows to thread
  * families: the active subagent tree that shares a thread's `lineage.rootThreadId`. A view, or a
@@ -87,20 +112,37 @@ export function createThreadFamilyAtoms<R, ER, E>(
       Atom.withLabel(`environment-shell-generation:${environmentId}`),
     ),
   );
+  const omittedDecorationsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const state = shellStateValue(get(shellStateAtom(environmentId)));
+      return omittedShellDecorations(state ? Option.getOrNull(state.snapshot) : null);
+    }).pipe(Atom.withLabel(`environment-shell-omitted-decorations:${environmentId}`)),
+  );
 
   // The generation is part of the key, so a read from before the latest authoritative snapshot is
-  // never used again, even while a new read is pending or failed.
+  // never used again, even while a new read is pending or failed. Incremental reconnects reuse a
+  // settled read in the same shell generation; shell deltas and omitted decoration patches keep
+  // rows current without re-fetching the entire family on every socket blip.
   const familyQueryAtom = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:orchestration:thread-family",
     staleTimeMs: Number.POSITIVE_INFINITY,
     // Family mounts and missing-ancestor recovery own their failure retries.
     revalidateOnMount: false,
+    // Only skip reconnect revalidation when the server advertises a decoration journal
+    // (`decorationCursor`), so older servers without it still refresh omitted rows.
+    revalidateOnReconnect: ({ environmentId, registry }) => {
+      const state = shellStateValue(registry.get(shellStateAtom(environmentId)));
+      return Option.getOrNull(state?.snapshot ?? Option.none())?.decorationCursor !== undefined
+        ? "never"
+        : "always";
+    },
     idleTtlMs: 60_000,
     execute: Effect.fn("ThreadFamilies.read")(function* (input: {
       readonly threadId: ThreadId | null;
       readonly generation: number;
     }) {
       const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+      const registry = yield* AtomRegistry.AtomRegistry;
       const session = yield* SubscriptionRef.get(supervisor.session);
       if (Option.isNone(session)) {
         return yield* new EnvironmentRpcUnavailableError({
@@ -108,6 +150,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
           message: "The environment has no session.",
         });
       }
+      const currentShell = shellStateValue(
+        registry.get(shellStateAtom(supervisor.target.environmentId)),
+      );
+      const startedAtDecorationSeq = omittedShellDecorationSequence(
+        currentShell ? Option.getOrNull(currentShell.snapshot) : null,
+      );
       // A config failure fails the read: an empty family would read as "the thread is gone".
       const config = yield* session.value.initialConfig;
       // Servers without families send every child in the shell, so absent means gone.
@@ -115,10 +163,12 @@ export function createThreadFamilyAtoms<R, ER, E>(
       if (input.threadId === null && config.shellAppOwnedSubagentOmission !== true) {
         return EMPTY_FAMILY;
       }
-      return yield* request(
+      const family = yield* request(
         ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
         input.threadId === null ? { all: true } : { threadId: input.threadId },
       );
+      familyReadDecorationSeq.set(family, startedAtDecorationSeq);
+      return family;
     }),
   });
   const queryFor = (environmentId: EnvironmentId, threadId: ThreadId | null, generation: number) =>
@@ -128,9 +178,18 @@ export function createThreadFamilyAtoms<R, ER, E>(
     const [environmentId, threadId] = decodeFamilyKey(key);
     return Atom.make((get) => {
       const generation = get(generationAtom(environmentId));
-      return generation === 0
-        ? AWAITING_AUTHORITATIVE_SHELL
-        : get(queryFor(environmentId, threadId, generation));
+      if (generation === 0) return AWAITING_AUTHORITATIVE_SHELL;
+      const result = get(queryFor(environmentId, threadId, generation));
+      const decorations = get(omittedDecorationsAtom(environmentId));
+      if (decorations === undefined || !AsyncResult.isSuccess(result)) return result;
+      const startedAtSeq = familyReadDecorationSeq.get(result.value) ?? 0;
+      const patched = applyOmittedDecorationsToFamily(result.value, decorations, startedAtSeq);
+      return patched === result.value
+        ? result
+        : AsyncResult.success(patched, {
+            waiting: result.waiting,
+            timestamp: result.timestamp,
+          });
     }).pipe(Atom.withLabel(`environment-thread-family:${key}`));
   });
   const familyKey = (environmentId: EnvironmentId, threadId: ThreadId | null) =>

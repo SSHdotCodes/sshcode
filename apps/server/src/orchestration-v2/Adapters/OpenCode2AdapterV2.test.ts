@@ -336,6 +336,7 @@ const colorForm = {
 const resumed = (
   entries: ReadonlyArray<ProviderReplayEntry>,
   options?: {
+    readonly variants?: string[];
     readonly external?: boolean;
     readonly supervised?: boolean;
     readonly replayGate?: ProviderReplayGate;
@@ -344,7 +345,19 @@ const resumed = (
   Effect.gen(function* () {
     const runtime = yield* openCode2ReplayRuntime(
       withInstructions([
-        ...opening,
+        ...opening.slice(0, 2),
+        reply(
+          "model.list",
+          options?.variants
+            ? {
+                ...modelCatalog,
+                data: modelCatalog.data.map((model) => ({
+                  ...model,
+                  variants: options.variants!.map((id) => ({ id })),
+                })),
+              }
+            : modelCatalog,
+        ),
         out("session.get", { sessionID: SESSION }),
         replyData("session.get", sessionInfo()),
         ...noOpenRequests,
@@ -552,6 +565,42 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         }),
       );
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["high", "ultra"])("runs at the supported OpenCode variant for %s", (value) =>
+    Effect.gen(function* () {
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.switchModel", {
+            sessionID: SESSION,
+            model: { providerID: "opencode", id: "big-pickle", variant: "high" },
+          }),
+          reply("session.switchModel", null),
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { variants: ["low", "high"] },
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(
+        turnInput(thread, { ...bigPickle, options: [{ id: "variant", value }] }),
+      );
+      const all = yield* Fiber.join(events);
+      assert.isTrue(
+        all.some((event) => event.type === "turn.terminal" && event.status === "completed"),
+      );
+      assert.lengthOf(
+        all.filter(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+        ),
+        value === "high" ? 0 : 1,
+      );
     }).pipe(Effect.scoped),
   );
 

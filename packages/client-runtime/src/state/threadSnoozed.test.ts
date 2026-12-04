@@ -4,12 +4,10 @@ import { TurnId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
-  canSnooze,
   effectiveSnoozed,
   hasQueuedTurnStart,
   resolveSnoozePresets,
   snoozeWakeLabel,
-  threadRaisedHandWhileSnoozed,
   threadWokeAt,
   type ThreadSnoozeShell,
 } from "./threadSettled.ts";
@@ -85,133 +83,18 @@ describe("effectiveSnoozed", () => {
     expect(effectiveSnoozed(makeShell({ snoozedUntil: "not-a-date" }), { now: NOW })).toBe(false);
   });
 
-  it("wakes early when the agent is blocked on the user", () => {
-    expect(
-      effectiveSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, pending: "approval" }), {
-        now: NOW,
-      }),
-    ).toBe(false);
-    expect(
-      effectiveSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, pending: "user-input" }), {
-        now: NOW,
-      }),
-    ).toBe(false);
-  });
-
-  it("wakes early on a failure that happened after the snooze", () => {
-    // makeShell stamps session.updatedAt at 11:00, after SNOOZED_AT (9:00).
-    expect(
-      effectiveSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "error" }), {
-        now: NOW,
-      }),
-    ).toBe(false);
-  });
-
-  it("stays snoozed when the failure predates the snooze — the user saw it", () => {
-    expect(
-      effectiveSnoozed(
-        makeShell({
-          snoozedUntil: FUTURE_WAKE,
-          sessionStatus: "error",
-          // Snoozed AFTER the error's status edge.
-          snoozedAt: "2026-04-10T11:30:00.000Z",
-        }),
-        { now: NOW },
-      ),
-    ).toBe(true);
-  });
-
-  it("stays snoozed while the session keeps working — snooze never pauses the agent", () => {
-    expect(
-      effectiveSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "running" }), {
-        now: NOW,
-      }),
-    ).toBe(true);
-  });
-
-  it("wakes early when a run completes after the snooze was set", () => {
-    expect(
-      effectiveSnoozed(
-        makeShell({ snoozedUntil: FUTURE_WAKE, turnCompletedAt: "2026-04-10T10:30:00.000Z" }),
-        { now: NOW },
-      ),
-    ).toBe(false);
-  });
-
-  it("ignores runs that completed before the snooze — the user saw that result", () => {
-    expect(
-      effectiveSnoozed(
-        makeShell({ snoozedUntil: FUTURE_WAKE, turnCompletedAt: "2026-04-10T08:00:00.000Z" }),
-        { now: NOW },
-      ),
-    ).toBe(true);
-  });
-});
-
-describe("threadRaisedHandWhileSnoozed", () => {
-  it("is false for a quiet snoozed thread", () => {
-    expect(threadRaisedHandWhileSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE }))).toBe(false);
-  });
-
-  it("is true for approvals, input, and failures", () => {
-    expect(
-      threadRaisedHandWhileSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, pending: "approval" })),
-    ).toBe(true);
-    expect(
-      threadRaisedHandWhileSnoozed(makeShell({ snoozedUntil: FUTURE_WAKE, pending: "user-input" })),
-    ).toBe(true);
-    expect(
-      threadRaisedHandWhileSnoozed(
-        makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "error" }),
-      ),
-    ).toBe(true);
-  });
-});
-
-describe("canSnooze", () => {
-  it("allows snoozing quiet and working threads alike", () => {
-    expect(canSnooze({ ...makeShell({}), latestUserMessageAt: null }, { now: NOW })).toBe(true);
-    expect(
-      canSnooze(
-        { ...makeShell({ sessionStatus: "running" }), latestUserMessageAt: null },
-        { now: NOW },
-      ),
-    ).toBe(true);
-  });
-
-  it("refuses blocked-on-you work", () => {
-    expect(
-      canSnooze({ ...makeShell({ pending: "approval" }), latestUserMessageAt: null }, { now: NOW }),
-    ).toBe(false);
-    expect(
-      canSnooze(
-        { ...makeShell({ pending: "user-input" }), latestUserMessageAt: null },
-        { now: NOW },
-      ),
-    ).toBe(false);
-    expect(
-      canSnooze(
-        { ...makeShell({}), latestUserMessageAt: null, pendingSubagentRequest: "approval" },
-        { now: NOW },
-      ),
-    ).toBe(false);
-  });
-
-  it("refuses a queued turn start — same invisible-pending-work rule as settle", () => {
-    // Fresh user message, no turn has adopted it, within the grace window.
-    expect(
-      canSnooze(
-        { ...makeShell({}), latestUserMessageAt: "2026-04-10T11:59:30.000Z" },
-        { now: NOW },
-      ),
-    ).toBe(false);
-    // Outside the grace window the message is stale data, not queued work.
-    expect(
-      canSnooze(
-        { ...makeShell({}), latestUserMessageAt: "2026-04-10T11:00:00.000Z" },
-        { now: NOW },
-      ),
-    ).toBe(true);
+  it("stays snoozed through questions, failures, work and finished runs until its wake time", () => {
+    // Snooze only moves a chat down and mutes it; nothing the agent does brings it back early.
+    for (const shell of [
+      makeShell({ snoozedUntil: FUTURE_WAKE, pending: "approval" }),
+      makeShell({ snoozedUntil: FUTURE_WAKE, pending: "user-input" }),
+      makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "error" }),
+      makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "running" }),
+      makeShell({ snoozedUntil: FUTURE_WAKE, turnCompletedAt: "2026-04-10T10:30:00.000Z" }),
+    ]) {
+      expect(effectiveSnoozed(shell, { now: NOW })).toBe(true);
+      expect(threadWokeAt(shell, { now: NOW })).toBe(null);
+    }
   });
 });
 
@@ -274,34 +157,13 @@ describe("threadWokeAt", () => {
     expect(threadWokeAt(makeShell({ snoozedUntil: PAST_WAKE }), { now: NOW })).toBe(PAST_WAKE);
   });
 
-  it("reports the completion time for an early run-completed wake", () => {
-    expect(
-      threadWokeAt(
-        makeShell({ snoozedUntil: FUTURE_WAKE, turnCompletedAt: "2026-04-10T10:30:00.000Z" }),
-        { now: NOW },
-      ),
-    ).toBe("2026-04-10T10:30:00.000Z");
-  });
-
-  it("falls back to session activity for blocked/failed early wakes", () => {
-    expect(
-      threadWokeAt(makeShell({ snoozedUntil: FUTURE_WAKE, sessionStatus: "error" }), {
-        now: NOW,
-      }),
-    ).toBe("2026-04-10T11:00:00.000Z");
-  });
-
-  it("keeps the early wake authoritative after the scheduled time passes", () => {
-    // Woke early at 10:30 via run-completed; the scheduled wake (PAST_WAKE
-    // 10:00 relative to a later now) has ALSO passed. Reporting the
-    // scheduled time would resurface a Woke pill the user already cleared
-    // by visiting between the early wake and now.
+  it("reports the wake time even when a run finished during the snooze", () => {
     expect(
       threadWokeAt(
         makeShell({ snoozedUntil: PAST_WAKE, turnCompletedAt: "2026-04-10T09:30:00.000Z" }),
         { now: NOW },
       ),
-    ).toBe("2026-04-10T09:30:00.000Z");
+    ).toBe(PAST_WAKE);
   });
 });
 

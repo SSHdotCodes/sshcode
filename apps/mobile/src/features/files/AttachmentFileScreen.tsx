@@ -77,10 +77,10 @@ function AttachmentDocumentBody(props: {
     );
   }
   if (props.nativeViewer !== null && props.nativeViewer !== "unavailable") {
-    return <FilePreviewLoading message="Opening in file viewer..." />;
+    return <FilePreviewLoading message="Opening in file viewer…" />;
   }
   if (!document.uri || (document.needsText && !document.content)) {
-    return <FilePreviewLoading message="Loading file..." />;
+    return <FilePreviewLoading message="Loading file…" />;
   }
   if (document.needsText && document.content) {
     const { content, table } = document;

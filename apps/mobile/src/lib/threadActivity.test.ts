@@ -313,6 +313,19 @@ function assistantMessage(updatedAt = "2026-06-20T00:00:03.000Z") {
 }
 
 describe("buildThreadFeed", () => {
+  it("hides a withdrawn reply after its replacement completes", () => {
+    const reply = assistantMessage();
+    const withdrawn: OrchestrationV2TurnItem = {
+      ...reply,
+      ...base("item-draft", "2026-06-20T00:00:02.000Z", 1),
+      messageId: MessageId.make("message-draft"),
+      status: "cancelled",
+      text: "",
+    };
+    const feed = buildThreadFeed([projected(withdrawn, 0), projected(reply, 1)]);
+    expect(feed).toMatchObject([{ type: "message", message: { text: "Done" } }]);
+  });
+
   it("folds async answers into an answer row that carries the question", () => {
     const requestId = RuntimeRequestId.make("question");
     const question: OrchestrationV2TurnItem = {
@@ -1467,7 +1480,7 @@ describe("buildThreadFeed", () => {
       },
       new Set(),
     );
-    expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for 341ms");
+    expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for under 1s");
   });
 
   it("keeps earlier runs' timings, stopped labels, and failed unfolding after a newer run starts", () => {
@@ -1540,7 +1553,7 @@ describe("buildThreadFeed", () => {
     );
     const folds = entries.filter((entry) => entry.type === "run-fold");
     expect(folds).toEqual([
-      expect.objectContaining({ runId, label: "Worked for 198ms" }),
+      expect.objectContaining({ runId, label: "Worked for under 1s" }),
       expect.objectContaining({ runId: run2, label: "You stopped after 47s" }),
     ]);
   });
@@ -1555,7 +1568,7 @@ describe("buildThreadFeed", () => {
     ]);
     expect(feed.filter((entry) => entry.type === "activity-group")).toHaveLength(1);
     const entries = deriveThreadFeedPresentation(feed, null, new Set());
-    expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for 341ms");
+    expect(entries.find((entry) => entry.type === "run-fold")?.label).toBe("Worked for under 1s");
   });
 
   it("keeps an active run expanded and detects failures from completed command output", () => {

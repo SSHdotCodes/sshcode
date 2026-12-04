@@ -23,7 +23,21 @@ import {
   modelSelectionsEqual,
   pickModelSelection,
   supersededModelVersions,
+  thinkingLevelCandidates,
 } from "./model.ts";
+
+it("tries weaker thinking levels before stronger ones regardless of catalog order", () => {
+  expect(thinkingLevelCandidates("high", ["max", "minimal", "xhigh", "low"])).toEqual([
+    "low",
+    "minimal",
+    "xhigh",
+    "max",
+  ]);
+  expect(thinkingLevelCandidates("low", ["high", "medium"])).toEqual(["medium", "high"]);
+  expect(thinkingLevelCandidates("custom", ["high", "custom"])).toEqual(["custom", "high"]);
+  expect(thinkingLevelCandidates("medium", ["off", "high"])).toEqual(["high"]);
+  expect(thinkingLevelCandidates("off", ["none", "low"])).toEqual(["none", "low"]);
+});
 
 it("recognizes Antigravity thinking_level choices as effort", () => {
   expect(
@@ -300,6 +314,34 @@ describe("descriptor helpers", () => {
       }),
     ).toBe(false);
     expect(modelSelectionsEqual(left, { ...reordered, model: "gpt-5.5" })).toBe(false);
+  });
+
+  it("treats reordered repeated option ids as a change when the first value differs", () => {
+    const left = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6", [
+      { id: "reasoningEffort", value: "low" },
+      { id: "reasoningEffort", value: "high" },
+    ]);
+    const right = createModelSelection(ProviderInstanceId.make("codex"), "gpt-5.6", [
+      { id: "reasoningEffort", value: "high" },
+      { id: "reasoningEffort", value: "low" },
+    ]);
+
+    expect(getModelSelectionStringOptionValue(left, "reasoningEffort")).toBe("low");
+    expect(getModelSelectionStringOptionValue(right, "reasoningEffort")).toBe("high");
+    expect(modelSelectionsEqual(left, right)).toBe(false);
+  });
+
+  it("ignores order between distinct option ids that collate equally", () => {
+    const composed = { id: "caf\u00e9", value: "a" };
+    const decomposed = { id: "cafe\u0301", value: "b" };
+    const codex = ProviderInstanceId.make("codex");
+
+    expect(
+      modelSelectionsEqual(
+        createModelSelection(codex, "gpt-5.6", [composed, decomposed]),
+        createModelSelection(codex, "gpt-5.6", [decomposed, composed]),
+      ),
+    ).toBe(true);
   });
 
   it("keeps the options when the current model is picked again", () => {

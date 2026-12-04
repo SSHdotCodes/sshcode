@@ -32,6 +32,11 @@ import { sanitizeThreadHeaderItems, type ThreadHeaderItem } from "../lib/threadH
 import * as MobileDatabase from "./mobile-database";
 import * as MobileSecureStorage from "./mobile-secure-storage";
 import { MobileStorageDecodeError, MobileStorageEncodeError } from "./mobile-storage";
+import {
+  readBootSnapshotSync,
+  updateBootSnapshot,
+  type BootSnapshotPreferences,
+} from "./boot-snapshot";
 
 const PREFERENCES_KEY = "t3code.preferences";
 const PREFERENCES_FALLBACK_KEY = "t3code.preferences.fallback";
@@ -423,6 +428,100 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   return preferences;
 }
 
+function toBootSnapshotPreferences(preferences: Preferences): BootSnapshotPreferences {
+  return {
+    ...(preferences.themeMode !== undefined ? { themeMode: preferences.themeMode } : {}),
+    ...(preferences.themeId !== undefined ? { themeId: preferences.themeId } : {}),
+    ...(preferences.lightThemeId !== undefined ? { lightThemeId: preferences.lightThemeId } : {}),
+    ...(preferences.darkThemeId !== undefined ? { darkThemeId: preferences.darkThemeId } : {}),
+    ...(preferences.uiMode !== undefined ? { uiMode: preferences.uiMode } : {}),
+    ...(preferences.baseFontSize !== undefined ? { baseFontSize: preferences.baseFontSize } : {}),
+    ...(preferences.terminalFontSize !== undefined
+      ? { terminalFontSize: preferences.terminalFontSize }
+      : {}),
+    ...(preferences.codeFontSize !== undefined ? { codeFontSize: preferences.codeFontSize } : {}),
+    ...(preferences.codeWordBreak !== undefined
+      ? { codeWordBreak: preferences.codeWordBreak }
+      : {}),
+    shelfPreferences: {
+      ...(preferences.workingShelfEnabled !== undefined
+        ? { workingShelfEnabled: preferences.workingShelfEnabled }
+        : {}),
+      ...(preferences.threadListSettledShelfExpanded !== undefined
+        ? { threadListSettledShelfExpanded: preferences.threadListSettledShelfExpanded }
+        : {}),
+      ...(preferences.threadListSnoozedShelfExpanded !== undefined
+        ? { threadListSnoozedShelfExpanded: preferences.threadListSnoozedShelfExpanded }
+        : {}),
+      ...(preferences.threadListWorkingShelfExpanded !== undefined
+        ? { threadListWorkingShelfExpanded: preferences.threadListWorkingShelfExpanded }
+        : {}),
+      ...(preferences.projectGroupingEnabled !== undefined
+        ? { projectGroupingEnabled: preferences.projectGroupingEnabled }
+        : {}),
+      ...(preferences.projectGroupingMode !== undefined
+        ? { projectGroupingMode: preferences.projectGroupingMode }
+        : {}),
+      ...(preferences.collapsedProjectGroups !== undefined
+        ? { collapsedProjectGroups: preferences.collapsedProjectGroups }
+        : {}),
+      ...(preferences.threadListBoxes !== undefined
+        ? { threadListBoxes: preferences.threadListBoxes }
+        : {}),
+      ...(preferences.threadListChatTab !== undefined
+        ? { threadListChatTab: preferences.threadListChatTab }
+        : {}),
+    },
+  };
+}
+
+/**
+ * Synchronously reads appearance and home-shelf preferences from the boot snapshot so
+ * Frame 1 paints with the user's saved theme and shelf layout before async storage resolves.
+ */
+export function readInitialPreferencesSync(): Preferences | null {
+  const boot = readBootSnapshotSync()?.preferences;
+  if (!boot) return null;
+  const shelf = boot.shelfPreferences;
+  const candidate: Preferences = {
+    ...(boot.themeMode !== undefined ? { themeMode: boot.themeMode } : {}),
+    ...(boot.themeId !== undefined ? { themeId: boot.themeId } : {}),
+    ...(boot.lightThemeId !== undefined ? { lightThemeId: boot.lightThemeId } : {}),
+    ...(boot.darkThemeId !== undefined ? { darkThemeId: boot.darkThemeId } : {}),
+    ...(boot.uiMode !== undefined ? { uiMode: boot.uiMode as UiMode } : {}),
+    ...(boot.baseFontSize !== undefined ? { baseFontSize: boot.baseFontSize } : {}),
+    ...(boot.terminalFontSize !== undefined ? { terminalFontSize: boot.terminalFontSize } : {}),
+    ...(boot.codeFontSize !== undefined ? { codeFontSize: boot.codeFontSize } : {}),
+    ...(boot.codeWordBreak !== undefined ? { codeWordBreak: boot.codeWordBreak } : {}),
+    ...(shelf?.workingShelfEnabled !== undefined
+      ? { workingShelfEnabled: shelf.workingShelfEnabled }
+      : {}),
+    ...(shelf?.threadListSettledShelfExpanded !== undefined
+      ? { threadListSettledShelfExpanded: shelf.threadListSettledShelfExpanded }
+      : {}),
+    ...(shelf?.threadListSnoozedShelfExpanded !== undefined
+      ? { threadListSnoozedShelfExpanded: shelf.threadListSnoozedShelfExpanded }
+      : {}),
+    ...(shelf?.threadListWorkingShelfExpanded !== undefined
+      ? { threadListWorkingShelfExpanded: shelf.threadListWorkingShelfExpanded }
+      : {}),
+    ...(shelf?.projectGroupingEnabled !== undefined
+      ? { projectGroupingEnabled: shelf.projectGroupingEnabled }
+      : {}),
+    ...(shelf?.projectGroupingMode !== undefined
+      ? { projectGroupingMode: shelf.projectGroupingMode as SidebarProjectGroupingMode }
+      : {}),
+    ...(shelf?.collapsedProjectGroups !== undefined
+      ? { collapsedProjectGroups: shelf.collapsedProjectGroups }
+      : {}),
+    ...(shelf?.threadListBoxes !== undefined ? { threadListBoxes: shelf.threadListBoxes } : {}),
+    ...(shelf?.threadListChatTab !== undefined
+      ? { threadListChatTab: shelf.threadListChatTab }
+      : {}),
+  };
+  return sanitizePreferences(candidate);
+}
+
 export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
   const database = yield* MobileDatabase.MobileDatabase;
   const secureStorage = yield* MobileSecureStorage.MobileSecureStorage;
@@ -592,7 +691,9 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       }
     }
 
-    return parsed === null ? {} : sanitizePreferences(parsed);
+    const sanitized = parsed === null ? {} : sanitizePreferences(parsed);
+    updateBootSnapshot({ preferences: toBootSnapshotPreferences(sanitized) });
+    return sanitized;
   });
 
   const load = lock
@@ -611,6 +712,7 @@ export const make = Effect.fn("MobilePreferencesStore.make")(function* () {
           const next: Preferences = { ...current, ...patch };
           const payload = yield* encode(PREFERENCES_KEY, next);
           yield* saveJson(payload);
+          updateBootSnapshot({ preferences: toBootSnapshotPreferences(next) });
           return next;
         }),
       )

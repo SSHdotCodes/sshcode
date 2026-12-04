@@ -53,7 +53,7 @@ import {
   type EnvironmentThreadStatus,
 } from "@t3tools/client-runtime/state/threads";
 import { useKeyboardChatComposerInset, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
-import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
+import { resolveStableProviderSkills } from "./stableProviderSkills";
 import { useSharedSkillsCatalog } from "../../state/useSharedSkills";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { HeaderHeightContext } from "@react-navigation/elements";
@@ -108,7 +108,9 @@ import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input"
 import { composerPromptLengthMessage } from "../../lib/composerContext";
 import {
   captureComposerDraftInsertion,
+  getComposerDraftSnapshot,
   insertComposerDraftText,
+  useComposerDraftHasText,
 } from "../../state/use-composer-drafts";
 import {
   memo,
@@ -285,8 +287,8 @@ export interface ThreadDetailScreenProps {
   readonly activePendingUserInputAnswers: Record<string, string | ReadonlyArray<string>> | null;
   readonly respondingUserInputId: RuntimeRequestId | null;
   readonly userInputDeliveryStatus?: string | null;
-  readonly draftMessage: string;
-  readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
+  readonly draftMessage?: string;
+  readonly draftAttachments?: ReadonlyArray<DraftComposerAttachment>;
   readonly connectionStateLabel: EnvironmentConnectionPhase;
   /** Message sync status for the selected thread (drives the composer status pill). */
   readonly threadSyncStatus?: EnvironmentThreadStatus;
@@ -426,6 +428,9 @@ const USER_INPUT_TOGGLE_TIMING = {
   easing: Easing.out(Easing.cubic),
   reduceMotion: ReduceMotion.System,
 };
+// How long a reconcile over saved messages may run before the pill says so.
+// Most finish sooner; the pill then never appears and the feed never moves.
+const SYNCING_OVER_MESSAGES_SHOW_DELAY_MS = 1500;
 const NO_TEAM_BOARD = Atom.make<TeamBoardSnapshot | null>(null);
 const NO_TEAM_BOARD_SEEN = Atom.make<string | null>(null);
 const DETAIL_CARD_EASING = Easing.out(Easing.cubic);
@@ -438,6 +443,26 @@ const DETAIL_CARD_ENTER = FadeInDown.duration(200)
   .reduceMotion(ReduceMotion.System);
 const DETAIL_CARD_EXIT = FadeOut.duration(130).reduceMotion(ReduceMotion.System);
 
+function PendingUserInputCardWithDraft(
+  props: Omit<import("react").ComponentProps<typeof PendingUserInputCard>, "composerAnswer"> & {
+    readonly composerDraftKey: string | null;
+    readonly showComposerAnswer: boolean;
+    readonly explicitDraftMessage?: string | undefined;
+  },
+) {
+  const { composerDraftKey, showComposerAnswer, explicitDraftMessage, ...cardProps } = props;
+  const subscribedHasText = useComposerDraftHasText(
+    showComposerAnswer && explicitDraftMessage === undefined ? composerDraftKey : null,
+  );
+  const hasText =
+    explicitDraftMessage !== undefined ? explicitDraftMessage.trim().length > 0 : subscribedHasText;
+  return (
+    <PendingUserInputCard
+      {...cardProps}
+      composerAnswer={showComposerAnswer ? { hasText } : undefined}
+    />
+  );
+}
 export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: ThreadDetailScreenProps) {
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   // A bot's home chat reads like a conversation with it; everything else stays the same.
@@ -569,8 +594,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     const frame = requestAnimationFrame(() => composerEditorRef.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [editingRunId]);
-  const draftMessageRef = useRef(props.draftMessage);
-  draftMessageRef.current = props.draftMessage;
   const composerOverlayRef = useRef<ViewInstance>(null);
   const listRef = useRef<LegendListRef>(null);
   const feedTouchStartRef = useRef<{ pageX: number; pageY: number } | null>(null);
@@ -606,22 +629,24 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // The raw sync status enters "synchronizing" on every full fetch, cached or
   // not. Whether messages are already on screen decides the pill label: no
   // data yet → "Loading messages", cached data reconciling → "Syncing".
-  const realThreadSyncLabel = (() => {
-    switch (props.threadSyncStatus) {
-      case "empty":
-      case "cached":
-      case "synchronizing":
-        if (contentPresentationKind === "ready") {
-          return "Syncing messages...";
-        }
-        return contentPresentationKind === "loading" ? "Loading messages..." : null;
-      default:
-        return null;
-    }
-  })();
+  const threadIsSyncing =
+    props.threadSyncStatus === "empty" ||
+    props.threadSyncStatus === "cached" ||
+    props.threadSyncStatus === "synchronizing";
   // Opening a running thread resyncs for a few frames. The pill shows the
   // sync label only when the sync lasts, so it does not flash before the timer.
-  const threadSyncLabel = useDelayedStatus(selectedThreadKey, realThreadSyncLabel);
+  const loadingMessagesLabel = useDelayedStatus(
+    selectedThreadKey,
+    threadIsSyncing && contentPresentationKind === "loading" ? "Loading messages…" : null,
+  );
+  // Saved messages are already on screen and the pill lifts them by its own
+  // height, so an ordinary reconcile must not raise it and drop it again.
+  const syncingMessagesLabel = useDelayedStatus(
+    selectedThreadKey,
+    threadIsSyncing && contentPresentationKind === "ready" ? "Syncing messages…" : null,
+    SYNCING_OVER_MESSAGES_SHOW_DELAY_MS,
+  );
+  const threadSyncLabel = loadingMessagesLabel ?? syncingMessagesLabel;
   const showLoadingPlaceholder =
     !discord &&
     !props.worktreeSetup &&
@@ -645,7 +670,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (contentPresentationKind === "ready")
       markLoad("ui.thread.ready", { thread: markedThreadId, environment: markedEnvironmentId });
   }, [contentPresentationKind, markedThreadId, markedEnvironmentId]);
-  const threadSynced = realThreadSyncLabel === null;
+  const threadSynced =
+    !threadIsSyncing ||
+    (contentPresentationKind !== "ready" && contentPresentationKind !== "loading");
   useEffect(() => {
     markLoad(threadSynced ? "ui.thread.synced" : "ui.thread.syncing", {
       thread: markedThreadId,
@@ -660,7 +687,10 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // Stop buttons live in the Agents sheet the pill opens.
   const threadMonitors = useThreadMonitors(props.environmentId, props.selectedThread.id);
   const pendingBackgroundWork = presentPendingBackgroundWork([
-    ...props.selectedThread.pendingBackgroundTasks,
+    ...props.selectedThread.pendingBackgroundTasks.filter(
+      (task) =>
+        !threadMonitors.some((monitor) => task.taskId === `app-monitor:${monitor.monitorId}`),
+    ),
     ...threadMonitors.map((monitor) => ({
       taskId: `app-monitor:${monitor.monitorId}`,
       kind: "monitor" as const,
@@ -824,6 +854,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     mascotMoment,
     harnessMascotForDriver(threadMascot.driver, threadMascot.agentId)?.id ?? null,
   );
+  const selectedThreadFeed = props.selectedThreadFeed;
+  const hasAcknowledgedFeedEntry = useMemo(() => {
+    for (let index = selectedThreadFeed.length - 1; index >= 0; index -= 1) {
+      const entry = selectedThreadFeed[index]!;
+      if ("acknowledged" in entry && entry.acknowledged === true) return true;
+    }
+    return false;
+  }, [selectedThreadFeed]);
   // Mascot reactions also draw a capsule when the working status is gone.
   // Reserve the same pill height and gap until that reaction disappears.
   const showFloatingStatus =
@@ -836,20 +874,24 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     browserTabs.tabs.length > 0 ||
     props.connectionStateLabel !== "connected" ||
     props.queuedMessages.length > 0 ||
-    props.selectedThreadFeed.some(
-      (entry) => "acknowledged" in entry && entry.acknowledged === true,
-    );
-  const selectedThreadFeed = props.selectedThreadFeed;
-  const hasCompactableConversation =
-    selectedThreadFeed.some(
-      (entry) =>
-        entry.type === "message" &&
-        entry.message.role === "user" &&
-        ((entry.message.attachments?.length ?? 0) > 0 ||
-          entry.message.text.trim().toLowerCase() !== "/compact"),
-    ) ||
-    (props.historyControls?.hasMoreHistory === true &&
-      props.selectedThread.latestUserMessageAt !== null);
+    hasAcknowledgedFeedEntry;
+  const hasCompactableConversation = useMemo(
+    () =>
+      selectedThreadFeed.some(
+        (entry) =>
+          entry.type === "message" &&
+          entry.message.role === "user" &&
+          ((entry.message.attachments?.length ?? 0) > 0 ||
+            entry.message.text.trim().toLowerCase() !== "/compact"),
+      ) ||
+      (props.historyControls?.hasMoreHistory === true &&
+        props.selectedThread.latestUserMessageAt !== null),
+    [
+      props.historyControls?.hasMoreHistory,
+      props.selectedThread.latestUserMessageAt,
+      selectedThreadFeed,
+    ],
+  );
   const composerChrome = composerExpanded ? COMPOSER_EXPANDED_CHROME : COMPOSER_COLLAPSED_CHROME;
   const composerOverlapHeight = composerChrome + composerBottomInset;
   // Collapse state belongs to a request; a new question reopens its card.
@@ -1160,16 +1202,23 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     const provider = props.serverConfig?.providers.find(
       (candidate) => candidate.instanceId === selectedInstanceId,
     );
-    return provider
-      ? resolveProviderSkillsForCwd(provider, props.threadCwd ?? props.projectWorkspaceRoot, {
-          catalog: sharedSkills,
-          agentId: harnessMascotAgentId(
-            provider.driver,
-            props.serverConfig?.settings.providerInstances[provider.instanceId]?.config,
-          ),
-        })
-      : [];
+    const cwd = props.threadCwd ?? props.projectWorkspaceRoot;
+    return resolveStableProviderSkills(
+      JSON.stringify([props.environmentId, selectedInstanceId, cwd ?? ""]),
+      provider,
+      cwd,
+      {
+        catalog: sharedSkills,
+        agentId: provider
+          ? harnessMascotAgentId(
+              provider.driver,
+              props.serverConfig?.settings.providerInstances[provider.instanceId]?.config,
+            )
+          : null,
+      },
+    );
   }, [
+    props.environmentId,
     props.projectWorkspaceRoot,
     props.serverConfig,
     props.threadCwd,
@@ -1384,12 +1433,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     composerEditorRef.current?.blur();
   }, []);
 
+  const activeDraftKey = props.composerDraftKey ?? selectedThreadKey;
   const handleUseArtifactTemplate = useCallback(
     (template: CodexArtifactTemplate) => {
-      const currentDraft = draftMessageRef.current;
+      const currentDraft = getComposerDraftSnapshot(activeDraftKey).text;
       const nextDraft = appendCodexArtifactTemplateUsePrompt(currentDraft, template);
       if (nextDraft !== currentDraft) {
-        draftMessageRef.current = nextDraft;
         props.onChangeDraftMessage(nextDraft);
       }
       requestAnimationFrame(() => {
@@ -1397,13 +1446,13 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         composerEditorRef.current?.setSelection({ start: nextDraft.length, end: nextDraft.length });
       });
     },
-    [props.onChangeDraftMessage],
+    [activeDraftKey, props.onChangeDraftMessage],
   );
 
   const changeDraftMessage = props.onChangeDraftMessage;
   const handleQuoteMessage = useCallback(
     (text: string) => {
-      const quote = prepareMessageQuote(draftMessageRef.current, text);
+      const quote = prepareMessageQuote(getComposerDraftSnapshot(activeDraftKey).text, text);
       if (quote.kind === "too-long") {
         Alert.alert(
           "Quote is too long",
@@ -1412,7 +1461,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         return;
       }
       const nextDraft = quote.text;
-      draftMessageRef.current = nextDraft;
       changeDraftMessage(nextDraft);
       void Haptics.selectionAsync().catch(() => undefined);
       requestAnimationFrame(() => {
@@ -1420,7 +1468,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
         composerEditorRef.current?.setSelection({ start: nextDraft.length, end: nextDraft.length });
       });
     },
-    [changeDraftMessage],
+    [activeDraftKey, changeDraftMessage],
   );
 
   // Like the Mac's Cite: the citation lands at the composer's caret as a chip, then the
@@ -1875,7 +1923,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         />
                       ) : null}
                       {props.activePendingUserInput && !parentAnswersQuestion ? (
-                        <PendingUserInputCard
+                        <PendingUserInputCardWithDraft
                           canOperateThread={
                             props.canOperateThread || props.connectionStateLabel !== "connected"
                           }
@@ -1895,11 +1943,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                           onChangeCustomAnswer={props.onChangeUserInputCustomAnswer}
                           onSubmit={props.onSubmitUserInput}
                           onDismiss={props.onDismissUserInput}
-                          composerAnswer={
-                            isProviderSubagent || composerSlotHidden
-                              ? undefined
-                              : { hasText: props.draftMessage.trim().length > 0 }
-                          }
+                          composerDraftKey={props.composerDraftKey ?? selectedThreadKey}
+                          showComposerAnswer={!isProviderSubagent && !composerSlotHidden}
+                          explicitDraftMessage={props.draftMessage}
                         />
                       ) : null}
                     </Animated.View>
@@ -1991,8 +2037,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         canOperateThread={props.canOperateThread && !rewinding}
                         reportedModelSelection={reportedModelSelection}
                         editorRef={composerEditorRef}
-                        draftMessage={props.draftMessage}
-                        draftAttachments={props.draftAttachments}
+                        {...(props.draftMessage === undefined
+                          ? {}
+                          : { draftMessage: props.draftMessage })}
+                        {...(props.draftAttachments === undefined
+                          ? {}
+                          : { draftAttachments: props.draftAttachments })}
                         placeholder={
                           props.activePendingUserInput
                             ? "Or type your own answer…"
@@ -2003,9 +2053,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                         pendingAnswer={
                           props.activePendingUserInput && !parentAnswersQuestion
                             ? {
-                                canSubmit:
-                                  props.activePendingUserInputAnswers !== null ||
-                                  props.draftMessage.trim().length > 0,
+                                canSubmit: props.activePendingUserInputAnswers !== null,
                                 responding:
                                   props.respondingUserInputId ===
                                     props.activePendingUserInput.requestId ||

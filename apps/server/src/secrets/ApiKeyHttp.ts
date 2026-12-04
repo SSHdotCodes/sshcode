@@ -31,7 +31,10 @@ export const layer = registerRoute(
           },
         ),
       ),
-      Effect.catch(() => Effect.succeed(HttpServerResponse.empty({ status: 403 }))),
+      // 410 tells the CLI the ticket was already used, so it can say so; every other refusal is 403.
+      Effect.catch((error) =>
+        Effect.succeed(HttpServerResponse.empty({ status: error.used === true ? 410 : 403 })),
+      ),
     );
   }).pipe(Effect.provideService(References.TracerEnabled, false)),
 );

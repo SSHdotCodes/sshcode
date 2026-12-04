@@ -358,7 +358,7 @@ function ThreadSideChatContent({ route }: StaticScreenProps<ThreadSideChatParams
               accessibilityLabel="Remove the selected text"
               hitSlop={8}
               onPress={() => setQuote(null)}
-              className="h-6 w-6 items-center justify-center active:opacity-60"
+              className="h-7 w-7 items-center justify-center active:opacity-60"
             >
               <SymbolView
                 name="xmark"

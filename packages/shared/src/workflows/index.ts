@@ -283,16 +283,16 @@ export function rollupWorkflowRun(
   return "starting";
 }
 
-/** Existing-chat leads stay in the normal list; dedicated leads and all their run agents don't. */
+/**
+ * A run's agents stay out of the normal list, like subagents; its lead stays in it as a normal
+ * chat (with a workflow line), whether a chat used the workflow or the Workflows section started it.
+ */
 export function workflowHiddenThreadIds(
   runs: ReadonlyArray<WorkflowRun>,
 ): ReadonlySet<WorkflowRun["leadThreadId"]> {
+  const leads = new Set(runs.map((run) => run.leadThreadId));
   return new Set(
-    runs.flatMap((run) =>
-      run.agents
-        .filter((a) => run.origin === "workflows" || a.threadId !== run.leadThreadId)
-        .map((a) => a.threadId),
-    ),
+    runs.flatMap((run) => run.agents.filter((a) => !leads.has(a.threadId)).map((a) => a.threadId)),
   );
 }
 

@@ -1,6 +1,8 @@
 import {
   computeDpopAccessTokenHash,
   computeDpopJwkThumbprint,
+  DPOP_HANDSHAKE_CLAIM,
+  DPOP_PLAINTEXT_CLAIM,
   DpopPublicJwk,
 } from "@t3tools/shared/dpop";
 import * as Crypto from "effect/Crypto";
@@ -146,6 +148,10 @@ export function createBrowserDpopProof(input: {
   readonly method: string;
   readonly url: string;
   readonly accessToken?: string;
+  /** The end-to-end handshake this proof is for (`DPOP_HANDSHAKE_CLAIM`). */
+  readonly handshake?: string;
+  /** The user chose to connect without encryption (`DPOP_PLAINTEXT_CLAIM`). */
+  readonly plaintextChosen?: true;
   readonly proofKey: BrowserDpopKey;
 }): Effect.Effect<
   { readonly proof: string; readonly thumbprint: string },
@@ -170,6 +176,8 @@ export function createBrowserDpopProof(input: {
           htu: normalizedUrl.toString(),
           jti,
           ...(input.accessToken ? { ath: computeDpopAccessTokenHash(input.accessToken) } : {}),
+          ...(input.handshake ? { [DPOP_HANDSHAKE_CLAIM]: input.handshake } : {}),
+          ...(input.plaintextChosen ? { [DPOP_PLAINTEXT_CLAIM]: true } : {}),
         })
           .setProtectedHeader({
             typ: "dpop+jwt",

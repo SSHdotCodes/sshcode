@@ -562,9 +562,9 @@ describe("SSHCode Link (MCP)", () => {
           });
           expect(declaredFailure(stolen)).toMatchObject({ message: LINK_PEER_WRITE_DENIED });
           expect(harness.tasks.get(harness.peerTaskId)?.threadId).toBe(rightId);
-          // Listing is unchanged by the link.
+          // SEC-14: a linked chat only lists scheduled tasks bound to its own tree, not its peer's.
           const listed = yield* invokeAsLeft("list_scheduled_tasks", {});
-          expect(JSON.stringify(listed.structuredContent)).toContain(harness.peerTaskId);
+          expect(JSON.stringify(listed.structuredContent)).not.toContain(harness.peerTaskId);
           yield* Deferred.succeed(harness.releaseFirstTurn!, undefined);
         }).pipe(Effect.provide(harness.layerToolkits));
       }),

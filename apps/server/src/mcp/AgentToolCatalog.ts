@@ -25,7 +25,11 @@ import * as Option from "effect/Option";
 import { Tool } from "effect/ai";
 
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
-import { callerUsesCompactCatalog, deferredMcpHarness } from "./EagerAgentToolCatalog.ts";
+import {
+  callerSupportsLinkFiles,
+  callerUsesCompactCatalog,
+  deferredMcpHarness,
+} from "./EagerAgentToolCatalog.ts";
 import type * as ChatControls from "../sessionBoxes/chatControls.ts";
 import { DeviceToolkit } from "./toolkits/device/tools.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -34,6 +38,7 @@ import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import type { ThreadId } from "@t3tools/contracts";
+import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
 
 /**
  * The settings catalog is the agent surface: orchestration, pending
@@ -138,9 +143,17 @@ export const agentToolListVisible = (
   behavior: AgentBehaviorLevels = currentAgentBehavior(),
   teamBoardListed?: (threadId: ThreadId) => boolean,
   hostPlatform: NodeJS.Platform = "darwin",
+  linkFilesListed?: (threadId: ThreadId) => boolean,
 ) => {
   if (unsupportedHostToolMessage(name, hostPlatform)) return false;
   if (!isAgentToolEnabled(policy, name, scope?.thread?.providerInstanceId)) return false;
+  if (name === LINK_FILES_TOOL) {
+    return (
+      scope?.thread !== undefined &&
+      scope.capabilities.has("orchestration") &&
+      linkFilesListed?.(scope.thread.threadId) === true
+    );
+  }
   if (name === TEAM_BOARD_TOOL) {
     return (
       scope?.thread !== undefined &&
@@ -203,15 +216,15 @@ export function agentToolListForScope(
   scope: McpInvocationScope | undefined,
   chatControls: Pick<ChatControls.ChatControls["Service"], "subagentsEnabled">,
   teamBoardListed?: (threadId: ThreadId) => boolean,
+  linkFilesListed?: (threadId: ThreadId) => boolean,
 ) {
   const instanceId = scope?.thread?.providerInstanceId;
   const compact = callerUsesCompactCatalog(settings.providerInstances, instanceId);
   const deferred = deferredMcpHarness(settings.providerInstances, instanceId);
+  const supportsLinkFiles = callerSupportsLinkFiles(settings.providerInstances, instanceId);
   const eagerCards = cardsAreEager(scope?.thread?.threadId, settings.agentBehavior);
   const showCards =
     eagerCards || !compact || deferred !== undefined || settings.agentBehavior.tokens === "low";
-  const showLinkFiles =
-    !compact || deferred !== undefined || settings.agentBehavior.tokens !== "default";
   return {
     compact,
     deferred,
@@ -219,7 +232,7 @@ export function agentToolListForScope(
     visible: (name: string) =>
       name !== T3_MCP_DISPATCH_TOOL &&
       (name !== "show_card" || showCards) &&
-      (name !== "t3_link_files" || showLinkFiles) &&
+      (name !== LINK_FILES_TOOL || supportsLinkFiles) &&
       (name !== "merge_task" ||
         !compact ||
         deferred !== undefined ||
@@ -232,6 +245,7 @@ export function agentToolListForScope(
         settings.agentBehavior,
         teamBoardListed,
         settings.hostPlatform,
+        linkFilesListed,
       ),
   };
 }

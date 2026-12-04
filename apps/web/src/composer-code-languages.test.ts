@@ -3,6 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   CODE_BLOCK_LANGUAGES,
   codeLanguageLabel,
+  codeLanguageEntry,
+  filterCodeLanguages,
   languageOfInfoString,
   withInfoStringLanguage,
 } from "./composer-code-languages";
@@ -56,4 +58,17 @@ describe("codeLanguageLabel", () => {
     expect(ids[0]).toBe("");
     expect(new Set(ids).size).toBe(ids.length);
   });
+});
+
+it("ranks the language an alias names first when filtering the picker", () => {
+  const firstIds = ["ts", "yml", "TEXT"].map(
+    (query) => filterCodeLanguages(CODE_BLOCK_LANGUAGES, query)[0]?.id,
+  );
+
+  expect(firstIds).toEqual(["typescript", "yaml", ""]);
+});
+
+it("does not treat Object.prototype keys as language aliases", () => {
+  expect(codeLanguageEntry("constructor")).toBeNull();
+  expect(filterCodeLanguages(CODE_BLOCK_LANGUAGES, "__proto__")).toEqual([]);
 });

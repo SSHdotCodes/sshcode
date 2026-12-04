@@ -455,6 +455,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     // until the shell stream reaches the command receipt (and roll back on failure).
     updateMetadata: optimistic.wrap(commands.updateMetadata, (thread, input) => ({
       ...thread,
+      ...(input.accountTipDismissed === true ? { accountTipDismissed: true } : {}),
       ...(input.modelSelection === undefined
         ? {}
         : {

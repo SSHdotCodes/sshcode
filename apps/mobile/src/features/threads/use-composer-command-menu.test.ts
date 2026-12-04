@@ -39,8 +39,15 @@ vi.mock("../../lib/uuid", () => ({ uuidv4: () => "context-id" }));
 vi.mock("../../state/server", () => ({
   serverEnvironment: { refreshProviders: Symbol("refreshProviders") },
 }));
+const threadShellsEnabledCalls = vi.hoisted(() => [] as Array<boolean | undefined>);
 // The on-demand rows of every subagent family: none here, so mentions use the shell's own.
-vi.mock("../../state/entities", () => ({ useThreadPickerShells: () => [] }));
+vi.mock("../../state/entities", () => ({
+  useThreadPickerShells: () => [],
+  useThreadShells: (enabled?: boolean) => {
+    threadShellsEnabledCalls.push(enabled);
+    return [];
+  },
+}));
 // Shared skills load through their own command; keep it out of the refresh counts.
 vi.mock("../workflows/state", () => ({ workflowsState: () => null }));
 vi.mock("../bots/state", () => ({ useWithoutBotThreads: <T>(threads: T) => threads }));

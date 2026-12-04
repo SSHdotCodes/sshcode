@@ -1,7 +1,8 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
+import { readInitialPreferencesSync } from "../../persistence/mobile-preferences";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 
 /**
@@ -12,15 +13,16 @@ import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/
  */
 export function useThreadListV2ShelfPreferences() {
   const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const [bootPreferences] = useState(() => readInitialPreferencesSync());
   const savePreferences = useAtomSet(updateMobilePreferencesAtom);
-  const loaded = AsyncResult.isSuccess(preferencesResult);
-  const settledShelfExpanded =
-    loaded && preferencesResult.value.threadListSettledShelfExpanded === true;
-  const snoozedShelfExpanded =
-    loaded && preferencesResult.value.threadListSnoozedShelfExpanded === true;
+  const hasStored = AsyncResult.isSuccess(preferencesResult);
+  const preferences = hasStored ? preferencesResult.value : bootPreferences;
+  const loaded = hasStored || bootPreferences !== null;
+  const settledShelfExpanded = loaded && preferences?.threadListSettledShelfExpanded === true;
+  const snoozedShelfExpanded = loaded && preferences?.threadListSnoozedShelfExpanded === true;
   // Working section beta: off until the preference loads and is enabled. Only
   // the arrangement sheet still reads it.
-  const workingShelfEnabled = loaded && preferencesResult.value.workingShelfEnabled === true;
+  const workingShelfEnabled = loaded && preferences?.workingShelfEnabled === true;
   const settledShelfExpandedRef = useRef(settledShelfExpanded);
   useEffect(() => {
     settledShelfExpandedRef.current = settledShelfExpanded;

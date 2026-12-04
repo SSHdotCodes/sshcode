@@ -57,6 +57,24 @@ import {
 } from "./threadState.ts";
 import { loadMarksEnabled, markLoad } from "../loadMarks.ts";
 
+interface GlobalThreadPerfProbe {
+  readonly onThreadSynchronized?: (
+    environmentId: string,
+    threadId: string,
+    messageCount: number,
+  ) => void;
+}
+
+function notifyThreadSynchronized(
+  environmentId: string,
+  threadId: string,
+  messageCount: number,
+): void {
+  (
+    globalThis as { readonly __t3PerfProbe?: GlobalThreadPerfProbe }
+  ).__t3PerfProbe?.onThreadSynchronized?.(environmentId, threadId, messageCount);
+}
+
 function statusWithoutLiveData(
   data: Option.Option<OrchestrationV2ThreadProjection>,
 ): EnvironmentThreadStatus {
@@ -193,10 +211,9 @@ function matchesThreadSnapshot(
 }
 
 // A retained "live" state stays live: the cursor resume that follows only
-// replays what the thread missed, and on servers that send the completion
-// marker the first replayed event moves the status to "synchronizing" on its
-// own. Downgrading here would flash a sync label on every return to a
-// recently viewed thread.
+// replays what the thread missed, and replayed events keep the live status.
+// Downgrading would flash a sync label on every return to a recently viewed
+// thread.
 function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
   return {
     ...value,
@@ -638,7 +655,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       const updated: EnvironmentThreadState = {
         ...current,
         data: Option.some(next),
-        status: waiting ? "synchronizing" : "live",
+        // A warm return starts live with its messages on screen. Replaying what
+        // it missed keeps that status; only a state already marked as
+        // synchronizing waits for the completion marker.
+        status: waiting && current.status !== "live" ? "synchronizing" : "live",
         error: Option.none(),
         history,
       };
@@ -686,11 +706,14 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     if (item.kind === "synchronized") {
       markLoad("thread.live", markDetail());
       yield* Ref.set(awaitingCompletion, false);
-      yield* SubscriptionRef.update(state, (current) =>
+      const updated = yield* SubscriptionRef.updateAndGet(state, (current) =>
         Option.isSome(current.data) && current.status !== "deleted" && Option.isNone(current.error)
           ? { ...current, status: "live" as const, error: Option.none() }
           : current,
       );
+      if (updated.status === "live" && Option.isSome(updated.data)) {
+        notifyThreadSynchronized(environmentId, threadId, updated.data.value.messages.length);
+      }
       return;
     }
 
@@ -897,11 +920,27 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     Effect.forkScoped,
   );
 
-  const foregroundResubscriptions = Option.match(wakeups, {
-    onNone: () => Stream.never,
-    onSome: (service) =>
-      service.changes.pipe(Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup)),
-  });
+  // When the supervisor exposes `leaseVerified`, wait for its wake probe to confirm the live
+  // lease before resyncing (or let the replacement session subscribe cleanly on probe failure),
+  // avoiding a resubscribe storm onto a dead suspended socket.
+  const foregroundResubscriptions: Stream.Stream<void> =
+    supervisor.leaseVerified !== undefined
+      ? supervisor.leaseVerified.pipe(
+          Stream.filterEffect((verifiedSession) =>
+            SubscriptionRef.get(supervisor.session).pipe(
+              Effect.map((current) => Option.getOrNull(current) === verifiedSession),
+            ),
+          ),
+          Stream.as(undefined),
+        )
+      : Option.match(wakeups, {
+          onNone: () => Stream.never,
+          onSome: (service) =>
+            service.changes.pipe(
+              Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+              Stream.as(undefined),
+            ),
+        });
   // Requests to look again at a thread the server said it did not have.
   const missRecheckRequests = yield* Queue.sliding<void>(1);
   const listenerKey = threadKey({ environmentId, threadId });
@@ -961,6 +1000,50 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           return yield* Effect.never;
         }
 
+        // A saved copy missing a pending question's item would keep that card
+        // hidden forever: resuming only replays newer events. Load it fresh.
+        let refreshSavedCopy =
+          Option.isSome(current.data) && hasPendingUserInputWithoutItem(current.data.value);
+        if (refreshSavedCopy) markLoad("thread.cached.pending-card-missing", attemptDetail);
+
+        const isOpeningSession =
+          Option.getOrNull(yield* SubscriptionRef.get(supervisor.session)) !== session;
+        // When we already hold cached/retained data and the socket is still synchronizing
+        // initialConfig, pipeline subscribeThread on the first WS RTT instead of waiting
+        // behind initialConfig. `holdUntilPublished` keeps frames gated until validated.
+        if (isOpeningSession && Option.isSome(current.data) && !refreshSavedCopy) {
+          yield* markSynchronizing;
+          yield* Ref.set(resumingLive, false);
+          yield* Ref.set(awaitingCompletion, true);
+          const sequence = yield* SubscriptionRef.get(lastSequence);
+          const acceptBoundedSnapshot = yield* Ref.get(acceptsBoundedSocketSnapshots);
+          markLoad("thread.subscribe", {
+            ...attemptDetail,
+            resume: true,
+            sequence,
+            completionMarker: true,
+          });
+          return {
+            threadId,
+            afterSequence: sequence,
+            requestCompletionMarker: true as const,
+            ...(acceptBoundedSnapshot
+              ? {
+                  acceptBoundedSnapshot: true as const,
+                  acceptCompactTurnItems: true as const,
+                  ...(isModelManagerThreadId(threadId)
+                    ? { snapshotUserTurnLimit: 1 }
+                    : snapshotLoader.snapshotUserTurnLimit === undefined
+                      ? {}
+                      : { snapshotUserTurnLimit: snapshotLoader.snapshotUserTurnLimit }),
+                  acceptCompactIds: true as const,
+                }
+              : {}),
+            acceptDedupedBodies: true as const,
+            acceptTextAppends: true as const,
+          };
+        }
+
         // A cold HTTP result is provisional until config tells us whether the
         // socket will send a completion marker.
         if (Option.isNone(current.data)) yield* Ref.set(awaitingCompletion, true);
@@ -985,11 +1068,6 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         yield* markSynchronizing;
         yield* Ref.set(resumingLive, false);
 
-        // A saved copy missing a pending question's item would keep that card
-        // hidden forever: resuming only replays newer events. Load it fresh.
-        let refreshSavedCopy =
-          Option.isSome(current.data) && hasPendingUserInputWithoutItem(current.data.value);
-        if (refreshSavedCopy) markLoad("thread.cached.pending-card-missing", attemptDetail);
         if (Option.isNone(current.data) || refreshSavedCopy) {
           const preparedStartedAt = performance.now();
           markLoad("thread.prepared.wait", attemptDetail);
@@ -1133,6 +1211,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         onExpectedFailure: (cause) => setStreamError(formatThreadError(cause)),
         retryExpectedFailureAfter: THREAD_SUBSCRIPTION_RETRY_DELAY,
         resubscribe: foregroundResubscriptions,
+        includeOpeningSession: true,
+        holdUntilPublished: true,
       },
     ).pipe(
       (stream) =>
@@ -1162,7 +1242,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             ),
       ),
     );
-  yield* Effect.forkScoped(followThread());
+  yield* Effect.forkScoped(followThread(), { startImmediately: true });
 
   return state;
 });

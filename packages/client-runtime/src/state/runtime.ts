@@ -8,6 +8,8 @@ import {
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -16,7 +18,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
-import type { ConnectionAttemptError } from "../connection/model.ts";
+import type { ConnectionAttemptError, SupervisorConnectionState } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import {
   type EnvironmentRpcInput,
@@ -91,6 +93,23 @@ interface EnvironmentQueryAtomOptions<Input, A, E, R> extends Omit<
   readonly revalidateOnMount?: boolean;
   /** Release the SWR view when its last reader leaves while retaining its cached response. */
   readonly revalidateOnRemount?: boolean;
+  /**
+   * Whether a settled successful query re-executes when the environment reconnects.
+   * - `"always"` (default): re-execute on every reconnect.
+   * - `"stale"`: reuse a settled success within `staleTimeMs`, scheduling a refresh when it
+   *   expires while mounted.
+   * - `"never"`: reuse a settled success across reconnects (use when another key like
+   *   `shell.generation` owns invalidation).
+   * Explicit refreshes, failed reads, and interrupted in-flight fetches always execute.
+   */
+  readonly revalidateOnReconnect?:
+    | "always"
+    | "stale"
+    | "never"
+    | ((target: {
+        readonly environmentId: EnvironmentIdType;
+        readonly registry: AtomRegistry.AtomRegistry;
+      }) => "always" | "stale" | "never");
   readonly idleTtlMs?: number;
   readonly refreshIntervalMs?: number;
   readonly refreshTrigger?: (target: {
@@ -551,6 +570,43 @@ const refreshEveryUntilFinal =
       { initialValueTarget: self },
     );
 
+type QueryConnectionSnapshot =
+  | readonly [SupervisorConnectionState, Option.Option<RpcSession.RpcSession>]
+  | null;
+
+function sameQueryConnection(
+  left: QueryConnectionSnapshot | undefined,
+  right: QueryConnectionSnapshot,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || left === null || right === null) return false;
+  const [leftState, leftSession] = left;
+  const [rightState, rightSession] = right;
+  if (leftState.phase !== rightState.phase) return false;
+  switch (leftState.phase) {
+    case "connecting":
+    case "backoff":
+      return true;
+    case "connected":
+      return (
+        leftState.generation === rightState.generation &&
+        Option.getOrNull(leftSession) === Option.getOrNull(rightSession)
+      );
+    case "available":
+    case "offline":
+    case "blocked":
+      return leftState.lastFailure === rightState.lastFailure;
+  }
+}
+
+interface QueryReconnectTracker<A> {
+  lastConnection: QueryConnectionSnapshot | undefined;
+  needsFetch: boolean;
+  hasSettled: boolean;
+  settledValue: A | undefined;
+  settledAtNanos: bigint | undefined;
+}
+
 export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
   options: EnvironmentQueryAtomOptions<
@@ -575,6 +631,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
             Effect.map((supervisor) =>
               SubscriptionRef.changes(supervisor.state).pipe(
                 Stream.zipLatest(SubscriptionRef.changes(supervisor.session)),
+                Stream.changesWith(sameQueryConnection),
               ),
             ),
           ),
@@ -583,10 +640,23 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
       { initialValue: null },
     ),
   );
+  const revalidateOnReconnectOption = options.revalidateOnReconnect ?? "always";
+  const staleTimeMs = options.staleTimeMs ?? 30_000;
+  const staleTimeNanos = Number.isFinite(staleTimeMs)
+    ? BigInt(Math.max(0, Math.round(staleTimeMs))) * 1_000_000n
+    : undefined;
   const family = Atom.family((key: string) => {
     const target = parseEnvironmentRpcKey<Input>(key);
     const idleTtlMs = options.idleTtlMs ?? 5 * 60_000;
     const viewIdleTtlMs = options.revalidateOnRemount ? 0 : idleTtlMs;
+    const trackers = new WeakMap<AtomRegistry.AtomRegistry, QueryReconnectTracker<A>>();
+    const needsDeferredExpiry =
+      (revalidateOnReconnectOption === "stale" ||
+        typeof revalidateOnReconnectOption === "function") &&
+      staleTimeNanos !== undefined;
+    const deferredExpiryAtAtom = needsDeferredExpiry
+      ? Atom.make<bigint | undefined>(undefined).pipe(Atom.setIdleTTL(idleTtlMs))
+      : undefined;
     const queryAtom = runtime
       .atom<
         A,
@@ -598,6 +668,33 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         const connection = Option.getOrNull(
           AsyncResult.value(get(connectionAtom(target.environmentId))),
         );
+        const self = get.self<AsyncResult.AsyncResult<A, unknown>>();
+        let tracker = trackers.get(get.registry);
+        if (tracker === undefined || Option.isNone(self)) {
+          tracker = {
+            lastConnection: connection,
+            needsFetch: true,
+            hasSettled: false,
+            settledValue: undefined,
+            settledAtNanos: undefined,
+          };
+          trackers.set(get.registry, tracker);
+          if (deferredExpiryAtAtom !== undefined) {
+            get.registry.set(deferredExpiryAtAtom, undefined);
+          }
+        } else {
+          const connectionChanged = !sameQueryConnection(tracker.lastConnection, connection);
+          tracker.lastConnection = connection;
+          if (!connectionChanged) {
+            // Rebuilt under the same connection state: explicit refresh / SWR / trigger.
+            tracker.needsFetch = true;
+            if (deferredExpiryAtAtom !== undefined) {
+              get.registry.set(deferredExpiryAtAtom, undefined);
+            }
+          }
+        }
+        const activeTracker = tracker;
+        const registry = get.registry;
         const emit = (value: A) =>
           Effect.sync(() => get.setSelf(AsyncResult.success(value, { waiting: true }))).pipe(
             // A value set while the atom builds wins over the build's own
@@ -619,21 +716,63 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
           if (connection === null) return Effect.never;
           const [connectionState, session] = connection;
           switch (connectionState.phase) {
-            case "connected":
-              return Option.isSome(session)
-                ? runInEnvironment(
-                    target.environmentId,
-                    options
-                      .execute(target.input, emit)
-                      .pipe(pendingOnceSessionReplaced(session.value)),
-                  )
-                : Effect.never;
+            case "connected": {
+              if (Option.isNone(session)) return Effect.never;
+              const revalidateOnReconnect =
+                typeof revalidateOnReconnectOption === "function"
+                  ? revalidateOnReconnectOption({
+                      environmentId: target.environmentId,
+                      registry,
+                    })
+                  : revalidateOnReconnectOption;
+              if (
+                revalidateOnReconnect !== "always" &&
+                !activeTracker.needsFetch &&
+                activeTracker.hasSettled &&
+                Option.isSome(self) &&
+                AsyncResult.isSuccess(self.value)
+              ) {
+                if (revalidateOnReconnect === "never") {
+                  return Effect.succeed(activeTracker.settledValue as A);
+                }
+                if (staleTimeNanos === undefined) {
+                  return Effect.succeed(activeTracker.settledValue as A);
+                }
+                return Clock.monotonicTimeNanos.pipe(
+                  Effect.flatMap((nowNanos) => {
+                    const settledAt = activeTracker.settledAtNanos;
+                    const remainingNanos =
+                      settledAt !== undefined ? staleTimeNanos - (nowNanos - settledAt) : 0n;
+                    if (remainingNanos > 0n) {
+                      if (deferredExpiryAtAtom !== undefined && settledAt !== undefined) {
+                        registry.set(deferredExpiryAtAtom, settledAt + staleTimeNanos);
+                      }
+                      return Effect.succeed(activeTracker.settledValue as A);
+                    }
+                    activeTracker.needsFetch = true;
+                    if (deferredExpiryAtAtom !== undefined) {
+                      registry.set(deferredExpiryAtAtom, undefined);
+                    }
+                    return runFetch(session.value);
+                  }),
+                );
+              }
+              activeTracker.needsFetch = true;
+              if (deferredExpiryAtAtom !== undefined) {
+                registry.set(deferredExpiryAtAtom, undefined);
+              }
+              return runFetch(session.value);
+            }
             case "connecting":
             case "backoff":
               return Effect.never;
             case "available":
             case "offline":
             case "blocked":
+              activeTracker.needsFetch = true;
+              if (deferredExpiryAtAtom !== undefined) {
+                registry.set(deferredExpiryAtAtom, undefined);
+              }
               if (connectionState.lastFailure !== null) {
                 return Effect.fail(connectionState.lastFailure);
               }
@@ -647,13 +786,29 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
               );
           }
         };
+        const runFetch = (session: RpcSession.RpcSession) =>
+          runInEnvironment(
+            target.environmentId,
+            options.execute(target.input, emit).pipe(pendingOnceSessionReplaced(session)),
+          ).pipe(
+            Effect.tap((value) =>
+              Clock.monotonicTimeNanos.pipe(
+                Effect.map((nowNanos) => {
+                  activeTracker.needsFetch = false;
+                  activeTracker.hasSettled = true;
+                  activeTracker.settledValue = value;
+                  activeTracker.settledAtNanos = nowNanos;
+                  if (deferredExpiryAtAtom !== undefined) {
+                    registry.set(deferredExpiryAtAtom, undefined);
+                  }
+                }),
+              ),
+            ),
+          );
         if (!options.persistence) return execute();
         const persistence = options.persistence;
         const cacheKey = JSON.stringify([options.label, target.input]);
-        const previous = Option.flatMap(
-          get.self<AsyncResult.AsyncResult<A, unknown>>(),
-          AsyncResult.value,
-        );
+        const previous = Option.flatMap(self, AsyncResult.value);
         return Effect.gen(function* () {
           const cached = Option.isSome(previous)
             ? previous
@@ -673,7 +828,7 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
       .pipe(
         (source) => (options.revalidateOnRemount ? Atom.setIdleTTL(source, idleTtlMs) : source),
         Atom.swr({
-          staleTime: options.staleTimeMs ?? 30_000,
+          staleTime: staleTimeMs,
           revalidateOnMount: options.revalidateOnMount ?? true,
         }),
         Atom.setIdleTTL(viewIdleTtlMs),
@@ -685,11 +840,47 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
         ? queryAtom
         : queryAtom.pipe(refreshEveryUntilFinal(options.refreshIntervalMs, isFinal));
     const refreshTrigger = options.refreshTrigger?.(target);
-    return (
+    const triggeredQuery = (
       refreshTrigger === undefined
         ? intervalQuery
         : intervalQuery.pipe(refreshOnSignalWhileRead(refreshTrigger, isFinal))
-    ).pipe(Atom.setIdleTTL(viewIdleTtlMs), Atom.withLabel(`${options.label}:${key}`));
+    ).pipe(Atom.setIdleTTL(viewIdleTtlMs));
+    if (deferredExpiryAtAtom === undefined) {
+      return triggeredQuery.pipe(Atom.withLabel(`${options.label}:${key}`));
+    }
+    // View-lifetime watcher (idleTTL 0) schedules a single refresh when a reconnect-reused
+    // stale-window response expires, and cancels immediately when the last view unmounts while
+    // `triggeredQuery` keeps the cached data alive for `idleTtlMs`.
+    const expiryWatcherAtom = runtime
+      .atom((get) => {
+        const expiryAtNanos = get(deferredExpiryAtAtom);
+        if (expiryAtNanos === undefined) return Effect.void;
+        const registry = get.registry;
+        return Effect.gen(function* () {
+          const nowNanos = yield* Clock.monotonicTimeNanos;
+          const remainingNanos = expiryAtNanos - nowNanos;
+          if (remainingNanos > 0n) {
+            yield* Effect.sleep(Duration.nanos(remainingNanos));
+          }
+          if (registry.get(deferredExpiryAtAtom) === expiryAtNanos) {
+            const currentTracker = trackers.get(registry);
+            if (currentTracker !== undefined) {
+              currentTracker.needsFetch = true;
+            }
+            registry.set(deferredExpiryAtAtom, undefined);
+            registry.refresh(triggeredQuery);
+          }
+        });
+      })
+      .pipe(Atom.setIdleTTL(0));
+    return Atom.transform(
+      triggeredQuery,
+      (get) => {
+        get(expiryWatcherAtom);
+        return get(triggeredQuery);
+      },
+      { initialValueTarget: triggeredQuery },
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`${options.label}:${key}`));
   });
   return (target) => family(environmentRpcKey(target));
 }
@@ -765,6 +956,14 @@ export function createEnvironmentRpcQueryAtomFamily<
     readonly persistence?: QueryPersistence<EnvironmentRpcSuccess<TTag>>;
     readonly staleTimeMs?: number;
     readonly revalidateOnRemount?: boolean;
+    readonly revalidateOnReconnect?:
+      | "always"
+      | "stale"
+      | "never"
+      | ((target: {
+          readonly environmentId: EnvironmentIdType;
+          readonly registry: AtomRegistry.AtomRegistry;
+        }) => "always" | "stale" | "never");
     readonly idleTtlMs?: number;
     readonly refreshIntervalMs?: number;
     readonly refreshTrigger?: (target: {
@@ -781,6 +980,9 @@ export function createEnvironmentRpcQueryAtomFamily<
     ...(options.revalidateOnRemount === undefined
       ? {}
       : { revalidateOnRemount: options.revalidateOnRemount }),
+    ...(options.revalidateOnReconnect === undefined
+      ? {}
+      : { revalidateOnReconnect: options.revalidateOnReconnect }),
     ...(options.idleTtlMs === undefined ? {} : { idleTtlMs: options.idleTtlMs }),
     ...(options.refreshIntervalMs === undefined
       ? {}

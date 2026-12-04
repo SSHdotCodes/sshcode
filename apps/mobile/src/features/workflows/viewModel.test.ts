@@ -220,9 +220,9 @@ describe("run tree", () => {
     expect([
       ...hiddenWorkflowThreadIds([{ ...run, origin: "chat", agents: [lead, child] }]),
     ]).toEqual([child.threadId]);
-    expect(hiddenWorkflowThreadIds([{ ...run, agents: [lead, child] }]).has(run.leadThreadId)).toBe(
-      true,
-    );
+    expect([...hiddenWorkflowThreadIds([{ ...run, agents: [lead, child] }])]).toEqual([
+      child.threadId,
+    ]);
   });
 });
 

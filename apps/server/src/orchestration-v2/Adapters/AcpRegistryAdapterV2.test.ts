@@ -327,6 +327,8 @@ describe("AcpRegistryAdapterV2", () => {
       message: limit.errorMessage,
       code: "-31001",
       retryable: false,
+      usageLimitScope: "model",
+      summary: "The provider’s rate limit was reached, so wait before retrying.",
     });
     assert.equal(acpRegistryPromptFailure("other-agent", limit).class, "usage_limit");
     assert.equal(
@@ -738,7 +740,7 @@ describe("AcpRegistryAdapterV2", () => {
     );
 
     it.effect.each([-32602, -32603])(
-      "only tolerates a refused configuration value (code %s)",
+      "keeps the current lower effort when the agent rejects a higher one (code %s)",
       (code) =>
         openWithStoredModePick({
           setup: {
@@ -754,7 +756,7 @@ describe("AcpRegistryAdapterV2", () => {
           },
           storedModePick: "unused",
           storedOptions: [{ id: "thinking", value: "high" }],
-          failsConfiguration: code !== -32602,
+
           modeFrames: [
             outbound("session/set_config_option", {
               sessionId: "agent-session",
@@ -860,6 +862,7 @@ describe("AcpRegistryAdapterV2", () => {
       readonly customModels?: ReadonlyArray<string>;
       readonly storedModel?: string;
       readonly storedModePick?: string;
+      readonly turnEfforts?: readonly string[];
       readonly turnModels?: ReadonlyArray<string>;
       readonly rejectedModel?: string;
     }) {
@@ -938,6 +941,7 @@ describe("AcpRegistryAdapterV2", () => {
           ? {}
           : { options: [{ id: ACP_SESSION_MODE_OPTION_ID, value: input.storedModePick }] }),
       };
+      const notices: string[] = [];
       const configurations: Array<AcpRegistryLiveConfiguration | undefined> = [];
       yield* Effect.gen(function* () {
         const runtime = yield* adapter.openSession({
@@ -956,7 +960,12 @@ describe("AcpRegistryAdapterV2", () => {
         const now = yield* DateTime.now;
         let current = stored;
         for (const [index, model] of input.turnModels.entries()) {
-          const target: ModelSelection = { instanceId, model };
+          const effort = input.turnEfforts?.[index];
+          const target: ModelSelection = {
+            instanceId,
+            model,
+            ...(effort ? { options: [{ id: "effort", value: effort }] } : {}),
+          };
           const plan = yield* adapter.planSelectionTransition({
             current,
             target,
@@ -978,6 +987,8 @@ describe("AcpRegistryAdapterV2", () => {
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runForEach((event) =>
               Effect.sync(() => {
+                if (event.type === "turn_item.updated" && event.turnItem.type === "system_notice")
+                  notices.push(event.turnItem.message);
                 if (event.type === "turn.terminal") {
                   assert.equal(event.status, "completed", event.failure?.message);
                 }
@@ -1002,7 +1013,7 @@ describe("AcpRegistryAdapterV2", () => {
       );
 
       yield* makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript);
-      return { configurations };
+      return { configurations, notices };
     });
 
     const modelOption = (id: string, currentValue: string, grouped = false) => ({
@@ -1042,6 +1053,36 @@ describe("AcpRegistryAdapterV2", () => {
       ...updates,
       answer("session/prompt", { stopReason: "end_turn" }),
     ];
+    it.effect("uses a lower advertised effort and explains it once across turns", () =>
+      Effect.gen(function* () {
+        const option = (currentValue: string) => ({
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: ["low", "medium"].map((value) => ({ value, name: value })),
+        });
+        const { notices } = yield* openWithStoredPicks({
+          setup: { configOptions: [option("low")] },
+          turnModels: ["default", "default", "default"],
+          turnEfforts: ["low", "high", "high"],
+          pickFrames: [
+            ...prompt(),
+            outbound("session/set_config_option", {
+              sessionId: "agent-session",
+              configId: "effort",
+              value: "medium",
+            }),
+            answer("session/set_config_option", { configOptions: [option("medium")] }),
+            ...prompt(),
+            ...prompt(),
+          ],
+        });
+        assert.lengthOf(notices, 1);
+        assert.include(notices[0]!, "Using medium");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+    );
     const setModel = (modelId: string): ReadonlyArray<Frame> => [
       outbound("session/set_model", { sessionId: "agent-session", modelId }),
       answer("session/set_model", {}),

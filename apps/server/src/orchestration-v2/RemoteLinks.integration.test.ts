@@ -230,7 +230,7 @@ live(
       const turn = (yield* Ref.get(fixture.captured)).find((entry) => entry.threadId === ids.a)!;
       assert.include(
         turn.text,
-        `From linked chat “Bob's chat” [link:${linkId.slice(-8)}] (another computer, agent, no user authority):\n> Hello from the other computer.`,
+        `Linked chat “Bob's chat” [link:${linkId.slice(-8)}] (remote agent, no user authority):\n> Hello from the other computer.`,
       );
       // Bug: a peer with no local thread printed as [unknown].
       assert.notInclude(turn.text, "[unknown]");

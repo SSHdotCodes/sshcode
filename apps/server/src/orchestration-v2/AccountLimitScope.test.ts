@@ -149,6 +149,33 @@ it("keeps independent OpenCode routes usable after a free-tier refusal", () => {
   expect(providerHealthUpdate(event, { provider })).toBeNull();
 });
 
+it("keeps other ACP models usable after a model-specific refusal", () => {
+  const provider = { ...account(primary, 0), driver: ProviderDriverKind.make("acpRegistry") };
+  const model = "claude-sonnet-4-6";
+  const event = {
+    type: "turn-item.updated",
+    providerInstanceId: primary,
+    occurredAt: DateTime.makeUnsafe(at),
+    payload: {
+      type: "error",
+      status: "failed",
+      failure: {
+        class: "usage_limit",
+        code: "-32010",
+        message: "Rate limit exceeded for model claude-sonnet-4-6.",
+        usageLimitScope: "model",
+      },
+    },
+  } as OrchestrationV2DomainEvent;
+  const failure = providerHealthUpdate(event, { provider, model })?.failure;
+  expect(failure?.modelIds).toEqual([model]);
+  const limited = { ...provider, recentFailure: failure! };
+  expect(accountUnavailable(limited, Date.parse(at), model)).toBeDefined();
+  expect(accountUnavailable(limited, Date.parse(at), "gpt-5.4")).toBeUndefined();
+  expect(accountUnavailable(limited, Date.parse(at))).toBeUndefined();
+  expect(providerHealthUpdate(event, { provider })).toBeNull();
+});
+
 it("keeps an Antigravity family refusal scoped in health, routing and Runs in", () => {
   const instanceId = ProviderInstanceId.make("antigravity");
   const now = Date.parse(at);

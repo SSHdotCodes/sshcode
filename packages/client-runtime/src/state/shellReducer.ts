@@ -5,6 +5,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -70,6 +71,121 @@ function retainRepositoryIdentity(
   return next;
 }
 
+export interface OmittedShellDecorationEntry {
+  readonly thread: OrchestrationV2ThreadShell;
+  readonly sequence: number;
+}
+
+export interface OmittedShellDecorations {
+  readonly sequence: number;
+  readonly entries: ReadonlyMap<ThreadId, OmittedShellDecorationEntry>;
+}
+
+const omittedShellDecorationsBySnapshot = new WeakMap<
+  OrchestrationV2ShellSnapshot,
+  OmittedShellDecorations
+>();
+
+/** Enrichment decorations received for threads omitted from a shell snapshot. */
+export function omittedShellDecorations(
+  snapshot: OrchestrationV2ShellSnapshot | null | undefined,
+): OmittedShellDecorations | undefined {
+  return snapshot == null ? undefined : omittedShellDecorationsBySnapshot.get(snapshot);
+}
+
+/** Monotonic sequence of omitted-thread decorations carried on a shell snapshot. */
+export function omittedShellDecorationSequence(
+  snapshot: OrchestrationV2ShellSnapshot | null | undefined,
+): number {
+  return omittedShellDecorations(snapshot)?.sequence ?? 0;
+}
+
+/** Preserve omitted-thread decorations across non-authoritative snapshot clones. */
+export function carryOmittedShellDecorations(
+  from: OrchestrationV2ShellSnapshot,
+  to: OrchestrationV2ShellSnapshot,
+): OrchestrationV2ShellSnapshot {
+  if (from !== to) {
+    const carried = omittedShellDecorationsBySnapshot.get(from);
+    if (carried !== undefined) {
+      omittedShellDecorationsBySnapshot.set(to, carried);
+    }
+  }
+  return to;
+}
+
+/** Whether two thread shells carry identical enrichment decoration fields. */
+export function sameThreadDecoration(
+  left: OrchestrationV2ThreadShell,
+  right: OrchestrationV2ThreadShell,
+): boolean {
+  return (
+    left.boxName === right.boxName &&
+    left.latestRequest === right.latestRequest &&
+    left.boxFace === right.boxFace &&
+    sameChatTab(left.chatTab, right.chatTab) &&
+    sameComparison(left.comparison, right.comparison) &&
+    sameChatControls(left, right) &&
+    sameLiveProgress(left.liveProgress, right.liveProgress)
+  );
+}
+
+/** Apply enrichment decoration fields from `named` onto `thread`, returning `thread` if unchanged. */
+export function applyThreadDecoration(
+  thread: OrchestrationV2ThreadShell,
+  named: OrchestrationV2ThreadShell,
+): OrchestrationV2ThreadShell {
+  if (sameThreadDecoration(named, thread)) return thread;
+  return {
+    ...thread,
+    boxName: named.boxName,
+    latestRequest: named.latestRequest,
+    boxFace: named.boxFace,
+    chatTab: named.chatTab,
+    comparison: named.comparison ?? null,
+    // An omitted field is the default, so a later frame can clear a previous value.
+    longRunningOverride: named.longRunningOverride ?? null,
+    activityDayCount: named.activityDayCount ?? 0,
+    activityLastAt: named.activityLastAt ?? null,
+    nextScheduledRunAt: named.nextScheduledRunAt ?? null,
+    // The app's own monitors start and end without a transcript event.
+    ...(sameLongRunningWork(named.longRunningWork, thread.longRunningWork)
+      ? {}
+      : { longRunningWork: named.longRunningWork }),
+    subagentsEnabled: named.subagentsEnabled !== false,
+    firstSubagentAsk: named.firstSubagentAsk,
+    // Progress reports (token use High) change no transcript; omitted clears it.
+    liveProgress: named.liveProgress,
+  };
+}
+
+function dropOmittedDecorationsForIds(
+  previous: OrchestrationV2ShellSnapshot,
+  next: OrchestrationV2ShellSnapshot,
+  ids: ReadonlySet<ThreadId>,
+): OrchestrationV2ShellSnapshot {
+  const existing = omittedShellDecorationsBySnapshot.get(previous);
+  if (existing === undefined) return next;
+  let remaining: Map<ThreadId, OmittedShellDecorationEntry> | undefined;
+  for (const id of ids) {
+    if (existing.entries.has(id)) {
+      remaining ??= new Map(existing.entries);
+      remaining.delete(id);
+    }
+  }
+  if (remaining === undefined) {
+    omittedShellDecorationsBySnapshot.set(next, existing);
+  } else {
+    // Keep the monotonic sequence alive for the shell generation even when the last
+    // tracked entry is removed, so later patches never restart at sequence 1.
+    omittedShellDecorationsBySnapshot.set(next, {
+      sequence: existing.sequence,
+      entries: remaining,
+    });
+  }
+  return next;
+}
+
 export interface MergeShellSnapshotOptions {
   /**
    * Metadata-only enrichment refresh: structure and sequence never change;
@@ -106,46 +222,21 @@ export function mergeShellSnapshotProjects(
 
   if (isEnrichment) {
     const nextById = new Map(next.projects.map((project) => [project.id, project] as const));
-    // Box names from the server's local model ride enrichment frames too: they patch only
-    // the box fields of threads this client already has.
+    // Box names from the server's local model ride enrichment frames too: they patch
+    // existing shell threads in place and record patches for omitted family threads so
+    // mounted thread families update without a redundant RPC.
     const namedById = new Map(next.threads.map((thread) => [thread.id, thread] as const));
-    return {
+    const matchedIds = new Set<ThreadId>();
+    const result: OrchestrationV2ShellSnapshot = {
       ...previous,
       threads:
         namedById.size === 0
           ? previous.threads
           : previous.threads.map((thread) => {
               const named = namedById.get(thread.id);
-              return named === undefined ||
-                (named.boxName === thread.boxName &&
-                  named.latestRequest === thread.latestRequest &&
-                  named.boxFace === thread.boxFace &&
-                  sameChatTab(named.chatTab, thread.chatTab) &&
-                  sameComparison(named.comparison, thread.comparison) &&
-                  sameChatControls(named, thread) &&
-                  sameLiveProgress(named.liveProgress, thread.liveProgress))
-                ? thread
-                : {
-                    ...thread,
-                    boxName: named.boxName,
-                    latestRequest: named.latestRequest,
-                    boxFace: named.boxFace,
-                    chatTab: named.chatTab,
-                    comparison: named.comparison ?? null,
-                    // An omitted field is the default, so a later frame can clear a previous value.
-                    longRunningOverride: named.longRunningOverride ?? null,
-                    activityDayCount: named.activityDayCount ?? 0,
-                    activityLastAt: named.activityLastAt ?? null,
-                    nextScheduledRunAt: named.nextScheduledRunAt ?? null,
-                    // The app's own monitors start and end without a transcript event.
-                    ...(sameLongRunningWork(named.longRunningWork, thread.longRunningWork)
-                      ? {}
-                      : { longRunningWork: named.longRunningWork }),
-                    subagentsEnabled: named.subagentsEnabled !== false,
-                    firstSubagentAsk: named.firstSubagentAsk,
-                    // Progress reports (token use High) change no transcript; omitted clears it.
-                    liveProgress: named.liveProgress,
-                  };
+              if (named === undefined) return thread;
+              matchedIds.add(thread.id);
+              return applyThreadDecoration(thread, named);
             }),
       projects: previous.projects.map((project) => {
         const candidate = nextById.get(project.id);
@@ -161,6 +252,26 @@ export function mergeShellSnapshotProjects(
         return project;
       }),
     };
+    const priorOmitted = omittedShellDecorationsBySnapshot.get(previous);
+    let nextEntries: Map<ThreadId, OmittedShellDecorationEntry> | undefined;
+    let nextSequence = priorOmitted?.sequence ?? 0;
+    for (const [threadId, named] of namedById) {
+      if (matchedIds.has(threadId)) continue;
+      const existing = priorOmitted?.entries.get(threadId);
+      if (existing !== undefined && sameThreadDecoration(existing.thread, named)) continue;
+      nextEntries ??= new Map(priorOmitted?.entries);
+      nextSequence += 1;
+      nextEntries.set(threadId, { thread: named, sequence: nextSequence });
+    }
+    if (nextEntries !== undefined) {
+      omittedShellDecorationsBySnapshot.set(result, {
+        sequence: nextSequence,
+        entries: nextEntries,
+      });
+    } else if (priorOmitted !== undefined) {
+      omittedShellDecorationsBySnapshot.set(result, priorOmitted);
+    }
+    return result;
   }
 
   const previousById = new Map(previous.projects.map((project) => [project.id, project] as const));
@@ -194,18 +305,18 @@ export function applyShellStreamEvent(
       // grouping does not split until a full snapshot refresh arrives.
       const previous = snapshot.projects.find((project) => project.id === event.project.id);
       const project = retainRepositoryIdentity(previous, event.project);
-      return {
+      return carryOmittedShellDecorations(snapshot, {
         ...snapshot,
         projects: upsertById(snapshot.projects, project),
         snapshotSequence: event.sequence,
-      };
+      });
     }
     case "project.removed":
-      return {
+      return carryOmittedShellDecorations(snapshot, {
         ...snapshot,
         projects: snapshot.projects.filter((project) => project.id !== event.projectId),
         snapshotSequence: event.sequence,
-      };
+      });
     case "thread.updated": {
       // An unchanged shell keeps its object and the list, so subscribers that
       // compare by reference skip the update. Only the cursor moves.
@@ -214,30 +325,43 @@ export function applyShellStreamEvent(
           ? snapshot.threads.find((thread) => thread.id === event.thread.id)
           : undefined;
       if (existing !== undefined && sameThreadShell(existing, event.thread)) {
-        return { ...snapshot, snapshotSequence: event.sequence };
+        return carryOmittedShellDecorations(snapshot, {
+          ...snapshot,
+          snapshotSequence: event.sequence,
+        });
       }
       const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
         threads.filter((thread) => thread.id !== event.thread.id);
-      return {
-        ...snapshot,
-        threads:
-          event.location === "active"
-            ? upsertById(snapshot.threads, event.thread)
-            : withoutThread(snapshot.threads),
-        // The archive has its own bounded query/subscription. Older servers may
-        // still send archive-located deltas here; remove them from the normal
-        // shell instead of growing its persisted cache again.
-        archivedThreads: withoutThread(snapshot.archivedThreads),
-        snapshotSequence: event.sequence,
-      };
+      return dropOmittedDecorationsForIds(
+        snapshot,
+        {
+          ...snapshot,
+          threads:
+            event.location === "active"
+              ? upsertById(snapshot.threads, event.thread)
+              : withoutThread(snapshot.threads),
+          // The archive has its own bounded query/subscription. Older servers may
+          // still send archive-located deltas here; remove them from the normal
+          // shell instead of growing its persisted cache again.
+          archivedThreads: withoutThread(snapshot.archivedThreads),
+          snapshotSequence: event.sequence,
+        },
+        new Set([event.thread.id]),
+      );
     }
     case "thread.removed":
-      return {
-        ...snapshot,
-        threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
-        archivedThreads: snapshot.archivedThreads.filter((thread) => thread.id !== event.threadId),
-        snapshotSequence: event.sequence,
-      };
+      return dropOmittedDecorationsForIds(
+        snapshot,
+        {
+          ...snapshot,
+          threads: snapshot.threads.filter((thread) => thread.id !== event.threadId),
+          archivedThreads: snapshot.archivedThreads.filter(
+            (thread) => thread.id !== event.threadId,
+          ),
+          snapshotSequence: event.sequence,
+        },
+        new Set([event.threadId]),
+      );
     default:
       return snapshot;
   }
@@ -264,6 +388,7 @@ export function applyShellStreamEvents(
     (archived ??= new Map(snapshot.archivedThreads.map((thread) => [thread.id, thread])));
   let threadsChanged = false;
   let archivedChanged = false;
+  let touchedThreadIds: Set<ThreadId> | undefined;
   for (const event of events) {
     if (event.sequence <= sequence) continue;
     sequence = event.sequence;
@@ -284,6 +409,7 @@ export function applyShellStreamEvents(
         const active = activeThreads();
         const existing = event.location === "active" ? active.get(event.thread.id) : undefined;
         if (existing !== undefined && sameThreadShell(existing, event.thread)) break;
+        (touchedThreadIds ??= new Set()).add(event.thread.id);
         if (event.location === "active") {
           active.set(event.thread.id, event.thread);
           threadsChanged = true;
@@ -294,20 +420,23 @@ export function applyShellStreamEvents(
         break;
       }
       case "thread.removed":
+        (touchedThreadIds ??= new Set()).add(event.threadId);
         threadsChanged = activeThreads().delete(event.threadId) || threadsChanged;
         archivedChanged = archivedThreads().delete(event.threadId) || archivedChanged;
         break;
     }
   }
-  return sequence === snapshot.snapshotSequence
-    ? snapshot
-    : {
-        ...snapshot,
-        snapshotSequence: sequence,
-        projects: projects === undefined ? snapshot.projects : [...projects.values()],
-        threads: threadsChanged ? [...threads!.values()] : snapshot.threads,
-        archivedThreads: archivedChanged ? [...archived!.values()] : snapshot.archivedThreads,
-      };
+  if (sequence === snapshot.snapshotSequence) return snapshot;
+  const next: OrchestrationV2ShellSnapshot = {
+    ...snapshot,
+    snapshotSequence: sequence,
+    projects: projects === undefined ? snapshot.projects : [...projects.values()],
+    threads: threadsChanged ? [...threads!.values()] : snapshot.threads,
+    archivedThreads: archivedChanged ? [...archived!.values()] : snapshot.archivedThreads,
+  };
+  return touchedThreadIds === undefined
+    ? carryOmittedShellDecorations(snapshot, next)
+    : dropOmittedDecorationsForIds(snapshot, next, touchedThreadIds);
 }
 
 function sameInstant(

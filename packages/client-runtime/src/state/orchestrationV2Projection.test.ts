@@ -20,6 +20,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   applyOrchestrationV2ProjectionEvent,
+  findProjectedSubagent,
   visibleTurnItemsRevision,
 } from "./orchestrationV2Projection.ts";
 
@@ -646,6 +647,15 @@ it("restores deduped bodies from the records it already holds, also in a partial
     event("subagent.updated", { ...subagent, prompt: "", promptOmitted: true, progress: "step 2" }),
   );
   expect(progressed?.subagents).toEqual([{ ...subagent, progress: "step 2" }]);
+  expect(findProjectedSubagent(progressed?.subagents, subagent.id)?.progress).toBe("step 2");
+  expect(findProjectedSubagent(projection.subagents, subagent.id)).toBe(subagent);
+  const anotherSubagent = { ...subagent, id: NodeId.make("second-subagent") };
+  expect(findProjectedSubagent(progressed?.subagents, anotherSubagent.id)).toBeUndefined();
+  const appended = applyOrchestrationV2ProjectionEvent(
+    progressed!,
+    event("subagent.updated", anotherSubagent),
+  );
+  expect(findProjectedSubagent(appended?.subagents, anotherSubagent.id)).toEqual(anotherSubagent);
 });
 
 describe("provider-thread.updated", () => {

@@ -1,7 +1,132 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { it as effectIt } from "@effect/vitest";
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import { pickAccountForNewSession } from "@t3tools/shared/accountBalance";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Path from "effect/Path";
 import { describe, expect, it } from "vite-plus/test";
-import { grokUsageResponseToLimits } from "./usageLimits.ts";
+import { grokUsageResponseToLimits, readGrokAccount } from "./usageLimits.ts";
+
+effectIt.layer(NodeServices.layer)("Grok account", (it) => {
+  it.effect("falls back to legacy billing when the CLI does not recognize usage", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      yield* fs.writeFileString(
+        path.join(home, "auth.json"),
+        JSON.stringify({
+          "cursor::session": { email: null },
+          "https://accounts.x.ai/sign-in": { key: "test-credential", email: null },
+        }),
+      );
+      const binaryPath = writeFakeCli({
+        directory: home,
+        name: "old-grok",
+        source: `console.error("error: unrecognized subcommand 'usage'"); process.exit(2);`,
+      });
+      const account = yield* readGrokAccount(
+        { binaryPath },
+        { ...process.env, GROK_HOME: home },
+      ).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({ config: { creditUsagePercent: 37 } }),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(account.email).toBeUndefined();
+      expect(account.usageLimits.windows[0]?.usedPercent).toBe(37);
+    }),
+  );
+  const quota = {
+    status: "ok",
+    period: "weekly",
+    usedPercent: 11.03,
+    resetsAt: "2026-12-07T23:37:00Z",
+    partialFailure: null,
+  };
+  it.effect.each([
+    ["weekly allowance", JSON.stringify(quota), 0, 11.03],
+    ["exhausted allowance", JSON.stringify({ ...quota, usedPercent: 100 }), 0, 100],
+    [
+      "partial pay-as-you-go failure",
+      JSON.stringify({ ...quota, partialFailure: "payAsYouGo" }),
+      0,
+      11.03,
+    ],
+    [
+      "missing subscription data",
+      JSON.stringify({ status: "ok", partialFailure: "subscription" }),
+      0,
+      undefined,
+    ],
+    ["non-zero exit", JSON.stringify(quota), 1, undefined],
+    ["malformed usage", "not-json", 0, undefined],
+  ] as const)("reads the configured CLI's %s", ([, output, exitCode, expectedPercent]) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = writeFakeCli({
+        directory: home,
+        name: "configured-grok",
+        source: `
+        if (process.env.GROK_HOME !== ${JSON.stringify(home)} || process.env.GROK_DISABLE_AUTOUPDATER !== "1") process.exit(3);
+        switch (process.argv.slice(2).join(" ")) {
+          case "usage --json":
+            console.log(${JSON.stringify(output)});
+            process.exit(${exitCode});
+            break;
+          case "whoami --format json":
+            console.log(JSON.stringify({ isAuthenticated: true, userInfo: { email: "account@example.test" } }));
+            break;
+          default: process.exit(4);
+        }`,
+      });
+      const account = yield* readGrokAccount(
+        { binaryPath },
+        { ...process.env, GROK_HOME: home },
+      ).pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("unexpected legacy billing request")),
+        ),
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.makeNoop({
+            readFileString: () => Effect.die("unexpected credential read"),
+          }),
+        ),
+      );
+      expect(account.email === "account@example.test").toBe(true);
+      if (expectedPercent === undefined) {
+        expect(account.usageLimits.unavailable?.reason).toBe("probeFailed");
+      } else {
+        expect(account.usageLimits.windows).toEqual([
+          {
+            id: "subscription",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: expectedPercent,
+            limited: expectedPercent >= 100,
+            resetsAt: "2026-12-07T23:37:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ]);
+      }
+    }),
+  );
+});
 
 const checkedAt = "2026-11-17T16:40:00.000Z";
 const now = Date.parse(checkedAt);

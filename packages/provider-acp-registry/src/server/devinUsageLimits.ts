@@ -413,7 +413,10 @@ export interface DevinUsageLimitsProbeInput {
   readonly settings: AcpRegistrySettings;
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
-  readonly runtimeCoordinator?: AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator["Service"];
+  readonly coordination?: {
+    readonly service: AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator["Service"];
+    readonly startupKey: string;
+  };
   readonly refreshCache?: (input: {
     readonly cacheDir: string;
     readonly beforeFetchedAtSecs: number;
@@ -463,8 +466,8 @@ export const makeDevinUsageLimitsProbe = Effect.fn("makeDevinUsageLimitsProbe")(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
         );
-    return input.runtimeCoordinator
-      ? input.runtimeCoordinator.runBackgroundProbe("devin", refresh)
+    return input.coordination
+      ? input.coordination.service.runBackgroundProbe(input.coordination.startupKey, refresh)
       : refresh.pipe(Effect.map(Option.some));
   };
 

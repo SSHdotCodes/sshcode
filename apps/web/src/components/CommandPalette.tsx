@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { ThreadSearchMoreButton } from "./ThreadSearchMatch";
 import { openUseInAnotherApp } from "./mcp/UseInAnotherAppDialog";
 import { useComposerDraftStore } from "../composerDraftStore";
@@ -2087,7 +2088,7 @@ function OpenCommandPaletteDialog(props: {
       kind: "submenu",
       value: "action:new-thread-in",
       searchTerms: ["new thread", "new chat", "project", "pick", "choose", "select"],
-      title: "New chat in...",
+      title: "New chat in…",
       icon: <SquarePenIcon className={ITEM_ICON_CLASS} />,
       addonIcon: <SquarePenIcon className={ADDON_ICON_CLASS} />,
       groups: [{ value: "projects", label: "Projects", items: projectThreadItems }],
@@ -2261,7 +2262,7 @@ function OpenCommandPaletteDialog(props: {
             .map((thread) => ({
               kind: "action" as const,
               value: `open-beside:${thread.environmentId}:${thread.id}`,
-              title: thread.title,
+              title: displayThreadTitle(thread.title),
               description: projectTitleById.get(thread.projectId),
               searchTerms: [thread.title],
               icon: <MessageSquareIcon className={ITEM_ICON_CLASS} />,
@@ -4054,7 +4055,7 @@ function OpenCommandPaletteDialog(props: {
         </div>
       ) : isBrowsePending && browseResult === null ? (
         <div role="status" className="px-4 py-3 text-sm text-muted-foreground">
-          Loading folders...
+          Loading folders…
         </div>
       ) : null}
       <PaletteThreadSearchQueryContext value={threadSearchQuery}>
@@ -4084,7 +4085,7 @@ function OpenCommandPaletteDialog(props: {
                   : threadSearch.isPending
                     ? { emptyStateMessage: "Searching chat messages…" }
                     : threadSearch.failed
-                      ? { emptyStateMessage: "Couldn't search thread messages." }
+                      ? { emptyStateMessage: "Couldn't search messages" }
                       : {})}
         />
         <ThreadSearchMoreButton

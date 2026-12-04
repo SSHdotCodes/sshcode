@@ -31,6 +31,9 @@ it("preserves nested API details and redaction on a 429", () => {
   });
   expect(failure.class).toBe("usage_limit");
   expect(failure.retryable).toBe(false);
+  expect(failure.summary).toBe(
+    "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
+  );
   expect(failure.message).not.toContain("secret");
 });
 

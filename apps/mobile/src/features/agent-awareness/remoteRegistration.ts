@@ -43,6 +43,7 @@ import { supportsAgentAwarenessPush } from "./capabilities";
 import { makeRelayDeviceRegistrationRequest, resolveApsEnvironment } from "./registrationPayload";
 
 const REMOTE_ACTIVITY_REGISTRATION_RETRY_MS = 15_000;
+const IOS_DEVICE_REGISTRATION_REFRESH_MS = 60 * 60_000;
 
 const AgentAwarenessOperation = Schema.Literals([
   "read-notification-permissions",
@@ -288,19 +289,16 @@ function nativePushTokenRegistration(observedPushToken?: string) {
           operation: "read-native-push-token",
           cause,
         }),
-    }).pipe(
-      Effect.tapError((error) =>
-        Effect.sync(() => {
-          logRegistrationError("native push token lookup failed", error);
-        }),
-      ),
-      Effect.orElseSucceed(() => null),
-    );
+    });
     const pushToken =
-      token?.type === Platform.OS && typeof token.data === "string" && token.data.trim().length > 0
-        ? token.data.trim()
-        : null;
-    return { notificationsEnabled: pushToken !== null, pushToken };
+      token?.type === Platform.OS && typeof token.data === "string" ? token.data.trim() : "";
+    if (!pushToken) {
+      return yield* new AgentAwarenessOperationError({
+        operation: "read-native-push-token",
+        cause: new Error("The native push token is unavailable."),
+      });
+    }
+    return { notificationsEnabled: true, pushToken };
   });
 }
 
@@ -318,9 +316,8 @@ const relayToken = (
     });
   });
 
-// Stable fingerprint of everything the relay stores for this device. When it
-// matches the last accepted registration for the same account, re-registering
-// is a no-op, so a launch that changed nothing skips the request entirely.
+// Stable fingerprint of the relay payload, used to coalesce unchanged
+// registrations within the refresh window.
 function registrationSignature(body: RelayDeviceRegistrationRequest): string {
   return [
     body.deviceId,
@@ -374,10 +371,6 @@ function registerDeviceWithRelay(
       return;
     }
 
-    // Skip the request when this account already registered an identical
-    // payload; the relay upsert would be a no-op. The record is only cleared on
-    // sign-out, so a device stays registered across launches without re-hitting
-    // the relay every time the app opens.
     const identity = relayTokenProviderIdentity ?? "";
     const persisted = yield* Effect.tryPromise({
       try: () => loadAgentAwarenessRegistrationRecord(),
@@ -403,11 +396,18 @@ function registerDeviceWithRelay(
       body.platform === "android" &&
       (androidDeviceReplayedAt === null ||
         Date.now() - androidDeviceReplayedAt >= ACTIVITY_TOKEN_REREGISTER_INTERVAL_MS);
+    // The relay can discard a registration after a push rejection. Refresh
+    // periodically even when iOS still reports the same token and permissions.
+    const iosRegistrationExpired =
+      body.platform === "ios" &&
+      (persisted?.registeredAtMs === undefined ||
+        Date.now() - persisted.registeredAtMs >= IOS_DEVICE_REGISTRATION_REFRESH_MS);
     if (
       persisted &&
       persisted.identity === identity &&
       persisted.signature === signature &&
-      !needsAndroidReplay
+      !needsAndroidReplay &&
+      !iosRegistrationExpired
     ) {
       setRegistrationStatus("registered");
       logRegistrationDebug("relay device registration skipped; already registered for account", {
@@ -420,10 +420,13 @@ function registerDeviceWithRelay(
     logRegistrationDebug("relay device registration request started", {
       expectedGeneration,
     });
-    yield* client.registerDevice({
+    const response = yield* client.registerDevice({
       clerkToken: token,
       payload,
     });
+    if (!response.ok) {
+      return yield* Effect.fail(new Error("The relay did not accept the device registration."));
+    }
     if (expectedGeneration !== deviceRegistrationGeneration) {
       // Signed out while the request was in flight: the sign-out path already
       // reset the status and cleared the record for the next account, so a
@@ -440,6 +443,7 @@ function registerDeviceWithRelay(
       saveAgentAwarenessRegistrationRecord({
         identity,
         signature,
+        registeredAtMs: Date.now(),
       }).catch((error: unknown) => {
         logRegistrationError("persist registration record failed", error);
       }),
@@ -601,11 +605,11 @@ function registerLiveActivityWithRelay(
     }
 
     const client = yield* ManagedRelay.ManagedRelayClient;
-    yield* client.registerLiveActivity({
+    const response = yield* client.registerLiveActivity({
       clerkToken: token,
       payload: body,
     });
-    return true;
+    return response.ok;
   });
 }
 
@@ -680,7 +684,11 @@ function startPendingDeviceRegistration(): void {
     const result = await settleAsyncResult(() =>
       runtime.runPromiseExit(registerDevice(next.input, generation)),
     );
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    if (
+      generation === deviceRegistrationGeneration &&
+      result._tag === "Failure" &&
+      !isAtomCommandInterrupted(result)
+    ) {
       // A transient failure on a later refresh (e.g. token rotation) leaves
       // the prior accepted registration intact on the relay, so an already
       // registered device stays "registered" rather than flipping the

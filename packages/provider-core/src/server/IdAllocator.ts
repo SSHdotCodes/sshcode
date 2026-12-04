@@ -251,6 +251,11 @@ const randomId =
       ),
     );
 
+/** The one session an instance shares across all its chats (Codex app-server, OpenCode server). */
+export const isSharedProviderSession = (providerSessionId: string) =>
+  providerSessionId.startsWith("provider-session:provider-instance:") &&
+  providerSessionId.endsWith(":shared");
+
 /** Deterministic id derivations; pure, so callers that only derive need no allocator. */
 export const derive: IdAllocatorV2Derive = {
   providerSession: (input) =>

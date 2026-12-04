@@ -201,7 +201,7 @@ describe("buildSessionBoxListItems", () => {
     expect(homeListItemsAreEqual(searchOnline, searchOffline)).toBe(false);
   });
 
-  it("exposes Unsettle for settled boxes, Unsnooze for snoozed boxes, and respects capabilities", () => {
+  it("exposes Un-settle for settled boxes, Unsnooze for snoozed boxes, and respects capabilities", () => {
     const allSupported = {
       pinningSupported: true,
       settlementSupported: true,
@@ -219,7 +219,7 @@ describe("buildSessionBoxListItems", () => {
         { pinned: true, settled: true, snoozed: false },
         allSupported,
       ).map((action) => action.label),
-    ).toEqual(["Open", "Unpin", "Unsettle", "Rename", "Archive"]);
+    ).toEqual(["Open", "Unpin", "Un-settle", "Rename", "Archive"]);
 
     expect(
       resolveSessionBoxMenuActions(

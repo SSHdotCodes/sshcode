@@ -1,3 +1,4 @@
+import { subagentInlineExpansionKey } from "./subagent-card-presentation";
 import type { SteerWait } from "@t3tools/client-runtime/state/steer-wait";
 import type { MessageId, RunId } from "@t3tools/contracts";
 import type { discordAvatarIdentity } from "@t3tools/shared/discordProfile";
@@ -115,11 +116,17 @@ export function selectRowVolatileSlice(
   let expandedRowsKey = "";
   if (isActivityGroup) {
     for (let i = 0; i < item.activities.length; i++) {
-      const activityId = item.activities[i]!.id;
+      const activity = item.activities[i]!;
+      const activityId = activity.id;
       if (state.copiedRowId === activityId) {
         copiedRowId = activityId;
       }
       expandedRowsKey += state.expandedWorkRows[activityId] ? "1" : "0";
+      if (activity.projectedItem.item.type === "subagent") {
+        expandedRowsKey += state.expandedWorkRows[subagentInlineExpansionKey(activityId)]
+          ? "1"
+          : "0";
+      }
     }
   }
   const isSetupAnchor = state.setupAnchorRowId !== null && item.id === state.setupAnchorRowId;

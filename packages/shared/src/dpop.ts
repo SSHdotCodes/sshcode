@@ -5,7 +5,12 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
-import { DpopPublicJwk as DpopPublicJwkSchema, normalizeDpopHtu } from "./dpopCommon.ts";
+import {
+  DPOP_HANDSHAKE_CLAIM,
+  DPOP_PLAINTEXT_CLAIM,
+  DpopPublicJwk as DpopPublicJwkSchema,
+  normalizeDpopHtu,
+} from "./dpopCommon.ts";
 import type { DpopPublicJwk as DpopPublicJwkType } from "./dpopCommon.ts";
 import { stableStringify } from "./relaySigning.ts";
 
@@ -15,7 +20,7 @@ const DEFAULT_MAX_AGE_SECONDS = 300;
 
 export const DpopPublicJwk = DpopPublicJwkSchema;
 export type DpopPublicJwk = DpopPublicJwkType;
-export { normalizeDpopHtu };
+export { DPOP_HANDSHAKE_CLAIM, DPOP_PLAINTEXT_CLAIM, normalizeDpopHtu };
 
 export const DpopVerificationFailureCode = Schema.Literals([
   "missing_proof",
@@ -51,6 +56,8 @@ const DpopJwtPayloadJson = Schema.fromJsonString(
     jti: Schema.String.check(Schema.isNonEmpty()),
     iat: Schema.Int,
     ath: Schema.optionalKey(Schema.String),
+    [DPOP_HANDSHAKE_CLAIM]: Schema.optionalKey(Schema.String.check(Schema.isNonEmpty())),
+    [DPOP_PLAINTEXT_CLAIM]: Schema.optionalKey(Schema.Boolean),
   }),
 );
 const decodeDpopJwtPayloadJson = Schema.decodeUnknownOption(DpopJwtPayloadJson);
@@ -61,6 +68,8 @@ export type DpopVerificationResult =
       readonly thumbprint: string;
       readonly jti: string;
       readonly iat: number;
+      /** The signer says its user chose to connect without encryption (`DPOP_PLAINTEXT_CLAIM`). */
+      readonly plaintextChosen: boolean;
     }
   | {
       readonly ok: false;
@@ -117,6 +126,11 @@ export function verifyDpopProof(input: {
   readonly nowEpochSeconds: number;
   readonly expectedThumbprint?: string;
   readonly expectedAccessToken?: string;
+  /**
+   * The handshake this proof must name. Absent, the proof must name none: one made for a
+   * handshake is refused everywhere else.
+   */
+  readonly expectedHandshake?: string;
   readonly maxAgeSeconds?: number;
 }): DpopVerificationResult {
   if (!input.proof?.trim()) {
@@ -160,6 +174,14 @@ export function verifyDpopProof(input: {
       }
     }
 
+    if (payload.value[DPOP_HANDSHAKE_CLAIM] !== input.expectedHandshake) {
+      return {
+        ok: false,
+        code: "invalid_proof",
+        reason: "DPoP proof does not name this handshake.",
+      };
+    }
+
     const signature = base64UrlToBytes(parts[2]);
     const signatureInputHash = sha256(new TextEncoder().encode(`${parts[0]}.${parts[1]}`));
     const verified = p256.verify(
@@ -192,6 +214,7 @@ export function verifyDpopProof(input: {
       thumbprint,
       jti: payload.value.jti,
       iat: payload.value.iat,
+      plaintextChosen: payload.value[DPOP_PLAINTEXT_CLAIM] === true,
     };
   } catch {
     return { ok: false, code: "invalid_proof", reason: "Invalid DPoP proof." };

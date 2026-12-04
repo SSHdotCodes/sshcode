@@ -16,6 +16,12 @@ import * as Schema from "effect/Schema";
 
 import * as MobileDatabase from "../persistence/mobile-database";
 import {
+  clearBootSnapshotEnvironment,
+  readBootSnapshotSync,
+  updateBootSnapshot,
+} from "../persistence/boot-snapshot";
+import { forgetEnvironmentLaunchHint } from "./launch-hint";
+import {
   attachProjectFaviconDatabase,
   projectFaviconDatabaseCache,
 } from "../lib/projectFaviconDatabaseCache";
@@ -384,23 +390,35 @@ export const make = Effect.fn("MobileEnvironmentCacheStore.make")(function* () {
         .clearCacheKind(environmentId, "vcs-refs")
         .pipe(Effect.mapError(mapDatabaseError("clear-vcs-refs"))),
     ),
-    loadLastRoute: Effect.fn("MobileEnvironmentCache.loadLastRoute")((environmentId) =>
-      database
+    loadLastRoute: Effect.fn("MobileEnvironmentCache.loadLastRoute")((environmentId) => {
+      const fromBoot = readBootSnapshotSync()?.lastConnectedRoutes?.[environmentId];
+      if (typeof fromBoot === "string" && fromBoot.length > 0) {
+        return Effect.succeed(Option.some(fromBoot));
+      }
+      return database
         .loadCache(environmentId, "server-config", "last-route")
         .pipe(
           Effect.mapError(mapDatabaseError("load-server-config")),
           Effect.map(Option.filter((value) => value.length > 0)),
-        ),
-    ),
+        );
+    }),
     saveLastRoute: Effect.fn("MobileEnvironmentCache.saveLastRoute")((environmentId, routeId) =>
-      database
-        .saveCache(environmentId, "server-config", "last-route", 1, routeId)
-        .pipe(Effect.mapError(mapDatabaseError("save-server-config"))),
+      Effect.sync(() => {
+        updateBootSnapshot({ lastConnectedRoutes: { [environmentId]: routeId } });
+      }).pipe(
+        Effect.andThen(
+          database
+            .saveCache(environmentId, "server-config", "last-route", 1, routeId)
+            .pipe(Effect.mapError(mapDatabaseError("save-server-config"))),
+        ),
+      ),
     ),
     clear: Effect.fn("MobileEnvironmentCache.clear")((environmentId) => {
       bumpServerConfigGeneration(environmentId);
       serverConfigCache.delete(environmentId);
       threadWriteOrder.clearEnvironment(environmentId);
+      clearBootSnapshotEnvironment(environmentId);
+      forgetEnvironmentLaunchHint(environmentId);
       return Effect.promise(() => projectFaviconDatabaseCache.clearEnvironment(environmentId)).pipe(
         Effect.andThen(database.clearEnvironmentCache(environmentId)),
         Effect.mapError(mapDatabaseError("clear-environment")),

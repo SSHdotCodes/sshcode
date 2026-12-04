@@ -366,75 +366,18 @@ type ThreadSettingsSubmenuPage =
   | { readonly kind: "runtime" }
   | { readonly kind: "routes" };
 
-type ThreadSettingsSessionProps = {
-  readonly environmentId: EnvironmentId | null;
-  readonly projectId: ProjectId | null;
-  readonly providerInstanceId?: ProviderInstanceId;
-  /** Only existing chats pin model changes to their current account. */
-  readonly currentThreadInstanceId?: ProviderInstanceId | undefined;
-  /** The user picked a new chat's account by name: it is kept while other models are tried. */
-  readonly accountPinned?: boolean | undefined;
-  readonly lockedProviderInstanceId?: ProviderInstanceId;
-  readonly providerGroups: ReadonlyArray<ProviderGroup>;
-  readonly selectedModel: ModelSelection | null;
-  readonly reportedModelSelection?: ModelSelection | null;
-  /** `accountPinned`: the account was picked by name under Runs in. */
-  readonly onSelectModel: (option: ModelOption, accountPinned: boolean) => void;
-  readonly optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
-  readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
-  readonly runtimeMode: RuntimeMode;
-  readonly interactionMode?: ProviderInteractionMode;
-  readonly onUpdateInteractionMode?: (mode: ProviderInteractionMode) => void;
-  readonly onUpdateRuntimeMode: (
-    mode: RuntimeMode,
-    options?: { readonly remember?: boolean },
-  ) => void;
-  /** A subagent works with its lead chat's access: the picker offers no runtime of its own. */
-  readonly runtimeHidden?: boolean | undefined;
-  readonly prompt?: string | undefined;
-  readonly onPromptChange?: ((prompt: string) => void) | undefined;
+import {
+  ExistingThreadSettingsRouteProvider,
+  useExistingThreadSettingsRoutePresentation,
+  type ExistingThreadSettingsRouteSession,
+  type ThreadSettingsSessionProps,
+} from "./existing-thread-settings-context";
+
+export {
+  ExistingThreadSettingsRouteProvider,
+  useExistingThreadSettingsRoutePresentation,
+  type ExistingThreadSettingsRouteSession,
 };
-
-export type ExistingThreadSettingsRouteSession = ThreadSettingsSessionProps & {
-  readonly ownerId: string;
-};
-
-type ExistingThreadSettingsRouteContextValue = {
-  readonly session: ExistingThreadSettingsRouteSession | null;
-  readonly present: (session: ExistingThreadSettingsRouteSession) => void;
-  readonly clear: (ownerId: string) => void;
-};
-
-const ExistingThreadSettingsRouteContext =
-  createContext<ExistingThreadSettingsRouteContextValue | null>(null);
-
-/** Bridges the active thread's settings state into the root native sheet route. */
-export function ExistingThreadSettingsRouteProvider(props: { readonly children: ReactNode }) {
-  const [session, setSession] = useState<ExistingThreadSettingsRouteSession | null>(null);
-  const present = useCallback((nextSession: ExistingThreadSettingsRouteSession) => {
-    setSession(nextSession);
-  }, []);
-  const clear = useCallback((ownerId: string) => {
-    setSession((current) => (current?.ownerId === ownerId ? null : current));
-  }, []);
-  const value = useMemo(() => ({ session, present, clear }), [clear, present, session]);
-
-  return (
-    <ExistingThreadSettingsRouteContext.Provider value={value}>
-      {props.children}
-    </ExistingThreadSettingsRouteContext.Provider>
-  );
-}
-
-export function useExistingThreadSettingsRoutePresentation() {
-  const value = use(ExistingThreadSettingsRouteContext);
-  if (!value) {
-    throw new Error(
-      "useExistingThreadSettingsRoutePresentation must be used inside ExistingThreadSettingsRouteProvider.",
-    );
-  }
-  return value;
-}
 
 type ThreadSettingsSessionValue = {
   readonly environmentId: EnvironmentId | null;

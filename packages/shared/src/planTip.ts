@@ -42,15 +42,17 @@ export function planHeadroom(provider: ServerProvider, model: string, now?: numb
 export function betterPlanTip(
   providers: ReadonlyArray<ServerProvider>,
   selection: AccountSelection,
-  options?: { readonly now: number; readonly newSession?: boolean },
+  options?: { readonly now?: number | undefined; readonly newSession?: boolean | undefined },
 ): PlanTip | null {
-  const [from, ...others] = accountPool(providers, selection);
+  const checkNewSession = options?.now !== undefined && options.newSession !== false;
+  const requireContinuation = !checkNewSession;
+  const [from, ...others] = accountPool(providers, selection, undefined, { requireContinuation });
   if (from?.instanceId !== selection.instanceId) return null;
   const now = options?.now;
-  const checkNewSession = options !== undefined && options.newSession !== false;
-  const pick = checkNewSession
-    ? pickAccountForNewSession(providers, selection, { now: options.now })
-    : undefined;
+  const pick =
+    checkNewSession && now !== undefined
+      ? pickAccountForNewSession(providers, selection, { now })
+      : undefined;
   if (pick && pick.instanceId === selection.instanceId) return null;
   const siblings = pick
     ? others.filter((provider) => provider.instanceId === pick.instanceId)

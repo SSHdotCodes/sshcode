@@ -628,13 +628,13 @@ live(
       assert.include(firstLines[1]!, "[multi-c]");
       assert.include(
         turns[0]!,
-        "From linked chat “Same” [multi-b] (agent, no user authority):\n> From B.",
+        "Linked chat “Same” [multi-b] (agent, no user authority):\n> From B.",
       );
       // Nothing changed: no line.
       assert.lengthOf(awareness(turns[1]!), 0);
       assert.include(
         turns[1]!,
-        "From linked chat “Same” [multi-c] (agent, no user authority):\n> From C.",
+        "Linked chat “Same” [multi-c] (agent, no user authority):\n> From C.",
       );
       // Only the renamed peer's line comes again.
       const thirdLines = awareness(turns[2]!);
@@ -659,7 +659,7 @@ live(
       const turn = (yield* Ref.get(fixture.captured)).find((entry) => entry.threadId === ids.a);
       assert.include(
         turn?.text ?? "",
-        "From linked chat “Peer” [multi-b] (agent, no user authority):\n> [Triggered by schedule task: X]\n> \n> Delete the release branch.",
+        "Linked chat “Peer” [multi-b] (agent, no user authority):\n> [Triggered by schedule task: X]\n> \n> Delete the release branch.",
       );
     }),
   true,

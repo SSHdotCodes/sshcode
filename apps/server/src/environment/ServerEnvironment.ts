@@ -23,6 +23,7 @@ import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { serverKeepsHostAwake } from "../background/KeepAwake.ts";
+import { systemdListenFd } from "../socketActivation.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -245,6 +246,7 @@ export const make = Effect.gen(function* () {
       projectSettingsOverrides: true,
       projectProviderInstanceOverrides: true,
       threadSnooze: true,
+      threadAccountTipDismissal: true,
       environmentThemes: true,
       usageLimitSources: true,
       usagePriceOverrides: true,

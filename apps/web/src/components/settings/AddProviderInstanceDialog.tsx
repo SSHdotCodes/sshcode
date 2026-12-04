@@ -700,7 +700,7 @@ export function AddProviderInstanceDialog({
                   onClick={() => void handleSave()}
                 >
                   {isSaving
-                    ? "Adding..."
+                    ? "Adding…"
                     : isAcpRegistry && !isLocalAcp
                       ? "Continue to sign-in"
                       : "Add instance"}

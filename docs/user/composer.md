@@ -26,13 +26,14 @@ move to **Settled**, where you can reopen them. Their history stays saved.
 
 ## Control a running Claude Code CLI session
 
-Choose **Terminal**, the last chat tab on Mac and iPhone. It lists open Claude Code
-CLI sessions with Remote Control enabled, marked **Terminal session**. They stay
-separate from **All**. Open a session to read its output, send messages, stop a turn,
+On iPhone, open the **Terminal** chat tab (on Mac, the **Terminal** server in the
+Discord-style sidebar). It lists open Claude Code CLI sessions with Remote Control enabled, marked
+**Terminal session**, in place of your chats; choose a chat filter such as **All**
+to go back. Open a session to read its output, send messages, stop a turn,
 or answer a simple tool approval received while connected. Prompts that need extra
 interaction, and approvals already waiting when you connect, can be answered in the CLI.
 
-Terminal talks to one machine at a time. When every machine is selected, that
+The list talks to one machine at a time. When every machine is selected, that
 machine is your primary host. An older SSHCode asks you to update it and is
 not contacted. Search filters the sessions on this device. A message that
 fails to send stays in the composer.

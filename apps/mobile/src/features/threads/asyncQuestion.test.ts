@@ -5,6 +5,8 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   buildPendingUserInputAnswers,
+  isPendingUserInputOptionSelected,
+  restorePendingUserInputAnswer,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
 } from "../../lib/threadActivity";
@@ -81,5 +83,39 @@ describe("ask_user questions", () => {
       q2: setPendingUserInputCustomAnswer(notes, undefined, "Mention the new sync engine"),
     });
     expect(answers).toEqual({ q1: ["iOS", "Web"], q2: "Mention the new sync engine" });
+  });
+
+  it("restores a queued answer whose option uses a machine-readable value", () => {
+    const question = {
+      id: "target",
+      header: "Target",
+      question: "Which platform?",
+      options: [{ label: "iPhone", value: "ios", description: "iPhone" }],
+      multiSelect: false,
+      allowCustomAnswer: false,
+    };
+    const draft = restorePendingUserInputAnswer(question, "ios");
+    expect(isPendingUserInputOptionSelected(question, draft, "ios")).toBe(true);
+    expect(buildPendingUserInputAnswers([question], { target: draft! })).toEqual({ target: "ios" });
+  });
+
+  it("restores the typed answer alongside selected choices after reopening a queued question", () => {
+    const question = {
+      id: "targets",
+      header: "Targets",
+      question: "Which platforms?",
+      options: [
+        { label: "iPhone", value: "ios", description: "iPhone" },
+        { label: "Web", description: "Browser" },
+      ],
+      multiSelect: true,
+      allowCustomAnswer: true,
+    };
+    const answer = ["ios", "Web", "Staging first"];
+    const draft = restorePendingUserInputAnswer(question, answer);
+    expect(draft?.customAnswer).toBe("Staging first");
+    expect(buildPendingUserInputAnswers([question], { targets: draft! })).toEqual({
+      targets: answer,
+    });
   });
 });

@@ -47,7 +47,10 @@ import type {
 } from "@t3tools/client-runtime/state/thread-requests";
 import type { ThreadRunSummary, ThreadRuntimeSummary } from "@t3tools/client-runtime/state/shell";
 import { threadRuntimeHasInterruptibleRun } from "@t3tools/client-runtime/state/thread-execution";
-import { turnItemIsWorkspacePreparation } from "@t3tools/client-runtime/state/turn-item-presentation";
+import {
+  turnItemIsWithdrawnReply,
+  turnItemIsWorkspacePreparation,
+} from "@t3tools/client-runtime/state/turn-item-presentation";
 
 import {
   isImageAttachment,
@@ -106,6 +109,8 @@ export interface WorkLogEntry {
   readonly liveThought?: boolean;
   /** On an Antigravity cut notice: the text cut from the reply it follows. */
   readonly cutText?: string;
+  /** On a subagent notice: that subagent's card already shows earlier in this turn. */
+  readonly repeatsSubagentCard?: boolean;
 }
 
 export type PendingApproval = ThreadPendingApproval;
@@ -420,7 +425,11 @@ export function providerErrorPresentation(
 ): { readonly label: string; readonly detail: string } {
   const automatic = automaticProviderRetryPresentation(item);
   if (automatic !== null) return automatic;
-  if (item.retry === undefined) {
+  // Older Codex rows counted network-wait notifications past the retry limit.
+  if (
+    item.retry === undefined ||
+    (item.retry.maxAttempts !== null && item.retry.attempt > item.retry.maxAttempts)
+  ) {
     return {
       label:
         item.failure.class === "usage_limit"
@@ -700,7 +709,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       boardNote === undefined
         ? row.item
         : (teamBoardNoteAsNotification(row.item, boardNote) ?? row.item);
-    if (turnItemIsWorkspacePreparation(item)) continue;
+    if (turnItemIsWorkspacePreparation(item) || turnItemIsWithdrawnReply(item)) continue;
     if (
       item.type === "user_input_request" &&
       item.questionAnswer &&
@@ -1066,6 +1075,8 @@ function isIndependentWorkItemUpdate(
     case "file_search":
     case "web_search":
       return true;
+    case "subagent":
+      return previous.item.ordinal === next.item.ordinal;
     default:
       return false;
   }
@@ -1158,7 +1169,7 @@ function reuseTimelineEntries(
   let needsRebuild = false;
   const entries = previous.entries.map((entry): TimelineEntry => {
     const source =
-      entry.kind === "message"
+      entry.kind === "message" || (replacesWork && entry.kind === "event")
         ? entry.projectedItem
         : replacesWork && entry.kind === "work"
           ? entry.entry.projectedItem

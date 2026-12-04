@@ -1,3 +1,4 @@
+import { ThreadLinkError } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -15,7 +16,7 @@ export type RemoteLinksState = "on" | "off" | "unknown";
  * The owner's switch for links with other computers (`remoteLinks` in server settings, absent =
  * off). While not on nothing link-shaped answers: no capability, 404 on the link routes, every
  * remote-link action and link tool unavailable. Each service that accepts, stores, redeems or
- * dials a link (guest sharing, the link runtime, the remote link service) reads it itself at its
+ * dials a link reads it at its
  * own entry, and treats a missing switch as off.
  *
  * Only a read that says off (or absent) ends links, deletes credentials or unlinks chats. While
@@ -29,6 +30,10 @@ export class RemoteLinksSwitch extends Context.Service<
     readonly state: Effect.Effect<RemoteLinksState>;
     /** The current state, then every change. */
     readonly changes: Stream.Stream<RemoteLinksState>;
+    /** Owner-only: persist `remoteLinks: true` and flip the in-memory switch synchronously. */
+    readonly turnOn?: Effect.Effect<void, ThreadLinkError>;
+    /** Owner-only: roll back `remoteLinks: false` if a one-step paste fails to redeem. */
+    readonly turnOff?: Effect.Effect<void, ThreadLinkError>;
   }
 >()("t3/link/RemoteLinksSwitch") {}
 
@@ -94,6 +99,16 @@ export const layerSwitch = Layer.effect(
             Stream.changes,
           ),
         ),
+      ),
+      turnOn: settings.updateSettings({ remoteLinks: true }).pipe(
+        Effect.tap((next) => SubscriptionRef.set(ref, stateOf(next))),
+        Effect.asVoid,
+        Effect.mapError(() => new ThreadLinkError({ message: "Could not enable remote links." })),
+      ),
+      turnOff: settings.updateSettings({ remoteLinks: false }).pipe(
+        Effect.tap((next) => SubscriptionRef.set(ref, stateOf(next))),
+        Effect.asVoid,
+        Effect.mapError(() => new ThreadLinkError({ message: "Could not disable remote links." })),
       ),
     };
   }),

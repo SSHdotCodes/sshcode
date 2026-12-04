@@ -53,6 +53,7 @@ import {
   RelayConnectionRegistration,
   RelayConnectionTarget,
   connectionRoutes,
+  connectionEncryptionText,
   connectionStatusText,
   environmentMcpUrl,
 } from "@t3tools/client-runtime/connection";
@@ -1478,6 +1479,62 @@ function savedBackendStatus(environment: EnvironmentPresentation): {
  * the update icon appears only when that machine can take an update; the
  * row menu holds the icon override, trace ID, and removal.
  */
+/**
+ * A T3 Connect machine whose encrypted connection failed offers plaintext only on the user's
+ * say-so; one connected that way offers to switch encryption back on.
+ */
+function EncryptionChoiceAction({
+  environmentId,
+  connection,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly connection: EnvironmentPresentation["connection"];
+}) {
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const connectUnencrypted = useAtomCommand(environmentCatalog.connectWithoutEncryption);
+  const encryptAgain = useAtomCommand(environmentCatalog.stopConnectingWithoutEncryption);
+  if (connection.encryption === "none-chosen") {
+    return (
+      <Button size="xs" variant="outline" onClick={() => void encryptAgain(environmentId)}>
+        Use encryption
+      </Button>
+    );
+  }
+  if (connection.plaintextOffer !== true) return null;
+  return (
+    <>
+      <Button size="xs" variant="outline" onClick={() => setConfirmOpen(true)}>
+        Connect unencrypted
+      </Button>
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Connect without encryption?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The encrypted connection didn't work. Without it, the T3 Connect relay can read this
+              connection until you turn encryption back on.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              <span className="[text-box:trim-both_cap_alphabetic]">Cancel</span>
+            </AlertDialogClose>
+            <Button
+              variant="destructive"
+              onClick={() => {
+                setConfirmOpen(false);
+                void connectUnencrypted(environmentId);
+              }}
+            >
+              <span className="[text-box:trim-both_cap_alphabetic]">Connect</span>
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
+  );
+}
+
 function SavedBackendListRow({
   environment,
   removingEnvironmentId,
@@ -1594,13 +1651,14 @@ function SavedBackendListRow({
     versionMismatch !== null &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
 
+  const encryptionText = enabled ? connectionEncryptionText(environment.connection) : null;
   const statusTooltip = `${
     unsupported
       ? (environment.connection.error ?? connectionStatusText(environment.connection))
       : enabled
         ? connectionStatusText(environment.connection)
         : "Switched off"
-  }${
+  }${encryptionText === null ? "" : `\n${encryptionText}`}${
     versionMismatch
       ? `\nUpdate available: ${versionMismatch.serverVersion} → ${versionMismatch.clientVersion}`
       : ""
@@ -1715,6 +1773,9 @@ function SavedBackendListRow({
           targetVersion={APP_VERSION}
           label={serverUpdateState.status === "failed" ? "Retry update" : "Update"}
         />
+      ) : null}
+      {enabled ? (
+        <EncryptionChoiceAction environmentId={environmentId} connection={environment.connection} />
       ) : null}
       {showUpdateAction ? (
         <ServerUpdateAction

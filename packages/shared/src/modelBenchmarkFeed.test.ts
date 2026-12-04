@@ -255,6 +255,15 @@ describe("the built-in table", () => {
     ["deepseek-v4-pro-high", "deepseek-v4-pro-high", "xhigh", 70314],
     ["gemini-4-neon", "gemini-4-neon", "xhigh", 141631],
     ["gemini-4-neon-high", "gemini-4-neon-high", "high", 90188],
+    ["claude-opus-5", "claude-opus-5", "max", 118068],
+    ["claude-fable-5-1", "claude-fable-5-1", "max", 117941],
+    ["gpt-5.6-terra", "gpt-5-6-terra", "max", 66249],
+    ["gpt-5.6-luna", "gpt-5-6-luna", "max", 59003],
+    ["qwen3.8-27b", "qwen3-8-27b", "xhigh", 110016],
+    ["qwen3.8-flash-next", "qwen3-8-flash-next", "high", 147911],
+    ["gpt-6-sol", "gpt-6-sol", "max", 53890],
+    ["step-5", "step-5", "high", 53184],
+    ["step-5-preview", "step-5-preview", "high", 113473],
   ] as const)("pairs %s with its published task size and live speed", (id, slug, effort, size) => {
     const rows = benchmarkFeedRowsFor(
       MODEL_BENCHMARKS,

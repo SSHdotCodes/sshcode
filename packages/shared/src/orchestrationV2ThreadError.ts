@@ -149,13 +149,20 @@ export function automaticProviderRetryPresentation(
 ): { readonly label: string; readonly detail: string } | null {
   const retry = item.automaticProviderRetry;
   if (retry === undefined) return null;
-  const progress = `${retry.attempt}/${MAX_AUTOMATIC_PROVIDER_RETRIES}`;
+  const progress = retry.networkDeadline
+    ? `attempt ${retry.attempt}`
+    : `${retry.attempt}/${MAX_AUTOMATIC_PROVIDER_RETRIES}`;
   const retryTime =
     retry.scheduledAt === null
       ? "shortly"
       : `at ${RETRY_CLOCK.format(DateTime.toEpochMillis(DateTime.makeUnsafe(retry.scheduledAt)))}`;
   switch (retry.status) {
     case "scheduled":
+      if (retry.networkDeadline)
+        return {
+          label: `Network problem. Retrying when the connection is back (${progress})`,
+          detail: `${item.failure.message} Send a message to retry now, or Stop to cancel.`,
+        };
       return {
         label: `Automatic provider retry (${progress})`,
         detail: `${item.failure.message} Retrying the same model ${retryTime}. ${MAX_AUTOMATIC_PROVIDER_RETRIES - retry.attempt} automatic retries remain after this attempt. Send a message to retry now, or Stop to cancel.`,

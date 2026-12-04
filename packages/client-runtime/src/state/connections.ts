@@ -213,6 +213,24 @@ export function createEnvironmentCatalogAtoms<R, E>(
         Effect.flatMap((registry) => registry.retryNow(environmentId)),
       ),
   });
+  const connectWithoutEncryption = createRuntimeCommand(runtime, {
+    label: "environment-catalog:connect-without-encryption",
+    scheduler: commandScheduler,
+    concurrency: serial,
+    execute: (environmentId: EnvironmentIdType) =>
+      EnvironmentRegistry.EnvironmentRegistry.pipe(
+        Effect.flatMap((registry) => registry.connectWithoutEncryption(environmentId)),
+      ),
+  });
+  const stopConnectingWithoutEncryption = createRuntimeCommand(runtime, {
+    label: "environment-catalog:stop-connecting-without-encryption",
+    scheduler: commandScheduler,
+    concurrency: serial,
+    execute: (environmentId: EnvironmentIdType) =>
+      EnvironmentRegistry.EnvironmentRegistry.pipe(
+        Effect.flatMap((registry) => registry.stopConnectingWithoutEncryption(environmentId)),
+      ),
+  });
 
   return {
     catalogAtom,
@@ -228,6 +246,8 @@ export function createEnvironmentCatalogAtoms<R, E>(
     reorderRoutes,
     removeRelayEnvironments,
     retryNow,
+    connectWithoutEncryption,
+    stopConnectingWithoutEncryption,
     setAwake,
     setEnabled,
   };

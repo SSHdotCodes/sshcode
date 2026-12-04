@@ -195,7 +195,7 @@ describe("Antigravity model catalog", () => {
         .filter((model) => model.aliases?.includes(ANTIGRAVITY_DEFAULT_MODEL))
         .map((model) => model.slug),
     ).toEqual(["gemini-3.7-flash-high"]);
-    expect(models.every((model) => model.capabilities?.optionDescriptors?.length === 0)).toBe(true);
+    expect(models.every((model) => !model.capabilities?.optionDescriptors?.length)).toBe(true);
     expect(models.every((model) => !model.isCustom)).toBe(true);
   });
 
@@ -295,8 +295,7 @@ describe("Antigravity model catalog", () => {
     expect(thinkingOf("gemini")).toMatchObject({ id: "thinking_level", currentValue: "high" });
     expect(thinkingOf("claude")).toMatchObject({ id: "thinking_level", currentValue: "low" });
     expect(thinkingOf("plain")).toBeUndefined();
-    expect(thinkingOf("unseen")).toMatchObject({ id: "thinking_level" });
-    expect(thinkingOf("unseen")).not.toHaveProperty("currentValue");
+    expect(thinkingOf("unseen")).toBeUndefined();
   });
 });
 
@@ -521,7 +520,7 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         );
         yield* harness.provider.onConfigOptionsUpdated(configOptions);
         expect((yield* nextSnapshot)[0]).toMatchObject({
-          models: buildAntigravityModelsFromSession({ configOptions }),
+          models: modelOptions.slice(0, 3).map(({ value, name }) => ({ slug: value, name })),
           auth: before.auth,
           workspaceSnapshots: before.workspaceSnapshots,
           slashCommands: expectedCommands,
@@ -592,7 +591,32 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
           currentValue: "high",
         });
         expect(carbon?.isDefault).toBeUndefined();
-        expect(carbon?.capabilities?.optionDescriptors).toEqual([]);
+        expect(carbon?.capabilities).toBeNull();
+
+        // Older snapshots gave Carbon the selected Neon model's choices without a current value.
+        const inherited = {
+          ...snapshot,
+          models: snapshot.models.map((model) =>
+            model.slug !== "carbon"
+              ? model
+              : {
+                  ...model,
+                  capabilities: {
+                    optionDescriptors: [
+                      {
+                        id: "thought_level",
+                        type: "select" as const,
+                        label: "Thinking Level",
+                        role: "reasoning" as const,
+                        options: [{ id: "xhigh", label: "XHigh" }],
+                      },
+                    ],
+                  },
+                },
+          ),
+        };
+        const refreshed = mergeProviderSnapshot(inherited, snapshot);
+        expect(refreshed.models.find((model) => model.slug === "carbon")?.capabilities).toBeNull();
 
         // Updating an observed model's choices keeps its recorded default while still offered,
         // and falls back if the agent removes that default.

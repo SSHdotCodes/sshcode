@@ -59,6 +59,8 @@ type DeviceManagement = {
   readonly enrollment: Enrollment.E2eEnrollment["Service"];
   /** Owner `require on|off` and `reset` (A-E7a). Absent: those routes stay 501. */
   readonly requireSwitch?: RequireSwitch.E2eRequireSwitch["Service"];
+  /** Whether this start serves the encrypted socket (`e2eSocketEnabled`). Absent: no. */
+  readonly e2eAvailable?: boolean;
 };
 const decodeRequire = Schema.decodeUnknownOption(Schema.Struct({ require: Schema.Boolean }), {
   onExcessProperty: "error",
@@ -68,7 +70,7 @@ const deviceRoute = Effect.fnUntraced(
   function* (
     request: HttpServerRequest.HttpServerRequest,
     desktop: boolean,
-    { store, enrollment, requireSwitch }: DeviceManagement,
+    { store, enrollment, requireSwitch, e2eAvailable }: DeviceManagement,
   ) {
     const { url, method } = request;
     if (requireSwitch && method === "POST" && url === "/e2e/require") {
@@ -90,7 +92,7 @@ const deviceRoute = Effect.fnUntraced(
       };
       return HttpServerResponse.jsonUnsafe(
         url === "/e2e/status"
-          ? { controlChannel: true, e2eAvailable: false, ...summary }
+          ? { controlChannel: true, e2eAvailable: e2eAvailable === true, ...summary }
           : {
               ...summary,
               ...(state.status === "locked" ? {} : { devices: state.document.devices }),

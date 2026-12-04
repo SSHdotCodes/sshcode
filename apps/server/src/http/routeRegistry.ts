@@ -216,6 +216,14 @@ export const ROUTE_REGISTRATIONS = {
     kind: "middleware",
     answers: true,
   },
+  /** `layerTokenMiddleware` redeems T3 Connect Link invites on `POST /oauth/token` while `remoteLinks` is on. */
+  linkHostToken: {
+    id: "linkHostToken",
+    file: "link/LinkHostHttp.ts",
+    listener: "main",
+    kind: "middleware",
+    answers: true,
+  },
   commandReadiness: {
     id: "commandReadiness",
     file: "server.ts",
@@ -300,13 +308,35 @@ export const ROUTE_REGISTRATIONS = {
     kind: "raw",
     routes: [{ method: "POST", path: "/api/preview-stream/upload" }],
   },
-  /** Mounted only while the `e2eSocket` server setting is on (E5). */
+  /** Mounted unless the `e2eSocket` server setting is `false` (E5). */
   e2eSocket: {
     id: "e2eSocket",
     file: "e2e/E2eSocketRoute.ts",
     listener: "main",
     kind: "raw",
     routes: [{ method: "GET", path: "/api/e2e/ws" }],
+  },
+  /** Standalone T3 Connect Link host routes (404 while `remoteLinks` is off or no link is live). */
+  linkHostPage: {
+    id: "linkHostPage",
+    file: "link/LinkHostHttp.ts",
+    listener: "main",
+    kind: "raw",
+    routes: [{ method: "GET", path: "/link" }],
+  },
+  linkHostScript: {
+    id: "linkHostScript",
+    file: "link/LinkHostHttp.ts",
+    listener: "main",
+    kind: "raw",
+    routes: [{ method: "GET", path: "/link.js" }],
+  },
+  linkHostSocket: {
+    id: "linkHostSocket",
+    file: "link/LinkHostHttp.ts",
+    listener: "main",
+    kind: "raw",
+    routes: [{ method: "GET", path: "/api/link/v1/ws" }],
   },
   cliLoginCallback: {
     id: "cliLoginCallback",
@@ -409,6 +439,9 @@ export const ROUTE_ENTRIES: ReadonlyArray<RouteEntry> = [
     "/api/auth/session",
     "bootstrap",
     "optional session credential; reports state",
+    // Inside a session it reports that session and reads no credential: it is how a client
+    // whose route is encrypted learns its scopes. Denied, its chats stay read-only.
+    "allowed",
   ),
   typed(
     "auth.browserSession",
@@ -780,6 +813,39 @@ export const ROUTE_ENTRIES: ReadonlyArray<RouteEntry> = [
     upgrade: "required",
   }),
 
+  // --- Standalone T3 Connect Link host routes ------------------------------
+  {
+    id: "link.invitePage",
+    registration: "linkHostPage",
+    methods: GET_HEAD,
+    path: "/link",
+    auth: "none while remoteLinks is on and a T3 Connect link invite/link is live (404 otherwise)",
+    access: "bootstrap",
+    inner: "denied",
+    transport: "session",
+  },
+  {
+    id: "link.inviteScript",
+    registration: "linkHostScript",
+    methods: GET_HEAD,
+    path: "/link.js",
+    auth: "none while remoteLinks is on and a T3 Connect link invite/link is live (404 otherwise)",
+    access: "bootstrap",
+    inner: "denied",
+    transport: "session",
+  },
+  {
+    id: "link.socket",
+    registration: "linkHostSocket",
+    methods: GET_HEAD,
+    path: "/api/link/v1/ws",
+    upgrade: "required",
+    auth: "LinkHost bearer token (isolated from SessionStore); rejects any Origin header; 404 while off",
+    access: "bootstrap",
+    inner: "denied",
+    transport: "session",
+  },
+
   // --- Answered by middleware before routing ------------------------------
   {
     id: "cors.preflight",
@@ -843,6 +909,16 @@ export const RESPONDER_ENTRIES: ReadonlyArray<RouteEntry> = [
     path: "/*",
     auth: "none; constant 403/404 for OAuth discovery, sign-in and the approval page while Outside agents is off",
     access: "agent",
+    inner: "denied",
+    transport: "session",
+  },
+  {
+    id: "link.token",
+    registration: "linkHostToken",
+    methods: ["POST"],
+    path: "/oauth/token",
+    auth: "one-time hashed Link invite secret (no DPoP/Origin/subject_token_type), rate limited; passes through while off",
+    access: "bootstrap",
     inner: "denied",
     transport: "session",
   },
@@ -961,8 +1037,9 @@ export class InnerRouteExpectation extends Context.Service<
 >()("t3/http/routeRegistry/InnerRouteExpectation") {}
 
 /**
- * `off`: shipped; the guard is not installed. `observe`: tests only; every
- * request's decision is recorded and allowed. E7a adds `require`.
+ * `off`: the guard is not installed (the encrypted socket is switched off).
+ * `observe`: every request's decision is recorded and allowed. E7a adds
+ * `require`.
  */
 export type RouteGateMode = "off" | "observe";
 
@@ -1029,8 +1106,9 @@ export interface RouteGateSettings {
 const OFF: RouteGateSettings = { mode: "off" };
 
 /**
- * The guard's mode for the server being assembled. Nothing in the shipped
- * server provides it, so it is `off`; tests provide `observe`.
+ * The guard's mode for the server being assembled: `observe` while the
+ * encrypted socket is mounted (`E2eSocketRoute.layerRouteGate`), otherwise the
+ * default, `off`.
  */
 export const RouteGate = Context.Reference<RouteGateSettings>("t3/http/routeRegistry/RouteGate", {
   defaultValue: () => OFF,

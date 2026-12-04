@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
 
@@ -98,11 +99,12 @@ it.effect("preserves either enrichment field when the other resolver fails", () 
   }),
 );
 
-it.effect("does not warn about favicons for workspace roots that no longer exist", () =>
+it.effect("caches a missing workspace favicon while retrying other failures", () =>
   Effect.gen(function* () {
-    const warnings: Array<unknown> = [];
+    const warnings = yield* Queue.unbounded<unknown>();
+    const probes: string[] = [];
     const logger = Logger.make(({ message }) => {
-      warnings.push(message);
+      Queue.offerUnsafe(warnings, message);
     });
     const metadataLayer = Layer.merge(
       Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
@@ -110,22 +112,25 @@ it.effect("does not warn about favicons for workspace roots that no longer exist
       }),
       Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
         resolvePath: (workspaceRoot) =>
-          Effect.fail(
-            workspaceRoot === "/missing"
-              ? new ProjectFaviconResolver.ProjectFaviconResolutionError({
-                  operation: "normalize-workspace",
-                  workspaceRoot,
-                  cause: new WorkspacePaths.WorkspaceRootNotExistsError({
+          Effect.gen(function* () {
+            probes.push(workspaceRoot);
+            return yield* Effect.fail(
+              workspaceRoot === "/missing"
+                ? new ProjectFaviconResolver.ProjectFaviconResolutionError({
+                    operation: "normalize-workspace",
                     workspaceRoot,
-                    normalizedWorkspaceRoot: workspaceRoot,
+                    cause: new WorkspacePaths.WorkspaceRootNotExistsError({
+                      workspaceRoot,
+                      normalizedWorkspaceRoot: workspaceRoot,
+                    }),
+                  })
+                : new ProjectFaviconResolver.ProjectFaviconResolutionError({
+                    operation: "stat-candidate",
+                    workspaceRoot,
+                    cause: "favicon resolver failed",
                   }),
-                })
-              : new ProjectFaviconResolver.ProjectFaviconResolutionError({
-                  operation: "stat-candidate",
-                  workspaceRoot,
-                  cause: "favicon resolver failed",
-                }),
-          ),
+            );
+          }),
       }),
     );
 
@@ -134,12 +139,13 @@ it.effect("does not warn about favicons for workspace roots that no longer exist
       yield* service.request("/missing");
       yield* service.request("/broken");
 
-      for (let attempt = 0; attempt < 100 && warnings.length === 0; attempt += 1) {
-        yield* Effect.yieldNow;
-      }
+      assert.nestedPropertyVal(yield* Queue.take(warnings), "[1].workspaceRoot", "/broken");
 
-      assert.lengthOf(warnings, 1);
-      assert.nestedPropertyVal(warnings[0], "[1].workspaceRoot", "/broken");
+      yield* TestClock.adjust("6 seconds");
+      yield* service.request("/missing");
+      yield* service.request("/broken");
+      assert.nestedPropertyVal(yield* Queue.take(warnings), "[1].workspaceRoot", "/broken");
+      assert.deepEqual(probes, ["/missing", "/broken", "/broken"]);
     }).pipe(
       Effect.provide(
         layer(metadataLayer, { concurrency: 1 }).pipe(

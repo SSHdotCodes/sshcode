@@ -56,7 +56,7 @@ describe("Home empty state", () => {
           connectionError: "Connection refused",
         }),
       ),
-    ).toEqual({ title: "Environment unavailable", detail: "Connection refused", loading: false });
+    ).toEqual({ title: "Can't reach your Mac", detail: "Connection refused", loading: false });
   });
 
   it("spins while a first connection attempt is under way", () => {
@@ -69,7 +69,7 @@ describe("Home empty state", () => {
           connectionState: "connecting",
         }),
       ),
-    ).toMatchObject({ title: "Connecting to environment", loading: true });
+    ).toMatchObject({ title: "Connecting to your Mac", loading: true });
   });
 
   it("explains an unreachable environment that never sent threads", () => {
@@ -80,7 +80,12 @@ describe("Home empty state", () => {
           hasReadyEnvironment: false,
           connectionState: "offline",
         }),
+        "Studio Mac",
       ),
-    ).toMatchObject({ title: "Environment unavailable", loading: false });
+    ).toMatchObject({
+      title: "Can't reach Studio Mac",
+      detail: "Studio Mac is offline. Open SSHCode on it, then try again.",
+      loading: false,
+    });
   });
 });

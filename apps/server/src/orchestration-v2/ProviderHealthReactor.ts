@@ -68,7 +68,7 @@ function yearlessQuotaReset(message: string, occurredAt: number): number | undef
  */
 export function providerHealthUpdate(
   event: OrchestrationV2DomainEvent,
-  context?: { readonly provider: ServerProvider; readonly model?: string | undefined },
+  context?: { readonly provider?: ServerProvider | undefined; readonly model?: string | undefined },
 ): ProviderHealthUpdate | null {
   if (event.type === "run.updated") {
     return event.payload.status === "completed"
@@ -142,12 +142,13 @@ export function providerHealthUpdate(
   );
   let modelIds: ReadonlyArray<string> | undefined;
   if (kind === "usage_limit" && context) {
-    // OpenCode's free allowance can run out while other routes on the instance still work.
-    // Its error identifies the selected model, but does not enumerate the rest of the tier.
-    if (context.provider.driver === "opencode" && item.failure.code === "provider.free-limit") {
+    const modelSpecific =
+      item.failure.usageLimitScope === "model" ||
+      (context.provider?.driver === "opencode" && item.failure.code === "provider.free-limit");
+    if (modelSpecific) {
       if (context.model === undefined) return null;
       modelIds = [context.model];
-    } else {
+    } else if (context.provider) {
       modelIds = usageLimitModelIds(
         context.provider,
         context.model,
@@ -268,7 +269,7 @@ export const layer = Layer.effectDiscard(
               if (run !== undefined) model = modelAvailability.remember(run).model;
               else modelAvailability.rememberMissing(runId);
             }
-            if (provider && update.failure?.kind === "usage_limit") {
+            if (update.failure?.kind === "usage_limit") {
               update = providerHealthUpdate(event, { provider, model });
             }
             // Output on an unrelated model does not clear a scoped limit.

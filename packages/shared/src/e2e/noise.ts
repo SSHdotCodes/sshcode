@@ -1,6 +1,7 @@
 import { concatBytes, utf8ToBytes } from "@noble/hashes/utils";
 
 import { aesGcmNonce, EMPTY, MAX_NOISE_MESSAGE_BYTES } from "./constants.ts";
+import { KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_KEY_BYTES, type KemKeyPair } from "./kem.ts";
 import {
   checkX25519Secret,
   disposeAeadKey,
@@ -58,6 +59,14 @@ export type NoiseHandshakeOptions = {
   readonly expectedRemoteStaticKey?: Uint8Array;
   /** Responder only. Runs after message 3 authenticates and before its payload is returned. */
   readonly authorizeRemoteStaticKey?: (key: Uint8Array) => boolean;
+  /**
+   * Hybrid forward secrecy, the Noise HFS extension with ML-KEM-768: the initiator sends a KEM
+   * key beside its ephemeral (`e1`), the responder answers with a ciphertext (`ekem1`), and
+   * the KEM secret enters the key chain like a DH result. Everything from the responder's
+   * static key on is then safe while either X25519 or ML-KEM holds. Static keys still
+   * authenticate with X25519 alone: a recording cannot be forged into later.
+   */
+  readonly hybrid?: boolean;
 } & (
   | { readonly pattern: "XX"; readonly psk?: never }
   | { readonly pattern: "XXpsk3"; readonly psk: Uint8Array }
@@ -86,6 +95,12 @@ export interface NoiseHandshake {
   readonly readMessage: (message: Uint8Array) => Promise<Uint8Array>;
   /** Unavailable during unpinned initiator enrollment. Not proof of PSK possession. */
   readonly remoteStaticKey: () => Uint8Array | undefined;
+  /**
+   * The transcript hash so far. After message 2 it covers both ephemeral keys and the
+   * responder's static key, so the two ends of one handshake agree on it and nobody who sits
+   * between them with a key of their own can make two handshakes share it.
+   */
+  readonly handshakeHash: () => Uint8Array;
   /** Transfers ownership once. Unpinned XXpsk3 initiators must authenticate a record first. */
   readonly finish: () => Promise<NoiseHandshakeFinish>;
   readonly close: () => void;
@@ -97,18 +112,46 @@ export class NoiseStaticKeyMismatch extends Error {
   }
 }
 
-export function sshCodeNoisePrologue(pattern: NoisePattern, environmentId: string): Uint8Array {
+/** The newest protocol version: 1 is X25519 alone, 2 the hybrid handshake. */
+export const E2E_PROTOCOL_VERSION = 2;
+
+/**
+ * `offer` selects protocol version 2: the highest version the initiator says it supports, as
+ * message 1's header carries it. Both sides hash it in, so changing it on the way fails the
+ * handshake instead of steering it.
+ */
+export function sshCodeNoisePrologue(
+  pattern: NoisePattern,
+  environmentId: string,
+  offer?: number,
+): Uint8Array {
   if (pattern !== "XX" && pattern !== "XXpsk3") throw new Error("Invalid Noise prologue pattern");
   const id = utf8ToBytes(environmentId);
   if (id.length === 0 || id.length > 0xffff) throw new Error("Invalid Noise environment ID length");
+  const mode = pattern === "XX" ? 1 : 2;
+  if (offer === undefined) {
+    return concatBytes(
+      utf8ToBytes("t3-e2e/1"),
+      Uint8Array.of(0, mode, id.length >>> 8, id.length & 0xff),
+      id,
+    );
+  }
+  if (!Number.isInteger(offer) || offer < 2 || offer > 0xff) {
+    throw new Error("Invalid Noise prologue offer");
+  }
   return concatBytes(
-    utf8ToBytes("t3-e2e/1"),
-    Uint8Array.of(0, pattern === "XX" ? 1 : 2, id.length >>> 8, id.length & 0xff),
+    utf8ToBytes("t3-e2e/2"),
+    Uint8Array.of(0, mode, offer, id.length >>> 8, id.length & 0xff),
     id,
   );
 }
 
 const PATTERN = [["e"], ["e", "ee", "s", "es"], ["s", "se"]] as const;
+const HYBRID_PATTERN = [
+  ["e", "e1"],
+  ["e", "ee", "ekem1", "s", "es"],
+  ["s", "se"],
+] as const;
 
 /**
  * Raw Noise rev. 34 messages, without SSHCode's WebSocket envelope.
@@ -126,6 +169,10 @@ export function createNoiseHandshake(
     throw new Error("Invalid Noise pattern or role");
   }
   const hasPsk = pattern === "XXpsk3";
+  const hybrid = options.hybrid === true;
+  const kem = primitives.kem;
+  if (hybrid && !kem) throw new Error("The hybrid Noise handshake needs ML-KEM");
+  const steps = hybrid ? HYBRID_PATTERN : PATTERN;
   if (
     (role !== "responder" && authorizeRemoteStaticKey !== undefined) ||
     (options.expectedRemoteStaticKey !== undefined &&
@@ -135,7 +182,11 @@ export function createNoiseHandshake(
     throw new Error("Invalid Noise handshake keys");
   }
 
-  const name = utf8ToBytes(`Noise_${pattern}_25519_AESGCM_SHA256`);
+  const name = utf8ToBytes(
+    hybrid
+      ? `Noise_${hasPsk ? "XXhfs+psk3" : "XXhfs"}_25519+MLKEM768_AESGCM_SHA256`
+      : `Noise_${pattern}_25519_AESGCM_SHA256`,
+  );
   let hash = name.length > KEY_BYTES ? primitives.hash(name) : new Uint8Array(KEY_BYTES);
   if (name.length <= KEY_BYTES) hash.set(name);
   let chainingKey = Uint8Array.from(hash);
@@ -147,6 +198,8 @@ export function createNoiseHandshake(
   let ephemeralPrivateKey: Uint8Array | undefined;
   let remoteEphemeral: Uint8Array | undefined;
   let remoteStatic: Uint8Array | undefined;
+  let kemKeyPair: KemKeyPair | undefined;
+  let remoteKemKey: Uint8Array | undefined;
   let cipherKey: AeadKey | undefined;
   let nonce = 0;
   let step = 0;
@@ -157,6 +210,7 @@ export function createNoiseHandshake(
     closed = true;
     chainingKey.fill(0);
     ephemeralPrivateKey?.fill(0);
+    kemKeyPair?.dispose();
     psk?.fill(0);
     if (!busy) releaseCipher();
   }
@@ -231,7 +285,7 @@ export function createNoiseHandshake(
   }
 
   async function message(writing: boolean, input: Uint8Array): Promise<Uint8Array> {
-    const tokens = PATTERN[step];
+    const tokens = steps[step];
     if (closed || busy || !tokens || writing !== ((step % 2 === 0) === (role === "initiator"))) {
       close();
       throw new Error("Unexpected Noise handshake operation");
@@ -246,9 +300,11 @@ export function createNoiseHandshake(
       // This tag is required even for an empty first payload.
       const overhead =
         step === 0
-          ? KEY_BYTES + (hasPsk ? TAG_BYTES : 0)
+          ? KEY_BYTES +
+            (hasPsk ? TAG_BYTES : 0) +
+            (hybrid ? KEM_PUBLIC_KEY_BYTES + (hasPsk ? TAG_BYTES : 0) : 0)
           : step === 1
-            ? 2 * (KEY_BYTES + TAG_BYTES)
+            ? 2 * (KEY_BYTES + TAG_BYTES) + (hybrid ? KEM_CIPHERTEXT_BYTES + TAG_BYTES : 0)
             : KEY_BYTES + 2 * TAG_BYTES;
       if (
         (writing ? input.length + overhead : input.length) > MAX_NOISE_MESSAGE_BYTES ||
@@ -285,6 +341,40 @@ export function createNoiseHandshake(
               offset = end;
             }
             break;
+          case "e1":
+            // Under XXpsk3 a key already exists here, so the KEM key travels encrypted.
+            if (writing) {
+              kemKeyPair = kem!.generateKeyPair();
+              fields.push(await cryptAndHash(true, kemKeyPair.publicKey));
+            } else {
+              const end = offset + KEM_PUBLIC_KEY_BYTES + (cipherKey ? TAG_BYTES : 0);
+              remoteKemKey = await cryptAndHash(false, bytes.subarray(offset, end));
+              offset = end;
+            }
+            break;
+          case "ekem1": {
+            let secret: Uint8Array | undefined;
+            try {
+              if (writing) {
+                if (!remoteKemKey) throw new Error("Missing Noise KEM key");
+                const sent = kem!.encapsulate(remoteKemKey);
+                secret = sent.sharedSecret;
+                fields.push(await cryptAndHash(true, sent.ciphertext));
+              } else {
+                if (!kemKeyPair) throw new Error("Missing Noise KEM key");
+                const end = offset + KEM_CIPHERTEXT_BYTES + TAG_BYTES;
+                const ciphertext = await cryptAndHash(false, bytes.subarray(offset, end));
+                offset = end;
+                secret = kemKeyPair.decapsulate(ciphertext);
+                kemKeyPair.dispose();
+              }
+              if (secret.length !== KEY_BYTES) throw new Error("Invalid Noise KEM secret");
+              await mixKey(secret);
+            } finally {
+              secret?.fill(0);
+            }
+            break;
+          }
           case "ee":
             await mixDh("e", remoteEphemeral);
             break;
@@ -330,7 +420,7 @@ export function createNoiseHandshake(
       payload?.fill(0);
       for (const field of fields) field.fill(0);
       busy = false;
-      if (closed || step === PATTERN.length) releaseCipher();
+      if (closed || step === steps.length) releaseCipher();
     }
   }
 
@@ -341,8 +431,12 @@ export function createNoiseHandshake(
       !awaitingConfirmation && !closed && !busy && remoteStatic
         ? Uint8Array.from(remoteStatic)
         : undefined,
+    handshakeHash() {
+      if (closed || busy) throw new Error("Noise handshake hash is not available");
+      return Uint8Array.from(hash);
+    },
     async finish() {
-      if (closed || busy || step !== PATTERN.length || !remoteStatic) {
+      if (closed || busy || step !== steps.length || !remoteStatic) {
         close();
         throw new Error("Noise handshake not complete or result already taken");
       }

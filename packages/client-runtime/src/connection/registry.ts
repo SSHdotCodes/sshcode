@@ -1,5 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -38,7 +39,7 @@ import type {
 import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
-import { E2eClient } from "../e2e/client.ts";
+import { E2eClient, plaintextChoiceHostPort } from "../e2e/client.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { ConnectionTimings } from "./timings.ts";
@@ -161,6 +162,18 @@ export class EnvironmentRegistry extends Context.Service<
       | PlatformEnvironmentRemovalError
     >;
     readonly retryNow: (environmentId: EnvironmentId) => Effect.Effect<void>;
+    /**
+     * The user's answer to a failure with `plaintextOffer`: this environment may connect
+     * without encryption, at the T3 Connect address it was last reached at, whenever its
+     * encrypted connection cannot be made. It still tries the encrypted connection first, and
+     * `SupervisorConnectionState.encryption` says which one is live. Retries at once.
+     */
+    readonly connectWithoutEncryption: (environmentId: EnvironmentId) => Effect.Effect<void>;
+    /**
+     * Takes that choice back. A connection made by it is dropped, and the next one is
+     * encrypted or fails with the offer again.
+     */
+    readonly stopConnectingWithoutEncryption: (environmentId: EnvironmentId) => Effect.Effect<void>;
     /**
      * Switches a saved environment on or off. Off drops the socket, stops the
      * retry ladder, and persists so the next launch stays off. Registration,
@@ -356,6 +369,30 @@ export const make = Effect.gen(function* () {
     }
     return entry;
   });
+
+  /**
+   * Drops the server key session mode remembered for an environment that is leaving this
+   * device, so adding it again starts from a first use. This is how a server whose identity
+   * was reset on purpose is accepted again: remove it, or sign out of T3 Connect, and return.
+   */
+  const forgetSessionMode = (environmentId: EnvironmentId) =>
+    Option.isNone(e2e)
+      ? Effect.void
+      : Effect.sync(() => e2e.value.sessionMode.forget(environmentId)).pipe(
+          Effect.andThen(
+            Effect.tryPromise(async () => {
+              await e2e.value.platform.trust.forgetServerKey(environmentId);
+              // The choice to connect without encryption was made against that key.
+              await e2e.value.platform.trust.clearPlaintextChoice(environmentId);
+            }),
+          ),
+          Effect.catch((error) =>
+            Effect.logWarning("Could not forget the environment's remembered key.", {
+              environmentId,
+              error,
+            }),
+          ),
+        );
 
   const closeServiceScope = Effect.fn("EnvironmentRegistry.closeServiceScope")(function* (
     environmentId: EnvironmentId,
@@ -817,6 +854,7 @@ export const make = Effect.gen(function* () {
             return next;
           });
           yield* closeServiceScope(environmentId);
+          yield* forgetSessionMode(environmentId);
           yield* SubscriptionRef.update(entries, (current) => {
             const next = new Map(current);
             next.delete(environmentId);
@@ -900,6 +938,7 @@ export const make = Effect.gen(function* () {
     yield* closeServiceScope(environmentId);
     // Frees its pseudo-origin label and fails requests still waiting for its session.
     if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
+    yield* forgetSessionMode(environmentId);
     yield* SubscriptionRef.update(entries, (current) => {
       const next = new Map(current);
       next.delete(environmentId);
@@ -1033,6 +1072,8 @@ export const make = Effect.gen(function* () {
         const remaining = routesAfterRemoving(routes, routeId);
         if (remaining.length === 0) return yield* removeLocked(environmentId);
         yield* replaceRoutesLocked(entry, remaining);
+        // Session mode belongs to the T3 Connect route; its remembered key leaves with it.
+        if (route.target._tag === "RelayConnectionTarget") yield* forgetSessionMode(environmentId);
         const profile = Option.getOrNull(route.profile);
         if (profile !== null && isSshConnectionProfile(profile)) {
           yield* disconnectSsh(environmentId, profile);
@@ -1092,6 +1133,62 @@ export const make = Effect.gen(function* () {
       Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }),
       Effect.withSpan("EnvironmentRegistry.retryNow"),
     );
+  const connectWithoutEncryption = Effect.fn("EnvironmentRegistry.connectWithoutEncryption")(
+    function* (environmentId: EnvironmentId) {
+      if (Option.isNone(e2e)) return;
+      const { sessionMode, platform } = e2e.value;
+      const address = sessionMode.address(environmentId);
+      const hostPort = address === undefined ? undefined : plaintextChoiceHostPort(address);
+      // Nothing was reached, so nothing was offered.
+      if (hostPort === undefined) return;
+      const chosenAt = DateTime.formatIso(yield* DateTime.now);
+      yield* Effect.tryPromise(() =>
+        platform.trust.setPlaintextChoice(environmentId, { v: 1, hostPort, chosenAt }),
+      ).pipe(
+        Effect.catch((error) =>
+          // A store that cannot keep the choice must not put it out of reach.
+          Effect.sync(() => sessionMode.choose(environmentId, hostPort)).pipe(
+            Effect.andThen(
+              Effect.logWarning(
+                "Could not store the choice to connect without encryption; it holds until this app closes.",
+                { environmentId, error },
+              ),
+            ),
+          ),
+        ),
+      );
+      yield* retryNow(environmentId);
+    },
+  );
+
+  const stopConnectingWithoutEncryption = Effect.fn(
+    "EnvironmentRegistry.stopConnectingWithoutEncryption",
+  )(function* (environmentId: EnvironmentId) {
+    if (Option.isNone(e2e)) return;
+    const { sessionMode, platform } = e2e.value;
+    sessionMode.choose(environmentId, undefined);
+    yield* Effect.tryPromise(() => platform.trust.clearPlaintextChoice(environmentId)).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not clear the choice to connect without encryption.", {
+          environmentId,
+          error,
+        }),
+      ),
+    );
+    yield* acquireSupervisor(environmentId).pipe(
+      Effect.flatMap((supervisor) =>
+        SubscriptionRef.get(supervisor.state).pipe(
+          Effect.flatMap((current) =>
+            current.encryption === "none-chosen"
+              ? supervisor.disconnect.pipe(Effect.andThen(supervisor.connect))
+              : Effect.void,
+          ),
+        ),
+      ),
+      Effect.catchTags({ EnvironmentNotRegisteredError: () => Effect.void }),
+    );
+  });
+
   const setEnabled = Effect.fn("EnvironmentRegistry.setEnabled")(function* (
     environmentId: EnvironmentId,
     enabled: boolean,
@@ -1234,6 +1331,8 @@ export const make = Effect.gen(function* () {
     reorderRoutes,
     removeRelayEnvironments,
     retryNow,
+    connectWithoutEncryption,
+    stopConnectingWithoutEncryption,
     setEnabled,
     setCompatibility,
     state,

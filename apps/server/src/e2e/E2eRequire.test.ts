@@ -4,7 +4,7 @@
  * temporary directory, so "restart" builds the same stores again.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeScopes } from "@t3tools/contracts";
+import { AuthAdministrativeScopes, ServerSettingsError } from "@t3tools/contracts";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import { NoiseIdentity } from "@t3tools/shared/e2e/noise";
 import { expect, it } from "@effect/vitest";
@@ -40,6 +40,8 @@ type ServerOptions = {
   /** An older build or another process: no require rule, no switch. */
   readonly older?: boolean;
   readonly devToken?: boolean;
+  /** The server's settings file, read as the shipped server reads it. Absent: always active. */
+  readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
 };
 
 const serverLayer = Effect.fn("serverLayer")(function* (baseDir: string, options: ServerOptions) {
@@ -53,12 +55,12 @@ const serverLayer = Effect.fn("serverLayer")(function* (baseDir: string, options
     Effect.gen(function* () {
       const current = yield* ServerConfig.ServerConfig;
       return {
-      ...current,
-      ...paths,
-      baseDir,
-      mode: "web" as const,
-      desktopBootstrapToken: DESKTOP_TOKEN,
-      ...(devUrl ? { devUrl, devAuthToken: Redacted.make(DEV_TOKEN) } : {}),
+        ...current,
+        ...paths,
+        baseDir,
+        mode: "web" as const,
+        desktopBootstrapToken: DESKTOP_TOKEN,
+        ...(devUrl ? { devUrl, devAuthToken: Redacted.make(DEV_TOKEN) } : {}),
       };
     }),
   ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-e2e-require-" })));
@@ -67,10 +69,15 @@ const serverLayer = Effect.fn("serverLayer")(function* (baseDir: string, options
     SqlitePersistence.layerFromPath(paths.dbPath),
   ).pipe(Layer.provideMerge(config));
   const devices = Devices.layer.pipe(Layer.provideMerge(storage));
+  const rule = options.older
+    ? Layer.empty
+    : options.settings
+      ? E2eRequire.layer
+      : E2eRequire.layerActive;
   const auth = EnvironmentAuth.layer.pipe(
-    Layer.provideMerge(options.older ? Layer.empty : E2eRequire.layerActive),
+    Layer.provideMerge(rule),
     Layer.provide(ServerEnvironment.layerIdentity),
-    Layer.provideMerge(ServerSettings.layerTest({})),
+    Layer.provideMerge(ServerSettings.layerTest(options.settings ?? {})),
     Layer.provideMerge(devices),
   );
   return auth;
@@ -141,28 +148,30 @@ const switchOn = Effect.gen(function* () {
 });
 
 it.layer(NodeServices.layer)("E2E require mode", (it) => {
-  it.effect("switches only on pinned from an enrolled device; enrolling alone (ready lost) does not", () =>
-    Effect.gen(function* () {
-      const dir = yield* tempDir;
-      yield* onServer(
-        dir,
-        {},
-        Effect.gen(function* () {
-          const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
-          const device = yield* enroll("iPhone");
-          // `ready` delivered but `pinned` never arrived: nothing switched.
-          expect((yield* documentOf).require).toBe(false);
-          yield* toggle.maybeRun("AAAAAAAAAAAAAAAAAAAAAA");
-          expect((yield* documentOf).requireOnAt).toBeNull();
-          yield* toggle.maybeRun(device.id);
-          const doc = yield* documentOf;
-          expect(doc.require).toBe(true);
-          expect(doc.requireOnAt).not.toBeNull();
-          expect(doc.notValidBefore).toBe(doc.requireOnAt);
-          expect(doc.revokedAt).not.toBeNull();
-        }),
-      );
-    }),
+  it.effect(
+    "switches only on pinned from an enrolled device; enrolling alone (ready lost) does not",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            const toggle = yield* E2eRequireSwitch.E2eRequireSwitch;
+            const device = yield* enroll("iPhone");
+            // `ready` delivered but `pinned` never arrived: nothing switched.
+            expect((yield* documentOf).require).toBe(false);
+            yield* toggle.maybeRun("AAAAAAAAAAAAAAAAAAAAAA");
+            expect((yield* documentOf).requireOnAt).toBeNull();
+            yield* toggle.maybeRun(device.id);
+            const doc = yield* documentOf;
+            expect(doc.require).toBe(true);
+            expect(doc.requireOnAt).not.toBeNull();
+            expect(doc.notValidBefore).toBe(doc.requireOnAt);
+            expect(doc.revokedAt).not.toBeNull();
+          }),
+        );
+      }),
   );
 
   it.effect("a crash after the enrollment write is finished by the next pinned", () =>
@@ -337,50 +346,52 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 
-  it.effect("the reusable dev token, as bearer, cookie or grant after a restart, is refused and makes no row", () =>
-    Effect.gen(function* () {
-      const dir = yield* tempDir;
-      // The token is configured only after the switch, so no revoked dev row exists yet.
-      yield* onServer(dir, {}, switchOn);
-      yield* onServer(
-        dir,
-        { devToken: true },
-        Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          const rows = yield* sql<{
-            readonly id: string;
-          }>`SELECT session_id AS id FROM auth_sessions WHERE session_id LIKE 'dev-auth-%' AND revoked_at IS NULL`;
-          expect(rows).toEqual([]);
-          expect(yield* verifies(DEV_TOKEN)).toBe(false);
-          const auth = yield* EnvironmentAuth.EnvironmentAuth;
-          const dev = resolveReusableDevAuth({
-            mode: "web",
-            devUrl: new URL("http://127.0.0.1:5173"),
-            devAuthToken: Redacted.make(DEV_TOKEN),
-          });
-          const asCookie = yield* auth
-            .authenticateHttpRequest({
-              cookies: { [dev!.cookieName]: DEV_TOKEN },
-              headers: {},
-            } as never)
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(asCookie)).toBe(true);
-          const asBearer = yield* auth
-            .authenticateHttpRequest({
-              cookies: {},
-              headers: { authorization: `Bearer ${DEV_TOKEN}` },
-            } as never)
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(asBearer)).toBe(true);
-          const grant = yield* auth
-            .exchangeBootstrapCredentialForAccessToken(DEV_TOKEN, undefined, metadata)
-            .pipe(Effect.exit);
-          expect(Exit.isFailure(grant)).toBe(true);
-          const browser = yield* auth.createBrowserSession(DEV_TOKEN, metadata).pipe(Effect.exit);
-          expect(Exit.isFailure(browser)).toBe(true);
-        }),
-      );
-    }),
+  it.effect(
+    "the reusable dev token, as bearer, cookie or grant after a restart, is refused and makes no row",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        // The token is configured only after the switch, so no revoked dev row exists yet.
+        yield* onServer(dir, {}, switchOn);
+        yield* onServer(
+          dir,
+          { devToken: true },
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const rows = yield* sql<{
+              readonly id: string;
+            }>`SELECT session_id AS id FROM auth_sessions WHERE session_id LIKE 'dev-auth-%' AND revoked_at IS NULL`;
+            expect(rows).toEqual([]);
+            expect(yield* verifies(DEV_TOKEN)).toBe(false);
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const dev = resolveReusableDevAuth({
+              mode: "web",
+              devUrl: new URL("http://127.0.0.1:5173"),
+              devAuthToken: Redacted.make(DEV_TOKEN),
+            });
+            const asCookie = yield* auth
+              .authenticateHttpRequest({
+                cookies: { [dev!.cookieName]: DEV_TOKEN },
+                headers: {},
+              } as never)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(asCookie)).toBe(true);
+            const asBearer = yield* auth
+              .authenticateHttpRequest({
+                cookies: {},
+                headers: { authorization: `Bearer ${DEV_TOKEN}` },
+              } as never)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(asBearer)).toBe(true);
+            const grant = yield* auth
+              .exchangeBootstrapCredentialForAccessToken(DEV_TOKEN, undefined, metadata)
+              .pipe(Effect.exit);
+            expect(Exit.isFailure(grant)).toBe(true);
+            const browser = yield* auth.createBrowserSession(DEV_TOKEN, metadata).pipe(Effect.exit);
+            expect(Exit.isFailure(browser)).toBe(true);
+          }),
+        );
+      }),
   );
 
   it.effect("a cloud-connect grant is refused with the declared invalid credential", () =>
@@ -413,7 +424,9 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
           );
           expect(error._tag).toBe("ServerAuthInvalidCredentialError");
           // And no plaintext issuer can make one under require (the mint route's link).
-          const issued = yield* auth.createPairingLink({ subject: "cloud-connect" }).pipe(Effect.exit);
+          const issued = yield* auth
+            .createPairingLink({ subject: "cloud-connect" })
+            .pipe(Effect.exit);
           expect(Exit.isFailure(issued)).toBe(true);
           const links = yield* (yield* PairingGrantStore.PairingGrantStore).listActive();
           expect(links.filter((link) => link.subject === "cloud-connect")).toEqual([]);
@@ -466,71 +479,75 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 
-  it.effect("an owner pairing link under require yields an allow-listed session that keeps working", () =>
-    Effect.gen(function* () {
-      const dir = yield* tempDir;
-      const paired = yield* onServer(
-        dir,
-        {},
-        Effect.gen(function* () {
-          yield* switchOn;
-          const auth = yield* EnvironmentAuth.EnvironmentAuth;
-          const link = yield* auth.createPairingLink({
-            subject: "one-time-token",
-            label: "t3 pair",
-            scopes: AuthAdministrativeScopes,
-          });
-          expect((yield* documentOf).plainLinks.map((entry) => entry.id)).toContain(link.id);
-          const session = yield* auth.exchangeBootstrapCredentialForAccessToken(
-            link.credential,
-            undefined,
-            metadata,
-          );
-          const verified = yield* (yield* SessionStore.SessionStore).verify(session.access_token);
-          expect((yield* documentOf).plainSessions.map((entry) => entry.id)).toContain(
-            verified.sessionId,
-          );
-          return session.access_token;
-        }),
-      );
-      yield* onServer(
-        dir,
-        {},
-        Effect.gen(function* () {
-          expect(yield* verifies(paired)).toBe(true);
-        }),
-      );
-    }),
+  it.effect(
+    "an owner pairing link under require yields an allow-listed session that keeps working",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const paired = yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            yield* switchOn;
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const link = yield* auth.createPairingLink({
+              subject: "one-time-token",
+              label: "t3 pair",
+              scopes: AuthAdministrativeScopes,
+            });
+            expect((yield* documentOf).plainLinks.map((entry) => entry.id)).toContain(link.id);
+            const session = yield* auth.exchangeBootstrapCredentialForAccessToken(
+              link.credential,
+              undefined,
+              metadata,
+            );
+            const verified = yield* (yield* SessionStore.SessionStore).verify(session.access_token);
+            expect((yield* documentOf).plainSessions.map((entry) => entry.id)).toContain(
+              verified.sessionId,
+            );
+            return session.access_token;
+          }),
+        );
+        yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            expect(yield* verifies(paired)).toBe(true);
+          }),
+        );
+      }),
   );
 
-  it.effect("the desktop app's session survives the switch; a ticket minted before it does not", () =>
-    Effect.gen(function* () {
-      const dir = yield* tempDir;
-      yield* onServer(
-        dir,
-        {},
-        Effect.gen(function* () {
-          const auth = yield* EnvironmentAuth.EnvironmentAuth;
-          const sessions = yield* SessionStore.SessionStore;
-          const desktop = yield* auth.exchangeBootstrapCredentialForAccessToken(
-            DESKTOP_TOKEN,
-            undefined,
-            metadata,
-          );
-          const verified = yield* sessions.verify(desktop.access_token);
-          const ticket = yield* sessions.issueWebSocketToken(verified.sessionId);
-          yield* TestClock.adjust("1 second");
-          yield* switchOn;
-          expect(yield* verifies(desktop.access_token)).toBe(true);
-          const refused = yield* sessions.verifyWebSocketToken(ticket.token).pipe(Effect.exit);
-          expect(Exit.isFailure(refused)).toBe(true);
-          const fresh = yield* sessions.issueWebSocketToken(verified.sessionId);
-          expect((yield* sessions.verifyWebSocketToken(fresh.token)).sessionId).toBe(
-            verified.sessionId,
-          );
-        }),
-      );
-    }),
+  it.effect(
+    "the desktop app's session survives the switch; a ticket minted before it does not",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const sessions = yield* SessionStore.SessionStore;
+            const desktop = yield* auth.exchangeBootstrapCredentialForAccessToken(
+              DESKTOP_TOKEN,
+              undefined,
+              metadata,
+            );
+            const verified = yield* sessions.verify(desktop.access_token);
+            const ticket = yield* sessions.issueWebSocketToken(verified.sessionId);
+            yield* TestClock.adjust("1 second");
+            yield* switchOn;
+            expect(yield* verifies(desktop.access_token)).toBe(true);
+            const refused = yield* sessions.verifyWebSocketToken(ticket.token).pipe(Effect.exit);
+            expect(Exit.isFailure(refused)).toBe(true);
+            const fresh = yield* sessions.issueWebSocketToken(verified.sessionId);
+            expect((yield* sessions.verifyWebSocketToken(fresh.token)).sessionId).toBe(
+              verified.sessionId,
+            );
+          }),
+        );
+      }),
   );
 
   it.effect("pairingCredential from an admin browser session under require is refused", () =>
@@ -546,7 +563,9 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
           expect(Exit.isFailure(refused)).toBe(true);
           const owner = yield* auth
             .issuePairingCredential({})
-            .pipe(Effect.provideService(OwnerSession.OwnerSession, { source: "desktop-bootstrap" }));
+            .pipe(
+              Effect.provideService(OwnerSession.OwnerSession, { source: "desktop-bootstrap" }),
+            );
           expect((yield* documentOf).plainLinks.map((entry) => entry.id)).toContain(owner.id);
         }),
       );
@@ -573,3 +592,173 @@ it.layer(NodeServices.layer)("E2E require mode", (it) => {
     }),
   );
 });
+
+// Gate 2 of end-to-end by default. The rule and the socket must switch together: a mounted
+// socket whose `pinned` turns require on, with the rule still inactive, would enforce nothing.
+// And the rule follows require mode only (security review F3): keys that cannot be read refuse
+// logins where require mode was on, or where the owner wrote `e2eSocket: true`; never by default.
+it.effect("unreadable keys refuse logins only where require mode was on or the owner said so", () =>
+  Effect.gen(function* () {
+    const enforcedWith = (
+      settings: Parameters<typeof ServerSettings.layerTest>[0],
+      requireWasOn: boolean,
+    ) =>
+      Effect.gen(function* () {
+        const rule = yield* E2eRequire.E2eRequire;
+        return rule.current().enforced;
+      }).pipe(
+        Effect.provide(
+          E2eRequire.layer.pipe(
+            Layer.provide(ServerSettings.layerTest(settings)),
+            Layer.provide(
+              Layer.mock(Devices.E2eDeviceStore)({
+                state: Effect.succeed({
+                  status: "locked",
+                  require: true,
+                  requireWasOn,
+                  notice: "locked",
+                }),
+              }),
+            ),
+          ),
+        ),
+      );
+    // Require mode was on: the lock holds whatever the default is.
+    expect(yield* enforcedWith({}, true)).toBe(true);
+    expect(yield* enforcedWith({ e2eSocket: true }, true)).toBe(true);
+    // Never on, or unknown: only the explicit strict setting refuses.
+    expect(yield* enforcedWith({}, false)).toBe(false);
+    expect(yield* enforcedWith({ e2eSocket: true }, false)).toBe(true);
+    // Off is off.
+    expect(yield* enforcedWith({ e2eSocket: false }, true)).toBe(false);
+    expect(yield* enforcedWith({ e2eSocket: false }, false)).toBe(false);
+  }),
+);
+
+it.effect("settings that cannot be read serve the socket and lock nobody out", () =>
+  Effect.gen(function* () {
+    const unreadable = Layer.mock(ServerSettings.ServerSettingsService)({
+      getSettings: Effect.fail(
+        new ServerSettingsError({ settingsPath: "settings.json", operation: "normalize" }),
+      ),
+    });
+    expect(yield* E2eRequire.e2eSocketEnabled.pipe(Effect.provide(unreadable))).toBe(true);
+    expect(yield* E2eRequire.e2eRequireStrict.pipe(Effect.provide(unreadable))).toBe(false);
+  }),
+);
+
+/** Damages the server's static key file the way a torn write leaves it. */
+const tearStaticKey = (baseDir: string) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const paths = yield* ServerConfig.deriveServerPaths(baseDir, undefined, {
+      baseDirIsExplicit: true,
+    });
+    yield* fs.writeFile(`${paths.secretsDir}/e2e-static-x25519.bin`, new Uint8Array(7));
+  });
+
+it.layer(NodeServices.layer)("E2E require mode and damaged keys", (it) => {
+  it.effect("a torn key file locks nobody out of a server that never had require mode on", () =>
+    // Bug covered (security review F3): with the socket served by default, a torn write of the
+    // key file refused every login and every T3 Connect connection on every install.
+    Effect.gen(function* () {
+      const dir = yield* tempDir;
+      const token = yield* onServer(
+        dir,
+        { settings: {} },
+        Effect.map(plainSession, (session) => session.token),
+      );
+      yield* tearStaticKey(dir);
+      yield* onServer(
+        dir,
+        { settings: {} },
+        Effect.gen(function* () {
+          const store = yield* Devices.E2eDeviceStore;
+          expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: false });
+          expect(yield* verifies(token)).toBe(true);
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          // T3 Connect's own login, the first thing require mode refuses.
+          yield* auth.createPairingLink({ subject: "cloud-connect" });
+          expect(Exit.isSuccess(yield* Effect.exit(plainSession))).toBe(true);
+          // The reset the notice asks for brings the keys back and still turns nothing on.
+          yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
+          expect(yield* store.requireState).toBe("off");
+          expect(yield* verifies(token)).toBe(true);
+        }),
+      );
+    }),
+  );
+
+  it.effect("a torn key file still refuses every login where require mode was on", () =>
+    Effect.gen(function* () {
+      const dir = yield* tempDir;
+      yield* onServer(dir, { settings: {} }, switchOn);
+      yield* tearStaticKey(dir);
+      yield* onServer(
+        dir,
+        { settings: {} },
+        Effect.gen(function* () {
+          const store = yield* Devices.E2eDeviceStore;
+          expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: true });
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          expect(
+            Exit.isFailure(
+              yield* Effect.exit(auth.createPairingLink({ subject: "cloud-connect" })),
+            ),
+          ).toBe(true);
+          yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
+          expect(yield* store.requireState).toBe("on");
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "under e2eSocket: true unreadable keys refuse logins, and their reset turns require on",
+    () =>
+      Effect.gen(function* () {
+        const dir = yield* tempDir;
+        const token = yield* onServer(
+          dir,
+          { settings: { e2eSocket: true } },
+          Effect.map(plainSession, (session) => session.token),
+        );
+        yield* tearStaticKey(dir);
+        yield* onServer(
+          dir,
+          { settings: { e2eSocket: true } },
+          Effect.gen(function* () {
+            const store = yield* Devices.E2eDeviceStore;
+            expect(yield* store.state).toMatchObject({ status: "locked", requireWasOn: false });
+            expect(yield* verifies(token)).toBe(false);
+            yield* (yield* E2eRequireSwitch.E2eRequireSwitch).reset;
+            expect(yield* store.requireState).toBe("on");
+          }),
+        );
+      }),
+  );
+});
+
+// Gate 3: a client learns from the descriptor that its login can ride the encrypted socket.
+// It must say so exactly when the socket is there, or clients would try a route that is not.
+it.effect("the descriptor offers session mode unless the e2eSocket setting says off", () =>
+  Effect.gen(function* () {
+    const descriptor = {
+      environmentId: "descriptor-test",
+      capabilities: { repositoryIdentity: true },
+    };
+    const describedWith = (settings: Parameters<typeof ServerSettings.layerTest>[0]) =>
+      E2eRequire.sessionCapability.pipe(
+        Effect.map((describe) => describe(descriptor)),
+        Effect.provide(ServerSettings.layerTest(settings)),
+      );
+    for (const settings of [{}, { e2eSocket: true }]) {
+      expect(yield* describedWith(settings)).toEqual({
+        environmentId: "descriptor-test",
+        capabilities: { repositoryIdentity: true, e2eSession: true },
+      });
+    }
+    // Off: the descriptor is the one an older server sends, so clients connect as before.
+    expect(yield* describedWith({ e2eSocket: false })).toBe(descriptor);
+  }),
+);

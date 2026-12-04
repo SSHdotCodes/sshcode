@@ -650,7 +650,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
     repo: { workTree: string; gitDir: string; cwd: string },
     args: ReadonlyArray<string>,
     maxOutputBytes: number,
-    extra?: { readonly stdin: string; readonly okExitCodes: ReadonlyArray<number> },
+    extra?: { readonly stdin?: string; readonly okExitCodes: ReadonlyArray<number> },
   ) =>
     vcs
       .run({
@@ -668,7 +668,8 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
         timeoutMs: LINK_LIMITS.gitTimeoutMs,
         maxOutputBytes,
         outputMode: "error",
-        ...(extra ? { stdin: extra.stdin, allowNonZeroExit: true } : {}),
+        ...(extra ? { allowNonZeroExit: true } : {}),
+        ...(extra?.stdin !== undefined ? { stdin: extra.stdin } : {}),
       })
       .pipe(
         Effect.exit,
@@ -1280,7 +1281,7 @@ export const make = Effect.fn("LinkFolderReader.make")(function* (
               REPOSITORY_COMMAND_KEYS,
             ],
             CONFIG_BYTES,
-            { stdin: "", okExitCodes: [0, 1] },
+            { okExitCodes: [0, 1] },
           ),
         );
         if (config === null) return yield* deny();

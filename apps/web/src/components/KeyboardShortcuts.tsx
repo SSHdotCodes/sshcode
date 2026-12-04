@@ -69,7 +69,7 @@ export function KeyboardShortcuts(props: { readonly setOpen: (open: boolean) => 
       autoHighlight="always"
       footerActionLabel="Customize"
       onItemHighlighted={(value) => setHighlighted(typeof value === "string" ? value : null)}
-      inputProps={{ placeholder: "Search keyboard shortcuts...", startAddon: <KeyboardIcon /> }}
+      inputProps={{ placeholder: "Search keyboard shortcuts…", startAddon: <KeyboardIcon /> }}
       escapeLabel="Back"
       footerTrailing={
         <CommandFooterAction onClick={() => openSettings()}>

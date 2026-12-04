@@ -14,6 +14,7 @@ import type {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { isObject } from "effect/Predicate";
 
 import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
@@ -339,6 +340,80 @@ describe("orchestrator replay fixtures", () => {
       buildInput: provider.buildInput ?? fixture.buildInput,
       driver: provider,
       measure: true,
+    }),
+  );
+
+  it.effect("persists one complete Codex reply when its stream reconnects", () =>
+    Effect.gen(function* () {
+      const fixture = ORCHESTRATOR_REPLAY_FIXTURES.find(({ name }) => name === "simple")!;
+      const driver = fixture.providers.find(({ driver }) => driver === "codex")!;
+      const result = yield* runFixtureProviderWithRegisteredHarness({
+        fixtureName: fixture.name,
+        buildInput: fixture.buildInput,
+        driver,
+        transformTranscript: (transcript) => ({
+          ...transcript,
+          entries: transcript.entries.flatMap((entry): ReadonlyArray<ProviderReplayEntry> => {
+            if (
+              entry.type !== "emit_inbound" ||
+              entry.label !== "item/started" ||
+              !isObject(entry.frame)
+            )
+              return [entry];
+            const params = entry.frame.params;
+            if (!isObject(params) || !isObject(params.item) || params.item.type !== "agentMessage")
+              return [entry];
+            const { threadId, turnId } = params;
+            return [
+              {
+                ...entry,
+                frame: {
+                  ...entry.frame,
+                  params: { ...params, item: { ...params.item, id: "abandoned" } },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "item/agentMessage/delta",
+                  params: { threadId, turnId, itemId: "abandoned", delta: "Incomplete" },
+                },
+              },
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "error",
+                  params: {
+                    threadId,
+                    turnId,
+                    willRetry: true,
+                    error: {
+                      message: "Reconnecting... 1/5",
+                      codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } },
+                    },
+                  },
+                },
+              },
+              entry,
+            ];
+          }),
+        }),
+      });
+      const projection = projectionFor(result, fixture.name);
+      assert.deepEqual(
+        projection.messages
+          .filter((message) => message.role === "assistant")
+          .map((message) => message.text),
+        ["fixture simple ok"],
+      );
+      const replies = projection.turnItems.filter((item) => item.type === "assistant_message");
+      assert.sameDeepMembers(
+        replies.map((item) => [item.text, item.status, item.streaming]),
+        [
+          ["", "cancelled", false],
+          ["fixture simple ok", "completed", false],
+        ],
+      );
     }),
   );
 

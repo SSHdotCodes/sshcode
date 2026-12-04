@@ -78,6 +78,29 @@ describe("nextPaletteIndex", () => {
   });
 });
 
+it("uses server title strength and the local phrase score before recency", () => {
+  const threads = [
+    {
+      ...item("workspace", "Recent work", "thread", ["Black Hole"]),
+      searchAboutTerms: ["Black Hole"],
+      activityAt: "2026-12-02",
+    },
+    { ...item("message", "Newest mention", "thread"), activityAt: "2026-12-03" },
+    { ...item("title", "Build a Black Hole Simulation", "thread"), activityAt: "2026-12-01" },
+    { ...item("corrected", "Black Hloe", "thread"), activityAt: "2026-12-01" },
+  ];
+  const matches = new Map([
+    ["corrected", { about: true, matchStrength: 3 }],
+    ["message", { about: false, matchStrength: 1 }],
+  ]);
+  expect(filterCommandPaletteItems(threads, "black hole", matches).map(({ key }) => key)).toEqual([
+    "title",
+    "corrected",
+    "workspace",
+    "message",
+  ]);
+});
+
 it("ranks chats about BetterWright first and uses activity inside both tiers", () => {
   const results = filterCommandPaletteItems(
     [

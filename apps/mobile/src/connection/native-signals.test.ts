@@ -114,6 +114,31 @@ describe("shared native connection signals", () => {
       }),
     ),
   );
+  it.effect("releases a cached offline path on resume before the native read completes", () =>
+    Effect.gen(function* () {
+      const listening = yield* Deferred.make<void>();
+      native.read.mockImplementation(() => {
+        Deferred.doneUnsafe(listening, Exit.void);
+        return new Promise(() => {});
+      });
+      const context = yield* NativeSignals.make;
+      const connectivity = Context.get(context, Connectivity.Connectivity);
+      const statuses = yield* Queue.unbounded<string>();
+      yield* connectivity.changes.pipe(
+        Stream.runForEach((status) => Queue.offer(statuses, status)),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(listening);
+      native.network.mock.calls[0]![0]({ isConnected: false, type: "NONE" });
+      expect(yield* Queue.take(statuses)).toBe("offline");
+      const appState = native.appState.mock.calls[0]![1];
+      appState("background");
+      appState("active");
+      expect(yield* connectivity.status).toBe("unknown");
+      expect(yield* Queue.take(statuses)).toBe("unknown");
+      expect(native.read).toHaveBeenCalledTimes(2);
+    }).pipe(Effect.scoped),
+  );
   it.effect(
     "keeps the current cellular path when a foreground read returns an older offline result",
     () =>

@@ -1,7 +1,7 @@
 import type { RuntimeSubagent } from "@t3tools/client-runtime/state/subagentRuntime";
 import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 function formatElapsedSeconds(totalSeconds: number): string {
   const seconds = Math.max(0, Math.floor(totalSeconds));
@@ -39,6 +39,7 @@ export function AgentElapsed({
   compact?: boolean;
 }) {
   const format = compact ? formatCompactElapsedSeconds : formatElapsedSeconds;
+  const [firstNowMs] = useState(() => Date.now());
   const textRef = useRef<HTMLSpanElement>(null);
   const live = isOrchestrationV2WorkActive(agent.status);
   const startedAt = agent.startedAt;
@@ -64,7 +65,7 @@ export function AgentElapsed({
     return () => clearInterval(id);
   }, [live, startedAt, completedAt, agent.status, format]);
 
-  const elapsedMs = deriveSubagentElapsedMs(agent, 0);
+  const elapsedMs = deriveSubagentElapsedMs(agent, firstNowMs);
   if (elapsedMs === null) {
     return null;
   }

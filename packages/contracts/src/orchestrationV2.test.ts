@@ -50,6 +50,19 @@ import {
 import { ScheduledTaskUpsertInput } from "./scheduledTask.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
+const encodeOrchestrationCommand = Schema.encodeSync(OrchestrationV2Command);
+const decodeOrchestrationCommand = Schema.decodeSync(OrchestrationV2Command);
+
+it("round-trips a per-chat account-tip dismissal in a metadata update", () => {
+  const input = {
+    type: "thread.metadata.update",
+    commandId: CommandId.make("dismiss-tip"),
+    threadId: ThreadId.make("thread-1"),
+    accountTipDismissed: true,
+  } as const;
+  expect(decodeOrchestrationCommand(encodeOrchestrationCommand(input))).toEqual(input);
+});
+
 function emptyThreadProjection() {
   return {
     thread: {

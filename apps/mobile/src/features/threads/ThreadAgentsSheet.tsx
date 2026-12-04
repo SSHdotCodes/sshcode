@@ -35,6 +35,8 @@ import { NativeStackScreenOptions, nativeHeaderScrollEdgeEffects } from "../../n
 import { AgentsFooter, NewSubagentForm } from "./NewSubagentForm";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { SubagentRow } from "./SubagentRow";
+import { SubagentInlinePanel } from "./SubagentInlinePanel";
+import { subagentInlineDetails } from "./subagent-card-presentation";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { MaterialScreenContent } from "../../components/MaterialScreenContent";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -300,6 +302,8 @@ function AgentRow(props: {
   const [uiMode] = useUiMode();
   const { subagent } = props;
   const childThreadId = subagent.childThreadId;
+  const [expanded, setExpanded] = useState(false);
+  const inline = subagentInlineDetails(subagent);
 
   const presentation = resolveSubagentRowPresentation(subagent, props.connectionState);
   const paused = resolveSubagentRowPresentation(subagent).live && !presentation.live;
@@ -329,6 +333,7 @@ function AgentRow(props: {
       <SubagentRow
         environmentId={props.environmentId}
         subagent={subagent}
+        inlineExpanded={inline ? expanded : undefined}
         elapsed={
           paused ? null : <AgentElapsed subagent={subagent} tickSeconds={props.tickSeconds} />
         }
@@ -340,6 +345,23 @@ function AgentRow(props: {
 
   // The card carries its own grade chip; a Discord member row has no slot for it.
   const feedback = uiMode === "discord" ? <View className="items-start">{grade}</View> : null;
+  if (inline !== null) {
+    return (
+      <View className={rowFrame}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={presentation.title}
+          accessibilityHint="Shows the subagent's task and output"
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((open) => !open)}
+        >
+          {row}
+        </Pressable>
+        {expanded ? <SubagentInlinePanel details={inline} /> : null}
+        {feedback}
+      </View>
+    );
+  }
   if (childThreadId === null) {
     return (
       <View>

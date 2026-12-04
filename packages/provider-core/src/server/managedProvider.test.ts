@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, it, assert } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -284,7 +285,10 @@ describe("makeManagedServerProvider", () => {
         yield* TestClock.adjust("6 hours");
         assert.strictEqual(yield* Ref.get(checkCalls), 4);
       }),
-    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer())),
+      Effect.provideService(HostProcess.Environment, {}),
+    ),
   );
 
   it.effect("starts the error checks over once a check succeeds", () =>
@@ -324,7 +328,10 @@ describe("makeManagedServerProvider", () => {
         yield* TestClock.adjust("1 hour");
         assert.strictEqual(yield* Ref.get(checkCalls), 2);
       }),
-    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer())),
+      Effect.provideService(HostProcess.Environment, {}),
+    ),
   );
 
   it.effect("finds a provider whose program was installed after the first check", () =>
@@ -370,7 +377,10 @@ describe("makeManagedServerProvider", () => {
         yield* TestClock.adjust("1 hour");
         assert.strictEqual(yield* Ref.get(checkCalls), 3);
       }),
-    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer())),
+      Effect.provideService(HostProcess.Environment, {}),
+    ),
   );
 
   it.effect("stops periodic recovery checks once the snapshot is ready", () =>

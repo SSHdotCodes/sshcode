@@ -27,6 +27,7 @@ import {
   linksOf,
   remoteLinkIdOf,
 } from "../../../orchestration-v2/ThreadLinks.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
@@ -37,7 +38,7 @@ import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
-import { assertFullAccess, readCaller } from "../../threadAccess.ts";
+import { assertFullAccess, readCaller, callerThreadAccess } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
@@ -86,6 +87,14 @@ const sendToRemoteLink = (
           ? LINK_PEER_REPLY_NOTICE
           : `The other computer is offline; it gets this when back. ${LINK_PEER_REPLY_NOTICE}`,
     } satisfies OrchestratorMcpThreadSendResult;
+  });
+
+const includeSharedApiKeys = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.option);
+    if (Option.isNone(shell) || shell.value === null) return false;
+    return !(yield* callerThreadAccess(threads, shell.value)).restricted;
   });
 
 const withBoardCompletion = (
@@ -181,13 +190,13 @@ const handlers = {
       return yield* service.council(scope, input);
     }),
   ),
-  task_status: McpToolAccess.actsAsCaller(({ taskId, grades, summaryOffset }) =>
+  task_status: McpToolAccess.actsAsCaller(({ taskId, grades, summaryOffset, waitForChangeMs }) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       const feedback = yield* service.gradeTasks(scope, grades);
       const status = compactDelegateTaskResult(
-        yield* service.taskStatus(scope, taskId),
+        yield* service.taskStatus(scope, taskId, waitForChangeMs),
         summaryOffset,
       );
       const rated =
@@ -339,7 +348,11 @@ const handlers = {
         yield* McpInvocationContext.McpInvocationContext,
         "list_api_keys",
       );
-      const items = yield* (yield* ApiKeyStore.ApiKeyStore).list(scope.thread.threadId);
+      const store = yield* ApiKeyStore.ApiKeyStore;
+      const includeShared = yield* includeSharedApiKeys(scope.thread.threadId);
+      const items = yield* includeShared
+        ? store.list(scope.thread.threadId)
+        : store.list(scope.thread.threadId, { includeShared: false });
       return { keys: items.map(({ name, scope, expiresAt }) => ({ name, scope, expiresAt })) };
     }),
   ),
@@ -377,12 +390,15 @@ const handlers = {
             "API key shell access requires the server to listen on loopback or a wildcard address.",
         });
       const store = yield* ApiKeyStore.ApiKeyStore;
+      const includeShared = yield* includeSharedApiKeys(scope.thread.threadId);
       const endpoint = `http://${host === "::1" ? "[::1]" : host}:${server.address.port}/mcp/api-key`;
       const cli = yield* store.secretRunCommand;
       // One single-use ticket per name; a batch never shares or widens a ticket.
       const commands = yield* Effect.forEach(names, (name) =>
         Effect.gen(function* () {
-          const ticket = yield* store.prepare(name, scope.thread.threadId);
+          const ticket = yield* includeShared
+            ? store.prepare(name, scope.thread.threadId)
+            : store.prepare(name, scope.thread.threadId, { includeShared: false });
           return {
             name,
             command: `${cli} --endpoint '${endpoint}' --ticket '${ticket}' --env ${name} -- <command> [args...]`,

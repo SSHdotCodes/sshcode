@@ -999,8 +999,15 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
     return <CreatedChatCard environmentId={props.environmentId} item={row.projectedItem.item} />;
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
-    const automatic = automaticProviderRetryPresentation(failureItem);
+    const summary = failureItem.failure.summary;
+    const automatic = automaticProviderRetryPresentation(
+      summary
+        ? { ...failureItem, failure: { ...failureItem.failure, message: summary } }
+        : failureItem,
+    );
     const warning = failureItem.failure.class === "usage_limit";
+    const message = automatic?.detail ?? summary ?? failureItem.failure.message;
+    const errorDetail = summary ? failureItem.failure.message : undefined;
     const verificationUrl = failureItem.failure.verificationUrl;
     const resetAt = failureItem.failure.resetAt;
     const resetTime = resetAt
@@ -1012,13 +1019,11 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
         })
       : null;
     const label = warning
-      ? `Usage limit reached.${resetTime ? ` Retry after ${resetTime}.` : ""}`
+      ? `${summary ?? "Usage limit reached."}${resetTime ? ` Retry after ${resetTime}.` : ""}`
       : (automatic?.label ?? row.summary);
     return (
       <WorkLogPressable
-        accessibilityLabel={
-          warning ? label : `${row.summary}: ${automatic?.detail ?? failureItem.failure.message}`
-        }
+        accessibilityLabel={warning ? label : `${row.summary}: ${message}`}
         accessibilityHint="Long press to copy."
         onLongPress={() => props.onCopyRow(row.id, row.getCopyText())}
       >
@@ -1055,8 +1060,25 @@ const ThreadWorkLogRowContent = memo(function ThreadWorkLogRowContent(
           </View>
           {!warning ? (
             <Text selectable className="ml-7 text-sm text-foreground">
-              {automatic?.detail ?? failureItem.failure.message}
+              {message}
             </Text>
+          ) : null}
+          {errorDetail ? (
+            <View className="ml-7">
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded }}
+                className="self-start py-2"
+                onPress={() => props.onToggleRow(row.id, props.anchorKey, expanded)}
+              >
+                <Text className="text-sm text-primary">Error details</Text>
+              </Pressable>
+              {expanded ? (
+                <Text selectable className="text-sm text-foreground">
+                  {errorDetail}
+                </Text>
+              ) : null}
+            </View>
           ) : null}
           {verificationUrl ? (
             <Pressable

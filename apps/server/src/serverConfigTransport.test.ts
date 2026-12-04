@@ -33,6 +33,7 @@ import {
 import {
   providerCatalogDigest,
   providerRefreshReply,
+  serverConfigDigest,
   serverConfigTransport,
   serverSettingsConfigUpdates,
 } from "./serverConfigTransport.ts";
@@ -305,7 +306,7 @@ it("preserves receipt-first replay support across config transport and older sna
       },
     });
     const decoded = decodeWire(wire);
-    expect(decoded.type === "snapshot" && decoded.config.attachmentReceiptReplay).toBe(advertised);
+    expect(decoded.type === "snapshot" && decoded.config?.attachmentReceiptReplay).toBe(advertised);
   }
 });
 
@@ -420,7 +421,8 @@ describe("server config transport", () => {
       const events = yield* run([snapshot], true);
       const event = decodeWire(encodeWire(events[0]!));
       expect(event.type).toBe("snapshot");
-      if (event.type !== "snapshot") throw new Error("Expected snapshot");
+      if (event.type !== "snapshot" || event.config === undefined)
+        throw new Error("Expected snapshot");
       expect(event.config.providers[0]?.workspaceSnapshots).toEqual([
         {
           cwd: "/workspace/one",
@@ -499,7 +501,8 @@ describe("server config transport", () => {
         ],
       }).pipe(Stream.runCollect);
       const first = sent[0]!;
-      if (first.type !== "snapshot") throw new Error("Expected snapshot");
+      if (first.type !== "snapshot" || first.config === undefined)
+        throw new Error("Expected snapshot");
       expect(first.config.providers).toMatchObject([
         {
           skills: [],
@@ -594,6 +597,174 @@ describe("server config transport", () => {
         payload: { providers: [{ instanceId: provider.instanceId }] },
       });
       expect(first[1]).toMatchObject({ payload: { providers: [] } });
+    }),
+  );
+
+  it.effect(
+    "returns compact snapshotUnchanged when knownConfigDigest matches and keeps delta baseline",
+    () =>
+      Effect.gen(function* () {
+        const digest = serverConfigDigest(config);
+        expect(serverConfigDigest({ ...config, environmentThemes: [] })).toBe(digest);
+        expect(serverConfigDigest({ ...config, availableEditors: ["vscode"] })).not.toBe(digest);
+
+        const refreshed = { ...withSnapshots, status: "warning" as const };
+        const sent = yield* serverConfigTransport(
+          Stream.fromIterable<ServerConfigStreamEvent>([snapshot, statuses([refreshed])]),
+          {
+            compactProviders: true,
+            reuseProviderCatalogs: true,
+            knownConfigDigest: digest,
+          },
+        ).pipe(Stream.runCollect);
+
+        const first = decodeWire(encodeWire(sent[0]!));
+        expect(first).toEqual({
+          version: 1,
+          type: "snapshot",
+          snapshotUnchanged: true,
+          configDigest: digest,
+          environment: config.environment,
+          providerCheckedAt: { [withSnapshots.instanceId]: withSnapshots.checkedAt },
+        });
+
+        const second = decodeWire(encodeWire(sent[1]!));
+        expect(second.type).toBe("providerStatuses");
+        if (second.type !== "providerStatuses") throw new Error("Expected providerStatuses");
+        expect(second.configDigest).toBe(serverConfigDigest({ ...config, providers: [refreshed] }));
+        expect(second.configDigest).not.toBe(digest);
+
+        let projected = applyServerConfigProjection(Option.none(), first, [], config);
+        expect(Option.getOrThrow(projected).config).toEqual(config);
+        projected = applyServerConfigProjection(projected, second);
+        expect(Option.getOrThrow(projected).config.providers).toEqual([refreshed]);
+      }),
+  );
+
+  it.effect(
+    "matches knownConfigDigest across provider and workspace checkedAt ticks while invalidating on semantic, auth, descriptor, environment, and usageLimits changes",
+    () =>
+      Effect.gen(function* () {
+        const digest = serverConfigDigest(config);
+        const heartbeatTicked: ServerConfig = {
+          ...config,
+          providers: [
+            {
+              ...withSnapshots,
+              checkedAt: "2026-10-18T00:10:00.000Z",
+              workspaceSnapshots: withSnapshots.workspaceSnapshots!.map((snap) => ({
+                ...snap,
+                checkedAt: "2026-10-18T00:10:00.000Z",
+              })),
+            },
+          ],
+        };
+        expect(serverConfigDigest(heartbeatTicked)).toBe(digest);
+        expect(
+          serverConfigDigest({
+            ...config,
+            providers: [
+              {
+                ...withSnapshots,
+                usageLimits: {
+                  checkedAt: "2026-10-18T00:10:00.000Z",
+                  windows: [],
+                },
+              },
+            ],
+          }),
+        ).not.toBe(digest);
+        expect(
+          serverConfigDigest({
+            ...config,
+            directEndpoints: [{ kind: "tailnet", httpBaseUrl: "http://100.64.0.42:3774/" }],
+          }),
+        ).not.toBe(digest);
+        const signedOutDigest = serverConfigDigest({
+          ...config,
+          providers: [{ ...withSnapshots, auth: { status: "unauthenticated" } }],
+        });
+        expect(signedOutDigest).not.toBe(digest);
+        expect(
+          serverConfigDigest({
+            ...config,
+            providers: [{ ...withSnapshots, auth: { status: "authenticated" } }],
+          }),
+        ).toBe(digest);
+        expect(
+          serverConfigDigest({
+            ...config,
+            environment: { ...config.environment, label: "Upgraded Mac" },
+          }),
+        ).not.toBe(digest);
+
+        const sent = yield* serverConfigTransport(
+          Stream.fromIterable<ServerConfigStreamEvent>([
+            { version: 1, type: "snapshot", config: heartbeatTicked },
+          ]),
+          {
+            compactProviders: true,
+            reuseProviderCatalogs: true,
+            knownConfigDigest: digest,
+          },
+        ).pipe(Stream.runCollect);
+
+        const first = decodeWire(encodeWire(sent[0]!));
+        expect(first).toEqual({
+          version: 1,
+          type: "snapshot",
+          snapshotUnchanged: true,
+          configDigest: digest,
+          environment: config.environment,
+          providerCheckedAt: { [withSnapshots.instanceId]: "2026-10-18T00:10:00.000Z" },
+        });
+        const hydrated = Option.getOrThrow(
+          applyServerConfigProjection(Option.none(), first, [], config),
+        );
+        expect(hydrated.config.providers[0]?.checkedAt).toBe("2026-10-18T00:10:00.000Z");
+      }),
+  );
+
+  it.effect("returns a full config when a different environment takes over the same endpoint", () =>
+    Effect.gen(function* () {
+      const replacement: ServerConfig = {
+        ...config,
+        environment: { ...config.environment, environmentId: EnvironmentId.make("replacement") },
+      };
+      const events = yield* serverConfigTransport(
+        Stream.make({
+          version: 1,
+          type: "snapshot",
+          config: replacement,
+        } satisfies ServerConfigStreamEvent),
+        {
+          compactProviders: true,
+          reuseProviderCatalogs: true,
+          knownConfigDigest: serverConfigDigest(config),
+        },
+      ).pipe(Stream.runCollect);
+      const first = decodeWire(encodeWire(events[0]!));
+      expect(first.type).toBe("snapshot");
+      if (first.type === "snapshot") {
+        expect(first.snapshotUnchanged).not.toBe(true);
+        expect(first.config?.environment.environmentId).toBe(replacement.environment.environmentId);
+      }
+    }),
+  );
+
+  it.effect("sends a full snapshot with configDigest when knownConfigDigest is stale", () =>
+    Effect.gen(function* () {
+      const sent = yield* serverConfigTransport(Stream.fromIterable([snapshot]), {
+        compactProviders: true,
+        knownConfigDigest: "stale-digest",
+      }).pipe(Stream.runCollect);
+
+      const first = decodeWire(encodeWire(sent[0]!));
+      expect(first.type).toBe("snapshot");
+      if (first.type !== "snapshot") throw new Error("Expected snapshot");
+      expect(first.snapshotUnchanged).toBeUndefined();
+      expect(first.config).toBeDefined();
+      expect(first.configDigest).toBe(serverConfigDigest(config));
     }),
   );
 });

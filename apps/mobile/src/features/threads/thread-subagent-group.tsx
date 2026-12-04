@@ -32,7 +32,13 @@ import { cn } from "../../lib/cn";
 import type { ThreadFeedActivity } from "../../lib/threadActivity";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadDetails } from "../../state/threads";
-import { subagentCardDetail, subagentCardElapsed } from "./subagent-card-presentation";
+import {
+  subagentCardDetail,
+  subagentCardElapsed,
+  subagentInlineDetails,
+  subagentInlineExpansionKey,
+} from "./subagent-card-presentation";
+import { SubagentInlinePanel } from "./SubagentInlinePanel";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { liveSubagentThreadId, shouldOverlaySubagentStatus } from "./subagentLiveStatus";
 import {
@@ -117,10 +123,11 @@ export function ThreadSubagentGroup(props: {
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
   const navigation = useNavigation();
   const openLink = useOpenPullRequest();
-  const members = props.activities.flatMap(({ projectedItem }) =>
+  const members = props.activities.flatMap(({ id, projectedItem }) =>
     projectedItem.item.type === "subagent"
       ? [
           {
+            rowId: id,
             item: projectedItem.item,
             visibility: projectedItem.visibility,
             threadId: projectedItem.item.threadId,
@@ -142,6 +149,8 @@ export function ThreadSubagentGroup(props: {
       ...item,
       id: item.subagentId,
       item,
+      rowId: member.rowId,
+      prompt: live?.prompt ?? item.prompt,
       status: live?.status ?? item.status,
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
@@ -229,15 +238,28 @@ export function ThreadSubagentGroup(props: {
             const research = isResearchSubagent(agent)
               ? { sources: researchSources(report), preview: researchReportPreview(report) }
               : null;
+            const isImageGenerator = agent.nativeType === IMAGE_GENERATOR_NATIVE_TYPE;
+            const inline = research || isImageGenerator ? null : subagentInlineDetails(agent);
+            const inlineKey = subagentInlineExpansionKey(agent.rowId);
+            const inlineExpanded =
+              inline === null ? undefined : props.expandedRows[inlineKey] === true;
             return (
-              <View key={agent.item.id}>
+              <View
+                key={agent.item.id}
+                className={inline ? SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME : undefined}
+              >
                 <Pressable
                   accessible
-                  accessibilityRole={threadId === null ? undefined : "link"}
+                  accessibilityRole={threadId !== null ? "link" : inline ? "button" : undefined}
+                  accessibilityState={inline === null ? undefined : { expanded: inlineExpanded }}
                   accessibilityHint={
-                    threadId === null ? "Provider-managed subagent" : "Opens this subagent's chat"
+                    threadId !== null
+                      ? "Opens this subagent's chat"
+                      : inline
+                        ? "Shows the subagent's task and output"
+                        : "Provider-managed subagent"
                   }
-                  disabled={threadId === null}
+                  disabled={threadId === null && inline === null}
                   onPress={() => {
                     // Push, not navigate: navigate reuses this Thread route, so back
                     // would skip the parent thread.
@@ -248,8 +270,9 @@ export function ThreadSubagentGroup(props: {
                           threadId: String(threadId),
                         }),
                       );
+                    else if (inline !== null) props.onToggleRow(inlineKey, props.anchorKey);
                   }}
-                  className={SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
+                  className={inline ? undefined : SUBAGENT_TRANSCRIPT_CARD_CLASS_NAME}
                 >
                   {research ? (
                     <ResearchRow
@@ -261,7 +284,7 @@ export function ThreadSubagentGroup(props: {
                       elapsed={<SubagentElapsed agents={[agent]} />}
                       canOpenThread={threadId !== null}
                     />
-                  ) : agent.nativeType === IMAGE_GENERATOR_NATIVE_TYPE ? (
+                  ) : isImageGenerator ? (
                     <ImageGenerationRow
                       title={agent.title ?? "Image generation"}
                       status={agent.status}
@@ -273,6 +296,7 @@ export function ThreadSubagentGroup(props: {
                     <SubagentRow
                       environmentId={props.environmentId}
                       subagent={agent}
+                      inlineExpanded={inlineExpanded}
                       elapsed={<SubagentElapsed agents={[agent]} />}
                       grade={
                         <>
@@ -287,6 +311,7 @@ export function ThreadSubagentGroup(props: {
                     />
                   )}
                 </Pressable>
+                {inline && inlineExpanded ? <SubagentInlinePanel details={inline} /> : null}
                 {research ? (
                   <ResearchReport
                     working={isActiveSubagentStatus(agent.status)}
@@ -301,7 +326,7 @@ export function ThreadSubagentGroup(props: {
                     onOpenSite={(url) => void openLink(url)}
                   />
                 ) : null}
-                {agent.nativeType === IMAGE_GENERATOR_NATIVE_TYPE ? (
+                {isImageGenerator ? (
                   <ImageGenerationPictures
                     imagePaths={agent.imagePaths ?? []}
                     working={isActiveSubagentStatus(agent.status)}

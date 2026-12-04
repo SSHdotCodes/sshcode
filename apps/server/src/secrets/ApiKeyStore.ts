@@ -40,6 +40,7 @@ export class ApiKeyStore extends Context.Service<
     readonly finalize: (id: string) => Effect.Effect<void, ApiKeyError>;
     readonly list: (
       threadId?: ThreadId,
+      options?: { readonly includeShared?: boolean },
     ) => Effect.Effect<ReadonlyArray<ApiKeyMetadata>, ApiKeyError>;
     readonly updateExpiry: (input: {
       readonly id: string;
@@ -47,7 +48,11 @@ export class ApiKeyStore extends Context.Service<
     }) => Effect.Effect<void, ApiKeyError>;
     readonly remove: (id: string) => Effect.Effect<void, ApiKeyError>;
     readonly sweep: Effect.Effect<void, ApiKeyError>;
-    readonly prepare: (name: string, threadId: ThreadId) => Effect.Effect<string, ApiKeyError>;
+    readonly prepare: (
+      name: string,
+      threadId: ThreadId,
+      options?: { readonly includeShared?: boolean },
+    ) => Effect.Effect<string, ApiKeyError>;
     /**
      * A key saved for all sessions, for the server's own features. Never return
      * the value to an agent or client.
@@ -142,12 +147,12 @@ const make = Effect.gen(function* () {
           yield* removeUnlocked(previous.id);
       }
     });
-  const visible = (item: ApiKeyMetadata, threadId: ThreadId) =>
-    item.scope === "all" || item.threadId === threadId;
-  const find = (name: string, threadId: ThreadId) =>
+  const visible = (item: ApiKeyMetadata, threadId: ThreadId, includeShared = true) =>
+    item.scope === "all" ? includeShared : item.threadId === threadId;
+  const find = (name: string, threadId: ThreadId, includeShared = true) =>
     Effect.gen(function* () {
       const items = (yield* sweepUnlocked).filter(
-        (item) => item.name === name && visible(item, threadId),
+        (item) => item.name === name && visible(item, threadId, includeShared),
       );
       const item = items.find((item) => item.scope === "chat") ?? items[0];
       if (item === undefined) return yield* new ApiKeyError({ reason: "unavailable" });
@@ -161,9 +166,11 @@ const make = Effect.gen(function* () {
       return { item, value };
     });
   // Tickets are deliberately memory-only, bound to a key id and the authenticated MCP thread.
+  const spent = new Map<string, number>();
+  const SPENT_KEEP_MS = 10 * 60_000;
   const tickets = new Map<
     string,
-    { id: string; name: string; threadId: ThreadId; expiresAt: number }
+    { id: string; name: string; threadId: ThreadId; includeShared: boolean; expiresAt: number }
   >();
   const sweep = sweepUnlocked.pipe(Effect.asVoid, lock.withPermits(1));
   const store: ApiKeyStore["Service"] = ApiKeyStore.of({
@@ -207,10 +214,12 @@ const make = Effect.gen(function* () {
         return item;
       }).pipe(lock.withPermits(1)),
     finalize: (id) => finalizeUnlocked(id).pipe(lock.withPermits(1)),
-    list: (threadId) =>
+    list: (threadId, options) =>
       sweepUnlocked.pipe(
         Effect.map((items) =>
-          threadId === undefined ? items : items.filter((item) => visible(item, threadId)),
+          threadId === undefined
+            ? items
+            : items.filter((item) => visible(item, threadId, options?.includeShared)),
         ),
         lock.withPermits(1),
       ),
@@ -240,25 +249,32 @@ const make = Effect.gen(function* () {
         );
         return item === undefined ? undefined : yield* vault.get(item.id);
       }).pipe(lock.withPermits(1)),
-    prepare: (name, threadId) =>
+    prepare: (name, threadId, options) =>
       Effect.gen(function* () {
-        const { item } = yield* find(name, threadId);
+        const includeShared = options?.includeShared ?? true;
+        const { item } = yield* find(name, threadId, includeShared);
         const now = yield* Clock.currentTimeMillis;
         for (const [token, record] of tickets) if (record.expiresAt <= now) tickets.delete(token);
         // The letter keeps a ticket from starting with "-", which the CLI reads as a flag.
         const token = `t${Buffer.from(
           yield* crypto.randomBytes(32).pipe(Effect.mapError(storageError)),
         ).toString("base64url")}`;
-        tickets.set(token, { id: item.id, name, threadId, expiresAt: now + 60_000 });
+        tickets.set(token, { id: item.id, name, threadId, includeShared, expiresAt: now + 60_000 });
         return token;
       }).pipe(lock.withPermits(1)),
     redeem: (token) =>
       Effect.gen(function* () {
         const ticket = tickets.get(token);
         tickets.delete(token);
-        if (ticket === undefined || ticket.expiresAt <= (yield* Clock.currentTimeMillis))
+        const at = yield* Clock.currentTimeMillis;
+        for (const [used, until] of spent) if (until <= at) spent.delete(used);
+        if (ticket === undefined && spent.has(token))
+          return yield* new ApiKeyError({ reason: "invalid_ticket", used: true });
+        if (ticket === undefined || ticket.expiresAt <= at)
           return yield* new ApiKeyError({ reason: "invalid_ticket" });
-        const { item, value } = yield* find(ticket.name, ticket.threadId);
+        if (spent.size >= 256) spent.delete(spent.keys().next().value!);
+        spent.set(token, at + SPENT_KEEP_MS);
+        const { item, value } = yield* find(ticket.name, ticket.threadId, ticket.includeShared);
         // A vault unlock can outlast the ticket, even when the key itself never expires.
         if (ticket.expiresAt <= (yield* Clock.currentTimeMillis))
           return yield* new ApiKeyError({ reason: "invalid_ticket" });

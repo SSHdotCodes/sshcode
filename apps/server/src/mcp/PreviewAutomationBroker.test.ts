@@ -1561,3 +1561,109 @@ it.effect("routes loopback QA apps to the environment's browser", () =>
     }),
   ),
 );
+
+it.effect("restrictedCaller routes only to the server browser host and forwards the flag", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const broker = yield* makeBroker;
+      const desktop = yield* broker.connect(makeHost());
+      yield* Stream.runDrain(desktop).pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      // With only a desktop host connected, restrictedCaller fails closed.
+      const withoutServer = yield* broker
+        .invoke({ scope, operation: "status", input: {}, restrictedCaller: true })
+        .pipe(Effect.result);
+      expect(withoutServer._tag).toBe("Failure");
+
+      const seen: Array<{ readonly restrictedCaller?: boolean | undefined }> = [];
+      const requests = requestsFrom(
+        yield* broker.connect(makeHost({ clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID }), {
+          preferred: true,
+        }),
+      );
+      yield* Stream.runForEach(requests, (request) => {
+        seen.push({ restrictedCaller: request.restrictedCaller });
+        return broker.respond({
+          clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+          connectionId: request.connectionId,
+          requestId: request.requestId,
+          ok: true,
+          result: { available: true },
+        });
+      }).pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      expect(
+        yield* broker.invoke({ scope, operation: "status", input: {}, restrictedCaller: true }),
+      ).toEqual({ available: true });
+      expect(seen).toEqual([{ restrictedCaller: true }]);
+    }),
+  ),
+);
+
+it.effect(
+  "restrictedCaller ignores an existing desktop host pin and routes to the server browser without leaking the desktop tabId",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const broker = yield* makeBroker;
+        const desktopTabId = PreviewTabId.make("desktop-tab-1");
+        const desktopRequests: Array<RoutedRequest> = [];
+        const desktopStream = requestsFrom(yield* broker.connect(makeHost()));
+        yield* Stream.runForEach(desktopStream, (request) => {
+          desktopRequests.push(request);
+          return broker.respond({
+            clientId: "client-1",
+            connectionId: request.connectionId,
+            requestId: request.requestId,
+            ok: true,
+            result: { available: true, tabId: desktopTabId },
+          });
+        }).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+
+        // 1. Before sharing, an unrestricted open pins the provider session to the desktop host.
+        expect(yield* broker.invoke({ scope, operation: "open", input: {} })).toEqual({
+          available: true,
+          tabId: desktopTabId,
+        });
+        expect(desktopRequests).toHaveLength(1);
+
+        // 2. While pinned to desktop and no server browser is connected, restrictedCaller still
+        // fails closed (never routes to desktop).
+        const noServer = yield* broker
+          .invoke({ scope, operation: "status", input: {}, restrictedCaller: true })
+          .pipe(Effect.result);
+        expect(noServer._tag).toBe("Failure");
+        expect(desktopRequests).toHaveLength(1);
+
+        // 3. Once the server browser is connected, restrictedCaller ignores the desktop pin,
+        // routes to the server browser, and does not carry over the desktop tabId.
+        const serverRequests: Array<RoutedRequest> = [];
+        const serverTabId = PreviewTabId.make("server-tab-1");
+        const serverStream = requestsFrom(
+          yield* broker.connect(makeHost({ clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID }), {
+            preferred: true,
+          }),
+        );
+        yield* Stream.runForEach(serverStream, (request) => {
+          serverRequests.push(request);
+          return broker.respond({
+            clientId: SERVER_BROWSER_AUTOMATION_CLIENT_ID,
+            connectionId: request.connectionId,
+            requestId: request.requestId,
+            ok: true,
+            result: { available: true, tabId: serverTabId },
+          });
+        }).pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+
+        expect(
+          yield* broker.invoke({ scope, operation: "open", input: {}, restrictedCaller: true }),
+        ).toEqual({ available: true, tabId: serverTabId });
+        expect(desktopRequests).toHaveLength(1);
+        expect(serverRequests).toHaveLength(1);
+        expect(serverRequests[0]?.restrictedCaller).toBe(true);
+        expect(serverRequests[0]?.tabId).toBeUndefined();
+      }),
+    ),
+);

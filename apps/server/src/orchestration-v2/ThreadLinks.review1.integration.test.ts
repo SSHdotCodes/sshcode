@@ -266,10 +266,9 @@ live(
       // any more, so the invariant is asserted on the delivery gate (`quietLinkTarget`) itself;
       // a run status would also read "queued" behind A's still-active run in this fixture.
       const threadA = (yield* orchestrator.getThreadProjection(ids.a)).thread;
-      const now = yield* DateTime.now;
       assert.isFalse(anyPausedLinkOnShell, "the owner message in B resumes AB");
       assert.isFalse(
-        linksOf(threadA).some((entry) => quietLinkTarget(threadA, now, entry.id)),
+        linksOf(threadA).some((entry) => quietLinkTarget(threadA, entry.id)),
         "A is silently wedged: every link on A's shell is unpaused yet B->A delivery is held",
       );
     }),
@@ -311,10 +310,9 @@ live(
       );
       // Adapted by L1: asserted on the delivery gate, since the chat has no pause of its own.
       const threadA = (yield* orchestrator.getThreadProjection(ids.a)).thread;
-      const now = yield* DateTime.now;
       assert.isFalse(
         !anyPausedLinkOnShell &&
-          linksOf(threadA).some((entry) => quietLinkTarget(threadA, now, entry.id)),
+          linksOf(threadA).some((entry) => quietLinkTarget(threadA, entry.id)),
         "A has only unpaused link AD on its shell (zero Needs You rows) yet D->A is held",
       );
     }),

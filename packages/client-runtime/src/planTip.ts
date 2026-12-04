@@ -1,10 +1,31 @@
-import type { ServerProvider } from "@t3tools/contracts";
-import { accountSwitchTip } from "@t3tools/shared/accountBalance";
+import type {
+  OrchestrationV2ThreadShell,
+  ServerProvider,
+  ServerSettings,
+} from "@t3tools/contracts";
+import { accountAcceptsModel, accountSwitchTip } from "@t3tools/shared/accountBalance";
 import { betterPlanTip, type PlanTip } from "@t3tools/shared/planTip";
 
 import { groupModelsByMaker } from "./modelMakers.ts";
+import type { EnvironmentThreadShell } from "./state/models.ts";
 
 const PLAN_TIP_DURATION_MS = 12_000;
+
+export type AccountTipThread = Pick<
+  EnvironmentThreadShell,
+  "environmentId" | "id" | "projectId"
+> & {
+  readonly source: Pick<OrchestrationV2ThreadShell, "accountTipDismissed">;
+};
+
+export function chatAccountTipState(thread: AccountTipThread, settings?: ServerSettings) {
+  return {
+    dismissed:
+      thread.source.accountTipDismissed === true ||
+      settings?.accountTipDismissedThreads.includes(thread.id) === true,
+    accepts: accountAcceptsModel(settings, thread.projectId),
+  };
+}
 
 export interface PlanTipDisplay {
   readonly key: string;
@@ -76,11 +97,10 @@ export function continueOnOtherPlan(
   now?: number,
 ): { readonly instanceId: string; readonly label: string } | null {
   if (!balanceAccounts) return null;
-  const tip = betterPlanTip(
-    providers,
-    selection,
-    now === undefined ? undefined : { now, newSession: false },
-  );
+  const tip = betterPlanTip(providers, selection, {
+    ...(now === undefined ? {} : { now }),
+    newSession: false,
+  });
   if (tip === null) return null;
   return { instanceId: tip.toInstanceId, label: planTipCopy(providers, selection.model, tip).to };
 }

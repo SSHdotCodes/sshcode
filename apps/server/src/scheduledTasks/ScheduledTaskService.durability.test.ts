@@ -367,19 +367,41 @@ it.effect(
 
 it.effect("keeps failed dispatches as history without reporting an agent success", () =>
   Effect.gen(function* () {
+    let attempts = 0;
     yield* Effect.gen(function* () {
       const service = yield* Tasks.ScheduledTaskService;
       const { task } = yield* service.upsert({
         ...input,
         schedule: { type: "interval", everyMs: 60000 },
       });
-      assert.equal((yield* service.runNow({ id: task.id })).task.lastRunStatus, "failed");
+      const first = yield* service.runNow({ id: task.id });
+      assert.equal(first.task.lastRunStatus, "failed");
+      const original = (yield* service.listRuns({ id: task.id })).runs[0]!;
+      assert.equal(original.dispatchStatus, "failed");
+      assert.equal(original.error, "Thread launch failed during resolve-project.");
+      assert.equal(original.error, first.task.lastRunError);
+      assert.isNull(original.runStatus);
+      assert.isNull(original.runId);
+      assert.isNull(original.dispatchedAt);
+
+      const next = yield* service.runNow({ id: task.id });
+      assert.equal(next.task.lastRunError, "Thread launch failed during dispatch-message.");
       const history = yield* service.listRuns({ id: task.id });
-      assert.equal(history.runs[0]!.dispatchStatus, "failed");
-      assert.isNull(history.runs[0]!.runStatus);
-      assert.isNull(history.runs[0]!.runId);
-      assert.isNull(history.runs[0]!.dispatchedAt);
-    }).pipe(Effect.provide(serviceLayer(() => Effect.die("fixture dispatch failure"))));
+      assert.equal(history.runs.find((run) => run.id === original.id)?.error, original.error);
+    }).pipe(
+      Effect.provide(
+        serviceLayer((request) =>
+          Effect.fail(
+            new ThreadLaunch.ThreadLaunchError({
+              operation: ++attempts === 1 ? "resolve-project" : "dispatch-message",
+              commandId: request.commandId,
+              projectId: input.projectId,
+              cause: "fixture failure",
+            }),
+          ),
+        ),
+      ),
+    );
   }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
 

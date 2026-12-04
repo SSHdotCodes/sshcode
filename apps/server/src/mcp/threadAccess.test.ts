@@ -1,9 +1,20 @@
 import { expect, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import { CommandId, ThreadId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
-import { assertTargetWithinLimits } from "./threadAccess.ts";
+import {
+  allowedThreadIdsForCaller,
+  assertTargetWithinLimits,
+  callerThreadAccess,
+  isTargetAllowedForCaller,
+} from "./threadAccess.ts";
 
 it.effect("identifies the target and caller ceiling when a thread write is refused", () =>
   Effect.gen(function* () {
@@ -25,4 +36,480 @@ it.effect("identifies the target and caller ceiling when a thread write is refus
       expect(error.message).not.toMatch(/child|parent mode/i);
     }
   }),
+);
+
+it.effect(
+  "filters a project listing for a locally linked caller without per-thread shell lookups",
+  () =>
+    Effect.gen(function* () {
+      const leftId = ThreadId.make("thread:perf-left");
+      const rightId = ThreadId.make("thread:perf-right");
+      const leftSubId = ThreadId.make("thread:perf-left-sub");
+      const rightSubId = ThreadId.make("thread:perf-right-sub");
+      const rightGrandSubId = ThreadId.make("thread:perf-right-grandsub");
+      const linkId = CommandId.make("link:perf-pair");
+
+      const left: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(leftId),
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const right: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(rightId),
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const leftSub: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(leftSubId),
+        lineage: { rootThreadId: leftId, parentThreadId: leftId, relationshipToParent: "subagent" },
+      };
+      const rightSub: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(rightSubId),
+        lineage: {
+          rootThreadId: rightId,
+          parentThreadId: rightId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const rightGrandSub: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(rightGrandSubId),
+        lineage: {
+          rootThreadId: rightId,
+          parentThreadId: rightSubId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const outsiders = Array.from({ length: 25 }, (_, index) =>
+        liveThreadShell(ThreadId.make(`thread:perf-outsider-${index}`)),
+      );
+      const all = [left, right, leftSub, rightSub, rightGrandSub, ...outsiders];
+      const listed = new Map<ThreadId, OrchestrationV2ThreadShell>(
+        all.map((shell) => [shell.id, shell]),
+      );
+
+      let shellReads = 0;
+      const threads = {
+        getThreadShell: (id: ThreadId) =>
+          Effect.sync(() => {
+            shellReads += 1;
+            return listed.get(id) ?? null;
+          }),
+        mayHaveThreadLink: () => Effect.succeed(true),
+      };
+
+      const access = yield* callerThreadAccess(threads, left);
+      expect(access.restricted).toBe(true);
+      const visible: ThreadId[] = [];
+      for (const candidate of all) {
+        if (
+          yield* isTargetAllowedForCaller(threads, access, left, candidate.id, candidate, listed)
+        ) {
+          visible.push(candidate.id);
+        }
+      }
+
+      expect(visible).toEqual([leftId, rightId, leftSubId, rightSubId, rightGrandSubId]);
+      expect(shellReads).toBe(0);
+    }),
+);
+
+it.effect(
+  "reads deleted ancestor lineage so a normal fork of a deleted chat stays unrestricted while shared/linked descendants stay restricted",
+  () =>
+    Effect.gen(function* () {
+      const otherSharedId = ThreadId.make("thread:del-other-shared");
+      const deletedRootId = ThreadId.make("thread:del-unshared-root");
+      const deletedMidId = ThreadId.make("thread:del-unshared-mid");
+      const liveForkId = ThreadId.make("thread:del-live-fork");
+
+      const sharedGrandId = ThreadId.make("thread:del-shared-grand");
+      const deletedSharedMidId = ThreadId.make("thread:del-shared-mid");
+      const forkUnderSharedId = ThreadId.make("thread:del-fork-under-shared");
+
+      const deletedSharedParentId = ThreadId.make("thread:del-shared-parent");
+      const forkOfDeletedSharedId = ThreadId.make("thread:del-fork-of-deleted-shared");
+
+      const linkedRootId = ThreadId.make("thread:del-linked-root");
+      const linkedPeerId = ThreadId.make("thread:del-linked-peer");
+      const deletedLinkedSubId = ThreadId.make("thread:del-linked-sub");
+      const grandSubUnderLinkedId = ThreadId.make("thread:del-grandsub-under-linked");
+
+      const missingParentId = ThreadId.make("thread:del-truly-missing");
+      const orphanForkId = ThreadId.make("thread:del-orphan-fork");
+
+      const deletedAt = DateTime.makeUnsafe("2026-12-03T12:00:00.000Z");
+
+      const deletedRoot: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedRootId),
+        deletedAt,
+      };
+      const deletedMid: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedMidId),
+        deletedAt,
+        lineage: {
+          rootThreadId: deletedRootId,
+          parentThreadId: deletedRootId,
+          relationshipToParent: "fork",
+        },
+      };
+      const liveFork: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(liveForkId),
+        lineage: {
+          rootThreadId: deletedRootId,
+          parentThreadId: deletedMidId,
+          relationshipToParent: "fork",
+        },
+      };
+
+      const sharedGrand = liveThreadShell(sharedGrandId);
+      const deletedSharedMid: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedSharedMidId),
+        deletedAt,
+        lineage: {
+          rootThreadId: sharedGrandId,
+          parentThreadId: sharedGrandId,
+          relationshipToParent: "fork",
+        },
+      };
+      const forkUnderShared: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(forkUnderSharedId),
+        lineage: {
+          rootThreadId: sharedGrandId,
+          parentThreadId: deletedSharedMidId,
+          relationshipToParent: "fork",
+        },
+      };
+
+      const deletedSharedParent: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedSharedParentId),
+        deletedAt,
+      };
+      const forkOfDeletedShared: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(forkOfDeletedSharedId),
+        lineage: {
+          rootThreadId: deletedSharedParentId,
+          parentThreadId: deletedSharedParentId,
+          relationshipToParent: "fork",
+        },
+      };
+
+      const linkId = CommandId.make("link:del-test");
+      const linkedRoot: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(linkedRootId),
+        threadLink: {
+          id: linkId,
+          memberIds: [linkedRootId, linkedPeerId],
+          anchorThreadId: linkedRootId,
+        },
+      };
+      const deletedLinkedSub: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedLinkedSubId),
+        deletedAt,
+        lineage: {
+          rootThreadId: linkedRootId,
+          parentThreadId: linkedRootId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const grandSubUnderLinked: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(grandSubUnderLinkedId),
+        lineage: {
+          rootThreadId: linkedRootId,
+          parentThreadId: deletedLinkedSubId,
+          relationshipToParent: "subagent",
+        },
+      };
+
+      const orphanFork: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(orphanForkId),
+        lineage: {
+          rootThreadId: missingParentId,
+          parentThreadId: missingParentId,
+          relationshipToParent: "fork",
+        },
+      };
+
+      const allNodes = new Map<ThreadId, OrchestrationV2ThreadShell>(
+        [
+          deletedRoot,
+          deletedMid,
+          liveFork,
+          sharedGrand,
+          deletedSharedMid,
+          forkUnderShared,
+          deletedSharedParent,
+          forkOfDeletedShared,
+          linkedRoot,
+          deletedLinkedSub,
+          grandSubUnderLinked,
+          orphanFork,
+        ].map((node) => [node.id, node]),
+      );
+
+      // Mirrors real ProjectionStore: getThreadShell returns null for deleted threads,
+      // while getThreadLineageNode still returns the soft-deleted row.
+      const threads = {
+        getThreadShell: (id: ThreadId) => {
+          const node = allNodes.get(id);
+          return Effect.succeed(node !== undefined && node.deletedAt === null ? node : null);
+        },
+        getThreadLineageNode: (id: ThreadId) => Effect.succeed(allNodes.get(id) ?? null),
+        mayHaveThreadLink: () => Effect.succeed(true),
+      };
+
+      // Normal fork of a deleted unshared chain is UNRESTRICTED even while other shares/links live.
+      expect(yield* callerThreadAccess(threads, liveFork)).toEqual({ restricted: false });
+
+      // Subagent of a deleted subagent under a LIVE linked root stays RESTRICTED, and only the
+      // live ancestor (linkedRoot) is allowed, not the deleted middle subagent.
+      const subLinkedAccess = yield* callerThreadAccess(threads, grandSubUnderLinked);
+      expect(subLinkedAccess).toMatchObject({ restricted: true });
+      if (subLinkedAccess.restricted) {
+        expect(subLinkedAccess.allowedAncestors.has(linkedRootId)).toBe(true);
+        expect(subLinkedAccess.allowedAncestors.has(deletedLinkedSubId)).toBe(false);
+      }
+    }),
+);
+
+it.effect(
+  "keeps peer-ended remote links binding until unlinked while releasing declined/encryption/silent/expired links and expired invites at once",
+  () =>
+    Effect.gen(function* () {
+      const chatId = ThreadId.make("thread:ended-link-chat");
+      const subId = ThreadId.make("thread:ended-link-sub");
+      const peerId = ThreadId.make("thread:ended-link-peer");
+      const peerSubId = ThreadId.make("thread:ended-link-peer-sub");
+
+      const makeRemote = (
+        state: "invited" | "pending" | "active" | "ended",
+        extra?: {
+          readonly endedReason?:
+            | "declined"
+            | "peer-unlinked"
+            | "encryption"
+            | "peer-encryption"
+            | "silent"
+            | "expired";
+          readonly inviteExpiresAt?: string;
+        },
+      ) => ({
+        id: CommandId.make(`link:${state}:${extra?.endedReason ?? "none"}`),
+        anchorThreadId: chatId,
+        memberIds: [chatId],
+        remote: {
+          role: "host" as const,
+          audience: "other" as const,
+          peerName: "Remote",
+          peerWorking: false,
+          policy: { incoming: "deliver" as const, folder: "off" as const, showModel: false },
+          state,
+          ...(extra?.endedReason === undefined ? {} : { endedReason: extra.endedReason }),
+          ...(extra?.inviteExpiresAt === undefined
+            ? {}
+            : { inviteExpiresAt: extra.inviteExpiresAt }),
+        },
+      });
+
+      const makeThreads = (root: OrchestrationV2ThreadShell, child: OrchestrationV2ThreadShell) => {
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [root.id, root],
+          [child.id, child],
+        ]);
+        return {
+          getThreadShell: (id: ThreadId) => Effect.succeed(shells.get(id) ?? null),
+          mayHaveThreadLink: () => Effect.succeed(true),
+        };
+      };
+
+      const sub: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(subId),
+        lineage: { rootThreadId: chatId, parentThreadId: chatId, relationshipToParent: "subagent" },
+      };
+
+      // Non-peer ended reasons release both the chat and its subagent at once.
+      for (const endedReason of ["declined", "encryption", "silent", "expired"] as const) {
+        const endedLink = makeRemote("ended", { endedReason });
+        const root: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(chatId),
+          threadLink: endedLink,
+          threadLinks: [endedLink],
+        };
+        const threads = makeThreads(root, sub);
+        expect(yield* callerThreadAccess(threads, root), `ended root (${endedReason})`).toEqual({
+          restricted: false,
+        });
+        expect(yield* callerThreadAccess(threads, sub), `ended sub (${endedReason})`).toEqual({
+          restricted: false,
+        });
+      }
+
+      // Peer-ended links (and missing endedReason) MUST remain binding until the owner unlinks.
+      for (const endedReason of ["peer-unlinked", "peer-encryption", undefined] as const) {
+        const peerEndedLink = makeRemote("ended", endedReason === undefined ? {} : { endedReason });
+        const root: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(chatId),
+          threadLink: peerEndedLink,
+          threadLinks: [peerEndedLink],
+        };
+        const threads = makeThreads(root, sub);
+        expect(
+          yield* callerThreadAccess(threads, root),
+          `peer-ended root (${endedReason ?? "missing"})`,
+        ).toMatchObject({ restricted: true });
+        expect(
+          yield* callerThreadAccess(threads, sub),
+          `peer-ended sub (${endedReason ?? "missing"})`,
+        ).toMatchObject({ restricted: true });
+
+        // A local link peer's subagent holding a peer-ended remote link stays out of reach
+        // under both isTargetAllowedForCaller and allowedThreadIdsForCaller.
+        const localLink = {
+          id: CommandId.make("link:local-peer-check"),
+          anchorThreadId: chatId,
+          memberIds: [chatId, peerId],
+        };
+        const localCaller: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(chatId),
+          threadLink: localLink,
+          threadLinks: [localLink],
+        };
+        const localPeer: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(peerId),
+          threadLink: localLink,
+          threadLinks: [localLink],
+        };
+        const peerSubWithPeerEnded: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(peerSubId),
+          lineage: {
+            rootThreadId: peerId,
+            parentThreadId: peerId,
+            relationshipToParent: "subagent",
+          },
+          threadLink: peerEndedLink,
+          threadLinks: [peerEndedLink],
+        };
+        const peerShells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [localCaller.id, localCaller],
+          [localPeer.id, localPeer],
+          [peerSubWithPeerEnded.id, peerSubWithPeerEnded],
+        ]);
+        const peerThreads = {
+          getThreadShell: (id: ThreadId) => Effect.succeed(peerShells.get(id) ?? null),
+          getShellSnapshot: (filter?: { readonly subagentFamilyOf?: ThreadId }) =>
+            Effect.succeed({
+              threads:
+                filter?.subagentFamilyOf === peerId
+                  ? [localPeer, peerSubWithPeerEnded]
+                  : [localCaller],
+            } as never),
+          mayHaveThreadLink: () => Effect.succeed(true),
+        };
+        const localAccess = yield* callerThreadAccess(peerThreads, localCaller);
+        expect(
+          yield* isTargetAllowedForCaller(peerThreads, localAccess, localCaller, peerSubId),
+          `isTargetAllowedForCaller blocks peer-ended sub (${endedReason ?? "missing"})`,
+        ).toBe(false);
+        const allowedIds = yield* allowedThreadIdsForCaller(peerThreads, localAccess, localCaller);
+        expect(allowedIds?.has(peerId)).toBe(true);
+        expect(
+          allowedIds?.has(peerSubId),
+          `allowedThreadIdsForCaller blocks peer-ended sub (${endedReason ?? "missing"})`,
+        ).toBe(false);
+      }
+
+      // An invited link whose inviteExpiresAt has already passed does not bind.
+      const expiredInvite = makeRemote("invited", {
+        inviteExpiresAt: "1970-01-01T00:00:00.000Z",
+      });
+      const expiredRoot: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(chatId),
+        threadLink: expiredInvite,
+        threadLinks: [expiredInvite],
+      };
+      expect(yield* callerThreadAccess(makeThreads(expiredRoot, sub), expiredRoot)).toEqual({
+        restricted: false,
+      });
+
+      // Active, pending, unexpired invited, and local links STILL restrict — even alongside a
+      // non-binding ended link (`declined`).
+      const declinedLink = makeRemote("ended", { endedReason: "declined" });
+      for (const liveLink of [
+        makeRemote("active"),
+        makeRemote("pending"),
+        makeRemote("invited", { inviteExpiresAt: "2099-01-01T00:00:00.000Z" }),
+        { id: CommandId.make("link:local"), anchorThreadId: chatId, memberIds: [chatId, peerId] },
+      ]) {
+        const root: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(chatId),
+          threadLink: declinedLink,
+          threadLinks: [declinedLink, liveLink],
+        };
+        const threads = makeThreads(root, sub);
+        expect(yield* callerThreadAccess(threads, root)).toMatchObject({
+          restricted: true,
+        });
+        expect(yield* callerThreadAccess(threads, sub)).toMatchObject({
+          restricted: true,
+        });
+      }
+    }),
+);
+
+it.effect(
+  "handles Layer.mock ThreadManagementService with or without getThreadLineageNode without swallowing real defects",
+  () =>
+    Effect.gen(function* () {
+      const sharedId = ThreadId.make("thread:mock-shared");
+      const deletedParentId = ThreadId.make("thread:mock-deleted-parent");
+      const childId = ThreadId.make("thread:mock-child");
+      const deletedParent: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(deletedParentId),
+        deletedAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      };
+      const child: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(childId),
+        lineage: {
+          rootThreadId: deletedParentId,
+          parentThreadId: deletedParentId,
+          relationshipToParent: "subagent",
+        },
+      };
+
+      // 1. Layer.mock WITHOUT getThreadLineageNode: must not throw UnimplementedError, fails closed.
+      const mockWithout = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+            mayHaveThreadLink: () => Effect.succeed(true),
+          }),
+        ),
+      );
+      expect(yield* callerThreadAccess(mockWithout, child)).toMatchObject({
+        restricted: true,
+      });
+
+      // 2. Layer.mock WITH getThreadLineageNode: uses it to resolve the soft-deleted unshared parent.
+      const mockWith = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+            getThreadLineageNode: (id: ThreadId) =>
+              Effect.succeed(id === deletedParentId ? deletedParent : null),
+            mayHaveThreadLink: () => Effect.succeed(true),
+          }),
+        ),
+      );
+      expect(yield* callerThreadAccess(mockWith, child)).toEqual({ restricted: false });
+
+      // 3. Real defects inside an implemented getThreadLineageNode must NOT be swallowed.
+      const mockDefect = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () => Effect.succeed(null),
+            getThreadLineageNode: () => Effect.die(new Error("boom")),
+            mayHaveThreadLink: () => Effect.succeed(true),
+          }),
+        ),
+      );
+      const accessExit = yield* Effect.exit(callerThreadAccess(mockDefect, child));
+      expect(Exit.isFailure(accessExit)).toBe(true);
+    }),
 );

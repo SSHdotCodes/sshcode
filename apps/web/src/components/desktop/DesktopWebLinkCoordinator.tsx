@@ -1,6 +1,8 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { pendingRemoteLinkInviteStore } from "@t3tools/client-runtime/thread-links";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import { isRemoteLinkInviteDeepLink } from "@t3tools/shared/linkInviteDeepLink";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import { useRouter } from "@tanstack/react-router";
 import { useEffect, useEffectEvent, useRef } from "react";
@@ -96,6 +98,17 @@ export function DesktopWebLinkCoordinator() {
   };
 
   const openLink = useEffectEvent(async (url: string) => {
+    // Pre-fill a remote link invite in memory without auto-accepting.
+    // Custom-scheme `t3code://link/...` links cannot open in a web preview, so always store them.
+    // Direct `https://<host>/link#v=1&s=...` links (when SSHCode is the default browser) are only
+    // intercepted when a UI subscriber is mounted to handle them; otherwise fall through to the
+    // browser preview so the invite is never silently swallowed.
+    if (
+      (isRemoteLinkInviteDeepLink(url) || pendingRemoteLinkInviteStore.hasSubscribers()) &&
+      pendingRemoteLinkInviteStore.receiveDeepLink(url) !== null
+    ) {
+      return;
+    }
     const appPath = promptLinkAppPath(url);
     if (appPath !== null) {
       await router.navigate({ href: appPath });

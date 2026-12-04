@@ -398,6 +398,9 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error
   >;
   readonly getThreadShell: Orchestrator.OrchestratorV2["Service"]["getThreadShell"];
+  readonly getThreadLineageNode?: NonNullable<
+    Orchestrator.OrchestratorV2["Service"]["getThreadLineageNode"]
+  >;
   readonly mayHaveThreadLink: Orchestrator.OrchestratorV2["Service"]["mayHaveThreadLink"];
   readonly listProjectThreads: (input: {
     readonly projectId: ProjectId;
@@ -1714,6 +1717,9 @@ const make = Effect.gen(function* () {
     getShellSnapshot: orchestrator.getShellSnapshot,
     readShellSnapshot: orchestrator.readShellSnapshot,
     getThreadShell: orchestrator.getThreadShell,
+    ...(orchestrator.getThreadLineageNode === undefined
+      ? {}
+      : { getThreadLineageNode: orchestrator.getThreadLineageNode }),
     mayHaveThreadLink: orchestrator.mayHaveThreadLink,
     listProjectThreads,
     sendToThread,

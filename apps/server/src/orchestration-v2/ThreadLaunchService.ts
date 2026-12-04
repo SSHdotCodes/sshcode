@@ -506,6 +506,8 @@ const make = Effect.gen(function* () {
     let createdWorktreePath: string | null = null;
     let warmLease: NonNullable<Effect.Success<ReturnType<typeof warmWorktrees.claim>>> | undefined;
     let setupTerminalId: string | null = null;
+    let missReason = "unavailable";
+    let lastRefill: { readonly reason: string; readonly at: number } | undefined;
     let workspaceRecorded = false;
     let runReleased = false;
     let releaseSetupGate: Effect.Effect<void> = Effect.void;
@@ -653,6 +655,10 @@ const make = Effect.gen(function* () {
           branch: branch!,
           requiresSetup: input.workspaceStrategy.parentSnapshot !== undefined,
           subagentWorktree: input.holdForSetup === true,
+          onMiss: (reason, check) => {
+            missReason = reason;
+            lastRefill = check;
+          },
           onClaimed: (lease) => {
             warmLease = lease;
           },
@@ -707,6 +713,18 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
       workspaceRecorded = true;
+      const readyAtMs = yield* Clock.currentTimeMillis;
+      yield* Effect.annotateCurrentSpan({
+        "orchestration_v2.thread_id": threadId,
+        "worktree.run_id": runId ?? "",
+        "worktree.strategy": input.workspaceStrategy.type,
+        "worktree.retry": reused !== undefined,
+        "worktree.copied_parent":
+          input.workspaceStrategy.type === "worktree" &&
+          input.workspaceStrategy.parentSnapshot !== undefined,
+        "worktree.spare_hit": warmLease !== undefined,
+        "worktree.ready_ms": readyAtMs,
+      });
       if (warmLease) yield* warmLease.publish;
 
       // Rename temporary branches (server-invented above, or sent by clients
@@ -808,6 +826,15 @@ const make = Effect.gen(function* () {
             threadId,
             runId,
             phase: "setup",
+            ...(reused === undefined && {
+              workspaceLaunch: {
+                readyAtMs,
+                ...(input.workspaceStrategy.type === "worktree" && {
+                  spareClaim: warmLease ? "hit" : missReason,
+                  ...(lastRefill && { lastRefill }),
+                }),
+              },
+            }),
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
@@ -1020,6 +1047,7 @@ const make = Effect.gen(function* () {
                     .dispatch({
                       type: "thread.metadata.update",
                       commandId: CommandId.make(`${input.commandId}:cancel-workspace`),
+                      expectedWorktreePath: removedPath,
                       threadId,
                       worktreePath: null,
                       branch: null,

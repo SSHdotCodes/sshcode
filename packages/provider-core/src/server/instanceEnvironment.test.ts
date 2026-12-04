@@ -30,6 +30,51 @@ describe("mergeProviderInstanceEnvironment", () => {
       Effect.provide(NodeServices.layer),
     ),
   );
+  it.effect("gives the provider its chat tools without the live server configuration", () =>
+    Effect.gen(function* () {
+      const server = [
+        "T3CODE_TRACE_FILE",
+        "T3CODE_OTLP_HEADERS",
+        "T3CODE_RELAY_CONNECTOR_ENV_FILE",
+        "T3CODE_RELAY_CONNECTOR_UNIT",
+        "T3CODE_HOME",
+        "T3CODE_PORT",
+        "T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
+      ];
+      const tools = [
+        "T3CODE_THREAD_ID",
+        "T3CODE_CLI_PATH",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "T3CODE_CHAT_TEMP_ROOT",
+        "T3CODE_CODEX_APP_SERVER",
+      ];
+      for (const key of server) vi.stubEnv(key, "server");
+      const env = yield* mergeProviderInstanceEnvironment(
+        undefined,
+        Object.fromEntries(tools.map((key) => [key, "chat"])),
+      );
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const output = yield* spawner.string(
+        ChildProcess.make(
+          process.execPath,
+          [
+            "-e",
+            "process.stdout.write(JSON.stringify(process.argv.slice(1).map(k => process.env[k] ?? null)))",
+            ...server,
+            ...tools,
+          ],
+          { env, extendEnv: true },
+        ),
+      );
+      expect(JSON.parse(output)).toEqual([...server.map(() => null), ...tools.map(() => "chat")]);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => vi.unstubAllEnvs())),
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+    ),
+  );
   it.effect("strips server credentials from inherited and configured environments", () =>
     Effect.gen(function* () {
       const base = {

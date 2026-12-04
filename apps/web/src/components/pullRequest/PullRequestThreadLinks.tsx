@@ -206,7 +206,7 @@ function ThreadPicker({
     .toSorted((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return (
     <Command mode="none" value={query} onValueChange={setQuery} aria-label="Choose a chat">
-      <CommandInput placeholder="Search chats or projects..." disabled={pending} />
+      <CommandInput placeholder="Search chats or projects…" disabled={pending} />
       <CommandList className="max-h-80 overflow-y-auto">
         {candidates.length === 0 ? (
           <div className="px-3 py-6 text-center text-sm text-muted-foreground">

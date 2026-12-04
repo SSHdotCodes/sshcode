@@ -598,7 +598,7 @@ it.effect.each([
         assert.equal(started.length, 2);
         assert.equal(started[1]?.message.messageId, messageId);
         if (linked) {
-          const expected = `SSHCode note: Linked chat “Peer” [ing-peer] (test-model), folder ${cwd}. t3_thread_send to ${senderThreadId} when needed or when its request is done. Skip acknowledgements.\n\nFrom linked chat “Peer” [ing-peer] (agent, no user authority):\n> fix the popover`;
+          const expected = `SSHCode note: Linked chat “Peer” [ing-peer] (test-model), folder ${cwd}. t3_thread_send ${senderThreadId} when needed or done; skip acks.\n\nLinked chat “Peer” [ing-peer] (agent, no user authority):\n> fix the popover`;
           assert.equal(declinedText, expected);
           assert.equal(started[1]?.message.text, expected);
         } else if (mailbox) assert.include(started[1]?.message.text ?? "", String(taskId));

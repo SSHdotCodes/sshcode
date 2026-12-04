@@ -83,6 +83,36 @@ export function routeHttpBaseUrl(route: ConnectionRoute): string | null {
   return profile?._tag === "BearerConnectionProfile" ? profile.httpBaseUrl : null;
 }
 
+/**
+ * Whether an address proves its host across network changes (TLS or loopback),
+ * so sending credentials on an upgrade before reading `/.well-known/t3/environment`
+ * is safe. Plain non-loopback `http:`/`ws:` must always verify the descriptor first.
+ */
+export function addressKeepsItsHost(httpOrWsUrl: string): boolean {
+  try {
+    const url = new URL(httpOrWsUrl);
+    if (url.protocol === "https:" || url.protocol === "wss:") return true;
+    if (url.protocol === "http:" || url.protocol === "ws:") {
+      return isLocalLoopbackHost(url.hostname);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a route identifies its host across network changes (TLS, loopback, relay, or SSH). */
+export function routeKeepsItsHost(route: ConnectionRoute): boolean {
+  if (
+    route.target._tag === "RelayConnectionTarget" ||
+    route.target._tag === "SshConnectionTarget"
+  ) {
+    return true;
+  }
+  const httpBaseUrl = routeHttpBaseUrl(route);
+  return httpBaseUrl !== null && addressKeepsItsHost(httpBaseUrl);
+}
+
 function routeHostname(route: ConnectionRoute): string | null {
   const httpBaseUrl = routeHttpBaseUrl(route);
   if (httpBaseUrl === null) return null;

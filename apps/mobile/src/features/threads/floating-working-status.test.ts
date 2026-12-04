@@ -26,11 +26,11 @@ describe("connectionFloatingStatus", () => {
   it("names the environment it is retrying, and says so only after a failure", () => {
     expect(status("connecting")).toMatchObject({
       tone: "reconnecting",
-      label: "Reconnecting to Mac mini...",
+      label: "Reconnecting to Mac mini…",
     });
     expect(status("reconnecting", { connectionError: "ECONNREFUSED" })).toMatchObject({
       tone: "reconnecting",
-      label: "Failed to connect. Retrying Mac mini...",
+      label: "Failed to connect. Retrying Mac mini…",
     });
   });
 

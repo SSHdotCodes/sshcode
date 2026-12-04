@@ -60,6 +60,17 @@ describe("composer attachment files", () => {
     );
   });
 
+  it("attaches a pasted PDF when its filename is the only text", () => {
+    const file = new File(["%PDF-1.4"], "report.pdf", { type: "application/pdf" });
+    const input = { files: [file], plainText: file.name };
+
+    expect(shouldHandleComposerAttachmentPaste(input)).toBe(true);
+    expect(shouldHandleComposerAttachmentPaste({ ...input, bypassAutoAttachment: true })).toBe(
+      false,
+    );
+    expect(shouldHandleComposerAttachmentPaste({ ...input, plainText: "\r\n" })).toBe(false);
+  });
+
   it("preserves text paste when an application adds a synthetic generic file", () => {
     const file = new File(["clipboard"], "clipboard.rtf", { type: "application/rtf" });
 

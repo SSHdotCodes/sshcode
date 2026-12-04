@@ -11,6 +11,7 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { AsyncResult } from "effect/reactivity";
 
 const testState = vi.hoisted(() => {
+  const focusAtEnd = vi.fn();
   let completeProjectFileRead: (value: null) => void = () => undefined;
   let projectFileRead = Promise.resolve<null>(null);
   let projectRemoved = false;
@@ -29,7 +30,7 @@ const testState = vi.hoisted(() => {
   const router = {
     state: {
       location: { href: "/" },
-      matches: [{ params: {} }],
+      matches: [{ params: {} as { draftId?: string } }],
     },
     navigate: vi.fn(async (request: { readonly params: { readonly draftId: string } }) => {
       router.state.location.href = `/draft/${request.params.draftId}`;
@@ -38,7 +39,7 @@ const testState = vi.hoisted(() => {
   const draftStore = {
     getComposerDraft: vi.fn(() => ({})),
     getDraftSessionByLogicalProjectKey: vi.fn(() => storedDraft),
-    getDraftSession: vi.fn(() => null),
+    getDraftSession: vi.fn((id: string) => (storedDraft?.draftId === id ? storedDraft : null)),
     getDraftThread: vi.fn(() => null),
     applyStickyState: vi.fn(),
     setDraftThreadContext: vi.fn(),
@@ -47,6 +48,7 @@ const testState = vi.hoisted(() => {
   };
 
   return {
+    focusAtEnd,
     completeProjectFileRead: (value: null) => completeProjectFileRead(value),
     draftStore,
     pickRuntimeMode: vi.fn(),
@@ -79,6 +81,8 @@ const testState = vi.hoisted(() => {
         defaultRuntimeMode: "full-access",
       };
       router.state.location.href = "/";
+      router.state.matches = [{ params: {} }];
+      focusAtEnd.mockClear();
       router.navigate.mockClear();
       draftStore.setDraftThreadContext.mockClear();
       draftStore.setLogicalProjectDraftThreadId.mockClear();
@@ -150,6 +154,10 @@ vi.mock("react", () => ({
   useCallback: <T>(callback: T) => callback,
   useMemo: <T>(factory: () => T) => factory(),
 }));
+vi.mock("../components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+vi.mock("../composerHandleContext", () => ({
+  useComposerHandleContext: () => ({ current: { focusAtEnd: testState.focusAtEnd } }),
+}));
 vi.mock("../components/Sidebar.logic", () => ({ orderItemsByPreferredIds: () => [] }));
 vi.mock("../composerDraftStore", () => {
   const useComposerDraftStore = Object.assign(() => null, {
@@ -211,7 +219,6 @@ vi.mock("../state/use-orchestration-command", () => ({
   useOrchestrationCommand: (command: unknown) => command,
 }));
 vi.mock("../rpc/atomRegistry", () => ({ appAtomRegistry: {} }));
-vi.mock("../threadRoutes", () => ({ resolveThreadRouteTarget: () => null }));
 vi.mock("../uiStateStore", () => ({
   legacyProjectCwdPreferenceKey: () => "remote-project",
   useUiStateStore: () => [],
@@ -220,6 +227,31 @@ vi.mock("./useSettings", () => ({ useClientSettings: () => ({}) }));
 
 import { useNewThreadHandler } from "./useHandleNewThread";
 import { usePickChatRuntimeMode } from "./usePickChatRuntimeMode";
+
+it.each([true, false])(
+  "refocuses the open empty draft (has project mapping: %s)",
+  async (mapped) => {
+    const draft = {
+      draftId: "draft-existing",
+      environmentId: "environment-ssh",
+      logicalProjectKey: "remote-project",
+      promotedTo: null,
+      threadId: "thread-existing",
+    };
+    testState.reset(draft);
+    if (!mapped) testState.draftStore.getDraftSessionByLogicalProjectKey.mockReturnValueOnce(null);
+    testState.router.state.location.href = `/draft/${draft.draftId}`;
+    testState.router.state.matches = [{ params: { draftId: draft.draftId } }];
+    const opened = await useNewThreadHandler()({
+      environmentId: EnvironmentId.make(draft.environmentId),
+      projectId: ProjectId.make("project-remote"),
+    });
+    expect(opened?.draftId).toBe(draft.draftId);
+    expect(testState.focusAtEnd).toHaveBeenCalledOnce();
+    expect(testState.router.navigate).not.toHaveBeenCalled();
+    expect(testState.draftStore.setDraftThreadContext).not.toHaveBeenCalled();
+  },
+);
 
 it.skipIf(DEFAULT_RUNTIME_MODE === "full-access")(
   "starts Mac chats with the build default, then the last mode chosen in a chat",

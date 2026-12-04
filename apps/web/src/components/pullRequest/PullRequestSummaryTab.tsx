@@ -654,7 +654,7 @@ export function PullRequestSummaryTab({
               onClick={() => onFixFinding(finding)}
             >
               <HammerIcon className="size-3" />
-              {pendingFinding === pullRequestFindingKey(finding) ? "Preparing..." : fixFindingLabel}
+              {pendingFinding === pullRequestFindingKey(finding) ? "Preparing…" : fixFindingLabel}
             </Button>
           ) : null}
           {reactionBar}
@@ -873,7 +873,7 @@ export function PullRequestSummaryTab({
                   >
                     <HammerIcon className="size-3" />
                     {pendingFinding === pullRequestFindingKey(finding)
-                      ? "Preparing..."
+                      ? "Preparing…"
                       : fixCheckLabel}
                   </Button>
                 ) : null}

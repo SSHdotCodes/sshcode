@@ -1,15 +1,22 @@
 import { ChatTabSelectionSync } from "./features/chatTabs/ChatTabSelectionSync";
 import { PermissionUpdateNotice } from "./components/PermissionUpdateNotice";
+import { requireOptionalNativeModule } from "expo";
 import * as Linking from "expo-linking";
 import * as SplashScreen from "expo-splash-screen";
+import { useEffect, useState } from "react";
 import { StatusBar } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
-import { createNavigationContainerRef, createStaticNavigation } from "@react-navigation/native";
+import {
+  createNavigationContainerRef,
+  createStaticNavigation,
+  type NavigationState,
+} from "@react-navigation/native";
 
 import { RegistryContext } from "@effect/atom-react";
 import { ThreadArrangementHost } from "./features/threads/ThreadArrangementSheet";
+import { RemoteLinkInviteSheetHost } from "./features/threads/RemoteLinkInviteSheet";
 import { ConfirmDialogHost } from "./components/ConfirmDialogHost";
 import { CloudAuthProvider } from "./features/cloud/CloudAuthProvider";
 import { prepareNativeShowcaseCapture } from "./features/showcase/nativeShowcaseScene";
@@ -18,10 +25,20 @@ import {
   AppearancePreferencesProvider,
   useAppearancePreferences,
 } from "./features/settings/appearance/AppearancePreferencesProvider";
+import {
+  markLaunchNonHomeRoutePainted,
+  settleLaunchSplashHomeRows,
+  usePostLaunchIdleReady,
+  usePostSplashReady,
+} from "./features/home/home-launch-splash";
 import { RootStack } from "./Stack";
 import { appAtomRegistry } from "./state/atom-registry";
+import { perfProbe } from "./lib/perf-probe-hooks";
+
+perfProbe?.registerRegistry(appAtomRegistry);
 import { OverlayPortalHost } from "./components/OverlayPortal";
-import { shouldHandleAppLink } from "./lib/appLinking";
+import { pendingRemoteLinkInviteStore } from "@t3tools/client-runtime/thread-links";
+import { shouldHandleAppLink, takeAppLink } from "./lib/appLinking";
 import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { useUiRuntimeMemoryWarningGc } from "./lib/useUiRuntimeMemoryWarningGc";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
@@ -41,15 +58,71 @@ void SplashScreen.preventAutoHideAsync().catch(() => {
   // The native module can be unavailable in non-native test environments.
 });
 
+const nativeLaunchControls = requireOptionalNativeModule<{
+  readonly launchURLNow?: () => string | null;
+}>("T3NativeControls");
+
+// Link invites go to the in-memory invite store, never to navigation.
+const takeURL = (url: string | null) => takeAppLink(url, pendingRemoteLinkInviteStore);
+
+// A synchronous string/null lets React Navigation render Home on the first pass instead of
+// rendering null while awaiting async Linking.getInitialURL().
+function getInitialAppURL(): string | null | Promise<string | null> {
+  if (typeof nativeLaunchControls?.launchURLNow === "function") {
+    return takeURL(nativeLaunchControls.launchURLNow());
+  }
+  return Linking.getInitialURL().then(takeURL);
+}
+
 const appLinking = {
   prefixes: [Linking.createURL("/"), "sshcode://", "sshcode-dev://", "sshcode-preview://"],
   // Keep the compact thread list available beneath a directly opened thread.
   config: { initialRouteName: "Home" },
   filter: shouldHandleAppLink,
+  getInitialURL: getInitialAppURL,
 };
 
 const Navigation = createStaticNavigation(RootStack);
 const navigation = createNavigationContainerRef<ReactNavigation.RootParamList>();
+
+function openChat(thread: import("@t3tools/contracts").ScopedThreadRef) {
+  if (navigation.isReady()) navigation.navigate("Thread", thread);
+}
+
+function handleNavigationStateChange(state: NavigationState | undefined) {
+  const activeRoute = state?.routes[state.index];
+  if (activeRoute && activeRoute.name !== "Home") {
+    settleLaunchSplashHomeRows();
+    markLaunchNonHomeRoutePainted();
+  }
+}
+
+// Deferred until after splash hides and first live frame settles so Metro inlineRequires
+// skips evaluating background coordinators before Home paints.
+function DeferredAppCoordinators() {
+  const ready = usePostLaunchIdleReady();
+  if (!ready) return null;
+  return (
+    <>
+      <SubscriptionUsageCoordinator />
+      <ChatTabSelectionSync />
+      <PermissionUpdateNotice />
+    </>
+  );
+}
+
+function DeferredAppOverlays() {
+  const ready = usePostSplashReady();
+  if (!ready) return null;
+  return (
+    <>
+      <ConfirmDialogHost />
+      <OutsideAgentPromptHost />
+      <ThreadArrangementHost />
+      <RemoteLinkInviteSheetHost onOpen={openChat} />
+    </>
+  );
+}
 
 export default function App() {
   useUiRuntimeMemoryWarningGc();
@@ -68,12 +141,18 @@ export default function App() {
 function AppContent() {
   const { themeAppearance, isReady } = useAppearancePreferences();
   const navigationTheme = useMobileNavigationTheme();
+  const [navigationReady, setNavigationReady] = useState(false);
+  useEffect(() => {
+    // React Navigation skips invite links (shouldHandleAppLink); later ones arrive here.
+    const subscription = Linking.addEventListener("url", ({ url }) => {
+      takeURL(url);
+    });
+    return () => subscription.remove();
+  }, []);
 
   return (
     <>
-      <SubscriptionUsageCoordinator />
-      <ChatTabSelectionSync />
-      <PermissionUpdateNotice />
+      <DeferredAppCoordinators />
       <GestureHandlerRootView className="flex-1">
         <KeyboardProvider statusBarTranslucent>
           <SafeAreaProvider>
@@ -87,13 +166,17 @@ function AppContent() {
               <GlobalVoiceInputControl>
                 <NativeLayoutMetricsProvider>
                   <IncomingShareProvider>
-                    <NavigationStartup appearanceReady={isReady}>
-                      <Navigation ref={navigation} linking={appLinking} theme={navigationTheme} />
+                    <NavigationStartup appearanceReady={isReady} navigationReady={navigationReady}>
+                      <Navigation
+                        ref={navigation}
+                        linking={appLinking}
+                        theme={navigationTheme}
+                        onReady={() => setNavigationReady(true)}
+                        onStateChange={handleNavigationStateChange}
+                      />
                     </NavigationStartup>
                   </IncomingShareProvider>
-                  <ConfirmDialogHost />
-                  <OutsideAgentPromptHost />
-                  <ThreadArrangementHost />
+                  <DeferredAppOverlays />
                 </NativeLayoutMetricsProvider>
               </GlobalVoiceInputControl>
               {/* Anchored-menu overlays render here — in-window, so the

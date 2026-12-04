@@ -239,6 +239,8 @@ effectIt.effect.each([
     }
     yield* Deferred.succeed(ready, undefined);
     yield* Fiber.join(fiber);
-    assert.lengthOf(dispatched, change === "unchanged" || change === "expired snooze" ? 2 : 0);
+    // Snooze only moves a chat down and mutes it, so a snoozed chat still resumes.
+    const resumes = change === "unchanged" || change === "expired snooze" || change === "snooze";
+    assert.lengthOf(dispatched, resumes ? 2 : 0);
   }),
 );

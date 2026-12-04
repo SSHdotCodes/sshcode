@@ -106,6 +106,12 @@ export class ServerConfig extends Context.Service<
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
     readonly tailscaleServePort: number;
+    /**
+     * `T3CODE_DIRECT_ENDPOINTS` as given: the direct addresses to report instead of the
+     * ones this server finds itself. For a server behind a forwarded port, which cannot
+     * see the address clients use. Checked by `DirectEndpoints`.
+     */
+    readonly directEndpoints?: string | undefined;
   }
 >()("t3/config/ServerConfig") {
   /** @deprecated Import and use `layerTest` from this module. */

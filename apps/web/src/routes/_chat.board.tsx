@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   compareSessionBoxes,
   presentSessionBoxCached,
@@ -165,7 +166,7 @@ function BoardPage() {
                           render={
                             <button
                               type="button"
-                              aria-label={thread.title}
+                              aria-label={displayThreadTitle(thread.title)}
                               className="group/sidebar-row block w-full cursor-pointer rounded-xl text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                               onClick={() =>
                                 void router.navigate({
@@ -201,7 +202,9 @@ function BoardPage() {
                             </button>
                           }
                         />
-                        <TooltipPopup side="bottom">{thread.title}</TooltipPopup>
+                        <TooltipPopup side="bottom">
+                          {displayThreadTitle(thread.title)}
+                        </TooltipPopup>
                       </Tooltip>
                     </li>
                   );

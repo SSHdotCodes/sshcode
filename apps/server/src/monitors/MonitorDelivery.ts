@@ -34,6 +34,7 @@ interface MonitorDeliveryState {
   lastDeliveredAt: number | null;
   held: Array<MonitorService.MonitorEvent>;
   timer: Fiber.Fiber<void> | null;
+  retrying: Set<ReadonlyArray<MonitorService.MonitorEvent>>;
 }
 
 /** The latest held outputs and the end, if any, as one event, keeping the last one's identity. */
@@ -93,7 +94,10 @@ export const layer = Layer.effectDiscard(
     const lock = yield* Semaphore.make(1);
     const states = new Map<string, MonitorDeliveryState>();
 
-    const dispatch = (events: ReadonlyArray<MonitorService.MonitorEvent>) => {
+    const dispatch = (
+      state: MonitorDeliveryState,
+      events: ReadonlyArray<MonitorService.MonitorEvent>,
+    ) => {
       const acknowledgeAll = Effect.forEach(events, monitors.acknowledge, { discard: true });
       if (events.length === 0) return Effect.void;
       const event = combineEvents(events);
@@ -129,25 +133,38 @@ export const layer = Layer.effectDiscard(
             }),
           );
       });
-      // Keep retrying exits off the delivery lock. A transient outage must not
-      // leave a finished monitor keeping its thread open until the next restart.
       return send.pipe(
         Effect.andThen(acknowledgeAll),
         Effect.catchCause(() =>
-          Effect.sleep("2 seconds").pipe(
-            Effect.andThen(send),
-            Effect.retry({ schedule: deliveryRetry, ...(terminal ? {} : { times: 5 }) }),
-            Effect.andThen(acknowledgeAll),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("Monitor notification delivery failed", {
-                monitorId: event.monitorId,
-                terminal,
-                cause,
-              }).pipe(Effect.andThen(terminal ? Effect.void : acknowledgeAll)),
-            ),
-            Effect.forkIn(scope),
-            Effect.asVoid,
-          ),
+          Effect.gen(function* () {
+            if (!terminal) state.retrying.add(events);
+            // Claim progress under the same lock that lets an exit take over its retry batch.
+            const retry = terminal
+              ? send.pipe(Effect.andThen(acknowledgeAll))
+              : lock.withPermits(1)(
+                  Effect.gen(function* () {
+                    if (!state.retrying.has(events)) return;
+                    yield* send;
+                    state.retrying.delete(events);
+                    yield* acknowledgeAll;
+                  }),
+                );
+            yield* Effect.sleep("2 seconds").pipe(
+              Effect.andThen(retry),
+              Effect.retry({
+                schedule: deliveryRetry,
+                ...(terminal || event.durable === true ? {} : { times: 5 }),
+              }),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Monitor notification delivery failed", {
+                  monitorId: event.monitorId,
+                  terminal,
+                  cause,
+                }),
+              ),
+              Effect.forkIn(scope),
+            );
+          }),
         ),
       );
     };
@@ -166,7 +183,7 @@ export const layer = Layer.effectDiscard(
         state.timer = null;
         if (held.length === 0) return;
         state.lastDeliveredAt = now;
-        yield* dispatch(held);
+        yield* dispatch(state, held);
       });
 
     const handle = (event: MonitorService.MonitorEvent) =>
@@ -174,13 +191,23 @@ export const layer = Layer.effectDiscard(
         Effect.gen(function* () {
           if (!monitors.canDeliver(event)) return yield* monitors.acknowledge(event);
           const key = `${event.threadId}\u0000${event.monitorId}`;
-          const state = states.get(key) ?? { lastDeliveredAt: null, held: [], timer: null };
+          const state: MonitorDeliveryState = states.get(key) ?? {
+            lastDeliveredAt: null,
+            held: [],
+            timer: null,
+            retrying: new Set(),
+          };
           states.set(key, state);
           const now = yield* Clock.currentTimeMillis;
           const timer = state.timer;
           if (event.notification.outcome !== "updated" || event.urgent === true) {
             // The monitor ended or looks stuck: deliver what it held with this, now.
-            if (event.notification.outcome !== "updated") states.delete(key);
+            if (event.notification.outcome !== "updated") {
+              states.delete(key);
+              for (const batch of state.retrying) state.held.push(...batch);
+              state.held.sort((left, right) => left.sequence - right.sequence);
+              state.retrying.clear();
+            }
             if (timer !== null) yield* Fiber.interrupt(timer);
             state.held.push(event);
             return yield* deliverHeld(state, now);

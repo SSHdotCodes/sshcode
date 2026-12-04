@@ -3,12 +3,12 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { QaSandboxHostError } from "../src/preview/QaSandboxHost.ts";
+import { isSandboxSeedTarget } from "../src/preview/QaSandboxHost.ts";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
+import { verifySeedTurn } from "./verifySeedTurn.ts";
 import { Socket } from "effect/socket";
 import { RpcClient, RpcSerialization } from "effect/rpc";
 import {
@@ -22,11 +22,7 @@ import {
 } from "@t3tools/contracts";
 
 const [directory, port] = process.argv.slice(2);
-if (
-  !process.env.T3CODE_QA_SANDBOX ||
-  directory !== `/private/tmp/t3-qa-${process.env.T3CODE_QA_SANDBOX}` ||
-  port !== process.env.T3CODE_PORT
-) {
+if (!directory || !port || !isSandboxSeedTarget(directory, port, process.env)) {
   throw new Error("QA seed requires its sandbox environment.");
 }
 const origin = `http://127.0.0.1:${port}`;
@@ -109,28 +105,9 @@ await Effect.runPromise(
       workspaceStrategy: { type: "root" },
       initialMessage: { text: "Show the sandbox fixture.", attachments: [] },
     });
-    yield* client["orchestration.subscribeThread"]({ threadId }).pipe(
-      Stream.mapEffect((item) =>
-        item.kind === "snapshot"
-          ? Effect.succeed(item.projection)
-          : client["orchestration.getThreadProjection"]({ threadId }),
-      ),
-      Stream.tap((projection) =>
-        projection.runs.some((run) => run.status === "failed")
-          ? Effect.fail(new QaSandboxHostError({ stage: "seed", cause: "Fixture turn failed." }))
-          : Effect.void,
-      ),
-      Stream.filter((projection) => projection.runs.some((run) => run.status === "completed")),
-      Stream.tap((projection) =>
-        projection.messages.some((message) => message.role === "assistant") &&
-        projection.turnItems.length > 0
-          ? Effect.void
-          : Effect.fail(
-              new QaSandboxHostError({ stage: "seed", cause: "Fixture transcript is incomplete." }),
-            ),
-      ),
-      Stream.take(1),
-      Stream.runDrain,
+    yield* verifySeedTurn(
+      client["orchestration.subscribeThread"]({ threadId }),
+      client["orchestration.getThreadProjection"]({ threadId }),
     );
   }).pipe(Effect.scoped, Effect.provide(protocol), Effect.timeout("25 seconds")),
 );

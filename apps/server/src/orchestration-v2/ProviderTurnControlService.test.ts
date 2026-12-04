@@ -211,6 +211,7 @@ it.effect(
       const layerProjection = Layer.succeed(
         ProjectionStore.ProjectionStoreV2,
         ProjectionStore.ProjectionStoreV2.of({
+          getDelegatedCompletionActivity: () => Effect.die("unused getDelegatedCompletionActivity"),
           getSubagentActivityState: () => Effect.die("unused getSubagentActivityState"),
           getUsageBindings: () => Effect.die("Unexpected getUsageBindings"),
           getUsageCompactions: () => Effect.die("Unexpected getUsageCompactions"),

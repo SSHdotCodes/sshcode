@@ -6,6 +6,8 @@
  * LAN address when DHCP or a new Wi-Fi network changes it. Only addresses the
  * server is actually bound to are listed: a loopback-only server lists none,
  * because its loopback address means a different machine to every client.
+ * A server behind a forwarded port cannot see the address clients use, so
+ * `T3CODE_DIRECT_ENDPOINTS` names its addresses instead.
  */
 import type { ServerDirectEndpoint } from "@t3tools/contracts";
 import {
@@ -133,9 +135,74 @@ export function resolveBoundEndpoints(input: {
   }));
 }
 
+/**
+ * The endpoints `T3CODE_DIRECT_ENDPOINTS` names, as a JSON array of
+ * `{ kind, httpBaseUrl }`, held to the same rules as the addresses this server
+ * finds itself. `rejected` counts entries that broke them. Null when the value
+ * is not such an array, so the server reports what it finds instead.
+ */
+export function parseConfiguredEndpoints(raw: string): {
+  readonly endpoints: ReadonlyArray<ServerDirectEndpoint>;
+  readonly rejected: number;
+} | null {
+  let entries: unknown;
+  try {
+    entries = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(entries)) return null;
+  const endpoints = new Map<string, ServerDirectEndpoint>();
+  let rejected = 0;
+  for (const entry of entries as ReadonlyArray<unknown>) {
+    const endpoint = configuredEndpoint(entry);
+    if (endpoint === null) rejected += 1;
+    else endpoints.set(endpoint.httpBaseUrl, endpoint);
+  }
+  return { endpoints: [...endpoints.values()], rejected };
+}
+
+function configuredEndpoint(entry: unknown): ServerDirectEndpoint | null {
+  if (typeof entry !== "object" || entry === null) return null;
+  const { kind, httpBaseUrl } = entry as {
+    readonly kind?: unknown;
+    readonly httpBaseUrl?: unknown;
+  };
+  if ((kind !== "lan" && kind !== "tailnet") || typeof httpBaseUrl !== "string") return null;
+  if (!URL.canParse(httpBaseUrl)) return null;
+  const url = new URL(httpBaseUrl);
+  const plainOrigin =
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    url.username === "" &&
+    url.password === "" &&
+    url.pathname === "/" &&
+    url.search === "" &&
+    url.hash === "";
+  return plainOrigin && isAdvertisableAddress(url.hostname)
+    ? { kind, httpBaseUrl: `${url.origin}/` }
+    : null;
+}
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const named = config.directEndpoints?.trim() ?? "";
+  if (named !== "") {
+    const configured = parseConfiguredEndpoints(named);
+    if (configured === null) {
+      yield* Effect.logWarning(
+        "T3CODE_DIRECT_ENDPOINTS is not a JSON array of endpoints, so it is ignored.",
+      );
+    } else {
+      if (configured.rejected > 0) {
+        yield* Effect.logWarning(
+          "T3CODE_DIRECT_ENDPOINTS has entries that are not http(s) origins on a private IPv4 address. They are left out.",
+          { rejected: configured.rejected },
+        );
+      }
+      return DirectEndpoints.of({ resolve: () => Effect.succeed(configured.endpoints) });
+    }
+  }
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
   const scope = yield* Scope.Scope;

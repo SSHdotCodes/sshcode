@@ -5,7 +5,7 @@ import {
   type UsageSummaryInput,
 } from "@t3tools/contracts";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -17,6 +17,11 @@ const testState = vi.hoisted(() => ({
 
 vi.mock("../../env", () => ({ isElectron: false }));
 vi.mock("@tanstack/react-router", () => ({
+  Link: ({ to, children, ...props }: { to: string; children?: ReactNode }) => (
+    <a {...props} href={to}>
+      {children}
+    </a>
+  ),
   useNavigate: () => testState.navigate,
   useCanGoBack: () => testState.canGoBack,
 }));

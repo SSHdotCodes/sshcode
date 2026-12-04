@@ -12,6 +12,7 @@ import * as Dpop from "../cloud/dpop";
 import * as ManagedRelayLayer from "../cloud/managedRelayLayer";
 import { resolveCloudPublicConfig, resolveRelayTracingConfig } from "../cloud/publicConfig";
 import * as ClientTracer from "../observability/clientTracer";
+import * as E2eClientLayer from "./e2eClient";
 import { environmentFetch } from "./environmentFetch";
 
 function configuredRelayUrl(): string {
@@ -28,8 +29,23 @@ const layerRelayTracing = RelayTracing.layer(resolveRelayTracingConfig(), {
   client: typeof window !== "undefined" && window.desktopBridge ? "desktop" : "web",
 }).pipe(Layer.provide(layerHttpClient));
 
+// Encrypted connections: T3 Connect routes carry their login inside the encrypted socket when
+// the server takes it, with nothing to set. Bytes that are not an encrypted environment's use
+// the browser's own fetch.
+const layerE2e = E2eClientLayer.layer(
+  typeof window === "undefined"
+    ? undefined
+    : E2eClientLayer.browserE2ePlatform({
+        desktop: window.desktopBridge !== undefined,
+        appVersion: import.meta.env.APP_VERSION,
+      }),
+  // oxlint-disable-next-line t3code/no-plaintext-environment-io -- The client's own boundary for URLs outside an encrypted session.
+  (input, init) => globalThis.fetch(input, init),
+);
+
 type RuntimeLayerSource =
   | typeof layerHttpClient
+  | typeof layerE2e
   | typeof Dpop.layer
   | typeof Socket.layerWebSocketConstructorGlobal
   | typeof layerRelayTracing
@@ -59,6 +75,7 @@ export function __setPrimaryHttpRunnerForTests(runner?: PrimaryHttpEffectRunner)
 
 const layerRuntime = Layer.mergeAll(
   layerHttpClient,
+  layerE2e,
   Dpop.layer,
   Socket.layerWebSocketConstructorGlobal,
   ClientTracer.layer,

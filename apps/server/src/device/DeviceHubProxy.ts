@@ -104,6 +104,8 @@ const HUB_WS_ROUTES: ReadonlyArray<HubRoute> = [
   { entry: "deviceHub.emuSocket", pattern: /^\/vendor\/serve-emu\/ws$/ },
 ];
 
+const SAFE_UDID_SEGMENT = /^[A-Za-z0-9._:-]+$/;
+
 /**
  * The proxy's dispatch, which the handler branches on and the route guard
  * reads: the hub path, its entry, and the host and device the request selects.
@@ -119,7 +121,12 @@ export const dispatchDeviceHub = (method: string, url: URL, upgrade: boolean) =>
     udid = match?.[1];
     return match !== null;
   });
-  if (route === undefined) return { branch: "not-found", entry: null } as const;
+  if (
+    route === undefined ||
+    (udid !== undefined && (!SAFE_UDID_SEGMENT.test(udid) || udid === "." || udid === ".."))
+  ) {
+    return { branch: "not-found", entry: null } as const;
+  }
   const readOnly = method === "GET" || method === "HEAD";
   if (!upgrade && !readOnly && route.mutable !== true) {
     return { branch: "method-not-allowed", entry: null } as const;

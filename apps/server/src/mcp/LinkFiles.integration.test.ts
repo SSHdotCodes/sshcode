@@ -27,8 +27,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
@@ -44,7 +46,12 @@ import * as RemoteLinkService from "../orchestration-v2/RemoteLinkService.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
-import { isLinkWorkTool, LINK_SUBAGENT_DENIED } from "../orchestration-v2/ThreadLinks.ts";
+import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
+import {
+  isLinkWorkTool,
+  LINK_SUBAGENT_DENIED,
+  prepareThreadLinkAwareness,
+} from "../orchestration-v2/ThreadLinks.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import {
   makeTestAdapter,
@@ -65,6 +72,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as LinkFolderReader from "../workspace/LinkFolderReader.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import { remoteLinkFileAccessForThread } from "./AgentToolPolicy.ts";
 
 const projectId = ProjectId.make("project:l7a-mcp");
 const noFolderProjectId = ProjectId.make("project:l7a-no-folder");
@@ -244,6 +252,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             // A missing switch means remote links are off; this test wants them on.
             Layer.provide(layerRemoteLinksFixed("on")),
             Layer.provideMerge(harness.layerToolkits),
+            Layer.provideMerge(ThreadLinkFiles.layer),
           );
           const folderOriginal = yield* makeTempDir;
           const folderMoved = yield* makeTempDir;
@@ -255,6 +264,13 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             const server = yield* McpServer.McpServer;
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const remote = yield* RemoteLinkService.RemoteLinkService;
+            const sink = yield* EventSink.EventSinkV2;
+            const files = yield* ThreadLinkFiles.ThreadLinkFiles;
+            const catalogChanges = yield* Queue.unbounded<ReadonlyArray<ThreadId>>();
+            yield* files.toolListChanges.pipe(
+              Stream.runForEach((ids) => Queue.offer(catalogChanges, ids)),
+              Effect.forkScoped({ startImmediately: true }),
+            );
             const reader = yield* LinkFolderReader.LinkFolderReader;
 
             // Wire the real answering side (LinkFiles + LinkFolderReader) behind L5's in-memory transport.
@@ -318,6 +334,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             // 1. Negative test: unlinked chat is refused.
             const unlinkedRes = yield* callFiles(scopeFor(unlinkedThreadId), { op: "list" });
             expect(declaredFailure(unlinkedRes)).toBeDefined();
+            expect(files.toolListed(unlinkedThreadId)).toBe(false);
 
             // 2. Negative test: outside MCP client is refused.
             const outsideScope: McpInvocationContext.McpInvocationScope = {
@@ -349,6 +366,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             } as LinkFrame);
 
             // Pending link gets the one denial sentence on both asking and answering sides.
+            expect(files.toolListed(hostThreadId)).toBe(false);
             expect(
               declaredFailure(yield* callFiles(scopeFor(hostThreadId), { op: "list" })),
             ).toMatchObject({
@@ -373,6 +391,36 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             });
 
             // Round trips: list, read, search (omitting `link` because there is exactly one link).
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(true);
+            const thread = (yield* sink.readLinkThread(hostThreadId))!;
+            const linkAwareness = (providerInstanceId: ProviderInstanceId) =>
+              Effect.gen(function* () {
+                const fileAccess = yield* remoteLinkFileAccessForThread(
+                  thread.id,
+                  providerInstanceId,
+                );
+                return (yield* prepareThreadLinkAwareness(
+                  thread,
+                  { getThread: () => Effect.die("remote peers do not have a local thread") },
+                  thread.activeProviderThreadId!,
+                  fileAccess,
+                ))[0]!.text;
+              });
+            expect(yield* linkAwareness(instanceId)).toContain("Edit files: t3_link_files.");
+            for (const id of ["antigravity", "antigravity_pro"]) {
+              const agy = ProviderInstanceId.make(id);
+              const aware = yield* linkAwareness(agy);
+              expect(aware).toContain("t3_thread_send");
+              expect(aware).not.toContain("t3_link_files");
+              const scope = scopeFor(hostThreadId);
+              const refused = yield* callFiles(
+                { ...scope, thread: { ...scope.thread!, providerInstanceId: agy } },
+                { op: "list" },
+              );
+              expect(refused.isError).toBe(true);
+              expect(resultText(refused)).toContain("unavailable in Antigravity");
+            }
             const listed = yield* callFiles(scopeFor(hostThreadId), { op: "list", depth: 2 });
             expect(listed.isError).not.toBe(true);
             expect(resultText(listed)).toContain("src/");
@@ -562,7 +610,7 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               message: LINK_FILE_DENIED_MESSAGE,
             });
 
-            // Re-enable own folder, then peer sets facts.folder.access off -> asking side refuses without sending a frame.
+            // When the peer changes Write to Read and then Off, our catalog follows both changes.
             yield* remote.command({
               action: "set-policy",
               commandId: CommandId.make("l7a-policy-on"),
@@ -575,7 +623,20 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               rev: 2,
               name: "Peer Box",
               working: false,
+              folder: { label: "peer-repo", access: "read" },
             } as LinkFrame);
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(true);
+            expect(yield* linkAwareness(instanceId)).toContain("Read files: t3_link_files.");
+            yield* remote.received(linkId, {
+              t: "facts",
+              rev: 3,
+              name: "Peer Box",
+              working: false,
+            } as LinkFrame);
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(false);
+            expect(yield* linkAwareness(instanceId)).not.toContain("t3_link_files");
             const beforeCount = (yield* Ref.get(transport.fileRequests)).length;
             const peerOffRes = yield* callFiles(scopeFor(hostThreadId), { op: "list" });
             expect(declaredFailure(peerOffRes)).toMatchObject({
@@ -587,11 +648,13 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
             // Re-enable peer folder in facts, then flip require encryption to `on` -> refused with encryption sentence.
             yield* remote.received(linkId, {
               t: "facts",
-              rev: 3,
+              rev: 4,
               name: "Peer Box",
               working: false,
               folder: { label: "peer-repo", access: "read" },
             } as LinkFrame);
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(true);
             yield* Ref.set(transport.require, "on");
             const reqRes = yield* callFiles(scopeFor(hostThreadId), { op: "list" });
             expect(declaredFailure(reqRes)).toMatchObject({
@@ -599,6 +662,8 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               message:
                 "This computer requires end-to-end encryption, so links to other computers are off.",
             });
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(false);
 
             // Ended link (from require on) still refuses on both sides even after require turns back off.
             yield* Ref.set(transport.require, "off");
@@ -669,6 +734,8 @@ describe("t3_link_files MCP integration (L7a, §5.3, §5.4, §8.1-8.6, §11, §1
               folder: { label: "host-repo", access: "read" },
             } as LinkFrame);
             yield* remote.approved(dialerLinkId);
+            expect(yield* Queue.take(catalogChanges)).toEqual([hostThreadId]);
+            expect(files.toolListed(hostThreadId)).toBe(true);
             yield* orchestrator.dispatch({
               type: "thread.metadata.update",
               commandId: CommandId.make("move-dialer-folder"),

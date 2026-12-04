@@ -143,6 +143,11 @@ export function clientRpcRequiredScopes(
           ...("folderWrite" in input && input.folderWrite === true
             ? [AuthFilesystemWriteScope]
             : []),
+          ...(input.action === "paste-invite" &&
+          "enableRemoteLinks" in input &&
+          input.enableRemoteLinks === true
+            ? [AuthAccessWriteScope]
+            : []),
         ];
   // State includes approval codes, so reading it requires the same grant as approving.
   // Approving can grant up to full access, so the approver must hold all of it.

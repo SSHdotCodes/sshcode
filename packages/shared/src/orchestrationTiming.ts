@@ -52,6 +52,10 @@ export function formatDuration(durationMs: number): string {
   return parts.join(" ");
 }
 
+export function formatWorkDuration(durationMs: number): string {
+  return durationMs >= 0 && durationMs < 1_000 ? "under 1s" : formatDuration(durationMs);
+}
+
 function isLatestRunSettled(
   latestRun: LatestRunTiming | null,
   runtime: RuntimeActivityState | null,

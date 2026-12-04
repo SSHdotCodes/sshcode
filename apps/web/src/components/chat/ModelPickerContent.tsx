@@ -6,12 +6,14 @@ import {
   type EnvironmentId,
   type ProviderDriverKind,
   type ResolvedKeybindingsConfig,
+  type ServerProvider,
 } from "@t3tools/contracts";
 import {
   defaultModelRoute,
   findMakerModel,
   type MakerModel,
   type ModelRoute,
+  type ModelRouteMemory,
   type ModelRouteRef,
   type ModelRouteSource,
   modelMakerForFamily,
@@ -81,9 +83,12 @@ import { readModelRouteMemory, saveModelRoute } from "../../modelRouteMemory";
 import {
   accountRoomLabel,
   accountRouteStep,
+  pickProviderPlanRoute,
+  providerPlanGroupKey,
   rankAccountRoutes,
   routeStanding,
   sameAccountPool,
+  type AccountRouteSession,
 } from "@t3tools/client-runtime/account-routes";
 import { getProviderStatusMessage, hasProviderSetup } from "./ProviderStatusBanner";
 import {
@@ -236,6 +241,8 @@ type ModelPickerItem = {
   rowLabel: string;
   /** Who made the model ("Thinking Machines"), so search finds a maker's models. */
   makerLabel?: string;
+  /** Other plans folded into this row so searching a plan name still finds the model. */
+  planSearchLabels?: string;
   instanceAccentColor?: string | undefined;
   acpRegistryAgentId?: string | undefined;
   acpRegistryIconUrl?: string | undefined;
@@ -257,6 +264,193 @@ type PickerRouteSource = ModelRouteSource & {
 };
 
 const routeRefKey = (ref: ModelRouteRef) => `${ref.instanceId}\u0000${ref.slug}`;
+
+/**
+ * Resolves any plan of a multi-plan provider to the single plan row shown in Favorites and Search, order-independently.
+ */
+export function foldPickerPlanRef<T extends ModelRouteSource>(input: {
+  readonly ref: ModelRouteRef;
+  readonly routeIndex: ReadonlyMap<
+    string,
+    { readonly model: MakerModel<T>; readonly route: ModelRoute<T> }
+  >;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly session: AccountRouteSession | null | undefined;
+  readonly isRunnable: (route: ModelRoute<T>) => boolean;
+  readonly routeMemory?: ModelRouteMemory | undefined;
+}): ModelRouteRef {
+  const hit = input.routeIndex.get(routeRefKey(input.ref));
+  if (!hit) return input.ref;
+  const groupKey = providerPlanGroupKey(hit.route);
+  const group = hit.model.routes.filter((route) => providerPlanGroupKey(route) === groupKey);
+  if (group.length < 2) return input.ref;
+  const chosen = pickProviderPlanRoute(
+    group,
+    input.providers,
+    input.session,
+    input.isRunnable,
+    input.routeMemory?.[hit.model.key]?.instanceId,
+  );
+  if (!chosen) return input.ref;
+  const source =
+    chosen.sources.find((candidate) => candidate.slug === input.ref.slug) ?? chosen.source;
+  return { instanceId: source.instanceId, slug: source.slug };
+}
+
+/**
+ * Resolves the single browsing route for a maker model. Passing the active route through
+ * `accountStep` keeps browsing, Search, and Favorites on the exact same plan chooser
+ * (pinned/running chats stay put; unpinned new chats show the balancer's pick).
+ */
+export function resolvePickerBrowsingRoute<T extends ModelRouteSource>(input: {
+  readonly model: MakerModel<T>;
+  readonly activeMakerModel: MakerModel<T> | null;
+  readonly activeRef: ModelRouteRef;
+  readonly lastUsed?: ModelRouteMemory[string] | undefined;
+  readonly isAvailable: (route: ModelRoute<T>) => boolean;
+  readonly accountStep?: ReturnType<typeof accountRouteStep<T>> | undefined;
+}): ModelRoute<T> | null {
+  const activeRoute =
+    input.model === input.activeMakerModel
+      ? input.model.routes.find((route) => modelRouteHasSlug(route, input.activeRef))
+      : undefined;
+  if (activeRoute) {
+    if (!input.accountStep) return activeRoute;
+    const available = input.model.routes.filter(input.isAvailable);
+    const candidates = available.length > 0 ? available : input.model.routes;
+    return (
+      input.accountStep(activeRoute, candidates, input.model.routes, input.lastUsed?.instanceId) ??
+      activeRoute
+    );
+  }
+  return defaultModelRoute(input.model, {
+    lastUsed: input.lastUsed,
+    isAvailable: input.isAvailable,
+    account: input.accountStep,
+  });
+}
+
+/**
+ * Folds flat search items for multi-plan providers (2+ plans) to one row per model per
+ * provider, collapsing any starred effort alias (e.g. `…-max`) into the single folded row.
+ * Single-plan providers keep starred effort aliases as separate searchable items.
+ */
+export function foldPickerSearchItems<
+  T extends { readonly instanceId: string; readonly slug: string },
+  S extends ModelRouteSource,
+>(input: {
+  readonly items: ReadonlyArray<T>;
+  readonly routeIndex: ReadonlyMap<
+    string,
+    {
+      readonly model: MakerModel<S>;
+      readonly route: ModelRoute<S>;
+      readonly planGroupKey: string;
+    }
+  >;
+  readonly planGroupsByKey?: ReadonlyMap<string, ReadonlyArray<ModelRoute<S>>> | undefined;
+  readonly accountRef: (ref: ModelRouteRef) => ModelRouteRef;
+}): ReadonlyArray<T> {
+  const listed = new Set(input.items.map((item) => routeRefKey(item)));
+  const chosenBySlot = new Map<string, T>();
+  for (const item of input.items) {
+    const shown = input.accountRef({ instanceId: item.instanceId, slug: item.slug });
+    if (shown.instanceId !== item.instanceId && listed.has(routeRefKey(shown))) {
+      continue;
+    }
+    const refKey = routeRefKey(item);
+    const hit = input.routeIndex.get(refKey);
+    const planCount = hit
+      ? (input.planGroupsByKey?.get(hit.planGroupKey)?.length ??
+        hit.model.routes.filter(
+          (candidate) => providerPlanGroupKey(candidate) === providerPlanGroupKey(hit.route),
+        ).length)
+      : 1;
+    // Only collapse effort aliases when the provider genuinely has 2+ plans; a single-plan
+    // provider keeps its starred effort alias (e.g. Opus 5.5 Max) in search results.
+    const slotKey = hit && planCount >= 2 ? hit.planGroupKey : refKey;
+    const existing = chosenBySlot.get(slotKey);
+    if (!existing || (hit && planCount >= 2 && hit.route.source.slug === item.slug)) {
+      chosenBySlot.set(slotKey, item);
+    }
+  }
+  return [...chosenBySlot.values()];
+}
+
+/**
+ * Collects route sources for enabled instances plus any kept (running/pinned) instance so
+ * a temporarily disabled or unavailable pinned plan still enters plan folding instead of
+ * silently falling through to a sibling plan.
+ */
+export function collectPickerRouteSources(input: {
+  readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
+  readonly activeInstanceId: ProviderInstanceId;
+  readonly activeModel: string;
+  readonly keptInstanceId: ProviderInstanceId | null;
+  readonly matchesLockedProvider: (
+    entry: Pick<ProviderInstanceEntry, "driverKind" | "continuationGroupKey">,
+  ) => boolean;
+}): PickerRouteSource[] {
+  const out: PickerRouteSource[] = [];
+  for (const entry of input.instanceEntries) {
+    const isKeptInstance =
+      input.keptInstanceId !== null && entry.instanceId === input.keptInstanceId;
+    const visible = isProviderInstancePickerVisible(entry);
+    if ((!visible && !isKeptInstance) || !input.matchesLockedProvider(entry)) continue;
+    const familyBySlug = indexModelFamilies(entry.models);
+    const seenSlugs = new Set<string>();
+    const entryOptions = input.modelOptionsByInstance.get(entry.instanceId) ?? [];
+    const optionsForEntry: ReadonlyArray<ModelEsque> =
+      isKeptInstance &&
+      input.activeModel.length > 0 &&
+      !entryOptions.some((option) => option.slug === input.activeModel)
+        ? [
+            ...entryOptions,
+            {
+              slug: input.activeModel,
+              name:
+                entry.models.find((model) => model.slug === input.activeModel)?.name ??
+                input.activeModel,
+              isUnavailable: true,
+            },
+          ]
+        : entryOptions;
+    for (const option of optionsForEntry) {
+      if (seenSlugs.has(option.slug)) continue;
+      seenSlugs.add(option.slug);
+      if (entry.driverKind === "antigravity" && option.slug === ANTIGRAVITY_DEFAULT_MODEL) {
+        continue;
+      }
+      const selectable =
+        visible &&
+        shouldIncludeModelPickerOption({
+          entry,
+          option,
+          activeInstanceId: input.activeInstanceId,
+          activeModel: input.activeModel,
+        });
+      const unavailableReason = selectable
+        ? null
+        : (getProviderStatusMessage(entry.snapshot) ??
+          (visible ? `${entry.displayName} is unavailable.` : `${entry.displayName} is disabled.`));
+      out.push({
+        instanceId: entry.instanceId,
+        driver: entry.driverKind,
+        instanceName: entry.displayName,
+        slug: option.slug,
+        name: option.name,
+        subProvider: option.subProvider,
+        family: familyBySlug.get(option.slug),
+        isLegacy: option.isLegacy,
+        entry,
+        option,
+        unavailableReason,
+      });
+    }
+  }
+  return out;
+}
 
 /** Chats the user started, for putting the makers they use most at the top of the rail. */
 /** The rail entries in order; arrows cycle through them. */
@@ -437,48 +631,32 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     [props.lockedContinuationGroupKey, props.lockedProvider],
   );
 
-  // Every enabled instance's models as routes. A locked chat sees only the routes it can take.
-  const allRouteSources = useMemo(() => {
-    const out: PickerRouteSource[] = [];
-    for (const entry of instanceEntries) {
-      if (!isProviderInstancePickerVisible(entry) || !matchesLockedProvider(entry)) continue;
-      const familyBySlug = indexModelFamilies(entry.models);
-      const seenSlugs = new Set<string>();
-      for (const option of modelOptionsByInstance.get(entry.instanceId) ?? []) {
-        if (seenSlugs.has(option.slug)) continue;
-        seenSlugs.add(option.slug);
-        if (entry.driverKind === "antigravity" && option.slug === ANTIGRAVITY_DEFAULT_MODEL) {
-          continue;
-        }
-        const selectable = shouldIncludeModelPickerOption({
-          entry,
-          option,
-          activeInstanceId: props.activeInstanceId,
-          activeModel: activeModelSlug,
-        });
-        out.push({
-          instanceId: entry.instanceId,
-          driver: entry.driverKind,
-          instanceName: entry.displayName,
-          slug: option.slug,
-          name: option.name,
-          subProvider: option.subProvider,
-          family: familyBySlug.get(option.slug),
-          isLegacy: option.isLegacy,
-          entry,
-          option,
-          unavailableReason: selectable ? null : getProviderStatusMessage(entry.snapshot),
-        });
-      }
-    }
-    return out;
-  }, [
-    activeModelSlug,
-    instanceEntries,
-    matchesLockedProvider,
-    modelOptionsByInstance,
-    props.activeInstanceId,
-  ]);
+  // A running chat or hand-picked pin keeps its plan represented even if temporarily disabled/unavailable.
+  const keptInstanceId =
+    props.accountSession === "running" || props.accountPinned === true
+      ? props.activeInstanceId
+      : null;
+
+  // Every enabled instance's models as routes, plus a disabled pinned/running plan so folding preserves it.
+  const allRouteSources = useMemo(
+    () =>
+      collectPickerRouteSources({
+        instanceEntries,
+        modelOptionsByInstance,
+        activeInstanceId: props.activeInstanceId,
+        activeModel: activeModelSlug,
+        keptInstanceId,
+        matchesLockedProvider,
+      }),
+    [
+      activeModelSlug,
+      instanceEntries,
+      keptInstanceId,
+      matchesLockedProvider,
+      modelOptionsByInstance,
+      props.activeInstanceId,
+    ],
+  );
   const activeRef = useMemo(
     () => ({ instanceId: props.activeInstanceId, slug: activeModelSlug }),
     [activeModelSlug, props.activeInstanceId],
@@ -519,20 +697,31 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     ],
   );
   const { sources: routeSources, groups: makerGroups } = catalog;
-  /** Every listed slug → its model and route. */
-  const routeIndex = useMemo(() => {
+  /** Every listed slug → its model, route, and same-provider plan group (indexed once). */
+  const { routeIndex, planGroupsByKey } = useMemo(() => {
     const index = new Map<
       string,
-      { model: MakerModel<PickerRouteSource>; route: ModelRoute<PickerRouteSource> }
+      {
+        model: MakerModel<PickerRouteSource>;
+        route: ModelRoute<PickerRouteSource>;
+        planGroupKey: string;
+      }
     >();
+    const planGroups = new Map<string, Array<ModelRoute<PickerRouteSource>>>();
     for (const group of makerGroups) {
       for (const model of group.models) {
         for (const route of model.routes) {
-          for (const source of route.sources) index.set(routeRefKey(source), { model, route });
+          const planGroupKey = `${model.key}\u0000${providerPlanGroupKey(route)}`;
+          const list = planGroups.get(planGroupKey);
+          if (list) list.push(route);
+          else planGroups.set(planGroupKey, [route]);
+          for (const source of route.sources) {
+            index.set(routeRefKey(source), { model, route, planGroupKey });
+          }
         }
       }
     }
-    return index;
+    return { routeIndex: index, planGroupsByKey: planGroups };
   }, [makerGroups]);
   const [routeMemory, setRouteMemory] = useState(readModelRouteMemory);
   const routeDisabledReason = useCallback(
@@ -553,11 +742,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     [instanceEntries],
   );
   const balancesAccounts = props.accountSession === "new" && props.balanceAccounts === true;
-  const accountStep = useMemo(
+  const accountRouteSession = useMemo<AccountRouteSession | null>(
     () =>
       props.accountSession === undefined
-        ? undefined
-        : accountRouteStep<PickerRouteSource>(accountProviders, {
+        ? null
+        : {
             now: openedAt,
             selection: {
               instanceId: props.activeInstanceId,
@@ -570,9 +759,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 ? props.activeInstanceId
                 : null,
             balance: props.balanceAccounts === true,
-          }),
+          },
     [
-      accountProviders,
       activeModelSlug,
       props.activeModelOptions,
       openedAt,
@@ -582,33 +770,56 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       props.balanceAccounts,
     ],
   );
+  const accountStep = useMemo(
+    () =>
+      accountRouteSession === null
+        ? undefined
+        : accountRouteStep<PickerRouteSource>(accountProviders, accountRouteSession),
+    [accountProviders, accountRouteSession],
+  );
+  /** Fold each multi-plan provider group once per catalog snapshot for O(1) lookup in Search & Favorites. */
+  const foldedPlanByGroupKey = useMemo(() => {
+    const folded = new Map<string, ModelRoute<PickerRouteSource>>();
+    for (const [planGroupKey, planGroup] of planGroupsByKey) {
+      if (planGroup.length < 2) continue;
+      const modelKey = planGroupKey.slice(0, planGroupKey.indexOf("\u0000"));
+      const chosen = pickProviderPlanRoute(
+        planGroup,
+        accountProviders,
+        accountRouteSession,
+        (route) => routeDisabledReason(route) === null,
+        routeMemory[modelKey]?.instanceId,
+      );
+      if (chosen) folded.set(planGroupKey, chosen);
+    }
+    return folded;
+  }, [accountProviders, accountRouteSession, planGroupsByKey, routeDisabledReason, routeMemory]);
   /**
-   * Search and favorites name a route. Between the user's accounts of one provider that is
-   * the account the chat would use: accounts are picked by name under Runs in only.
+   * Search and favorites fold a provider's plans into one row on the plan the chat would use:
+   * accounts are picked by name under Runs in only.
    */
   const accountRef = useCallback(
     (ref: ModelRouteRef): ModelRouteRef => {
-      const hit = accountStep ? routeIndex.get(routeRefKey(ref)) : undefined;
-      if (!hit || !accountStep) return ref;
-      const moved = accountStep(
-        hit.route,
-        hit.model.routes.filter((route) => routeDisabledReason(route) === null),
-      );
-      const source = moved?.sources.find((candidate) => candidate.slug === ref.slug);
-      return source ? { instanceId: source.instanceId, slug: source.slug } : ref;
+      const hit = routeIndex.get(routeRefKey(ref));
+      if (!hit) return ref;
+      const chosen = foldedPlanByGroupKey.get(hit.planGroupKey);
+      if (!chosen) return ref;
+      const source =
+        chosen.sources.find((candidate) => candidate.slug === ref.slug) ?? chosen.source;
+      return { instanceId: source.instanceId, slug: source.slug };
     },
-    [accountStep, routeDisabledReason, routeIndex],
+    [foldedPlanByGroupKey, routeIndex],
   );
-  /** The route a model row picks: the active one for the active model, else the best. */
+  /** The route a model row picks: same plan chooser as Search and Favorites. */
   const rowRouteFor = useCallback(
     (model: MakerModel<PickerRouteSource>) =>
-      (model === activeMakerModel
-        ? model.routes.find((route) => modelRouteHasSlug(route, activeRef))
-        : undefined) ??
-      defaultModelRoute(model, {
+      resolvePickerBrowsingRoute({
+        model,
+        activeMakerModel,
+        activeRef,
         lastUsed: routeMemory[model.key],
         isAvailable: (route) => routeDisabledReason(route) === null,
-        account: accountStep,
+        accountStep,
       }),
     [accountStep, activeMakerModel, activeRef, routeDisabledReason, routeMemory],
   );
@@ -762,48 +973,61 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     props.onOpenProviderSetup,
   ]);
 
+  const favoriteOriginalsByTargetKey = useMemo(() => {
+    const map = new Map<string, Array<ModelRouteRef>>();
+    for (const { original, target } of favoriteRoutes) {
+      const key = routeRefKey(target);
+      const list = map.get(key);
+      if (list) list.push(original);
+      else map.set(key, [original]);
+    }
+    return map;
+  }, [favoriteRoutes]);
+
   const itemForRoute = useCallback(
     (
       source: PickerRouteSource,
       name: string,
       rowLabel: string,
       favoriteRefs: ReadonlyArray<ModelRouteRef>,
-    ): ModelPickerItem => ({
-      slug: source.slug,
-      name,
-      listedName: source.name,
-      ...(source.option.subProvider ? { subProvider: source.option.subProvider } : {}),
-      ...(source.option.badge ? { badge: source.option.badge } : {}),
-      ...(source.option.isLegacy ? { isLegacy: true } : {}),
-      ...(source.option.isUnavailable ? { isUnavailable: true } : {}),
-      instanceId: source.instanceId,
-      driverKind: source.entry.driverKind,
-      instanceDisplayName: source.entry.displayName,
-      rowLabel,
-      ...(source.entry.accentColor ? { instanceAccentColor: source.entry.accentColor } : {}),
-      ...(source.entry.acpRegistryAgentId
-        ? { acpRegistryAgentId: source.entry.acpRegistryAgentId }
-        : {}),
-      ...(source.entry.acpRegistryIconUrl
-        ? { acpRegistryIconUrl: source.entry.acpRegistryIconUrl }
-        : {}),
-      ...(source.entry.continuationGroupKey
-        ? { continuationGroupKey: source.entry.continuationGroupKey }
-        : {}),
-      favoriteRefs: [
-        ...new Map(
-          [
-            ...favoriteRefs,
-            ...favoriteRoutes
-              .filter(({ target }) =>
-                favoriteRefs.some((ref) => routeRefKey(ref) === routeRefKey(target)),
-              )
-              .map(({ original }) => original),
-          ].map((ref) => [routeRefKey(ref), ref]),
-        ).values(),
-      ],
-    }),
-    [favoriteRoutes],
+    ): ModelPickerItem => {
+      const combinedFavoriteRefs = new Map<string, ModelRouteRef>();
+      for (const ref of favoriteRefs) {
+        const key = routeRefKey(ref);
+        combinedFavoriteRefs.set(key, ref);
+        const originals = favoriteOriginalsByTargetKey.get(key);
+        if (originals) {
+          for (const original of originals) {
+            combinedFavoriteRefs.set(routeRefKey(original), original);
+          }
+        }
+      }
+      return {
+        slug: source.slug,
+        name,
+        listedName: source.name,
+        ...(source.option.subProvider ? { subProvider: source.option.subProvider } : {}),
+        ...(source.option.badge ? { badge: source.option.badge } : {}),
+        ...(source.option.isLegacy ? { isLegacy: true } : {}),
+        ...(source.option.isUnavailable ? { isUnavailable: true } : {}),
+        instanceId: source.instanceId,
+        driverKind: source.entry.driverKind,
+        instanceDisplayName: source.entry.displayName,
+        rowLabel,
+        ...(source.entry.accentColor ? { instanceAccentColor: source.entry.accentColor } : {}),
+        ...(source.entry.acpRegistryAgentId
+          ? { acpRegistryAgentId: source.entry.acpRegistryAgentId }
+          : {}),
+        ...(source.entry.acpRegistryIconUrl
+          ? { acpRegistryIconUrl: source.entry.acpRegistryIconUrl }
+          : {}),
+        ...(source.entry.continuationGroupKey
+          ? { continuationGroupKey: source.entry.continuationGroupKey }
+          : {}),
+        favoriteRefs: [...combinedFavoriteRefs.values()],
+      };
+    },
+    [favoriteOriginalsByTargetKey],
   );
 
   const makerLabels = useMemo(
@@ -815,11 +1039,33 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       ),
     [makerGroups],
   );
+  /** Precompute multi-plan favorite refs and searchable labels (incl. alias names) once per group. */
+  const planGroupMetaByKey = useMemo(() => {
+    const meta = new Map<
+      string,
+      { readonly favoriteRefs: ReadonlyArray<ModelRouteRef>; readonly searchLabels: string }
+    >();
+    for (const [planGroupKey, planGroup] of planGroupsByKey) {
+      if (planGroup.length < 2) continue;
+      const favoriteRefs = planGroup.flatMap((candidate) => candidate.sources);
+      const searchLabels = [
+        ...new Set(
+          planGroup.flatMap((candidate) => [
+            candidate.source.entry.displayName,
+            candidate.label,
+            ...candidate.sources.flatMap((source) => [source.name, source.slug]),
+          ]),
+        ),
+      ].join(" ");
+      meta.set(planGroupKey, { favoriteRefs, searchLabels });
+    }
+    return meta;
+  }, [planGroupsByKey]);
   // Search and favorites list routes: one row per (model, harness, gateway), named alike.
   const flatModels = useMemo(() => {
     const out: ModelPickerItem[] = [];
     for (const source of routeSources) {
-      if (source.unavailableReason !== null) continue;
+      if (source.unavailableReason !== null && source.instanceId !== keptInstanceId) continue;
       const hit = routeIndex.get(routeRefKey(source));
       if (!hit) continue;
       const isRouteSlug = hit.route.source === source;
@@ -830,15 +1076,29 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       ) {
         continue;
       }
+      const groupMeta = planGroupMetaByKey.get(hit.planGroupKey);
+      const planFavoriteRefs = groupMeta ? groupMeta.favoriteRefs : [source];
       out.push({
-        ...itemForRoute(source, hit.model.name, hit.route.label, [source]),
+        ...itemForRoute(source, hit.model.name, hit.route.label, planFavoriteRefs),
+        ...(source.unavailableReason !== null
+          ? { isUnavailable: true, disabledReason: source.unavailableReason }
+          : {}),
         ...(makerLabels.has(hit.model.makerId)
           ? { makerLabel: makerLabels.get(hit.model.makerId)! }
           : {}),
+        ...(groupMeta ? { planSearchLabels: groupMeta.searchLabels } : {}),
       });
     }
     return out;
-  }, [resolvedFavoritesSet, itemForRoute, makerLabels, routeIndex, routeSources]);
+  }, [
+    itemForRoute,
+    keptInstanceId,
+    makerLabels,
+    planGroupMetaByKey,
+    resolvedFavoritesSet,
+    routeIndex,
+    routeSources,
+  ]);
 
   // A maker's list: one row per model, picking its best route.
   const makerModels = useMemo(() => {
@@ -848,6 +1108,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       const route = rowRouteFor(model);
       if (!route) return [];
       const reasons = model.routes.map(routeDisabledReason);
+      const chosenDisabledReason = routeDisabledReason(route);
+      const keepChosenDisabled =
+        keptInstanceId !== null &&
+        route.source.instanceId === keptInstanceId &&
+        chosenDisabledReason !== null;
       const more = model.routes.length - 1;
       const item = itemForRoute(
         route.source,
@@ -859,13 +1124,19 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         {
           ...item,
           isLegacy: model.isLegacy,
-          isUnavailable: model.routes.every((candidate) => candidate.source.option.isUnavailable),
+          isUnavailable:
+            keepChosenDisabled ||
+            model.routes.every((candidate) => candidate.source.option.isUnavailable),
           ...(model.routes.some((candidate) =>
             candidate.sources.some((source) => source.option.badge === "new"),
           )
             ? { badge: "new" as const }
             : {}),
-          disabledReason: reasons.every((reason) => reason !== null) ? reasons[0]! : null,
+          disabledReason: keepChosenDisabled
+            ? chosenDisabledReason
+            : reasons.every((reason) => reason !== null)
+              ? reasons[0]!
+              : null,
         },
       ];
     });
@@ -876,6 +1147,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   }, [
     favoritesSet,
     itemForRoute,
+    keptInstanceId,
     orderedMakerGroups,
     routeDisabledReason,
     rowRouteFor,
@@ -911,16 +1183,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
 
   const filteredModels = useMemo(() => {
     if (isSearching) {
-      // One row for a provider's accounts: the account the chat would use.
-      const listed = new Set(
-        flatModels.map((item) => providerModelKey(item.instanceId, item.slug)),
-      );
-      const searchable = flatModels.filter((item) => {
-        const shown = accountRef({ instanceId: item.instanceId, slug: item.slug });
-        return (
-          shown.instanceId === item.instanceId ||
-          !listed.has(providerModelKey(shown.instanceId as ProviderInstanceId, shown.slug))
-        );
+      // One row for a provider's accounts: the account the chat would use, collapsing effort
+      // aliases only for true multi-plan providers (single-plan starred aliases stay visible).
+      const searchable = foldPickerSearchItems({
+        items: flatModels,
+        routeIndex,
+        planGroupsByKey,
+        accountRef,
       });
       const ranked = rankModelPickerSearch(searchable, rankingQuery, (model) => ({
         name: model.name,
@@ -928,7 +1197,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         shortName: model.listedName,
         ...(model.subProvider ? { subProvider: model.subProvider } : {}),
         driverKind: model.driverKind,
-        providerDisplayName: `${model.instanceDisplayName} ${model.rowLabel} ${model.makerLabel ?? ""}`,
+        providerDisplayName: `${model.instanceDisplayName} ${model.rowLabel} ${model.planSearchLabels ?? ""} ${model.makerLabel ?? ""}`,
         isFavorite: isFavoriteItem(model),
       }));
       // A maker or exact model search uses the same route order as browsing.
@@ -948,7 +1217,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       );
     }
     if (selectedInstanceId === "favorites") {
-      return sortProviderModelItems(
+      const sorted = sortProviderModelItems(
         flatModels.filter((item) =>
           resolvedFavoritesSet.has(providerModelKey(item.instanceId, item.slug)),
         ),
@@ -958,6 +1227,16 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           instanceOrder,
         },
       );
+      const seenGroups = new Set<string>();
+      return sorted.filter((item) => {
+        const refKey = routeRefKey(item);
+        const hit = routeIndex.get(refKey);
+        const planCount = hit ? (planGroupsByKey.get(hit.planGroupKey)?.length ?? 1) : 1;
+        const key = hit && planCount >= 2 ? hit.planGroupKey : refKey;
+        if (seenGroups.has(key)) return false;
+        seenGroups.add(key);
+        return true;
+      });
     }
     return makerModels;
   }, [
@@ -969,8 +1248,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     isSearching,
     makerGroups,
     makerModels,
+    planGroupsByKey,
     rankingQuery,
     resolvedFavoritesSet,
+    routeIndex,
     selectedInstanceId,
   ]);
 
@@ -1094,7 +1375,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         return;
       }
       const entry = entryByInstanceId.get(instanceId);
-      if (!entry) {
+      if (!entry || !isProviderInstancePickerVisible(entry)) {
         return;
       }
       // `resolveSelectableModel` uses the driver kind for normalization
@@ -1289,7 +1570,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           entryByInstanceId.get(instanceId)?.driverKind ??
           serverSettings.providerInstances[instanceId]?.driver ??
           instanceId;
-        const key = favoriteIdentity(providerDriver, ref.slug);
+        const key = favoriteIdentity(providerDriver, ref.slug, instanceId);
         if (pendingFavorites.current.has(key)) return;
         const patches = planModelFavoriteToggle({
           option: { providerDriver, selection: { instanceId, model: ref.slug } },
@@ -1623,7 +1904,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               >
                 <ComboboxSearchInput
                   ref={searchInputRef}
-                  placeholder="Search models..."
+                  placeholder="Search models…"
                   trailing={
                     props.environmentId !== null ? (
                       <span className="flex items-center gap-0.5">

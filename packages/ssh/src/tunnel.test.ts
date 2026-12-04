@@ -125,10 +125,10 @@ describe("ssh tunnel scripts", () => {
       script,
       'T3_LOCK="$HOME/.sshcode/runtime/versions/.$T3_ARCHIVE_VERSION.install.lock"',
     );
-    // mkdir is the exclusive create; the pid follows atomically. A dead owner
+    // The noclobber redirect exclusively creates the owner file. A dead owner
     // is reclaimed at once, a never-published owner after a short grace.
-    assert.include(script, 'while ! mkdir "$T3_LOCK" 2>/dev/null; do');
-    assert.include(script, 'mv "$T3_LOCK/pid.tmp" "$T3_LOCK/pid"');
+    assert.include(script, "while ! t3_claim_lock 2>/dev/null; do");
+    assert.include(script, 'mkdir "$T3_LOCK" && (set -C;');
     assert.include(script, 'if ! kill -0 "$T3_LOCK_OWNER" 2>/dev/null; then');
     assert.include(script, 'if [ "$T3_LOCK_UNOWNED" -ge 5 ]; then');
     assert.include(script, 'if [ "$T3_LOCK_WAITED" -ge 360 ]; then');
@@ -238,7 +238,7 @@ describe("ssh tunnel scripts", () => {
 
   it("embeds the runner in the launch script byte for byte", () => {
     const runner = SshTunnel.buildRemoteT3RunnerScript(ARCHIVE);
-    assert.include(runner, 'printf \'%s\\n\' "$$" > "$T3_LOCK/pid.tmp"');
+    assert.include(runner, 'printf \'%s\\n\' "$$" > "$T3_LOCK/pid"');
     assert.include(SshTunnel.buildRemoteLaunchScript(ARCHIVE), runner);
   });
 
@@ -1212,14 +1212,20 @@ describe("archive runner script", () => {
           archiveVersion,
         );
 
-        // A lock left by a crashed installer (dead pid) must not block the
-        // next launch, and neither must one that never published a pid.
+        // Several waiters can observe the same dead owner. Only one may
+        // reclaim it; the others must leave the replacement lock alone.
         const lock = `${versionsDir}/.${archiveVersion}.install.lock`;
         yield* fs.remove(`${versionsDir}/${archiveVersion}`, { recursive: true });
         yield* fs.makeDirectory(lock);
         yield* fs.writeFileString(`${lock}/pid`, "999999\n");
-        const afterDead = yield* runRunner(home, runner);
-        assert.equal(afterDead.exitCode, 0, afterDead.stderr);
+        const afterDead = yield* Effect.all(
+          [runRunner(home, runner), runRunner(home, runner), runRunner(home, runner)],
+          { concurrency: "unbounded" },
+        );
+        for (const result of afterDead) {
+          assert.equal(result.exitCode, 0, result.stderr);
+          assert.include(result.stdout, `t3 v${archiveVersion}`);
+        }
 
         yield* fs.remove(`${versionsDir}/${archiveVersion}`, { recursive: true });
         yield* fs.makeDirectory(lock);

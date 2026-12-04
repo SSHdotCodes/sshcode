@@ -1,5 +1,7 @@
+import { testThreadLink } from "./McpToolAccess.testkit.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  CommandId,
   EnvironmentId,
   OrchestratorMcpFailure,
   ProviderInstanceId,
@@ -336,4 +338,44 @@ it.effect("refuses a change when the calling thread cannot be read", () =>
       ),
     ),
   ),
+);
+
+it.effect("refuses native computer control from linked chats while allowing unshared chats", () =>
+  Effect.gen(function* () {
+    const sharedId = ThreadId.make("thread:computer-shared");
+    const linkedId = ThreadId.make("thread:computer-linked");
+    const linkedPeerId = ThreadId.make("thread:computer-linked-peer");
+    const unsharedId = ThreadId.make("thread:computer-unshared");
+
+    const localShells = new Map([
+      [sharedId, { ...liveThreadShell(sharedId), threadLink: testThreadLink(sharedId) }],
+      [
+        linkedId,
+        {
+          ...liveThreadShell(linkedId),
+          threadLink: {
+            id: CommandId.make("link:computer"),
+            memberIds: [linkedId, linkedPeerId],
+            anchorThreadId: linkedId,
+          },
+        },
+      ],
+      [unsharedId, liveThreadShell(unsharedId)],
+    ]);
+
+    const runAs = (callerId: ThreadId) =>
+      call("controls_computer", threadCaller(callerId), {}).pipe(
+        Effect.provide(
+          probeServer(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(localShells.get(id) ?? null),
+              mayHaveThreadLink: () => Effect.succeed(false),
+            }),
+          ),
+        ),
+      );
+
+    expect(yield* runAs(linkedId)).toBe("capability_denied");
+    expect(yield* runAs(unsharedId)).toBe("ran");
+  }),
 );

@@ -23,6 +23,7 @@ import {
 } from "@t3tools/shared/relayJwt";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Data from "effect/Data";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -51,6 +52,11 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
+
+/** The relay answered but declined an activity update; the worker retries it later. */
+class AgentActivityDeclinedError extends Data.TaggedError("AgentActivityDeclinedError")<{
+  readonly message: string;
+}> {}
 
 export class AgentAwarenessRelay extends Context.Service<
   AgentAwarenessRelay,
@@ -529,6 +535,11 @@ export const make = Effect.gen(function* () {
           })
           .pipe(Effect.timeout("10 seconds"));
 
+        if (!response.ok) {
+          return yield* new AgentActivityDeclinedError({
+            message: "The relay did not accept the agent activity update.",
+          });
+        }
         yield* Effect.logInfo("agent activity publish completed", {
           environmentId,
           threadId,
@@ -554,8 +565,13 @@ export const make = Effect.gen(function* () {
       // filter so archiving one stays quiet too.
       return;
     }
+    // A snoozed chat keeps working but stays quiet on the phone until it wakes:
+    // its row clears now, and its next event after the wake time publishes again.
+    const snoozed =
+      threadShell?.snoozedUntil != null &&
+      DateTime.isGreaterThan(threadShell.snoozedUntil, yield* DateTime.now);
     const thread =
-      threadShell === null || threadShell.archivedAt !== null || botChat
+      threadShell === null || threadShell.archivedAt !== null || botChat || snoozed
         ? Option.none<OrchestrationV2ThreadShell>()
         : Option.some(threadShell);
     const project = Option.isSome(thread)

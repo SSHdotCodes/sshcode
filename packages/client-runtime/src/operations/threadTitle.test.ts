@@ -1,6 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import { displayThreadTitle, privacyLabel } from "../privacy.ts";
 import { deriveThreadTitleSeed } from "./threadTitle.ts";
+
+it("displays a new chat without changing the title seed used by title generation", () => {
+  const seed = deriveThreadTitleSeed({ text: "", attachments: [] });
+  expect(seed).toBe("New thread");
+  expect(privacyLabel(false, "Chat", "thread", seed)).toBe("New chat");
+  expect(privacyLabel(false, "Project", "project", seed)).toBe("New thread");
+  expect(displayThreadTitle("New thread for release planning")).toBe(
+    "New thread for release planning",
+  );
+});
 
 describe("deriveThreadTitleSeed", () => {
   it("prefers normalized message text", () => {

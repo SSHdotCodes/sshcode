@@ -24,6 +24,8 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
+import * as E2eClient from "../e2e/client.ts";
+import { memoryTrust } from "../e2e/fakeMac.test-fixtures.ts";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -1486,6 +1488,137 @@ describe("EnvironmentRegistry", () => {
           (yield* SubscriptionRef.get(registry.entries)).has(BEARER_TARGET.environmentId),
         ).toBe(true);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("signing out of T3 Connect forgets the server keys session mode remembered", () =>
+    Effect.gen(function* () {
+      // Bug covered: a server whose identity was reset on purpose stays refused for good,
+      // because nothing a user can do drops the key remembered on first use.
+      const { trust } = memoryTrust();
+      const key = (fill: number) => new Uint8Array(32).fill(fill);
+      const remembered = (id: EnvironmentId) => Effect.promise(() => trust.readServerKey(id));
+      const ids = [
+        RELAY_TARGET.environmentId,
+        SECOND_RELAY_TARGET.environmentId,
+        BEARER_TARGET.environmentId,
+      ];
+      for (const [index, id] of ids.entries()) {
+        yield* Effect.promise(() => trust.rememberServerKey(id, key(index + 1), "2026-12-03"));
+      }
+      // A choice to connect without encryption was made against that key, and leaves with it.
+      yield* Effect.promise(() =>
+        trust.setPlaintextChoice(RELAY_TARGET.environmentId, {
+          v: 1,
+          hostPort: "tunnel.example.test:443",
+          chosenAt: "2026-12-03",
+        }),
+      );
+      // The first has a saved address as well: only its T3 Connect route goes.
+      const saved = new BearerConnectionTarget({
+        environmentId: RELAY_TARGET.environmentId,
+        label: RELAY_TARGET.label,
+        connectionId: "bearer:saved",
+      });
+      const harness = yield* makeHarness(
+        [saved, RELAY_TARGET, SECOND_RELAY_TARGET, BEARER_TARGET],
+        [
+          new BearerConnectionProfile({
+            connectionId: saved.connectionId,
+            environmentId: saved.environmentId,
+            label: saved.label,
+            httpBaseUrl: "http://192.168.1.10:3773/",
+            wsBaseUrl: "ws://192.168.1.10:3773/",
+          }),
+          BEARER_PROFILE,
+        ],
+        [
+          [saved.connectionId, BEARER_CREDENTIAL],
+          [BEARER_TARGET.connectionId, BEARER_CREDENTIAL],
+        ],
+      );
+      const layerE2e = E2eClient.layer(
+        {
+          trust,
+          primitives: undefined,
+          enrolledAt: () => "2026-12-03",
+          openSocket: () => {
+            throw new Error("No socket opens in this test.");
+          },
+          client: { surface: "web", appVersion: "test" },
+        },
+        globalThis.fetch,
+      );
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.removeRelayEnvironments();
+        const targets = yield* Ref.get(harness.storedTargets);
+        expect(routesOf(targets, RELAY_TARGET.environmentId)).toEqual([saved]);
+        expect(yield* remembered(RELAY_TARGET.environmentId)).toBeUndefined();
+        expect(yield* remembered(SECOND_RELAY_TARGET.environmentId)).toBeUndefined();
+        expect(
+          yield* Effect.promise(() => trust.readPlaintextChoice(RELAY_TARGET.environmentId)),
+        ).toBeUndefined();
+        // An environment that was never on T3 Connect keeps what it has.
+        expect(yield* remembered(BEARER_TARGET.environmentId)).toEqual(key(3));
+      }).pipe(Effect.provide(Layer.provide(harness.layer, layerE2e)), Effect.scoped);
+    }),
+  );
+
+  it.effect("the choice to connect without encryption is the user's, stored and taken back", () =>
+    Effect.gen(function* () {
+      // Bug covered: an environment that connects encrypted has no way on when that
+      // connection cannot be made, or gets one nobody chose. The choice is a command, kept
+      // for the address the environment was last reached at.
+      const id = RELAY_TARGET.environmentId;
+      const { trust } = memoryTrust();
+      let storeBroken = false;
+      const harness = yield* makeHarness([RELAY_TARGET]);
+      const layerE2e = E2eClient.layer(
+        {
+          trust: {
+            ...trust,
+            setPlaintextChoice: (environmentId, choice) =>
+              storeBroken
+                ? Promise.reject(new Error("The store is unavailable."))
+                : trust.setPlaintextChoice(environmentId, choice),
+          },
+          primitives: undefined,
+          enrolledAt: () => "2026-12-03",
+          openSocket: () => {
+            throw new Error("No socket opens in this test.");
+          },
+          client: { surface: "web", appVersion: "test" },
+        },
+        globalThis.fetch,
+      );
+      const stored = Effect.promise(() => trust.readPlaintextChoice(id));
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const { sessionMode } = yield* E2eClient.E2eClient;
+        // Nothing was reached, so nothing was offered: there is no address to choose it for.
+        yield* registry.connectWithoutEncryption(id);
+        expect(yield* stored).toBeUndefined();
+
+        sessionMode.reached(id, "https://tunnel.example.test");
+        yield* registry.connectWithoutEncryption(id);
+        expect(yield* stored).toMatchObject({ v: 1, hostPort: "tunnel.example.test:443" });
+        expect(sessionMode.chosen(id)).toBeUndefined();
+
+        yield* registry.stopConnectingWithoutEncryption(id);
+        expect(yield* stored).toBeUndefined();
+
+        // A store that cannot keep the choice does not put it out of reach: it holds for
+        // this run, and is taken back the same way.
+        storeBroken = true;
+        yield* registry.connectWithoutEncryption(id);
+        expect(yield* stored).toBeUndefined();
+        expect(sessionMode.chosen(id)).toBe("tunnel.example.test:443");
+        yield* registry.stopConnectingWithoutEncryption(id);
+        expect(sessionMode.chosen(id)).toBeUndefined();
+      }).pipe(Effect.provide(Layer.provideMerge(harness.layer, layerE2e)), Effect.scoped);
     }),
   );
 

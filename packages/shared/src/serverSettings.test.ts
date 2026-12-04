@@ -85,12 +85,13 @@ describe("account tip dismissal commands", () => {
     expect("dismissAccountTipForThread" in repeated).toBe(false);
   });
 
-  it("keeps a closed tip dismissed after 200 other chats", () => {
-    let settings = DEFAULT_SERVER_SETTINGS;
-    for (let i = 0; i <= 200; i++) {
-      settings = applyServerSettingsPatch(settings, { dismissAccountTipForThread: `thread-${i}` });
-    }
-    expect(settings.accountTipDismissedThreads).toContain("thread-0");
+  it("keeps old legacy dismissals after adding a chat beyond the previous cap", () => {
+    const previous = Array.from({ length: 2_000 }, (_, i) => `thread-${i}`);
+    const settings = applyServerSettingsPatch(
+      { ...DEFAULT_SERVER_SETTINGS, accountTipDismissedThreads: previous },
+      { dismissAccountTipForThread: "new-chat" },
+    );
+    expect(settings.accountTipDismissedThreads).toEqual([...previous, "new-chat"]);
   });
 });
 

@@ -15,13 +15,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import type * as Rpc from "effect/rpc/Rpc";
 import * as RpcClient from "effect/rpc/RpcClient";
@@ -29,7 +30,13 @@ import * as RpcClientError from "effect/rpc/RpcClientError";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 import { makeE2eRpcSocket } from "@t3tools/shared/e2e/client/rpcSocket";
+import type { SessionCredential } from "@t3tools/shared/e2e/client/socket";
 
+import {
+  bootstrapFramePayloadsOf,
+  gateSocketReader,
+  makeBootstrapProtocolAdapter,
+} from "./bootstrapProtocol.ts";
 import { inflatingJson, withMessageCompression } from "./messageCompression.ts";
 import { E2eClient } from "../e2e/client.ts";
 import { e2eConnectionError } from "../e2e/failures.ts";
@@ -39,7 +46,11 @@ import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "./protocol.ts
 import { ConnectionTimings } from "../connection/timings.ts";
 import { NetworkTiming, RequestProgress, makeNetworkTiming } from "../connection/networkTiming.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
-import type { ConnectionAttemptError, PreparedConnection } from "../connection/model.ts";
+import type {
+  ConnectionAttemptError,
+  PreparedConnection,
+  SessionModeLogin,
+} from "../connection/model.ts";
 import {
   ConnectionBlockedError,
   ConnectionTransientError as ConnectionTransientErrorClass,
@@ -49,12 +60,89 @@ import {
   type ServerConfigProjection,
   withoutEnvironmentThemes,
 } from "../state/serverConfigProjection.ts";
+import { orchestrationProtocolCompatibilityError } from "../connection/compatibility.ts";
 import { environmentMismatchError } from "../connection/errors.ts";
 import { markLoad } from "../loadMarks.ts";
 import * as Persistence from "../platform/persistence.ts";
 
+/** A session-mode login for the shared client: its proof is made for the handshake it is given. */
+const sessionLogin =
+  (login: SessionModeLogin) =>
+  (handshake: string): Promise<SessionCredential> =>
+    Effect.runPromise(login.prove(handshake)).then((dpop) => ({
+      url: login.url,
+      ...(login.authorization === undefined ? {} : { authorization: login.authorization }),
+      dpop,
+    }));
+
+/**
+ * @public
+ * Whether this platform's WebSocket can send headers on the upgrade. A browser's
+ * cannot, so it authenticates with a ticket in the socket URL instead.
+ */
+export class WebSocketUpgradeHeaders extends Context.Reference<boolean>(
+  "@t3tools/client-runtime/rpc/session/WebSocketUpgradeHeaders",
+  { defaultValue: () => false },
+) {}
+
+/** A platform socket that keeps the HTTP status of a refused upgrade, which a browser's hides. */
+export interface WebSocketWithUpgradeStatus extends Socket.WebSocketLike {
+  readonly upgradeStatus?: number | undefined;
+}
+
+/**
+ * @public
+ * Told when a header-authorized socket passed validation, so a platform can open the same
+ * socket before its app code loads at the next launch. `socketUrl` is the URL the socket used.
+ */
+export class HeaderSocketValidated extends Context.Reference<
+  (input: {
+    readonly prepared: PreparedConnection;
+    readonly socketUrl: string;
+  }) => Effect.Effect<void>
+>("@t3tools/client-runtime/rpc/session/HeaderSocketValidated", {
+  defaultValue: () => () => Effect.void,
+}) {}
+
+/**
+ * @public
+ * Optional persistent SHA-256 digest cache for `ServerConfig` snapshots so cold starts
+ * can send `knownConfigDigest` on RTT #1 before SQLite cache hydration finishes.
+ */
+export interface ServerConfigDigestCacheService {
+  readonly getSync: (environmentId: EnvironmentId) => string | undefined;
+  readonly set: (environmentId: EnvironmentId, digest: string) => void;
+}
+
+export class ServerConfigDigestCache extends Context.Reference<ServerConfigDigestCacheService>(
+  "@t3tools/client-runtime/rpc/session/ServerConfigDigestCache",
+  {
+    defaultValue: () => ({
+      getSync: () => undefined,
+      set: () => {},
+    }),
+  },
+) {}
+
+/** @public The URL a session's socket dials for a prepared connection. */
+export function sessionSocketUrl(
+  preparedSocketUrl: string,
+  options?: { readonly messageCompression?: boolean },
+): string {
+  return options?.messageCompression === true
+    ? withMessageCompression(preparedSocketUrl)
+    : preparedSocketUrl;
+}
+
+const upgradeStatusOf = (socket: Socket.WebSocketLike | undefined) =>
+  socket !== undefined && "upgradeStatus" in socket && typeof socket.upgradeStatus === "number"
+    ? socket.upgradeStatus
+    : undefined;
+
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
+  /** The exact URL dialed by this session's socket (including compression params when enabled). */
+  readonly socketUrl?: string;
   readonly initialConfig: Effect.Effect<ServerConfig, ConnectionAttemptError>;
   /** Replays snapshots from the session's existing config stream. */
   readonly configSnapshots?: Stream.Stream<ServerConfig>;
@@ -75,6 +163,10 @@ export interface RpcSession {
   readonly receivedAt?: Effect.Effect<bigint>;
   /** RPC response progress, including compressed parts, excluding control frames. */
   readonly rpcReceivedAt?: Effect.Effect<bigint>;
+  /** Inbound WebSocket message frames delivered on this session's socket. */
+  readonly inboundFrames?: Effect.Effect<number>;
+  /** Whether a request has been sent on this socket without any subsequent inbound frame. */
+  readonly awaitingReply?: Effect.Effect<boolean>;
   readonly responseTimeoutMs?: (minimumMs: number) => Effect.Effect<number>;
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
@@ -210,6 +302,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   const e2e = yield* Effect.serviceOption(E2eClient);
   const timings = yield* ConnectionTimings;
   const sharedTiming = yield* Effect.serviceOption(NetworkTiming);
+  const digestCache = yield* ServerConfigDigestCache;
   const serverConfigInput: ServerConfigSubscriptionInput = {
     ...(options.environmentThemes === true ? { environmentThemes: true } : {}),
     ...(options.chatTabs === true ? { chatTabs: true } : {}),
@@ -219,6 +312,11 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   };
   // The providers each environment's last session received, catalogs included.
   const heldProviders = new Map<EnvironmentId, ReadonlyArray<ServerProvider>>();
+  // In-memory ServerConfig + SHA-256 digest per environment for zero-I/O warm-resume `snapshotUnchanged`.
+  const cachedConfigs = new Map<
+    EnvironmentId,
+    { readonly config: ServerConfig; readonly digest: string }
+  >();
   const cache = yield* Effect.serviceOption(Persistence.EnvironmentCacheStore);
   const loadHeldProviders = (environmentId: EnvironmentId) => {
     if (options.heldCatalogs !== true || options.compactProviders !== true) {
@@ -336,6 +434,60 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     // Set when the socket closes because the server stopped answering, so the failure says so
     // instead of looking like the server closed the connection.
     const pingTimedOut = yield* Ref.make(false);
+    let socket: Socket.WebSocketLike | undefined;
+    let inboundFrames = 0;
+    let awaitingReply = false;
+    const sessionScope = yield* Scope.Scope;
+    const readerReadyLatch = Latch.makeUnsafe(false);
+    const socketCreated = Deferred.makeUnsafe<void>();
+    let registerBootstrapFrames:
+      | ((payloads: ReadonlyArray<string> | undefined) => void)
+      | undefined;
+    let socketWasCreated = false;
+    let pendingBootstrapPayloads: ReadonlyArray<string> | undefined;
+    const refusedUpgrade = (wasConnected: boolean) => {
+      const httpStatus =
+        connection.socketHeaders === undefined || wasConnected
+          ? undefined
+          : upgradeStatusOf(socket);
+      return httpStatus === undefined ? {} : { httpStatus };
+    };
+    const countMessage = () => {
+      inboundFrames += 1;
+      awaitingReply = false;
+    };
+    const countingWebSocketConstructor: typeof webSocketConstructor = (url, wsOptions) => {
+      try {
+        const opened = webSocketConstructor(url, wsOptions);
+        socket = opened;
+        socketWasCreated = true;
+        const payloads = bootstrapFramePayloadsOf(opened);
+        if (registerBootstrapFrames !== undefined) {
+          registerBootstrapFrames(payloads);
+        } else {
+          pendingBootstrapPayloads = payloads;
+        }
+        if (payloads === undefined) {
+          opened.addEventListener("message", countMessage);
+        } else {
+          // Defer attaching the frame counter until Socket.fromWebSocket attaches its message
+          // listener so an early-claimed socket cannot flush buffered frames before the reader
+          // subscribes.
+          const originalAddEventListener = opened.addEventListener.bind(opened);
+          let countingAttached = false;
+          opened.addEventListener = (type, listener, listenerOptions) => {
+            if (type === "message" && !countingAttached) {
+              countingAttached = true;
+              originalAddEventListener("message", countMessage);
+            }
+            return originalAddEventListener(type, listener, listenerOptions);
+          };
+        }
+        return opened;
+      } finally {
+        Deferred.doneUnsafe(socketCreated, Exit.void);
+      }
+    };
     const hooks = RpcClient.ConnectionHooks.of({
       onConnect: Effect.gen(function* () {
         const openedAt = yield* Clock.monotonicTimeNanos;
@@ -360,6 +512,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                       ? `${connection.label} stopped responding.`
                       : `${connection.label} disconnected.`
                 }${networkHint}`,
+                ...refusedUpgrade(wasConnected),
               }),
           ),
         ),
@@ -369,6 +522,9 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const openTimeout = timeoutMs(
       Duration.toMillis(Duration.fromInputUnsafe(timings.socketOpenTimeout)),
     );
+    const socketUrl = encrypted
+      ? connection.socketUrl
+      : sessionSocketUrl(connection.socketUrl, options);
     const layerSocket =
       encrypted && Option.isSome(e2e)
         ? Layer.effect(
@@ -385,12 +541,18 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               client: e2e.value.platform.client,
               ...(e2e.value.platform.textCodec ? { textCodec: e2e.value.platform.textCodec } : {}),
               inflateRpc: inflateRpcBounded,
+              // Session mode: this route's login rides inside the handshake, proved for it.
+              ...(connection.session === undefined
+                ? {}
+                : { session: sessionLogin(connection.session) }),
               // The supervisor owns reconnects.
               retryDelay: () => undefined,
               openTimeout,
               // §5.7: each ciphertext record feeds the watchdog before it is decrypted.
               onActivity: () => {
                 receivedAt = clock.monotonicTimeNanosUnsafe();
+                inboundFrames += 1;
+                awaitingReply = false;
                 progress?.received();
               },
               onEvent: (event) => {
@@ -402,25 +564,84 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
                 }
               },
               onEnd: (outcome) => {
-                e2eFailure = e2eConnectionError(outcome, connection.label) ?? undefined;
+                const login = connection.session !== undefined;
+                if (login) e2e.value.sessionMode.ended(connection.environmentId, outcome);
+                e2eFailure = e2eConnectionError(outcome, connection.label, { login }) ?? undefined;
                 e2e.value.sessions.ended(connection.environmentId, e2eFailure, e2eSession);
               },
             }),
           )
-        : Socket.layerWebSocket(
-            options.messageCompression === true
-              ? withMessageCompression(connection.socketUrl)
-              : connection.socketUrl,
-            { openTimeout },
-          ).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)));
+        : Layer.effect(
+            Socket.Socket,
+            Effect.map(Effect.service(Socket.Socket), (rawSocket) =>
+              gateSocketReader(rawSocket, readerReadyLatch),
+            ),
+          ).pipe(
+            Layer.provide(
+              Socket.layerWebSocket(socketUrl, {
+                openTimeout,
+                ...(connection.socketHeaders === undefined
+                  ? {}
+                  : { headers: connection.socketHeaders }),
+              }),
+            ),
+            Layer.provide(Layer.succeed(Socket.WebSocketConstructor, countingWebSocketConstructor)),
+          );
     const layerProtocol = Layer.effect(
       RpcClient.Protocol,
-      RpcClient.makeProtocolSocket({
-        // Keep sending pings; the monotonic watchdog below owns the adaptive
-        // receive deadline, including bytes that do not yet decode into an RPC.
-        pingTimeout: Duration.infinity,
-        retryTransientErrors: false,
-        retryPolicy: Schedule.recurs(0),
+      Effect.gen(function* () {
+        const baseProtocol = yield* RpcClient.makeProtocolSocket({
+          // Keep sending pings; the monotonic watchdog below owns the adaptive
+          // receive deadline, including bytes that do not yet decode into an RPC.
+          pingTimeout: Duration.infinity,
+          retryTransientErrors: false,
+          retryPolicy: Schedule.recurs(0),
+        });
+        // Teardown sends an interrupt per open stream, and a write to a closed
+        // socket waits out the client's 1s interrupt timeout before reconnecting.
+        // Requests still go through, so they fail with the protocol error.
+        const guardedProtocol: RpcClient.Protocol["Service"] = {
+          ...baseProtocol,
+          send: (clientId, request, transferables) =>
+            request._tag === "Request" || !Deferred.isDoneUnsafe(disconnected)
+              ? baseProtocol.send(clientId, request, transferables)
+              : Effect.void,
+        };
+        if (encrypted) {
+          return {
+            ...guardedProtocol,
+            send: (clientId, request, transferables) =>
+              request._tag === "Request"
+                ? Effect.sync(() => {
+                    awaitingReply = true;
+                  }).pipe(Effect.andThen(guardedProtocol.send(clientId, request, transferables)))
+                : guardedProtocol.send(clientId, request, transferables),
+          };
+        }
+        const adapter = yield* makeBootstrapProtocolAdapter({
+          protocol: guardedProtocol,
+          scope: sessionScope,
+          readerReadyLatch,
+          awaitSocketCreated: Deferred.await(socketCreated),
+          onReplayedFrame: () => {
+            inboundFrames += 1;
+            awaitingReply = false;
+          },
+        });
+        registerBootstrapFrames = adapter.registerSentFrames;
+        if (socketWasCreated) {
+          adapter.registerSentFrames(pendingBootstrapPayloads);
+          pendingBootstrapPayloads = undefined;
+        }
+        return {
+          ...adapter.protocol,
+          send: Effect.fnUntraced(function* (clientId, request, transferables) {
+            if (request._tag === "Request") {
+              awaitingReply = true;
+            }
+            return yield* adapter.protocol.send(clientId, request, transferables);
+          }),
+        };
       }),
     ).pipe(
       Layer.provide(
@@ -477,9 +698,43 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       reason: "remote-unavailable",
       detail: `${connection.label} config subscription ended.`,
     });
-    const held = yield* loadHeldProviders(connection.environmentId);
+    const bootCursorStore = yield* Persistence.BootSyncCursorStore;
+    const ramCached = cachedConfigs.get(connection.environmentId);
+    const knownConfigDigest =
+      ramCached?.digest ??
+      digestCache.getSync(connection.environmentId) ??
+      bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest;
+    // Avoid blocking subscribeServerConfig on disk loadServerConfig when a knownConfigDigest
+    // is already available synchronously; if the server answers with snapshotUnchanged: true
+    // we hydrate lazily from RAM or cache (falling back to serverGetConfig if cache is missing).
+    const held =
+      knownConfigDigest !== undefined
+        ? options.compactProviders === true && options.heldCatalogs === true
+          ? (ramCached?.config.providers ?? heldProviders.get(connection.environmentId))
+          : undefined
+        : yield* loadHeldProviders(connection.environmentId);
+    const persistConfigDigest = (config: ServerConfig, digest: string | undefined) => {
+      if (digest === undefined || config.environment.environmentId !== connection.environmentId) {
+        return Effect.void;
+      }
+      cachedConfigs.set(connection.environmentId, {
+        config: withoutEnvironmentThemes(config),
+        digest,
+      });
+      if (digestCache.getSync(connection.environmentId) !== digest) {
+        digestCache.set(connection.environmentId, digest);
+      }
+      // Skip the mirror cursor write when ServerConfigDigestCache shares the same backing store.
+      if (bootCursorStore.readSync(connection.environmentId)?.serverConfigDigest === digest) {
+        return Effect.void;
+      }
+      return bootCursorStore
+        .save(connection.environmentId, { serverConfigDigest: digest })
+        .pipe(Effect.ignore);
+    };
     const serverConfigSource = protocolClient[WS_METHODS.subscribeServerConfig]({
       ...withCatalogReuse(serverConfigInput),
+      ...(knownConfigDigest === undefined ? {} : { knownConfigDigest }),
       ...(held === undefined
         ? {}
         : {
@@ -490,11 +745,35 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     }).pipe(
       Stream.runForEach((wireEvent) =>
         Effect.gen(function* () {
+          let effectiveEvent = wireEvent;
+          let cachedBase: ServerConfig | undefined = ramCached?.config;
+          if (wireEvent.type === "snapshot" && wireEvent.snapshotUnchanged === true) {
+            if (cachedBase === undefined && Option.isSome(cache)) {
+              cachedBase = Option.getOrUndefined(
+                yield* cache.value
+                  .loadServerConfig(connection.environmentId)
+                  .pipe(Effect.orElseSucceed(() => Option.none<ServerConfig>())),
+              );
+            }
+            if (cachedBase === undefined) {
+              // Cache was evicted out-of-band after digest matched; fetch one full config snapshot.
+              const fullConfig = yield* protocolClient[WS_METHODS.serverGetConfig]({});
+              effectiveEvent = {
+                version: 1,
+                type: "snapshot",
+                config: fullConfig,
+                ...(wireEvent.configDigest === undefined
+                  ? {}
+                  : { configDigest: wireEvent.configDigest }),
+              };
+            }
+          }
           const buffered = yield* Ref.modify(serverConfigState, (current) => {
             const projection = applyServerConfigProjection(
               Option.map(current, (state) => state.projection),
-              wireEvent,
+              effectiveEvent,
               held,
+              cachedBase,
             );
             if (Option.isNone(projection)) {
               return [Option.none<BufferedServerConfigEvent>(), current] as const;
@@ -530,15 +809,21 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           if (Option.isSome(buffered)) {
             const { config } = buffered.value.replay.projection;
             if (
-              held !== undefined &&
+              options.compactProviders === true &&
+              options.heldCatalogs === true &&
               config.environment.environmentId === connection.environmentId
             ) {
               heldProviders.set(connection.environmentId, config.providers);
+            }
+            const eventDigest = "configDigest" in wireEvent ? wireEvent.configDigest : undefined;
+            if (eventDigest !== undefined) {
+              yield* persistConfigDigest(config, eventDigest);
             }
             yield* PubSub.publish(serverConfigUpdates, buffered.value);
             if (buffered.value.event.type === "snapshot") {
               markLoad("config.snapshot", {
                 providers: buffered.value.event.config.providers.length,
+                unchanged: wireEvent.type === "snapshot" && wireEvent.snapshotUnchanged === true,
               });
               yield* Deferred.succeed(initialConfigDeferred, buffered.value.event.config);
             } else if (buffered.value.event.type === "providerStatuses") {
@@ -566,7 +851,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         ]).pipe(Effect.asVoid);
       }),
     );
-    yield* serverConfigSource.pipe(Effect.forkScoped);
+    yield* serverConfigSource.pipe(Effect.forkScoped({ startImmediately: true }));
     const initialConfig = Effect.raceFirst(
       Deferred.await(initialConfigDeferred),
       Deferred.await(serverConfigExit).pipe(
@@ -582,6 +867,18 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
             actual: config.environment.environmentId,
           }),
       ),
+      Effect.flatMap((config) => {
+        // When upgrade-header auth skipped GET /.well-known/t3/environment on TLS/loopback,
+        // the socket's first ServerConfig carries the environment descriptor to check compatibility.
+        const compatibilityError =
+          connection.skipDescriptor === true &&
+          config.environment.orchestrationProtocolVersion !== undefined
+            ? orchestrationProtocolCompatibilityError(config.environment)
+            : null;
+        return compatibilityError !== null
+          ? Effect.fail(compatibilityError)
+          : Effect.succeed(config);
+      }),
       Effect.withSpan("environment.initialSync"),
     );
     const serverConfigEvents = Stream.unwrap(
@@ -670,6 +967,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     return {
       client: { ...protocolClient, [WS_METHODS.subscribeServerConfig]: subscribeRawServerConfig },
+      socketUrl,
       initialConfig,
       configSnapshots: serverConfigEvents.pipe(
         Stream.filter((event) => event.type === "snapshot"),
@@ -686,6 +984,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       pingRoundTrip: Effect.sync(() => pingRoundTrip),
       receivedAt: Effect.sync(() => receivedAt),
       rpcReceivedAt: Effect.sync(() => rpcReceivedAt),
+      inboundFrames: Effect.sync(() => inboundFrames),
+      awaitingReply: Effect.sync(() => awaitingReply),
       responseTimeoutMs: (minimumMs) => Effect.sync(() => timeoutMs(minimumMs)),
       probe,
       closed: Effect.raceFirst(

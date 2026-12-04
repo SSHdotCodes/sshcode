@@ -24,8 +24,13 @@
  * updates has no matching T3 surface and is ignored.
  */
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { AgentScope } from "@t3tools/shared/AgentScope";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { agentExitWasSigkill, AgentScope } from "@t3tools/shared/AgentScope";
+import { supportedPiThinkingLevelsFromModel } from "./thinkingCapabilities.ts";
+import {
+  thinkingLevelCandidates,
+  thinkingFallbackNotice,
+  getModelSelectionStringOptionValue,
+} from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as Predicate from "effect/Predicate";
@@ -640,8 +645,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       });
       // Finalizers run in reverse order: reap detached work after terminating Pi.
       const scopeUnit = scopedLaunch.unit;
+      let agentWasKilled = false;
       const stopScope =
-        scopeUnit === undefined ? Effect.void : yield* Effect.cached(agentScope.stop(scopeUnit));
+        scopeUnit === undefined
+          ? Effect.void
+          : yield* Effect.cached(Effect.suspend(() => agentScope.stop(scopeUnit, agentWasKilled)));
       yield* Effect.addFinalizer(() => stopScope);
       let stepPlanMode: boolean | undefined;
       const connection: PiRpcConnection = yield* makePiRpcConnection({
@@ -663,7 +671,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Detached children can keep stdout open after Pi exits.
       if (scopeUnit !== undefined) {
         yield* connection.exited.pipe(
-          Effect.matchEffect({ onFailure: () => stopScope, onSuccess: () => stopScope }),
+          Effect.matchEffect({
+            onFailure: (error) => {
+              agentWasKilled = agentExitWasSigkill(error.cause);
+              return stopScope;
+            },
+            onSuccess: () => stopScope,
+          }),
           Effect.forkIn(scope),
         );
       }
@@ -722,6 +736,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }),
       );
       let appliedModel: string | null = null;
+      let thinkingModel: unknown;
+      const reportedEfforts = new Set<string>();
       let appliedThinking: string | null = null;
       /** Last thread title synced into pi's session name (`/resume` listing). */
       let appliedSessionName: string | null = null;
@@ -747,6 +763,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let baselineThinking: string | null = null;
       /** Context window of the model Pi currently runs, from get_state and set_model. */
       let contextWindow: number | null = null;
+      const listedModels = new Map<string, unknown>();
       const modelContextWindows = new Map<string, number>();
       let modelsDiscovered = false;
       // Prompt responses carry no id. Keep their session-wide send order and
@@ -1398,7 +1415,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               : finished
                 ? "completed"
                 : "running";
-          const outputText = piSubagentOutput(result);
+          const outputText = piSubagentOutput(result, finished);
           const progress =
             !finished && outputText.length > 0 ? { progress: outputText.slice(0, 200) } : {};
           const resultText = finished && outputText.length > 0 ? outputText.slice(0, 10_000) : null;
@@ -2826,11 +2843,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           );
           const models = recordField(modelsData, "models");
           if (Array.isArray(models)) {
-            for (const model of models) rememberModelContextWindow(model);
+            for (const model of models) {
+              rememberModelContextWindow(model);
+              listedModels.set(
+                `${recordString(model, "provider")}/${recordString(model, "id")}`,
+                model,
+              );
+            }
             modelsDiscovered = true;
           }
         }
-        contextWindow = rememberModelContextWindow(recordField(stateData, "model"));
+        thinkingModel = recordField(stateData, "model");
+        contextWindow = rememberModelContextWindow(thinkingModel);
         // Each baseline is captured independently, and only while nothing has
         // been applied yet, so a `get_state` that arrives after our own
         // selection cannot record that selection as Pi's default.
@@ -2916,6 +2940,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (modelCached || (thinking !== undefined && thinking === appliedThinking)) {
           const state = yield* request({ type: "get_state" });
           const stateModel = recordField(state, "model");
+          thinkingModel = stateModel;
           const piModel = `${recordString(stateModel, "provider")}/${recordString(stateModel, "id")}`;
           modelDrifted = modelCached && piModel !== appliedModel;
           appliedThinking = recordString(state, "thinkingLevel") ?? null;
@@ -2923,10 +2948,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         if (modelSelection.model === PI_INHERIT_MODEL_SLUG) {
           // Returning to "Pi default" after an explicit pick has to replay the
           // captured baseline, otherwise Pi stays on the last model applied.
-          if (appliedModel !== null && baselineModel !== null) {
-            const restoredModel = yield* request({ type: "set_model", ...baselineModel });
+          const restore = baselineModel;
+          const restoringModel = appliedModel !== null && restore !== null;
+          if (restoringModel) {
+            const restoredModel = yield* request({ type: "set_model", ...restore });
+            thinkingModel =
+              restoredModel ?? listedModels.get(`${restore.provider}/${restore.modelId}`);
             contextWindow = rememberModelContextWindow(restoredModel);
             appliedModel = null;
+            appliedThinking = null;
             const updatedAt = yield* DateTime.now;
             sessionEntity = { ...sessionEntity, model: PI_INHERIT_MODEL_SLUG, updatedAt };
             yield* emit({
@@ -2940,11 +2970,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           // instead of silently keeping the effort a previous pick applied.
           if (
             thinking === undefined &&
-            appliedThinking !== null &&
             baselineThinking !== null &&
-            appliedThinking !== baselineThinking
+            (restoringModel || (appliedThinking !== null && appliedThinking !== baselineThinking))
           ) {
-            yield* request({ type: "set_thinking_level", level: baselineThinking });
+            yield* request({ type: "set_thinking_level", level: baselineThinking }).pipe(
+              Effect.catchTags({ PiRpcError: () => Effect.void }),
+            );
             appliedThinking = null;
           }
         } else if (modelDrifted || modelSelection.model !== appliedModel) {
@@ -2962,7 +2993,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             provider: parsed.provider,
             modelId: parsed.modelId,
           });
+          thinkingModel =
+            typeof recordField(selectedModel, "reasoning") === "boolean"
+              ? selectedModel
+              : listedModels.get(`${parsed.provider}/${parsed.modelId}`);
           contextWindow = rememberModelContextWindow(selectedModel);
+          // Pi can reset thinking when changing models, even when the saved
+          // level for the new model matches what the previous model used.
+          appliedThinking = null;
           appliedModel = modelSelection.model;
           const updatedAt = yield* DateTime.now;
           sessionEntity = { ...sessionEntity, model: modelSelection.model, updatedAt };
@@ -2972,14 +3010,30 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             providerSession: sessionEntity,
           });
         }
-        if (
-          thinking !== undefined &&
-          thinking !== appliedThinking &&
-          PI_THINKING_LEVELS.has(thinking)
-        ) {
-          yield* request({ type: "set_thinking_level", level: thinking });
-          appliedThinking = thinking;
+        if (thinking === undefined) return;
+        const reasoning = recordField(thinkingModel, "reasoning");
+        const known = typeof reasoning === "boolean";
+        const offered =
+          reasoning === false ? ["off"] : supportedPiThinkingLevelsFromModel(thinkingModel);
+        const candidates = known
+          ? thinkingLevelCandidates(thinking, offered)
+          : PI_THINKING_LEVELS.has(thinking)
+            ? [thinking]
+            : [];
+        for (const level of candidates) {
+          if (level !== appliedThinking) {
+            const accepted = yield* request({ type: "set_thinking_level", level }).pipe(
+              Effect.as(true),
+              Effect.catchTags({ PiRpcError: () => Effect.succeed(false) }),
+            );
+            if (!accepted) continue;
+            appliedThinking = level;
+          }
+          return level === thinking
+            ? undefined
+            : thinkingFallbackNotice(thinking, level, flavor.label);
         }
+        if (known) return thinkingFallbackNotice(thinking, undefined, flavor.label);
       });
 
       const resolvePromptPayload = Effect.fnUntraced(function* (
@@ -3088,8 +3142,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
+            const notice = continuation
+              ? undefined
+              : yield* applySelection(turnInput.modelSelection);
             if (!continuation) {
-              yield* applySelection(turnInput.modelSelection);
               if (stepCode) {
                 const plan = turnInput.runtimePolicy.interactionMode === "plan";
                 if (plan !== stepPlanMode) {
@@ -3237,6 +3293,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 threadId: turnInput.threadId,
                 providerTurn,
               });
+              if (notice && !reportedEfforts.has(notice)) {
+                const id = `${syntheticNativeTurnId}:thinking-fallback`;
+                yield* emitItemNode(activeTurn, id, "system", "completed", startedAt, startedAt);
+                yield* emit({
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    ...baseItemFields(activeTurn, id, startedAt, startedAt),
+                    type: "system_notice",
+                    title: null,
+                    status: "completed",
+                    completedAt: startedAt,
+                    message: notice,
+                  },
+                });
+                reportedEfforts.add(notice);
+              }
               yield* updateProviderThread(state, {
                 status: "active",
                 firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
@@ -3927,20 +4000,29 @@ function piBoundaryEntryId(boundary: OrchestrationV2ProviderTurn | undefined) {
   return ref.nativeId;
 }
 
+/** Pi's note when a subagent starts a session under its given id: startup chatter, never a failure. */
+const PI_NEW_SESSION_NOTICE =
+  /^Warning: No project session found with id '[^'\n]*'; creating a new session with that id\.\n?/gm;
+
 /**
  * Human-readable output for one subagent-extension task result: the last
- * assistant text from its transcript, or the error/stderr when it failed.
+ * assistant text from its transcript, or the error/stderr once it failed.
+ * Step Code's extension reports `exitCode: -1` while a task still runs, so an
+ * exit code counts only after the task finished.
  */
-function piSubagentOutput(result: unknown): string {
+function piSubagentOutput(result: unknown, finished: boolean): string {
   const stopReason = recordString(result, "stopReason");
   const failed =
-    (recordNumber(result, "exitCode") ?? 0) !== 0 ||
-    stopReason === "error" ||
-    stopReason === "aborted";
+    finished &&
+    ((recordNumber(result, "exitCode") ?? 0) !== 0 ||
+      stopReason === "error" ||
+      stopReason === "aborted");
   if (failed) {
     // Falsy fallback, not `??`: an empty `errorMessage` must not suppress a
     // non-empty `stderr`, which is often the only description of the failure.
-    const failure = recordString(result, "errorMessage") || recordString(result, "stderr");
+    const failure =
+      recordString(result, "errorMessage") ||
+      recordString(result, "stderr")?.replace(PI_NEW_SESSION_NOTICE, "").trim();
     if (failure !== undefined && failure.length > 0) return failure;
   }
   const messages = recordField(result, "messages");

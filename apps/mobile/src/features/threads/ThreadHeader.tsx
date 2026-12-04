@@ -91,7 +91,7 @@ export function ThreadHeader(
     if (archiveChat !== undefined)
       items.push({
         id: "archive-chat",
-        title: "Archive chat",
+        title: "Archive",
         icon: "archivebox",
         onPress: archiveChat,
       });

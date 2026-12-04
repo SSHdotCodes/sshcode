@@ -1,0 +1,53 @@
+/**
+ * This client's side of end-to-end encryption: where its keys live, its crypto and its socket.
+ * Provided once in the app runtime, so the connection layer and `environmentFetch` share one
+ * set of sessions. The desktop renderer is this same code.
+ */
+import { createBrowserTrustStore } from "@t3tools/client-runtime/e2e/browserStore";
+import { E2eClient, layer as layerE2eClient } from "@t3tools/client-runtime/e2e/client";
+import type { E2ePlatform } from "@t3tools/client-runtime/e2e/client";
+import { wireFromWebSocket } from "@t3tools/shared/e2e/client/rpcSocket";
+import type { NoisePrimitives } from "@t3tools/shared/e2e/primitives";
+import { webCryptoNoisePrimitives } from "@t3tools/shared/e2e/webCrypto";
+import * as Layer from "effect/Layer";
+
+function primitives(): NoisePrimitives | undefined {
+  try {
+    return webCryptoNoisePrimitives();
+  } catch {
+    // Not a secure context (plain http on a LAN address): no encrypted connections here.
+    return undefined;
+  }
+}
+
+/**
+ * The browser's platform, or undefined where it cannot keep keys at all (no IndexedDB, Web
+ * Locks or BroadcastChannel). Without it every connection is made as before.
+ */
+export function browserE2ePlatform(input: {
+  readonly desktop: boolean;
+  readonly appVersion: string;
+}): E2ePlatform | undefined {
+  let trust: E2ePlatform["trust"];
+  try {
+    trust = createBrowserTrustStore();
+  } catch {
+    return undefined;
+  }
+  return {
+    trust,
+    primitives: primitives(),
+    enrolledAt: () => new Date().toISOString(),
+    // oxlint-disable-next-line t3code/no-plaintext-environment-io -- This is the encrypted socket itself.
+    openSocket: (url) => wireFromWebSocket(new WebSocket(url)),
+    client: { surface: input.desktop ? "desktop" : "web", appVersion: input.appVersion },
+  };
+}
+
+/** `fallbackFetch` serves every URL that is not an encrypted environment's. */
+export function layer(
+  platform: E2ePlatform | undefined,
+  fallbackFetch: typeof globalThis.fetch,
+): Layer.Layer<E2eClient> | Layer.Layer<never> {
+  return platform === undefined ? Layer.empty : layerE2eClient(platform, fallbackFetch);
+}

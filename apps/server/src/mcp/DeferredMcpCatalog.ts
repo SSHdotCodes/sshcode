@@ -17,6 +17,7 @@ import {
 } from "./AgentToolCatalog.ts";
 import { currentAgentToolPolicyState } from "./AgentToolPolicy.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
+import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import { withCompactAgentCatalog } from "./EagerAgentToolCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -225,7 +226,14 @@ export const layerDeferredMcpDispatcher = Layer.effectDiscard(
             ) ?? { subagentsEnabled: () => true };
             const entry = server.tools.find(({ tool }) => tool.name === name);
             const board = Context.getOrUndefined(fiber.context, TeamBoard.TeamBoard);
-            const catalog = agentToolListForScope(settings, scope, chatControls, board?.toolListed);
+            const files = Context.getOrUndefined(fiber.context, ThreadLinkFiles.ThreadLinkFiles);
+            const catalog = agentToolListForScope(
+              settings,
+              scope,
+              chatControls,
+              board?.toolListed,
+              files?.toolListed,
+            );
             if (
               !settings.available ||
               (settings.agentBehavior.tokens !== "low" && !catalog.deferred)

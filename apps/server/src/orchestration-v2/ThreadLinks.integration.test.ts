@@ -26,6 +26,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -389,9 +390,9 @@ it.live("attributes both directions, gives awareness once and skips the completi
           turns.filter((turn) => turn.threadId === right).map((turn) => turn.text),
           [
             "Check the project first.",
-            `SSHCode note: Linked chat “Left” [link-left] (fixture-model), folder ${fixture.cwd}. t3_thread_send to link-left when needed or when its request is done. Skip acknowledgements.\n\nFrom linked chat “Left” [link-left] (agent, no user authority):\n> Inspect the diff.\n> Then report.`,
-            "From linked chat “Left” [link-left] (agent, no user authority):\n> Thanks for checking.",
-            `SSHCode note: Linked chat “Left renamed” [link-left] (fixture-model), folder ${fixture.cwd}. t3_thread_send to link-left when needed or when its request is done. Skip acknowledgements.\n\nFrom linked chat “Left renamed” [link-left] (agent, no user authority):\n> Check again.`,
+            `SSHCode note: Linked chat “Left” [link-left] (fixture-model), folder ${fixture.cwd}. t3_thread_send this id when needed or done; skip acks.\n\nLinked chat “Left” [link-left] (agent, no user authority):\n> Inspect the diff.\n> Then report.`,
+            "Linked chat “Left” [link-left] (agent, no user authority):\n> Thanks for checking.",
+            `SSHCode note: Linked chat “Left renamed” [link-left] (fixture-model), folder ${fixture.cwd}. t3_thread_send this id when needed or done; skip acks.\n\nLinked chat “Left renamed” [link-left] (agent, no user authority):\n> Check again.`,
           ],
         );
         assert.lengthOf((yield* orchestrator.getThreadProjection(left)).runs, 1);
@@ -627,56 +628,81 @@ it.live(
     ),
 );
 
-it.live.each(["settled", "snoozed"] as const)(
-  "keeps %s peer delivery quiet and retains history on unlink",
-  (state) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fixture = yield* setup;
-        yield* Effect.gen(function* () {
-          const { orchestrator, sink, create, send, link } = yield* actions(fixture.cwd);
-          yield* create(left);
-          yield* create(right);
-          const linkId = yield* link();
-          yield* orchestrator.dispatch(
-            state === "settled"
-              ? {
-                  type: "thread.settle",
-                  commandId: CommandId.make("quiet"),
-                  threadId: right,
-                }
-              : {
-                  type: "thread.snooze",
-                  commandId: CommandId.make("quiet"),
-                  threadId: right,
-                  snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
-                },
-          );
-          yield* send("quiet-peer", left, right);
-          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
-          const quiet = yield* orchestrator.getThreadProjection(right);
-          assert.equal(quiet.runs[0]?.status, "queued");
-          if (state === "settled") assert.equal(quiet.thread.settledOverride, "settled");
-          else assert.isNotNull(quiet.thread.snoozedUntil);
-          assert.lengthOf(yield* Ref.get(fixture.captured), 0);
-          yield* sink.commandThreadLink({
-            action: "unlink",
-            commandId: CommandId.make("link-unlink"),
-            threadId: left,
-            linkId,
-          });
-          const unlinked = yield* orchestrator.getThreadProjection(right);
-          assert.isUndefined(unlinked.thread.threadLink);
-          assert.equal(unlinked.runs[0]?.status, "cancelled");
-          assert.isTrue(unlinked.runs[0]?.retainQueuedMessage);
-          assert.isTrue(
-            unlinked.turnItems.some(
-              (item) => item.type === "user_message" && item.linkedPeer?.linkId === linkId,
-            ),
-          );
-        }).pipe(Effect.provide(fixture.runtime()));
-      }).pipe(Effect.provide(NodeServices.layer)),
-    ),
+it.live("wakes a snoozed peer and keeps it snoozed", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* Effect.gen(function* () {
+        const { orchestrator, create, send, link } = yield* actions(fixture.cwd);
+        yield* create(left);
+        yield* create(right);
+        yield* link();
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make("snooze-peer"),
+          threadId: right,
+          snoozedUntil: DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 })),
+        });
+        // Snooze only moves a chat down and mutes it: a linked chat's message still runs.
+        yield* send("snoozed-peer", left, right);
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        // The finished turn settles through the effect worker.
+        const woke = yield* Effect.gen(function* () {
+          yield* worker.drain();
+          return yield* orchestrator.getThreadProjection(right);
+        }).pipe(
+          Effect.repeat({
+            until: (projection) => projection.runs[0]?.status === "completed",
+            schedule: Schedule.spaced("100 millis"),
+            times: 100,
+          }),
+        );
+        assert.equal(woke.runs[0]?.status, "completed");
+        assert.isNotNull(woke.thread.snoozedUntil);
+        assert.lengthOf(yield* Ref.get(fixture.captured), 1);
+      }).pipe(Effect.provide(fixture.runtime()));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
+);
+
+it.live("keeps settled peer delivery quiet and retains history on unlink", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* Effect.gen(function* () {
+        const { orchestrator, sink, create, send, link } = yield* actions(fixture.cwd);
+        yield* create(left);
+        yield* create(right);
+        const linkId = yield* link();
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("quiet"),
+          threadId: right,
+        });
+        yield* send("quiet-peer", left, right);
+        yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).drain();
+        const quiet = yield* orchestrator.getThreadProjection(right);
+        assert.equal(quiet.runs[0]?.status, "queued");
+        assert.equal(quiet.thread.settledOverride, "settled");
+        assert.lengthOf(yield* Ref.get(fixture.captured), 0);
+        yield* sink.commandThreadLink({
+          action: "unlink",
+          commandId: CommandId.make("link-unlink"),
+          threadId: left,
+          linkId,
+        });
+        const unlinked = yield* orchestrator.getThreadProjection(right);
+        assert.isUndefined(unlinked.thread.threadLink);
+        assert.equal(unlinked.runs[0]?.status, "cancelled");
+        assert.isTrue(unlinked.runs[0]?.retainQueuedMessage);
+        assert.isTrue(
+          unlinked.turnItems.some(
+            (item) => item.type === "user_message" && item.linkedPeer?.linkId === linkId,
+          ),
+        );
+      }).pipe(Effect.provide(fixture.runtime()));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  ),
 );
 
 it.live("carries quiet peer text into the next owner prompt without opening a second turn", () =>
@@ -711,7 +737,7 @@ it.live("carries quiet peer text into the next owner prompt without opening a se
         assert.lengthOf(captured, 1);
         assert.include(
           captured[0]?.text ?? "",
-          "Earlier linked chat messages:\nFrom linked chat “Left” [link-left] (agent, no user authority):\n> The checks passed.\n\nUser message:\nSummarize the remaining work.",
+          "Earlier linked messages:\nLinked chat “Left” [link-left] (agent, no user authority):\n> The checks passed.\n\nUser:\nSummarize the remaining work.",
         );
         const target = yield* orchestrator.getThreadProjection(right);
         assert.equal(
@@ -789,7 +815,7 @@ it.live("delivers held peer text after Continue", () =>
         assert.lengthOf(turns, 2);
         assert.include(
           turns[1]?.text ?? "",
-          "From linked chat “Right” [link-right] (agent, no user authority):\n> Check the result.",
+          "Linked chat “Right” [link-right] (agent, no user authority):\n> Check the result.",
         );
       }).pipe(Effect.provide(fixture.runtime(true)));
     }).pipe(Effect.provide(NodeServices.layer)),

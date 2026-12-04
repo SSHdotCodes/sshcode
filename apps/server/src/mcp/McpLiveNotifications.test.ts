@@ -5,6 +5,16 @@ import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as MonitorService from "../monitors/MonitorService.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
+import {
+  linkById,
+  linksOf,
+  prepareThreadLinkAwareness,
+  withThreadLinks,
+} from "../orchestration-v2/ThreadLinks.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerConfig from "../config.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -17,14 +27,20 @@ import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   DEFAULT_SERVER_SETTINGS,
+  CommandId,
   EnvironmentId,
+  EventId,
+  ProjectId,
   ProviderInstanceId,
+  ProviderThreadId,
   ThreadId,
+  type ThreadLink,
   type ServerSettings as ServerSettingsSnapshot,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -58,6 +74,7 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as MergeTaskMcpServiceTestkit from "./MergeTaskMcpService.testkit.ts";
 import * as McpLiveNotifications from "./McpLiveNotifications.ts";
@@ -607,7 +624,7 @@ const makePublishingSettings = Effect.gen(function* () {
   return { service, subscribed };
 });
 
-it.effect("pushes tool list changes to an idle client on the same credential", () =>
+it.effect("tracks live and startup catalogs as linked folders change", () =>
   Effect.gen(function* () {
     const publishing = yield* makePublishingSettings;
     const layerRoutes = McpHttpServer.layer.pipe(
@@ -622,7 +639,12 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
           hasOpenWork: () => false,
         }),
       ),
-      Layer.provide(McpSessionRegistry.layer),
+      Layer.provideMerge(
+        McpSessionRegistry.layer.pipe(
+          Layer.provide(AgentToolPolicy.layerDiscovery),
+          Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, publishing.service)),
+        ),
+      ),
     );
     const context = yield* HttpRouter.serve(layerRoutes, {
       disableListenLog: true,
@@ -640,14 +662,18 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
       Layer.build,
     );
     const live = Context.get(context, McpLiveNotifications.McpLiveNotifications);
+    const registry = Context.get(context, McpSessionRegistry.McpSessionRegistry);
     // Node's server.close waits for every socket. The SDK keeps the idle GET
     // and its POST connections open, so this agent is destroyed before the
     // test scope closes the server.
     const dispatcher = new Agent();
     const address = HttpServer.formatAddress((yield* HttpServer.HttpServer).address);
+    const threadId = ThreadId.make("thread-live-notify");
+    const peerThreadId = ThreadId.make("thread-live-peer");
+    const providerInstanceId = ProviderInstanceId.make("claudeAgent");
     const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
-      threadId: ThreadId.make("thread-live-notify"),
-      providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+      threadId,
+      providerInstanceId,
       capabilities: new Set(["device"]),
     });
     expect(credential).toBeDefined();
@@ -659,10 +685,14 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
       const method = (init?.method ?? "GET").toUpperCase();
       const headers = new Headers(init?.headers);
       const body = typeof init?.body === "string" ? init.body : "";
-      if (method === "POST" && body.includes("tools/list")) {
+      const liveClient = headers.get("authorization") === authorization;
+      if (method === "POST" && liveClient && body.includes("tools/list")) {
         listedAuthorization.push(headers.get("authorization") ?? "");
         listedSessions.push(headers.get("mcp-session-id") ?? "");
       }
+      // The startup-only fixture uses the same POST transport as Pi, which
+      // never opens the idle SSE connection.
+      if (method === "GET" && !liveClient) return new Response(null, { status: 405 });
       // DOM RequestInit marks every field optional, which exactOptionalPropertyTypes
       // will not pass through to undici. The SDK only sets method, headers, body, and signal.
       const response = await undiciFetch(input, {
@@ -737,6 +767,34 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
     const initial = namesOf((yield* Effect.promise(() => client.listTools())).tools);
     expect(initial).toContain("device_screenshot");
     expect(initial).toContain("device_list");
+    expect(initial).not.toContain("t3_link_files");
+    const discovery = credential!.config.toolDiscoveryCatalog!;
+    expect(yield* discovery).not.toContain("t3_link_files");
+
+    const pi = ProviderInstanceId.make("pi");
+    const cachedCredential = yield* registry.issue({
+      threadId: peerThreadId,
+      providerInstanceId: pi,
+    });
+    const connectCached = () =>
+      Effect.acquireRelease(
+        Effect.promise(async () => {
+          const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+            requestInit: {
+              headers: { authorization: cachedCredential.config.authorizationHeader },
+            },
+            fetch: fetchWithMarker,
+          });
+          const cached = new Client({ name: "startup-catalog", version: "1.0.0" });
+          await cached.connect(transport as Transport);
+          return { cached, transport };
+        }),
+        ({ cached }) => Effect.promise(() => cached.close()),
+      );
+    const { cached } = yield* connectCached();
+    expect(namesOf((yield* Effect.promise(() => cached.listTools())).tools)).not.toContain(
+      "t3_link_files",
+    );
 
     yield* publishing.service.updateSettings({
       agentToolPolicy: {
@@ -760,6 +818,140 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
     expect(namesOf((yield* Effect.promise(() => client.listTools())).tools)).toContain(
       "device_screenshot",
     );
+
+    const sink = yield* EventSink.EventSinkV2;
+    const files = yield* ThreadLinkFiles.ThreadLinkFiles;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [threadId, peerThreadId].map((id) => ({
+        id: EventId.make(`create:${id}`),
+        type: "thread.created",
+        threadId: id,
+        occurredAt: now,
+        payload: {
+          id,
+          projectId: ProjectId.make("link-notification-test"),
+          title: id,
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "fixture" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdBy: "user",
+          creationSource: "web",
+          branch: null,
+          worktreePath: process.cwd(),
+          branchPullRequest: null,
+          activeOrderKey: null,
+          activeProviderThreadId: null,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+      })),
+    });
+    yield* sink.commandThreadLink({
+      action: "link",
+      commandId: CommandId.make("live-notify-link"),
+      threadId,
+      peerThreadId,
+      workspaceThreadId: peerThreadId,
+    });
+    expect(yield* awaitChanged).toContain("t3_link_files");
+    expect(files.toolListed(peerThreadId)).toBe(true);
+    expect(yield* discovery).toContain("t3_link_files —");
+    expect(namesOf((yield* Effect.promise(() => cached.listTools())).tools)).not.toContain(
+      "t3_link_files",
+    );
+    expect(yield* cachedCredential.config.toolDiscoveryCatalog!).not.toContain("t3_link_files");
+
+    yield* publishing.service.updateSettings({ agentBehavior: { tokens: "low" } });
+    expect(yield* awaitChanged).toContain("t3_tool");
+    const deferredIndex = () =>
+      Effect.promise(
+        async () =>
+          (await client.listTools()).tools.find((tool) => tool.name === "t3_tool")?.description,
+      );
+    const lookup = () =>
+      Effect.promise(() =>
+        client.callTool({
+          name: "t3_tool",
+          arguments: { name: "t3_link_files" },
+        }),
+      );
+    expect(yield* deferredIndex()).toContain("t3_link_files");
+    expect((yield* lookup()).isError).not.toBe(true);
+
+    const linkId = linksOf(yield* sink.readLinkThread(threadId))[0]!.id;
+    expect(linkById(yield* sink.readLinkThread(peerThreadId), linkId)).toBeDefined();
+    yield* sink.commandThreadLink({
+      action: "unlink",
+      commandId: CommandId.make("live-notify-unlink"),
+      threadId: peerThreadId,
+      linkId,
+    });
+    expect(yield* awaitChanged).toContain("t3_tool");
+    expect(yield* deferredIndex()).not.toContain("t3_link_files");
+    expect((yield* lookup()).isError).toBe(true);
+    expect(files.toolListed(peerThreadId)).toBe(false);
+    const remoteLink: ThreadLink = {
+      id: CommandId.make("remote-folder"),
+      anchorThreadId: peerThreadId,
+      memberIds: [peerThreadId],
+      workspace: { ownerThreadId: null, directory: null },
+      waking: "unlimited",
+      remote: {
+        role: "host",
+        audience: "own",
+        peerName: "Remote peer",
+        peerWorking: false,
+        peerFolder: { label: "remote", access: "read" },
+        policy: { incoming: "deliver", folder: "off", showModel: false },
+        state: "active",
+      },
+    };
+    const thread = withThreadLinks((yield* sink.readLinkThread(peerThreadId))!, [remoteLink]);
+    yield* files.setRemoteAvailable(true);
+    yield* files.remember([thread]);
+
+    const linkNote = Effect.gen(function* () {
+      const access = yield* AgentToolPolicy.remoteLinkFileAccessForThread(peerThreadId, pi);
+      const notes = yield* prepareThreadLinkAwareness(
+        thread,
+        { getThread: () => Effect.die("remote peers do not have a local thread") },
+        ProviderThreadId.make("pi-provider-thread"),
+        access,
+      );
+      return notes[0]?.text;
+    }).pipe(
+      Effect.provideService(McpSessionRegistry.McpSessionRegistry, registry),
+      Effect.provideService(ServerSettings.ServerSettingsService, publishing.service),
+    );
+    expect(yield* linkNote).toContain("t3_thread_send");
+    expect(yield* linkNote).not.toContain("t3_link_files");
+    const { cached: fresh, transport: freshTransport } = yield* connectCached();
+    expect(yield* linkNote).not.toContain("t3_link_files");
+    const cachedIndex = (session: Client) =>
+      Effect.promise(
+        async () =>
+          (await session.listTools()).tools.find((tool) => tool.name === "t3_tool")?.description,
+      );
+    expect(yield* cachedIndex(cached)).not.toContain("t3_link_files");
+    expect(yield* cachedIndex(fresh)).toContain("t3_link_files");
+    expect(yield* linkNote).toContain("Read files: t3_link_files.");
+    yield* files.setRemoteAvailable(false);
+    expect(yield* cachedIndex(fresh)).not.toContain("t3_link_files");
+    yield* files.setRemoteAvailable(true);
+    expect(yield* linkNote).not.toContain("t3_link_files");
+    expect(yield* cachedIndex(fresh)).toContain("t3_link_files");
+    // Short-lived discovery transports can close while the provider keeps the catalog.
+    yield* Effect.promise(() => freshTransport.terminateSession());
+    expect(yield* linkNote).toContain("Read files: t3_link_files.");
     expect(transport.sessionId).toBe(sessionId);
     expect(listedAuthorization.length).toBeGreaterThan(0);
     expect(listedAuthorization.every((header) => header === authorization)).toBe(true);
@@ -771,6 +963,7 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
     });
     expect(yield* live.awaitListenerReleased).toBe(sessionId);
   }).pipe(
+    Effect.scoped,
     Effect.provide(
       Layer.mergeAll(
         NodeHttpServer.layerTest,
@@ -779,7 +972,11 @@ it.effect("pushes tool list changes to an idle client on the same credential", (
         ),
         NodeServices.layer,
         Layer.succeed(HostProcess.Platform, "darwin"),
-      ),
+        EventSink.layer.pipe(
+          Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+          Layer.provide(SqlitePersistence.layerMemory),
+        ),
+      ).pipe(Layer.provideMerge(ThreadLinkFiles.layer)),
     ),
   ),
 );

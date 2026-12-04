@@ -1,12 +1,40 @@
 import * as DateTime from "effect/DateTime";
+import { ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   subagentCardDetail,
   subagentCardElapsed,
+  subagentInlineDetails,
   subagentNotificationPresentation,
 } from "./subagent-card-presentation";
 
 describe("subagent card", () => {
+  it("shows current native subagent output and switches to its final error when it stops", () => {
+    const native = {
+      origin: "provider_native" as const,
+      childThreadId: null,
+      prompt: "Check the build\nInclude the failing target",
+      progress: "Reading the log",
+      result: "Build failed",
+    };
+    expect(subagentInlineDetails({ ...native, status: "running" })).toMatchObject({
+      prompt: native.prompt,
+      label: "Latest output",
+      output: "Reading the log",
+    });
+    expect(subagentInlineDetails({ ...native, status: "failed" })).toMatchObject({
+      label: "Error",
+      output: "Build failed",
+    });
+    expect(
+      subagentInlineDetails({
+        ...native,
+        status: "running",
+        childThreadId: ThreadId.make("child"),
+      }),
+    ).toBeNull();
+  });
+
   it("keeps historical event wording and status separate from live state", () => {
     expect(subagentNotificationPresentation("completed")).toEqual({
       status: "completed",

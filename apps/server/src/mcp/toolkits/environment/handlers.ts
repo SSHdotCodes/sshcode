@@ -5,7 +5,7 @@ import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandE
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { readCaller, unavailable } from "../../threadAccess.ts";
+import { readCaller, refuseRestrictedCaller, unavailable } from "../../threadAccess.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 
 export function preferences(settings: ServerSettings) {
@@ -61,7 +61,12 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       const update = Effect.gen(function* () {
         // The turn may have ended, or the thread's modes changed, while this waited for the lock.
         yield* check;
-        const { settings } = yield* access;
+        const { caller, threads, settings } = yield* access;
+        yield* refuseRestrictedCaller(
+          threads,
+          caller,
+          "A linked chat cannot change environment preferences.",
+        );
         return preferences(
           yield* settings.updateSettings(patch).pipe(Effect.mapError(unavailable)),
         );

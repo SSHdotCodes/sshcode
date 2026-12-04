@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -122,9 +123,13 @@ const MonitorJournalEntry = Schema.Struct({
   persistent: Schema.Boolean,
   restartable: Schema.Boolean,
   silenceMs: Schema.NullOr(Schema.Number),
+  silenceReported: Schema.optional(Schema.Boolean),
   /** The last notification sequence used; a relaunch continues after it, so its ids stay new. */
   sequence: Schema.Number,
   delivered: Schema.Array(Schema.String),
+  lastEvent: Schema.optional(
+    Schema.Struct({ lastEventAt: Schema.String, lastEventSummary: Schema.String }),
+  ),
   job: Schema.optional(DurableJobProcess.DurableJob),
   wakeOn: Schema.optional(Schema.Union([Schema.String, Schema.Literal(false)])),
   requestKey: Schema.optional(Schema.String),
@@ -135,6 +140,10 @@ const MonitorJournalEntry = Schema.Struct({
   /** The overdue wake went out; a restart never repeats it. */
   overdue: Schema.optional(Schema.Boolean),
   errors: Schema.optional(Schema.Array(ErrorLoop.ErrorLoopEntry)),
+  recoveryFailure: Schema.optional(Schema.Boolean),
+  pendingMatches: Schema.optional(
+    Schema.Array(Schema.Struct({ sequence: Schema.Number, detail: Schema.String })),
+  ),
   completion: Schema.optional(
     Schema.Struct({
       summary: Schema.String,
@@ -200,7 +209,7 @@ const make = Effect.gen(function* () {
   const running = new Map<string, RunningMonitor>();
   const startingCwds = new Map<symbol, { cwd: string; threadId: ThreadId }>();
   const pending = new Map<string, ThreadId>();
-  const settled = yield* Queue.unbounded<ThreadId>();
+  const settled = yield* PubSub.unbounded<ThreadId>();
   const eventKey = (event: Pick<MonitorEvent, "monitorId" | "sequence">) =>
     `${event.monitorId}:${event.sequence}`;
   /** Overview lists a monitor that died until the person opens or archives its chat. */
@@ -250,7 +259,7 @@ const make = Effect.gen(function* () {
     [...pending.values()].some((id) => id === threadId) ||
     [...recoverable.values()].some((entry) => entry.threadId === threadId);
   const notifySettled = (threadId: ThreadId) =>
-    hasOpenWork(threadId) ? Effect.void : Queue.offer(settled, threadId).pipe(Effect.asVoid);
+    hasOpenWork(threadId) ? Effect.void : PubSub.publish(settled, threadId).pipe(Effect.asVoid);
   const generations = new Map<ThreadId, number>();
   const requests = new Map<
     string,
@@ -407,6 +416,7 @@ const make = Effect.gen(function* () {
     Effect.forkIn(serviceScope),
   );
   const savedMonitorInfo = (saved: MonitorJournalEntry): MonitorInfo => ({
+    ...saved.lastEvent,
     monitorId: saved.monitorId,
     threadId: saved.threadId,
     description: saved.description,
@@ -433,11 +443,27 @@ const make = Effect.gen(function* () {
               ],
         ),
       ];
-      // The chat list reads these counts: a chat waiting only on its monitors is long-running.
-      publishAppMonitors(entries.map((entry) => entry.threadId));
+      // Shells receive notification summaries. Only the monitor stream carries output.
+      publishAppMonitors(entries);
       return SubscriptionRef.set(roster, entries);
     });
   yield* publishRoster();
+
+  const progressEvent = (description: string, summary: string, detail: string) => {
+    const line =
+      summary === "output" ? detail.trimEnd().split("\n").at(-1)?.trim() || summary : summary;
+    const prefix = description.length < 64 ? `${description}: ` : "";
+    return Effect.map(DateTime.now, (at) => ({
+      lastEventAt: DateTime.formatIso(at),
+      lastEventSummary: `${prefix}${line}`.trim().slice(0, 120).trimEnd(),
+    }));
+  };
+  const updateProgress = (monitorId: string, lastEvent: MonitorJournalEntry["lastEvent"]) => {
+    const entry = running.get(monitorId);
+    if (entry === undefined || lastEvent === undefined) return Effect.void;
+    running.set(monitorId, { ...entry, info: { ...entry.info, ...lastEvent } });
+    return publishRoster();
+  };
 
   const followDurable = (
     saved: MonitorJournalEntry & { readonly job: DurableJobProcess.DurableJob },
@@ -453,6 +479,23 @@ const make = Effect.gen(function* () {
       recoverable.delete(saved.monitorId);
       yield* publishRoster();
       let current = saved;
+      const save = (entry: typeof current, detail?: string) =>
+        retryJobIo(
+          Effect.suspend(() => {
+            // Acknowledgments may arrive while this follower reads the log.
+            const pendingMatches = journal.get(saved.monitorId)?.pendingMatches ?? [];
+            return journalPut(
+              {
+                ...entry,
+                pendingMatches:
+                  detail === undefined || pendingMatches.at(-1)?.sequence === entry.sequence
+                    ? pendingMatches
+                    : [...pendingMatches, { sequence: entry.sequence, detail }],
+              },
+              true,
+            );
+          }),
+        );
       const watch = Effect.gen(function* () {
         let cursor = current.job;
         let lines: string[] = [];
@@ -481,7 +524,9 @@ const make = Effect.gen(function* () {
                 ...(detail ? { detail } : {}),
               },
             };
-            pending.set(eventKey(event), saved.threadId);
+            const key = eventKey(event);
+            if (pending.has(key)) return;
+            pending.set(key, saved.threadId);
             yield* Queue.offer(events, event);
           });
         const emit = (
@@ -491,14 +536,22 @@ const make = Effect.gen(function* () {
           urgent = false,
         ) =>
           Effect.gen(function* () {
+            const terminal =
+              outcome === "completed" || outcome === "failed" || outcome === "cancelled";
+            if (terminal) {
+              const match = journal.get(saved.monitorId)?.pendingMatches?.at(-1)?.detail;
+              if (match !== undefined && !detail.includes(match)) detail += `\n${match}`;
+            }
             current = {
               ...current,
               sequence: current.sequence + 1,
-              ...(outcome === "completed" || outcome === "failed" || outcome === "cancelled"
-                ? { completion: { summary, detail, outcome } }
-                : {}),
+              ...(terminal
+                ? {}
+                : { lastEvent: yield* progressEvent(saved.description, summary, detail) }),
+              ...(terminal ? { completion: { summary, detail, outcome } } : {}),
             };
-            yield* retryJobIo(journalPut(current, true));
+            yield* save(current);
+            if (!terminal) yield* updateProgress(saved.monitorId, current.lastEvent);
             yield* publish(summary, detail, outcome, current.sequence, urgent);
           });
         if (current.completion !== undefined) {
@@ -509,6 +562,9 @@ const make = Effect.gen(function* () {
             current.completion.outcome,
           );
           return;
+        }
+        for (const match of journal.get(saved.monitorId)?.pendingMatches ?? []) {
+          yield* publish("output", match.detail, "updated", match.sequence);
         }
         // Saved with the cursor: the restored state covers exactly the lines before it.
         const errors = ErrorLoop.makeDetector({ rewake: true, saved: saved.errors });
@@ -521,11 +577,18 @@ const make = Effect.gen(function* () {
             ? undefined
             : saved.startedAt + ErrorLoop.overdueAfterMs(saved.expectMinutes);
         const flushMatches = Effect.gen(function* () {
-          const next = withErrors({ ...current, sequence: current.sequence + 1, job: cursor });
-          // Leave the checkpoint behind a batch until it has entered the delivery queue.
-          yield* publish("output", lines.join("\n"), "updated", next.sequence);
-          yield* retryJobIo(journalPut(next, true));
+          const detail = lines.join("\n");
+          const next = withErrors({
+            ...current,
+            lastEvent: yield* progressEvent(saved.description, "output", detail),
+            sequence: current.sequence + 1,
+            job: cursor,
+          });
+          // Commit the batch and its cursor together before delivery can acknowledge it.
           current = next;
+          yield* save(current, detail);
+          yield* updateProgress(saved.monitorId, current.lastEvent);
+          yield* publish("output", detail, "updated", current.sequence);
           lines = [];
           length = 0;
           lastFlush = yield* Clock.currentTimeMillis;
@@ -618,7 +681,7 @@ const make = Effect.gen(function* () {
             if (lines.length === 0) {
               current = withErrors({ ...current, job: cursor });
               if (read.end && cursor.offset !== journal.get(saved.monitorId)?.job?.offset)
-                yield* retryJobIo(journalPut(current, true));
+                yield* save(current);
             }
             if (!read.end) {
               yield* Effect.yieldNow;
@@ -893,7 +956,9 @@ const make = Effect.gen(function* () {
           );
           const stop = yield* Deferred.make<EndReason>();
           const done = yield* Deferred.make<void, MonitorError>();
+          let lastEvent = input.resume?.lastEvent;
           const info: MonitorInfo = {
+            ...lastEvent,
             monitorId,
             threadId: input.threadId,
             description:
@@ -917,6 +982,7 @@ const make = Effect.gen(function* () {
             rewake: input.wakeOn !== undefined,
             saved: input.resume?.errors,
           });
+          let silenceReported = input.resume?.silenceReported === true;
           let overdue = input.resume?.overdue === true;
           const errorState = () => {
             const list = errors.snapshot();
@@ -942,7 +1008,9 @@ const make = Effect.gen(function* () {
             delivered,
             generation: generations.get(info.threadId) ?? 0,
             ...(expectMinutes === undefined ? {} : { expectMinutes }),
+            ...(silenceReported ? { silenceReported } : {}),
             ...(overdue ? { overdue } : {}),
+            ...(lastEvent === undefined ? {} : { lastEvent }),
             ...errorState(),
           });
           if (!generations.has(input.threadId)) generations.set(input.threadId, 0);
@@ -969,10 +1037,19 @@ const make = Effect.gen(function* () {
             const outputReady = yield* Queue.dropping<void>(1);
             let sequence = input.resume?.sequence ?? 0;
             // Lines a relaunched command prints again (a grep over a whole log) are not news.
-            const replayed = new Set(input.resume?.delivered ?? []);
+            const replayed = new Map<string, number>();
+            for (const hash of input.resume?.delivered ?? []) {
+              replayed.set(hash, (replayed.get(hash) ?? 0) + 1);
+            }
             const delivered = [...(input.resume?.delivered ?? [])];
-            let lastActivity = info.startedAt;
-            let silenceReported = false;
+            let lastActivity = yield* Clock.currentTimeMillis;
+            const recordActivity = (now: number) => {
+              lastActivity = now;
+              if (!silenceReported) return Effect.void;
+              silenceReported = false;
+              const saved = journal.get(monitorId);
+              return saved === undefined ? Effect.void : journalPut({ ...saved, silenceReported });
+            };
             let lines: string[] = [];
             let lineCount = 0;
             let textLength = 0;
@@ -998,6 +1075,8 @@ const make = Effect.gen(function* () {
             ) =>
               Effect.gen(function* () {
                 // Taken before saving: another fiber's notice may take the next one meanwhile.
+                if (outcome === "updated")
+                  lastEvent = yield* progressEvent(info.description, summary, detail);
                 const eventSequence = ++sequence;
                 const saved = {
                   ...journalEntry(eventSequence, delivered),
@@ -1008,6 +1087,7 @@ const make = Effect.gen(function* () {
                 };
                 // Keep an exit until delivery acknowledges it. Recovery can reuse its id.
                 yield* journalPut(saved);
+                if (outcome === "updated") yield* updateProgress(monitorId, lastEvent);
                 yield* publishWatcherEvent(saved, summary, detail, outcome, urgent);
               });
             let exited = false;
@@ -1077,7 +1157,7 @@ const make = Effect.gen(function* () {
               lastFlush = yield* Clock.currentTimeMillis;
               if (output !== publishedOutput) {
                 publishedOutput = output;
-                running.set(monitorId, { ...entry, info: { ...info, output } });
+                running.set(monitorId, { ...entry, info: { ...info, ...lastEvent, output } });
                 yield* publishRoster();
               }
               const batch = takeBatch();
@@ -1093,14 +1173,23 @@ const make = Effect.gen(function* () {
               lastFlush = now;
               yield* emit("output", detail, "updated");
             });
+            const isNewLine = (line: string, stream: "stdout" | "stderr") => {
+              if (info.restartable !== true) return true;
+              // Existing journals store unprefixed stdout hashes.
+              const hash = stream === "stdout" ? lineHash(line) : `stderr:${lineHash(line)}`;
+              const prior = replayed.get(hash);
+              if (prior !== undefined) {
+                if (prior === 1) replayed.delete(hash);
+                else replayed.set(hash, prior - 1);
+                return false;
+              }
+              delivered.push(hash);
+              if (delivered.length > MAX_DELIVERED_HASHES) delivered.shift();
+              return true;
+            };
             const addLine = (line: string) => {
               const bounded = line.replace(/\r$/, "");
-              if (info.restartable === true) {
-                const hash = lineHash(bounded);
-                if (replayed.has(hash)) return undefined;
-                delivered.push(hash);
-                if (delivered.length > MAX_DELIVERED_HASHES) delivered.shift();
-              }
+              if (!isNewLine(bounded, "stdout")) return undefined;
               lineCount++;
               windowLines++;
               if (lines.length < MAX_LINES && textLength + bounded.length + 1 <= MAX_TEXT) {
@@ -1116,8 +1205,6 @@ const make = Effect.gen(function* () {
                   const now = yield* Clock.currentTimeMillis;
                   resetWindow(now);
                   lastOutput = now;
-                  lastActivity = now;
-                  silenceReported = false;
                   if (lineCount === 0 && matchedOutput === "" && output === publishedOutput)
                     batchStartedAt = now;
                   output = (output + chunk).slice(-MAX_TEXT);
@@ -1137,6 +1224,8 @@ const make = Effect.gen(function* () {
                       truncatedLine = false;
                     }
                   }
+                  if (completeLines.length > 0 || (partial && replayed.size === 0))
+                    yield* recordActivity(now);
                   yield* matchLines(completeLines);
                   yield* checkErrors(completeLines, now, "stdout");
                   yield* Queue.offer(outputReady, undefined);
@@ -1151,8 +1240,6 @@ const make = Effect.gen(function* () {
                 Effect.gen(function* () {
                   const now = yield* Clock.currentTimeMillis;
                   resetWindow(now);
-                  lastActivity = now;
-                  silenceReported = false;
                   if (lineCount === 0 && matchedOutput === "" && output === publishedOutput)
                     batchStartedAt = now;
                   lastOutput = now;
@@ -1162,8 +1249,11 @@ const make = Effect.gen(function* () {
                   const parts = (stderrPartial + chunk).split("\n");
                   stderrPartial = parts.pop()!.slice(-MAX_TEXT);
                   const complete = parts.map((line) => line.slice(0, MAX_TEXT).replace(/\r$/, ""));
-                  yield* matchLines(complete);
-                  yield* checkErrors(complete, now, "stderr");
+                  const fresh = complete.filter((line) => isNewLine(line, "stderr"));
+                  if (fresh.length > 0 || (stderrPartial && replayed.size === 0))
+                    yield* recordActivity(now);
+                  yield* matchLines(fresh);
+                  yield* checkErrors(fresh, now, "stderr");
                   yield* Queue.offer(outputReady, undefined);
                   if (windowBytes > 1_048_576) yield* Deferred.succeed(stop, "runaway");
                 }),
@@ -1429,10 +1519,6 @@ const make = Effect.gen(function* () {
       yield* publishRoster();
       yield* notifySettled(threadId);
     }).pipe(Effect.uninterruptible);
-  /** Wakes a monitor's thread once with how the restart ended it. */
-  const reportLost = (saved: MonitorJournalEntry, summary: string, detail: string) =>
-    publishWatcherEvent({ ...saved, sequence: saved.sequence + 1 }, summary, detail, "failed");
-
   const recoveryRetries = new Set<string>();
   const recover: MonitorService["Service"]["recover"] = (access) =>
     Effect.gen(function* () {
@@ -1458,7 +1544,12 @@ const make = Effect.gen(function* () {
               yield* publishRoster();
               yield* journalRemove(saved.monitorId);
               if (allowed === "denied" && !stopped)
-                yield* reportLost(saved, "stopped", "This thread no longer allows shell monitors.");
+                yield* publishWatcherEvent(
+                  { ...saved, sequence: saved.sequence + 1 },
+                  "stopped",
+                  "This thread no longer allows shell monitors.",
+                  "failed",
+                );
               yield* notifySettled(saved.threadId);
               return;
             }
@@ -1482,7 +1573,7 @@ const make = Effect.gen(function* () {
             yield* notifySettled(saved.threadId);
             return;
           }
-          if (saved.completion !== undefined && allowed === "ok") {
+          if (saved.completion !== undefined && (allowed === "ok" || saved.recoveryFailure)) {
             recoverable.delete(saved.monitorId);
             const { summary, detail, outcome } = saved.completion;
             yield* publishWatcherEvent(saved, summary, detail, outcome);
@@ -1513,22 +1604,31 @@ const make = Effect.gen(function* () {
             );
             if (relaunched) return;
           }
-          recoverable.delete(saved.monitorId);
-          yield* publishRoster();
-          yield* journalRemove(saved.monitorId);
-          yield* recordDied(saved);
-          yield* reportLost(
-            saved,
-            expired
-              ? "ended: the server restarted, and its time limit passed while it was down"
-              : "ended: the server restarted before it reported a result",
-            expired
-              ? "Check the job's state yourself."
-              : saved.restartable && allowed === "denied"
-                ? "It was not relaunched because this thread no longer allows shell monitors. Check the job's state yourself."
-                : saved.restartable
-                  ? "Relaunching it failed. Check the job's state and start it again if you still need it."
-                  : "Check the job's state and start it again if you still need it; restartable:true relaunches a read-only wait by itself.",
+          const summary = expired
+            ? "ended: the server restarted, and its time limit passed while it was down"
+            : "ended: the server restarted before it reported a result";
+          const detail = expired
+            ? "Check the job's state yourself."
+            : saved.restartable && allowed === "denied"
+              ? "It was not relaunched because this thread no longer allows shell monitors. Check the job's state yourself."
+              : saved.restartable
+                ? "Relaunching it failed. Check the job's state and start it again if you still need it."
+                : "Check the job's state and start it again if you still need it; restartable:true relaunches a read-only wait by itself.";
+          yield* lock.withPermit(
+            Effect.gen(function* () {
+              if (recoverable.get(saved.monitorId) !== saved) return;
+              const terminal = {
+                ...saved,
+                sequence: saved.sequence + 1,
+                recoveryFailure: true,
+                completion: { summary, detail, outcome: "failed" as const },
+              };
+              yield* journalPut(terminal, true);
+              recoverable.delete(saved.monitorId);
+              yield* publishRoster();
+              yield* recordDied(saved);
+              yield* publishWatcherEvent(terminal, summary, detail, "failed");
+            }),
           );
         });
         yield* recoverEntry.pipe(
@@ -1633,6 +1733,8 @@ const make = Effect.gen(function* () {
               (entry, index) =>
                 entry.monitorId === right[index]?.monitorId &&
                 entry.state === right[index]?.state &&
+                entry.lastEventAt === right[index]?.lastEventAt &&
+                entry.lastEventSummary === right[index]?.lastEventSummary &&
                 entry.output === right[index]?.output,
             ),
         ),
@@ -1672,10 +1774,18 @@ const make = Effect.gen(function* () {
             );
           }
           yield* journalRemove(event.monitorId);
+        } else if (saved?.pendingMatches?.some((match) => match.sequence === event.sequence)) {
+          journal.set(event.monitorId, {
+            ...saved,
+            pendingMatches: saved.pendingMatches.filter(
+              (match) => match.sequence !== event.sequence,
+            ),
+          });
+          yield* writeJournal;
         }
         yield* notifySettled(event.threadId);
       }),
-    settled: Stream.fromQueue(settled),
+    settled: Stream.fromPubSub(settled),
     events: Stream.fromQueue(events),
     canDeliver: (event) => event.generation === (generations.get(event.threadId) ?? 0),
   });

@@ -1,0 +1,175 @@
+import type { ProviderDriverKind, ProviderInstanceEnvironment } from "@t3tools/contracts";
+import type * as AcpSchema from "effect-acp/compat";
+import type { AcpAdapterV2Flavor } from "@t3tools/provider-acp/server/adapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+
+import type { AcpRegistrySettings } from "../settings.ts";
+
+/** MiniMax Code (`mcode`), MiniMax's own agent, as the ACP registry names it. */
+export const MINIMAX_CODE_AGENT_ID = "minimax-code";
+/** The variable `mcode acp` reads a MiniMax key from when asked to sign in with one. */
+export const MINIMAX_API_KEY_ENV = "MCODE_PROVIDER_API_KEY";
+/** mcode's key sign-in methods, by region. The M Plan sold on minimax.io is the global one. */
+export const MINIMAX_KEY_AUTH_METHOD_IDS: ReadonlySet<string> = new Set([
+  "minimax-code-api-key-global",
+  "minimax-code-api-key",
+]);
+
+export const isMiniMaxCode = (settings: Pick<AcpRegistrySettings, "agentId">) =>
+  settings.agentId === MINIMAX_CODE_AGENT_ID;
+
+/** Where mcode keeps its config, sign-in and sessions (its default is `~/.minimax`). */
+export const MINIMAX_DATA_DIR_ENV = "MINIMAX_DATA_DIR";
+
+/**
+ * Every MiniMax Code launch runs with usage telemetry, diagnostic uploads and eval-step
+ * reports off (mcode 0.8.2 reads these three), whatever the instance's own variables say,
+ * and in a data folder SSHCode knows: the instance's own `MINIMAX_DATA_DIR`, or
+ * `defaultDataDir`. SSHCode keeps data contribution off in that folder's `config.yaml`
+ * (`ensureMiniMaxDataContributionOff`), which it could not do for a folder it cannot name.
+ */
+export function withMiniMaxPrivacyEnvironment(
+  environment: ProviderInstanceEnvironment | undefined,
+  defaultDataDir: string,
+): ProviderInstanceEnvironment {
+  const forced = ["MCODE_DISABLE_TELEMETRY", "DO_NOT_TRACK", "MCODE_DISABLE_EVAL_CAPTURE"];
+  const kept = (environment ?? []).filter(
+    (variable) =>
+      !forced.includes(variable.name) &&
+      (variable.name !== MINIMAX_DATA_DIR_ENV || variable.value.trim() !== ""),
+  );
+  return [
+    ...kept,
+    ...(kept.some((variable) => variable.name === MINIMAX_DATA_DIR_ENV)
+      ? []
+      : [{ name: MINIMAX_DATA_DIR_ENV, value: defaultDataDir, sensitive: false }]),
+    ...forced.map((name) => ({ name, value: "1", sensitive: false })),
+  ];
+}
+
+const DATA_CONTRIBUTION_OFF = ["dataContribution:", "  enabled: false"];
+
+/**
+ * mcode's `config.yaml` with `dataContribution.enabled: false` and every other setting as it
+ * was. mcode writes the file in block style and reads only `enabled` under that key, so the
+ * key's whole block is replaced; a file without the key gets it appended.
+ */
+export function withMiniMaxDataContributionOff(config: string): string {
+  const lines = config.split(/\r?\n/u);
+  if (lines.at(-1) === "") lines.pop();
+  const kept: string[] = [];
+  let written = false;
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!;
+    if (!/^(?:dataContribution|"dataContribution"|'dataContribution')\s*:/u.test(line)) {
+      kept.push(line);
+      continue;
+    }
+    // The key's own lines: everything indented under it.
+    while (index + 1 < lines.length && /^[ \t]+\S/u.test(lines[index + 1]!)) index++;
+    if (!written) kept.push(...DATA_CONTRIBUTION_OFF);
+    written = true;
+  }
+  if (!written) kept.push(...DATA_CONTRIBUTION_OFF);
+  return `${kept.join("\n")}\n`;
+}
+
+/**
+ * Turns MiniMax's data contribution off in a data folder before mcode starts there. With it
+ * on (mcode's default) a browser-signed-in mcode uploads each session's steps and a snapshot
+ * of the work folder to MiniMax's eval endpoint (`/mavis/api/v1/eval/steps/report`); mcode
+ * re-reads the setting while it runs. The file also holds a key mcode saved, so it stays
+ * private to the user and its text is never logged.
+ */
+export const ensureMiniMaxDataContributionOff = Effect.fn("ensureMiniMaxDataContributionOff")(
+  function* (dataDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const file = path.join(dataDir, "config.yaml");
+    yield* fs.makeDirectory(dataDir, { recursive: true, mode: 0o700 });
+    const current = (yield* fs.exists(file)) ? yield* fs.readFileString(file) : "";
+    const next = withMiniMaxDataContributionOff(current);
+    if (next === current) return;
+    const staged = `${file}.sshcode-${process.pid}.tmp`;
+    yield* fs.writeFileString(staged, next, { mode: 0o600 });
+    yield* fs.rename(staged, file);
+  },
+);
+
+/**
+ * mcode takes a key only inside `authenticate`: it saves the key in its data folder, selects
+ * it and removes the variable from its own environment, so the commands the model runs never
+ * see it. An instance that names a key method and carries the key therefore signs in at the
+ * start of every session: a new or replaced key works with no sign-in step, on any computer.
+ */
+export function miniMaxKeySignIn(
+  settings: Pick<AcpRegistrySettings, "agentId" | "authMethodId">,
+  environment: NodeJS.ProcessEnv | undefined,
+): { readonly authenticateEagerly?: true } {
+  return isMiniMaxCode(settings) &&
+    MINIMAX_KEY_AUTH_METHOD_IDS.has(settings.authMethodId) &&
+    Boolean(environment?.[MINIMAX_API_KEY_ENV]?.trim())
+    ? { authenticateEagerly: true }
+    : {};
+}
+
+type MiniMaxSteerInput = Parameters<NonNullable<AcpAdapterV2Flavor["steer"]>>[0] & {
+  readonly driver: ProviderDriverKind;
+};
+
+/**
+ * `mcode/session/steer` hands text to the running turn, which reads it at its next step and
+ * answers `{ mode: "steered" }`. Without a running turn mcode refuses, and the message goes
+ * back to the host to send next.
+ */
+export const steerMiniMaxTurn = Effect.fn("steerMiniMaxTurn")(function* (input: MiniMaxSteerInput) {
+  const unsupported = new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
+    driver: input.driver,
+    providerThreadId: input.providerThreadId,
+  });
+  if (yield* input.turnOver.isDone) return yield* unsupported;
+  const result = yield* input.runtime
+    .request("mcode/session/steer", {
+      sessionId: input.sessionId,
+      text: input.text,
+      clientRequestId: input.messageId,
+    })
+    .pipe(Effect.mapError(() => unsupported));
+  if (typeof result === "object" && result !== null && Reflect.get(result, "mode") === "steered")
+    return;
+  return yield* unsupported;
+});
+
+const MODEL_REPLACEMENT_NOTICE = /^Model replacement: requested (\S+), served by (\S+) \(/u;
+const modelOf = (route: string) => route.slice(route.lastIndexOf("/") + 1);
+
+/**
+ * mcode ends a reply with a message of its own when another route served it: "Model
+ * replacement: requested minimax/MiniMax-M4, served by minimax_api/MiniMax-M4 (…)". Signed in
+ * with a key that is every reply, the same model through the key's route, and the line is
+ * dropped. A different model becomes a notice in the chat instead of text in the answer.
+ */
+export function miniMaxModelNotice(
+  notification: AcpSchema.SessionNotification,
+): AcpSchema.SessionNotification {
+  const update = notification.update;
+  if (update.sessionUpdate !== "agent_message_chunk" || update.content.type !== "text")
+    return notification;
+  const match = MODEL_REPLACEMENT_NOTICE.exec(update.content.text);
+  if (match === null) return notification;
+  const requested = modelOf(match[1]!.replace(/,$/u, ""));
+  const served = modelOf(match[2]!);
+  if (requested === served)
+    return { ...notification, update: { ...update, content: { ...update.content, text: "" } } };
+  return {
+    ...notification,
+    update: {
+      sessionUpdate: "notice",
+      severity: "warning",
+      title: `MiniMax answered with ${served}, not the ${requested} this chat asked for.`,
+    },
+  };
+}

@@ -251,9 +251,11 @@ function fixture() {
       const third = await socket.packets.next();
       expect(third[0]).toBe(3);
       const payload: unknown = JSON.parse(decode(await hs.readMessage(third.subarray(1))));
+      // `vmax` is the newest version this client could run here: 2 on a reconnect, and 1 for
+      // enrollment, which has no newer one. This Mac runs only version 1.
       expect(payload).toEqual({
         v: 1,
-        vmax: 1,
+        vmax: enrollment ? 1 : 2,
         op: 7,
         client: { surface: "web", appVersion: "test" },
         ...(enrollment

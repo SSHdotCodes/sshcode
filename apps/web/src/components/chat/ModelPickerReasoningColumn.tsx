@@ -123,7 +123,6 @@ function effortTone(level: { readonly accent?: string | undefined }) {
  * throws embers off the thumb. The thumb glides to each stop with a small overshoot. Reduced motion keeps the colours and drops the motion.
  */
 function EffortSlider(props: {
-  readonly effort: SelectDescriptor;
   readonly levels: ReturnType<typeof effortChoices>["levels"];
   readonly value: string;
   readonly disabled: boolean;
@@ -160,7 +159,7 @@ function EffortSlider(props: {
               backgroundColor: activeIndex === 0 ? effortTone(onlyLevel) : undefined,
             }}
           />
-          {onlyLevel.shortLabel}
+          {effortChoiceLabel(onlyLevel)}
         </button>
       ) : (
         <Slider.Root
@@ -221,12 +220,26 @@ function EffortSlider(props: {
               />
             ) : null}
             {levels.map((level, index) => {
+              // Six stops leave no room for every name (Max ran into Ultracode). Crowded sliders
+              // name only the active stop and the two ends; the heading above names the active one
+              // live while dragging, and every dot keeps its tooltip.
+              const named =
+                levels.length <= 5 ||
+                index === activeIndex ||
+                ((index === 0 || index === last) && Math.abs(index - activeIndex) > 1);
               const marker = (
                 <span
                   key={level.id}
                   aria-hidden="true"
                   className={cn(
-                    "absolute top-[9px] flex -translate-x-1/2 flex-col items-center gap-1.75 text-3xs leading-4",
+                    "absolute top-[9px] flex flex-col gap-1.75 text-3xs leading-4 whitespace-nowrap",
+                    // The end names grow inward so they never run past the slider's edges; the dot
+                    // (4px) stays centred on its stop.
+                    index === 0 && last > 0
+                      ? "-translate-x-0.5 items-start"
+                      : index === last && last > 0
+                        ? "-translate-x-[calc(100%-2px)] items-end"
+                        : "-translate-x-1/2 items-center",
                     index === activeIndex ? "font-medium text-foreground" : "text-muted-foreground",
                   )}
                   style={{ left: `${(100 * index) / last}%` }}
@@ -239,7 +252,7 @@ function EffortSlider(props: {
                       )}
                     />
                   </span>
-                  {level.shortLabel}
+                  {named ? effortChoiceLabel(level) : null}
                 </span>
               );
               const hint = level.description ?? (level.isDefault ? "Default" : undefined);
@@ -291,7 +304,7 @@ function EffortSlider(props: {
             ) : null}
             <Slider.Thumb
               className="pointer-events-none absolute top-3 size-3 opacity-0"
-              getAriaLabel={() => props.effort.label}
+              getAriaLabel={() => "Effort"}
               getAriaValueText={() => currentLabel ?? ""}
             />
           </Slider.Control>
@@ -337,10 +350,7 @@ export function ModelPickerReasoningColumn(
   const stacked = use(ModelPickerStackedColumnContext);
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-model-picker-reasoning="true">
-      <ModelPickerColumnHeader
-        label={effort?.label ?? "Reasoning"}
-        detail={stacked ? null : modelLabel}
-      />
+      <ModelPickerColumnHeader label="Effort" detail={stacked ? null : modelLabel} />
       <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto overscroll-contain px-2 pt-2 pb-1.5">
         {effort === null ? (
           <div className="flex h-8 items-center px-2 text-muted-foreground text-sm">
@@ -357,7 +367,6 @@ export function ModelPickerReasoningColumn(
             {showSlider ? (
               <EffortSlider
                 key={`${traitsInput.model}:${effort.id}`}
-                effort={effort}
                 levels={levels}
                 value={value}
                 disabled={locked}
@@ -370,7 +379,7 @@ export function ModelPickerReasoningColumn(
             {rows.length > 0 ? (
               <div
                 role="radiogroup"
-                aria-label={effort.label}
+                aria-label="Effort"
                 onKeyDown={moveBetweenLevels}
                 className="flex flex-col gap-0.5"
               >

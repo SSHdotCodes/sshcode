@@ -16,6 +16,8 @@ const INTERFERENCE = " Something on the network is interfering with the encrypte
 export function e2eConnectionError(
   outcome: E2eOutcome,
   label: string,
+  /** `login`: a session-mode connection, which has a login and no enrolled key to scan for. */
+  options: { readonly login?: boolean } = {},
 ): ConnectionAttemptError | null {
   switch (outcome.state) {
     case "stopped":
@@ -70,8 +72,16 @@ export function e2eConnectionError(
           return blocked(`The code expired. Show a new code on ${label} and try again.`);
         case "identity-changed":
           return blocked(
-            `${label} answered with a different identity. If it was reset on purpose, forget this Mac and scan its code again.`,
+            options.login
+              ? `${label} answered with a different identity. If it was reset on purpose, sign out of T3 Connect on this device and sign in again.`
+              : `${label} answered with a different identity. If it was reset on purpose, forget this Mac and scan its code again.`,
           );
+        case "session-invalid":
+          // The login was refused, as a 401 on the plain socket: renewing it is the way on.
+          return new ConnectionTransientError({
+            reason: "remote-unavailable",
+            detail: `${label} did not accept this device's sign-in.`,
+          });
         case "insecure-context":
           return blocked(
             "Open SSHCode on this Mac, use the SSHCode app, or use a web app this Mac allows.",

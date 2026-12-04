@@ -59,7 +59,9 @@ export function resolveSessionBoxMenuActions(
     }
   } else if (capabilities.settlementSupported) {
     actions.push(
-      entry.settled ? { kind: "unsettle", label: "Unsettle" } : { kind: "settle", label: "Settle" },
+      entry.settled
+        ? { kind: "unsettle", label: "Un-settle" }
+        : { kind: "settle", label: "Settle" },
     );
   }
   actions.push(

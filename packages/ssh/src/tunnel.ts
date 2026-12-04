@@ -477,32 +477,43 @@ t3_runtime_ready() {
 }
 if ! t3_runtime_ready; then
   mkdir -p "$HOME/.sshcode/runtime/versions"
-  # Concurrent launches (two clients, a retry racing a slow first run) must
-  # not both install: mkdir is the atomic lock and the ready check repeats
-  # under it.
   T3_LOCK="$HOME/.sshcode/runtime/versions/.$T3_ARCHIVE_VERSION.install.lock"
-  # mkdir is the only portable atomic exclusive create (mv would silently
-  # nest a candidate inside an existing lock). The owner publishes its pid
-  # right after, so a lock with a live owner is never reclaimed however
-  # slow its download is, and a lock whose owner is dead is reclaimed at
-  # once. A lock with no pid at all is a crash between mkdir and the pid
-  # write; it is reclaimed after a short grace so a live owner has time to
-  # publish.
+  # Some mkdir implementations report success to concurrent creators. The
+  # shell's noclobber redirect exclusively creates the owner file even then.
+  t3_claim_lock() {
+    mkdir "$T3_LOCK" && (set -C; printf '%s\\n' "$$" > "$T3_LOCK/pid")
+  }
   T3_LOCK_WAITED=0
   T3_LOCK_UNOWNED=0
-  while ! mkdir "$T3_LOCK" 2>/dev/null; do
+  while ! t3_claim_lock 2>/dev/null; do
+    # The installer may have finished while this process was trying mkdir.
+    if t3_runtime_ready; then exec "$T3_RUNTIME_DIR/sshcode" "$@"; fi
     T3_LOCK_OWNER="$(cat "$T3_LOCK/pid" 2>/dev/null || true)"
     if [ -n "$T3_LOCK_OWNER" ]; then
       T3_LOCK_UNOWNED=0
       if ! kill -0 "$T3_LOCK_OWNER" 2>/dev/null; then
-        rm -rf "$T3_LOCK"
-        continue
+        # Pin the directory and remove only the observed owner's file. Other waiters
+        # may already have reclaimed it and installed a different lock here.
+        if (
+          cd "$T3_LOCK" &&
+          [ "$(cat pid)" = "$T3_LOCK_OWNER" ] &&
+          rm pid &&
+          rmdir "$T3_LOCK"
+        ) 2>/dev/null; then continue; fi
       fi
     else
       T3_LOCK_UNOWNED=$((T3_LOCK_UNOWNED + 1))
       if [ "$T3_LOCK_UNOWNED" -ge 5 ]; then
-        rm -rf "$T3_LOCK"
-        continue
+        T3_LOCK_UNOWNED=0
+        if (
+          cd "$T3_LOCK" || exit 1
+          # Recover an interrupted publication, including older runners'
+          # temporary pid file, after the grace period.
+          [ ! -s pid ] || exit 1
+          if [ -f pid ]; then rm pid || exit 1; fi
+          rm -f pid.tmp
+          rmdir "$T3_LOCK"
+        ) 2>/dev/null; then continue; fi
       fi
     fi
     if [ "$T3_LOCK_WAITED" -ge @@T3_ARCHIVE_LOCK_WAIT_SECONDS@@ ]; then
@@ -512,7 +523,6 @@ if ! t3_runtime_ready; then
     sleep 1
     T3_LOCK_WAITED=$((T3_LOCK_WAITED + 1))
   done
-  printf '%s\\n' "$$" > "$T3_LOCK/pid.tmp" && mv "$T3_LOCK/pid.tmp" "$T3_LOCK/pid"
   trap 'rm -rf "$T3_LOCK"' EXIT
 fi
 if ! t3_runtime_ready; then

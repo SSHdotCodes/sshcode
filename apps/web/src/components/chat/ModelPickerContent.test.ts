@@ -4,14 +4,20 @@ import {
   ProviderInstanceId,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { accountRouteStep, providerPlanGroupKey } from "@t3tools/client-runtime/account-routes";
+import { groupModelsByMaker, type ModelRouteSource } from "@t3tools/client-runtime/model-makers";
 import { describe, expect, it } from "vite-plus/test";
 
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import {
+  collectPickerRouteSources,
+  foldPickerPlanRef,
+  foldPickerSearchItems,
   indexModelFamilies,
   adjacentModelPickerProvider,
   modelPickerEmptyState,
   resolveModelPickerSelectedModel,
+  resolvePickerBrowsingRoute,
   shouldIncludeModelPickerOption,
   shouldOfferModelPickerSetup,
 } from "./ModelPickerContent";
@@ -287,5 +293,460 @@ describe("model family index", () => {
     const end = performance.now();
     expect(after).toEqual(before);
     console.info("model families:5000 before/after (ms)", middle - start, end - middle);
+  });
+});
+
+describe("foldPickerPlanRef", () => {
+  const snapNow = Date.parse("2026-12-03T22:44:20.485Z");
+  const makeProvider = (
+    instanceId: string,
+    driver: string,
+    displayName: string,
+    continuationGroupKey: string,
+    models: ReadonlyArray<{ slug: string; name: string }>,
+    usageLimits?: ServerProvider["usageLimits"],
+  ): ServerProvider => ({
+    instanceId: ProviderInstanceId.make(instanceId),
+    driver: ProviderDriverKind.make(driver),
+    displayName,
+    continuation: { groupKey: continuationGroupKey },
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-12-03T22:40:34.000Z",
+    models: models.map((m) => ({ ...m, isCustom: false, capabilities: null })),
+    slashCommands: [],
+    skills: [],
+    ...(usageLimits ? { usageLimits } : {}),
+  });
+
+  const max1 = makeProvider(
+    "claudeAgent",
+    "claudeAgent",
+    "Max 1",
+    "claude:home:/synthetic/.claude",
+    [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }],
+    {
+      checkedAt: "2026-12-03T22:40:34.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 35,
+          resetsAt: "2026-12-09T12:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  );
+  const max2 = makeProvider(
+    "claudeAgent_work",
+    "claudeAgent",
+    "Max 2",
+    "claude:home:/synthetic/.claude",
+    [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }],
+    {
+      checkedAt: "2026-12-03T22:40:34.000Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 22,
+          resetsAt: "2026-12-10T14:00:00.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  );
+  const googlePro = makeProvider(
+    "antigravity_pro",
+    "antigravity",
+    "Google Pro",
+    "antigravity:instance:antigravity_pro",
+    [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    ],
+    {
+      checkedAt: "2026-12-03T22:28:59.000Z",
+      unavailable: { reason: "unsupported" },
+      windows: [],
+    },
+  );
+  const googleUltra = makeProvider(
+    "antigravity",
+    "antigravity",
+    "Google Ultra",
+    "antigravity:instance:antigravity",
+    [
+      { slug: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+    ],
+    {
+      checkedAt: "2026-12-03T22:29:10.000Z",
+      windows: [
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Gemini · Weekly",
+          modelIds: ["gemini-4-neon"],
+          usedPercent: 24,
+          resetsAt: "2026-12-08T06:10:11.000Z",
+          windowDurationMins: 10_080,
+        },
+      ],
+    },
+  );
+  const devin = makeProvider(
+    "acpRegistry_devin",
+    "acpRegistry",
+    "Devin",
+    "acpRegistry:instance:acpRegistry_devin",
+    [{ slug: "claude-opus-5-5-medium", name: "Claude Opus 5.5" }],
+  );
+
+  const buildRouteIndex = (providers: ReadonlyArray<ServerProvider>) => {
+    const sources: ModelRouteSource[] = providers.flatMap((p) =>
+      p.models.map((m) => ({
+        instanceId: p.instanceId,
+        driver: p.driver,
+        instanceName: p.displayName ?? p.instanceId,
+        slug: m.slug,
+        name: m.name,
+        isLegacy: false,
+      })),
+    );
+    const groups = groupModelsByMaker(sources);
+    const index = new Map<
+      string,
+      {
+        model: (typeof groups)[number]["models"][number];
+        route: (typeof groups)[number]["models"][number]["routes"][number];
+      }
+    >();
+    for (const group of groups) {
+      for (const model of group.models) {
+        for (const route of model.routes) {
+          for (const source of route.sources) {
+            index.set(`${source.instanceId}\u0000${source.slug}`, { model, route });
+          }
+        }
+      }
+    }
+    return index;
+  };
+
+  it("maps near-tie Claude plans and non-continuation Google plans to one row per provider while keeping harnesses separate", () => {
+    const providers = [max2, max1, googlePro, googleUltra, devin];
+    const routeIndex = buildRouteIndex(providers);
+    const resolve = (
+      instanceId: string,
+      slug: string,
+      session: Parameters<typeof foldPickerPlanRef>[0]["session"] = {
+        now: snapNow,
+        instanceId: null,
+        balance: true,
+      },
+    ) =>
+      foldPickerPlanRef({
+        ref: { instanceId, slug },
+        routeIndex,
+        providers,
+        session,
+        isRunnable: () => true,
+      });
+
+    // Near-tie Max 1 and Max 2 both fold to Max 1.
+    expect(resolve("claudeAgent", "claude-opus-5-5").instanceId).toBe("claudeAgent");
+    expect(resolve("claudeAgent_work", "claude-opus-5-5").instanceId).toBe("claudeAgent");
+
+    // Non-continuation Google Pro and Google Ultra both fold to Google Ultra (even when Pro is listed first).
+    expect(resolve("antigravity_pro", "gemini-4-neon").instanceId).toBe("antigravity");
+    expect(resolve("antigravity", "gemini-4-neon").instanceId).toBe("antigravity");
+
+    // Opus via Antigravity stays separate from Claude Code and Devin.
+    expect(resolve("antigravity_pro", "claude-opus-5-5").instanceId).toBe("antigravity");
+    expect(resolve("acpRegistry_devin", "claude-opus-5-5-medium").instanceId).toBe(
+      "acpRegistry_devin",
+    );
+
+    // Settings/Compare picker (session === null) and balance === false still fold plans cleanly.
+    expect(resolve("claudeAgent_work", "claude-opus-5-5", null).instanceId).toBe("claudeAgent");
+    expect(resolve("antigravity_pro", "gemini-4-neon", null).instanceId).toBe("antigravity");
+    expect(
+      resolve("claudeAgent_work", "claude-opus-5-5", {
+        now: snapNow,
+        instanceId: null,
+        balance: false,
+      }).instanceId,
+    ).toBe("claudeAgent");
+
+    // Running chat or hand pin wins for its provider.
+    expect(
+      resolve("claudeAgent", "claude-opus-5-5", {
+        now: snapNow,
+        instanceId: "claudeAgent_work",
+        balance: true,
+      }).instanceId,
+    ).toBe("claudeAgent_work");
+    expect(
+      resolve("antigravity", "gemini-4-neon", {
+        now: snapNow,
+        instanceId: "antigravity_pro",
+        balance: true,
+      }).instanceId,
+    ).toBe("antigravity_pro");
+
+    // A pinned plan keeps its row even when temporarily unavailable/unrunnable.
+    expect(
+      foldPickerPlanRef({
+        ref: { instanceId: "claudeAgent", slug: "claude-opus-5-5" },
+        routeIndex,
+        providers,
+        session: {
+          now: snapNow,
+          instanceId: "claudeAgent_work",
+          balance: true,
+        },
+        isRunnable: (route) => route.source.instanceId !== "claudeAgent_work",
+      }).instanceId,
+    ).toBe("claudeAgent_work");
+  });
+
+  it("names the same plan in browsing as in search/Favorites for an unpinned active model", () => {
+    const providers = [max2, max1];
+    const groups = groupModelsByMaker(
+      providers.flatMap((provider) =>
+        provider.models.map((model) => ({
+          instanceId: provider.instanceId,
+          driver: provider.driver,
+          instanceName: provider.displayName ?? provider.instanceId,
+          slug: model.slug,
+          name: model.name,
+          isLegacy: false,
+        })),
+      ),
+    );
+    const opusModel = groups.flatMap((group) => group.models)[0]!;
+    const unpinnedBrowse = resolvePickerBrowsingRoute({
+      model: opusModel,
+      activeMakerModel: opusModel,
+      activeRef: { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+      isAvailable: () => true,
+      accountStep: accountRouteStep(providers, { now: snapNow, instanceId: null, balance: true }),
+    });
+    expect(unpinnedBrowse?.source.instanceId).toBe("claudeAgent");
+
+    // With balancing off and empty memory, unpinned browsing still matches search/Favorites (Max 1).
+    const unpinnedBalanceOff = resolvePickerBrowsingRoute({
+      model: opusModel,
+      activeMakerModel: opusModel,
+      activeRef: { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+      isAvailable: () => true,
+      accountStep: accountRouteStep(providers, { now: snapNow, instanceId: null, balance: false }),
+    });
+    expect(unpinnedBalanceOff?.source.instanceId).toBe("claudeAgent");
+
+    // With balancing off and route memory naming Max 2, browsing honors memory like search/Favorites.
+    const rememberedBalanceOff = resolvePickerBrowsingRoute({
+      model: opusModel,
+      activeMakerModel: opusModel,
+      activeRef: { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+      lastUsed: { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+      isAvailable: () => true,
+      accountStep: accountRouteStep(providers, { now: snapNow, instanceId: null, balance: false }),
+    });
+    expect(rememberedBalanceOff?.source.instanceId).toBe("claudeAgent_work");
+
+    const pinnedBrowse = resolvePickerBrowsingRoute({
+      model: opusModel,
+      activeMakerModel: opusModel,
+      activeRef: { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+      isAvailable: () => true,
+      accountStep: accountRouteStep(providers, {
+        now: snapNow,
+        instanceId: "claudeAgent_work",
+        balance: true,
+      }),
+    });
+    expect(pinnedBrowse?.source.instanceId).toBe("claudeAgent_work");
+  });
+
+  it("does not show a starred effort alias next to the folded row in Mac search", () => {
+    const max1WithAlias = makeProvider(
+      "claudeAgent",
+      "claudeAgent",
+      "Max 1",
+      "claude:home:/synthetic/.claude",
+      [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { slug: "claude-opus-5-5-max", name: "Claude Opus 5.5 Max" },
+      ],
+      max1.usageLimits,
+    );
+    const max2WithAlias = makeProvider(
+      "claudeAgent_work",
+      "claudeAgent",
+      "Max 2",
+      "claude:home:/synthetic/.claude",
+      [
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5" },
+        { slug: "claude-opus-5-5-max", name: "Claude Opus 5.5 Max" },
+      ],
+      max2.usageLimits,
+    );
+    const providers = [max1WithAlias, max2WithAlias];
+    const groups = groupModelsByMaker(
+      providers.flatMap((provider) =>
+        provider.models.map((model) => ({
+          instanceId: provider.instanceId,
+          driver: provider.driver,
+          instanceName: provider.displayName ?? provider.instanceId,
+          slug: model.slug,
+          name: model.name,
+          isLegacy: false,
+        })),
+      ),
+    );
+    const routeIndex = new Map<
+      string,
+      {
+        model: (typeof groups)[number]["models"][number];
+        route: (typeof groups)[number]["models"][number]["routes"][number];
+        planGroupKey: string;
+      }
+    >();
+    for (const group of groups) {
+      for (const model of group.models) {
+        for (const route of model.routes) {
+          const planGroupKey = `${model.key}\u0000${providerPlanGroupKey(route)}`;
+          for (const source of route.sources) {
+            routeIndex.set(`${source.instanceId}\u0000${source.slug}`, {
+              model,
+              route,
+              planGroupKey,
+            });
+          }
+        }
+      }
+    }
+    const items = [
+      { instanceId: "claudeAgent", slug: "claude-opus-5-5-max" },
+      { instanceId: "claudeAgent", slug: "claude-opus-5-5" },
+      { instanceId: "claudeAgent_work", slug: "claude-opus-5-5" },
+    ];
+    const folded = foldPickerSearchItems({
+      items,
+      routeIndex,
+      accountRef: (ref) =>
+        foldPickerPlanRef({
+          ref,
+          routeIndex,
+          providers,
+          session: { now: snapNow, instanceId: null, balance: true },
+          isRunnable: () => true,
+        }),
+    });
+    expect(folded).toEqual([{ instanceId: "claudeAgent", slug: "claude-opus-5-5" }]);
+
+    // With only ONE plan, a starred effort alias (Opus 5.5 Max) stays in search results.
+    const singleGroups = groupModelsByMaker(
+      max1WithAlias.models.map((model) => ({
+        instanceId: max1WithAlias.instanceId,
+        driver: max1WithAlias.driver,
+        instanceName: max1WithAlias.displayName ?? max1WithAlias.instanceId,
+        slug: model.slug,
+        name: model.name,
+        isLegacy: false,
+      })),
+    );
+    const singleIndex = new Map<
+      string,
+      {
+        model: (typeof singleGroups)[number]["models"][number];
+        route: (typeof singleGroups)[number]["models"][number]["routes"][number];
+        planGroupKey: string;
+      }
+    >();
+    for (const group of singleGroups) {
+      for (const model of group.models) {
+        for (const route of model.routes) {
+          const planGroupKey = `${model.key}\u0000${providerPlanGroupKey(route)}`;
+          for (const source of route.sources) {
+            singleIndex.set(`${source.instanceId}\u0000${source.slug}`, {
+              model,
+              route,
+              planGroupKey,
+            });
+          }
+        }
+      }
+    }
+    const singleItems = [
+      { instanceId: "claudeAgent", slug: "claude-opus-5-5" },
+      { instanceId: "claudeAgent", slug: "claude-opus-5-5-max" },
+    ];
+    expect(
+      foldPickerSearchItems({
+        items: singleItems,
+        routeIndex: singleIndex,
+        accountRef: (ref) => ref,
+      }),
+    ).toEqual(singleItems);
+  });
+
+  it("keeps a disabled pinned plan in picker sources so folding preserves it instead of falling through", () => {
+    const disabledMax2: ServerProvider = {
+      ...max2,
+      enabled: false,
+      status: "disabled",
+    };
+    const entries = deriveProviderInstanceEntries([max1, disabledMax2]);
+    const sources = collectPickerRouteSources({
+      instanceEntries: entries,
+      modelOptionsByInstance: new Map([
+        [max1.instanceId, [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }]],
+        // Disabled instance may even have no options in modelOptionsByInstance.
+        [disabledMax2.instanceId, []],
+      ]),
+      activeInstanceId: disabledMax2.instanceId,
+      activeModel: "claude-opus-5-5",
+      keptInstanceId: disabledMax2.instanceId,
+      matchesLockedProvider: () => true,
+    });
+
+    const keptSource = sources.find((source) => source.instanceId === disabledMax2.instanceId);
+    expect(keptSource).toBeDefined();
+    expect(keptSource?.unavailableReason).not.toBeNull();
+
+    const groups = groupModelsByMaker(sources);
+    const index = new Map<
+      string,
+      {
+        model: (typeof groups)[number]["models"][number];
+        route: (typeof groups)[number]["models"][number]["routes"][number];
+      }
+    >();
+    for (const group of groups) {
+      for (const model of group.models) {
+        for (const route of model.routes) {
+          for (const source of route.sources) {
+            index.set(`${source.instanceId}\u0000${source.slug}`, { model, route });
+          }
+        }
+      }
+    }
+    const folded = foldPickerPlanRef({
+      ref: { instanceId: max1.instanceId, slug: "claude-opus-5-5" },
+      routeIndex: index,
+      providers: [max1, disabledMax2],
+      session: { now: snapNow, instanceId: disabledMax2.instanceId, balance: true },
+      isRunnable: (route) => route.source.unavailableReason === null,
+    });
+    expect(folded.instanceId).toBe(disabledMax2.instanceId);
   });
 });

@@ -8,14 +8,14 @@ import { parseChangeRequestUrl, type ChangeRequestLink } from "@t3tools/shared/c
 import { sourceControlRepositorySelector } from "@t3tools/shared/sourceControl";
 
 import { useOpenLink } from "../browser/useOpenLink";
-import { useClientSettings } from "../hooks/useSettings";
+import { getClientSettings } from "../hooks/useSettings";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useRightPanelStore } from "../rightPanelStore";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 
-import { useProjects, useServerConfigs } from "../state/entities";
+import { readProjects, readServerConfigs, useProjects } from "../state/entities";
 import { serverEnvironment } from "../state/server";
-import { usePrimaryEnvironmentId } from "../state/environments";
+import { readPrimaryEnvironmentId } from "../state/environments";
 
 export {
   parseChangeRequestUrl,
@@ -147,17 +147,17 @@ export function useOpenChangeRequestLink(
   targetEnvironmentId?: EnvironmentId,
 ) => boolean {
   const navigate = useNavigate();
-  const allProjects = useProjects();
-  const serverConfigs = useServerConfigs();
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const openInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   return useCallback(
     (event, targetUrl, targetThreadRef, targetEnvironmentId) => {
-      if (!openInApp || shouldOpenPullRequestExternally(event)) return false;
+      if (!getClientSettings().pullRequestLinksOpenInApp || shouldOpenPullRequestExternally(event))
+        return false;
       const resolvedThreadRef = targetThreadRef ?? threadRef;
       const resolvedPanelRef = panelRef ?? resolvedThreadRef;
       const parsed = parseChangeRequestUrl(targetUrl);
       if (parsed === null) return false;
+      const allProjects = readProjects();
+      const serverConfigs = readServerConfigs();
+      const primaryEnvironmentId = readPrimaryEnvironmentId();
       const reads = (environmentId: string) =>
         serverConfigs.get(environmentId as EnvironmentId)?.environment.capabilities.pullRequests ===
         true;
@@ -249,7 +249,7 @@ export function useOpenChangeRequestLink(
       });
       return true;
     },
-    [allProjects, navigate, openInApp, panelRef, primaryEnvironmentId, serverConfigs, threadRef],
+    [navigate, panelRef, threadRef],
   );
 }
 

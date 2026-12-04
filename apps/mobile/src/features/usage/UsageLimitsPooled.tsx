@@ -35,6 +35,7 @@ import { Linking, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
+import { EmptyState } from "../../components/EmptyState";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -390,6 +391,7 @@ export function UsageLimitsSection({
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly cursorPrompt?: ReactNode;
 }) {
+  const navigation = useNavigation();
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const selected =
     selectedEnvironmentIds === null
@@ -440,13 +442,27 @@ export function UsageLimitsSection({
             <AppActivityIndicator colorClassName="accent-icon-muted" />
           </View>
         ) : (
-          <Text className="py-12 text-center text-base text-foreground-muted">
-            {presentations.size === 0
-              ? "Connect an environment to see limits."
-              : selected.size === 0
-                ? "Select an environment to see limits."
-                : "No provider on the selected environments reports subscription limits."}
-          </Text>
+          <EmptyState
+            variant="plain"
+            title="No limits to show"
+            detail={
+              presentations.size === 0
+                ? "Connect a computer to see limits."
+                : selected.size === 0
+                  ? "Pick a computer to see limits."
+                  : "None of the agents on these computers report a plan limit."
+            }
+            {...(selected.size > 0
+              ? {
+                  actionLabel: "Sign in to an agent",
+                  onAction: () =>
+                    navigation.navigate("SettingsSheet", {
+                      screen: "SettingsContent",
+                      params: { screen: "SettingsProviderAccounts", initial: false },
+                    }),
+                }
+              : {})}
+          />
         )
       ) : null}
       {cards.map((pool, index) => (

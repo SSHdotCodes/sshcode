@@ -368,9 +368,9 @@ export function BranchToolbarBranchSelector({
   const [isBranchActionPending, startBranchActionTransition] = useTransition();
   const totalBranchCount = branchRefState.data?.totalCount ?? 0;
   const branchStatusText = isInitialBranchesLoadPending
-    ? "Loading refs..."
+    ? "Loading refs…"
     : isFetchingNextPage
-      ? "Loading more refs..."
+      ? "Loading more refs…"
       : hasNextPage
         ? `Showing ${refs.length} of ${totalBranchCount} refs`
         : null;

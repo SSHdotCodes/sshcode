@@ -383,6 +383,7 @@ describe("mobile model options", () => {
       driver: "codex",
       enabled: true,
       installed: true,
+      status: "ready",
       auth: { status: "authenticated" },
       continuation: { groupKey: "codex:shared" },
       models: [{ slug: selection.model, name: "Sol", isCustom: false, capabilities: null }],

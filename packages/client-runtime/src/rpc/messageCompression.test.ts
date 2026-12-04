@@ -2,6 +2,7 @@ import { WS_MESSAGE_COMPRESSION_QUERY_PARAM } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import { deflateSync, strToU8 } from "fflate";
 
+import { setLoadMarkSink } from "../loadMarks.ts";
 import { compressedRpcBomb } from "./messageCompression.test-fixtures.ts";
 import { inflatingJson, withMessageCompression } from "./messageCompression.ts";
 
@@ -75,5 +76,31 @@ describe("WebSocket message compression", () => {
     new DataView(bytes.buffer).setUint32(4, 100);
     new DataView(bytes.buffer).setUint32(8, 10);
     expect(() => inflatingJson.makeUnsafe().decode(bytes)).toThrow();
+  });
+
+  it("inflates multi-slice payloads and tags unary Exit frames in frame.decoded load marks", () => {
+    const marks: Array<{ name: string; detail: unknown }> = [];
+    setLoadMarkSink((name, _atMs, detail) => {
+      marks.push({ name, detail });
+    });
+    try {
+      const parser = inflatingJson.makeUnsafe();
+      // High-enough entropy across >80 KB JSON so compressed payload spans multiple 8 KiB slices.
+      const items = Array.from({ length: 1200 }, (_, index) => ({
+        id: `thread-${index}-${(index * 2654435761) >>> 0}`,
+        title: `Task ${index} sync ${(index * 1597334677).toString(36)}`,
+      }));
+      const exitFrame = { _tag: "Exit", requestId: "9", exit: { _tag: "Success", value: items } };
+      const compressed = deflateSync(strToU8(JSON.stringify(exitFrame)));
+      expect(compressed.byteLength).toBeGreaterThan(8192);
+      expect(parser.decode(compressed)).toEqual([exitFrame]);
+      expect(marks).toHaveLength(1);
+      expect(marks[0]).toMatchObject({
+        name: "frame.decoded",
+        detail: { sources: "Exit" },
+      });
+    } finally {
+      setLoadMarkSink(null);
+    }
   });
 });

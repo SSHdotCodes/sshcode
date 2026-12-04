@@ -244,7 +244,7 @@ const DEFAULT_COUNTER_FLUSH_MS = 60_000;
 /**
  * Manages `<stateDir>/link-remote.json` (§6.7):
  * - mode `0600`, atomic temp-file write + chmod + rename
- * - file stamp check (`size:mtime:ino`) with tamper lock-down (same pattern as `guest-shares.json`)
+ * - file stamp check (`size:mtime:ino`) with tamper lock-down
  * - durable structural writes flush immediately; counter-only writes flush every 60 s and on shutdown
  * - prunes expired ended-link tombstones so `link-remote.json` stays bounded
  */

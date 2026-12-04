@@ -177,12 +177,12 @@ it("stops the entire native workflow through its parent without changing state b
     true,
   );
   expect(renderer.root.findByProps({ "aria-label": "Open Checker chat" })).toBeDefined();
-  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 2 running"]);
+  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 2 active"]);
   await act(async () => {
     acknowledge({ _tag: "Success" });
   });
   expect(stopButton().props.disabled).toBe(false);
-  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 2 running"]);
+  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 2 active"]);
   state.workflowCommand.mockResolvedValueOnce({ _tag: "Failure" });
   await act(async () => {
     stopButton().props.onClick();
@@ -461,14 +461,14 @@ it("groups and counts a workflow by its run status instead of its coordinator ch
       .findAll((node) => typeof node.type === "string")
       .flatMap((node) => node.children.filter((child) => typeof child === "string"))
       .join("");
-  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 1 running"]);
+  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 1 active"]);
   await act(async () =>
     renderer.root.findByProps({ "aria-label": "Expand Checkout review" }).props.onClick(),
   );
   expect(renderer.root.findByProps({ "aria-label": "Open Checker chat" })).toBeDefined();
   state.shells = [{ environmentId: "test", source: { ...child, activityRunStatus: "waiting" } }];
   await act(async () => renderer.update(cloneElement(panel)));
-  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 1 running"]);
+  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 1 active"]);
   expect(text()).toContain("Inspecting the checkout workflow");
   state.projection = {
     ...projection,
@@ -621,6 +621,51 @@ it.each([
   },
 );
 
+it("counts pending, running, and waiting subagents in the active header", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const baseAgent = {
+    driver: "codex",
+    providerInstanceId: "codex",
+    title: "Worker",
+    prompt: "Check the change",
+    model: "gpt-5.4",
+    progress: null,
+    result: null,
+    startedAt: DateTime.makeUnsafe("2026-09-16T12:00:00Z"),
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe("2026-09-16T12:00:00Z"),
+  };
+  state.projection = {
+    thread: {
+      id: "parent",
+      lineage: { relationshipToParent: null },
+      activeProviderThreadId: null,
+    },
+    runs: [],
+    providerThreads: [],
+    providerSessions: [],
+    contextTransfers: [],
+    subagents: (["pending", "running", "waiting"] as const).map((status, index) => ({
+      ...baseAgent,
+      id: `agent-${status}`,
+      childThreadId: `child-${status}`,
+      title: `Worker ${index}`,
+      status,
+    })),
+  };
+
+  await act(async () => {
+    renderer = create(
+      <ThreadRelationshipsPanel
+        environmentId={EnvironmentId.make("test")}
+        threadId={ThreadId.make("parent")}
+      />,
+    );
+  });
+
+  expect(renderer.root.findByType("h3").children).toEqual(["Lineage · 3 active"]);
+});
+
 it("shows the matching child agent details and refreshes them when the agent settles", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const agent = {
@@ -671,8 +716,8 @@ it("shows the matching child agent details and refreshes them when the agent set
       .join(" ")
       .replace(/\s+/g, " ");
   expect(text()).toContain("Checker");
-  expect(text()).toContain("Lineage · 3 running");
-  expect(text()).toContain("running");
+  expect(text()).toContain("Lineage · 3 active");
+  expect(text()).not.toContain("running");
   expect(text()).not.toContain("gpt-5.4");
   expect(text()).not.toContain("gpt-5.3");
   expect(text()).not.toContain("tok");
@@ -725,7 +770,7 @@ it("shows the matching child agent details and refreshes them when the agent set
     })),
   };
   await act(async () => renderer.update(cloneElement(panel)));
-  expect(text()).toContain("Lineage · 8 running");
+  expect(text()).toContain("Lineage · 8 active");
 
   state.projection = {
     ...projection,
@@ -755,7 +800,7 @@ it("shows the matching child agent details and refreshes them when the agent set
     subagents: [{ ...agent, childThreadId: null }],
   };
   await act(async () => renderer.update(cloneElement(panel)));
-  expect(text()).toContain("Lineage · 1 running");
+  expect(text()).toContain("Lineage · 1 active");
 });
 
 it("shows readable models and only differing workspace details in agent tooltips", async () => {

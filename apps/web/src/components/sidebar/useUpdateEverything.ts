@@ -96,9 +96,14 @@ export function useUpdateEverything(localUpdateVersion: string | null) {
     providerMachines: providers.machines.map((machine) => ({
       environmentId: machine.environmentId,
       label: machine.label,
-      providers: machine.candidates.map(
-        (candidate) => PROVIDER_DISPLAY_NAMES[candidate.driver] ?? candidate.driver,
-      ),
+      // Accounts of one harness share its install: named once.
+      providers: [
+        ...new Set(
+          machine.candidates.map(
+            (candidate) => PROVIDER_DISPLAY_NAMES[candidate.driver] ?? candidate.driver,
+          ),
+        ),
+      ],
     })),
   });
 

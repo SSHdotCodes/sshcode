@@ -20,9 +20,9 @@ export function SidebarOverviewLink() {
             if (isMobile) setOpenMobile(false);
           }}
         >
-          {/* Muted beside the one-colour icons of Notes and Workflows; its own colours on
-              hover and while Overview is open. */}
-          <span className="inline-flex shrink-0 opacity-70 grayscale transition-[filter,opacity] in-[a:hover]:opacity-100 in-[a:hover]:grayscale-0 in-data-[active=true]:opacity-100 in-data-[active=true]:grayscale-0 motion-reduce:transition-none">
+          {/* Grey like the one-colour icons of Notes and Workflows, darkening the way they do
+              on hover and while Overview is open. A colour crab read as the selected row. */}
+          <span className="inline-flex shrink-0 opacity-70 grayscale transition-opacity in-[a:hover]:opacity-100 in-data-[active=true]:opacity-100 motion-reduce:transition-none">
             <HarnessMascot driver="claudeAgent" size={16} still />
           </span>
           <span>Overview</span>

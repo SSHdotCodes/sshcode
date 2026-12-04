@@ -8,13 +8,16 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentProps,
   type ReactNode,
+  type RefObject,
 } from "react";
 import type {
   ColorValue,
+  LayoutChangeEvent,
   NativeScrollEvent,
   NativeSyntheticEvent,
   StyleProp,
@@ -42,6 +45,7 @@ import Animated, {
 import { AppText as Text } from "../../components/AppText";
 import { SwipeRowActivationContext, type SwipeRowActivation } from "./swipe-row-activation";
 import { registerThreadDismissal } from "./thread-dismissal";
+import { createSwipeableHandle } from "./swipeable-handle";
 
 // Wide enough for the longest action label ("Unarchive").
 const ACTION_ITEM_WIDTH = 58;
@@ -295,8 +299,31 @@ export function ThreadSwipeable(props: ThreadSwipeableProps) {
   return <ThreadSwipeableRow key={props.resetKey} {...props} />;
 }
 
+interface ActiveSwipeSlot {
+  readonly translation: SharedValue<number>;
+  readonly actionOpacity: SharedValue<number>;
+}
+
+type DismissState =
+  | null
+  | { readonly kind: "swipe-slide" }
+  | { readonly kind: "fallback-slide"; readonly height: number; readonly width: number }
+  | { readonly kind: "collapse-height"; readonly height: number };
+
+const FAIL_OFFSET_Y: [number, number] = [-10, 10];
+
 function ThreadSwipeableRow(props: ThreadSwipeableProps) {
   const swipeableRef = useRef<SwipeableMethods | null>(null);
+  // What the lists see as this row; see swipeable-handle.
+  const [swipeSlot] = useState(createSwipeableHandle);
+  const swipeHandle = swipeSlot.handle;
+  const attachSwipeable = useCallback(
+    (methods: SwipeableMethods | null) => {
+      swipeableRef.current = methods;
+      swipeSlot.attach(methods);
+    },
+    [swipeSlot],
+  );
   const fullSwipeArmedRef = useRef(false);
   const hasSecondaryAction = props.secondaryAction !== null;
   const actionsWidth = swipeActionsWidth(hasSecondaryAction);
@@ -308,27 +335,29 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
   const mountedRef = useRef(true);
   const dismissalRef = useRef<{ finished: Promise<void>; restore: () => void } | null>(null);
   const pendingDismissRef = useRef<(() => void) | null>(null);
-  const activeTranslationRef = useRef<SharedValue<number> | null>(null);
-  const [isDismissing, setIsDismissing] = useState(false);
-  const dismissing = useSharedValue(false);
-  const rowHeight = useSharedValue(0);
-  const rowWidth = useSharedValue(props.fullSwipeWidth);
-  const collapse = useSharedValue(0);
-  const fallbackTranslation = useSharedValue(0);
-  const actionOpacity = useSharedValue(1);
+  const activeSwipeSlotRef = useRef<ActiveSwipeSlot | null>(null);
+  const lastLayoutRef = useRef({ height: 0, width: props.fullSwipeWidth });
+  const [actionsMounted, setActionsMounted] = useState(false);
+  const [dismissState, setDismissState] = useState<DismissState>(null);
+  const isDismissing = dismissState !== null;
   const primaryAction = props.primaryAction;
   const onSwipeableClose = props.onSwipeableClose;
+  const onSwipeableWillOpen = props.onSwipeableWillOpen;
+  const onDelete = props.onDelete;
 
   const restoreRow = useCallback(() => {
     if (!mountedRef.current) return;
     dismissalRef.current = null;
-    swipeableRef.current?.reset();
-    fallbackTranslation.set(0);
-    collapse.set(0);
-    actionOpacity.set(1);
-    dismissing.set(false);
-    setIsDismissing(false);
-  }, [actionOpacity, collapse, dismissing, fallbackTranslation]);
+    setActionsMounted(false);
+    const activeSlot = activeSwipeSlotRef.current;
+    runOnUI((methods: SwipeableMethods | null, opacity: SharedValue<number> | null) => {
+      "worklet";
+      methods?.reset();
+      methods?.close();
+      opacity?.set(1);
+    })(swipeableRef.current, activeSlot?.actionOpacity ?? null);
+    setDismissState(null);
+  }, []);
 
   const finishDismiss = useCallback(() => {
     const finish = pendingDismissRef.current;
@@ -336,44 +365,48 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
     finish?.();
   }, []);
 
+  const handleSwipeSlideFinished = useCallback(() => {
+    if (!mountedRef.current || pendingDismissRef.current === null) return;
+    const height = lastLayoutRef.current.height;
+    if (height <= 0) {
+      finishDismiss();
+      return;
+    }
+    setDismissState({ kind: "collapse-height", height });
+  }, [finishDismiss]);
+
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      cancelAnimation(collapse);
-      cancelAnimation(actionOpacity);
-      cancelAnimation(fallbackTranslation);
-      if (activeTranslationRef.current) cancelAnimation(activeTranslationRef.current);
+      const activeSlot = activeSwipeSlotRef.current;
+      if (activeSlot) {
+        cancelAnimation(activeSlot.translation);
+        cancelAnimation(activeSlot.actionOpacity);
+      }
       // Recycling a row must not prevent the waiting action from running.
       finishDismiss();
     };
-  }, [actionOpacity, collapse, fallbackTranslation, finishDismiss]);
+  }, [finishDismiss]);
 
-  const dismiss = useCallback(
-    (translation: SharedValue<number>) => {
+  const animateSwipeSlide = useCallback(
+    (translation: SharedValue<number>, actionOpacity: SharedValue<number>, slideWidth: number) => {
       "worklet";
-      if (dismissing.value) return;
-      dismissing.set(true);
       const timing = {
         duration: 220,
         easing: Easing.out(Easing.cubic),
         reduceMotion: ReduceMotion.System,
       };
       actionOpacity.set(withTiming(0, timing));
-      // Never reverse a swipe that already carried the row beyond its width.
       translation.set(
-        withTiming(Math.min(translation.value, -rowWidth.value), timing, (finished) => {
-          if (!finished) return;
-          collapse.set(
-            withTiming(1, { ...timing, duration: 180 }, (collapsed) => {
-              if (collapsed) runOnJS(finishDismiss)();
-            }),
-          );
+        withTiming(Math.min(translation.value, -slideWidth), timing, (finished) => {
+          if (finished) runOnJS(handleSwipeSlideFinished)();
         }),
       );
     },
-    [actionOpacity, collapse, dismissing, finishDismiss, rowWidth],
+    [handleSwipeSlideFinished],
   );
+
   useLayoutEffect(
     () =>
       registerThreadDismissal(props.threadKey, () => {
@@ -382,37 +415,51 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
           pendingDismissRef.current = resolve;
         });
         fullSwipeArmedRef.current = false;
-        setIsDismissing(true);
-        if (swipeableRef.current) onSwipeableClose?.(swipeableRef.current);
-        runOnUI(dismiss)(activeTranslationRef.current ?? fallbackTranslation);
+        if (swipeableRef.current) onSwipeableClose?.(swipeHandle);
+        const activeSlot = activeSwipeSlotRef.current;
+        const slideWidth =
+          lastLayoutRef.current.width > 0 ? lastLayoutRef.current.width : props.fullSwipeWidth;
+        if (activeSlot !== null) {
+          setDismissState({ kind: "swipe-slide" });
+          runOnUI(animateSwipeSlide)(activeSlot.translation, activeSlot.actionOpacity, slideWidth);
+        } else {
+          setDismissState({
+            kind: "fallback-slide",
+            height: lastLayoutRef.current.height,
+            width: slideWidth,
+          });
+        }
         dismissalRef.current = { finished, restore: restoreRow };
         return dismissalRef.current;
       }),
-    [dismiss, fallbackTranslation, onSwipeableClose, props.threadKey, restoreRow],
+    [
+      animateSwipeSlide,
+      onSwipeableClose,
+      props.fullSwipeWidth,
+      props.threadKey,
+      restoreRow,
+      swipeHandle,
+    ],
   );
-  const dismissStyle = useAnimatedStyle(() => ({
-    height: dismissing.value ? rowHeight.value * (1 - collapse.value) : undefined,
-    pointerEvents: dismissing.value ? "none" : "auto",
-    overflow: "hidden",
-    transform: [{ translateX: fallbackTranslation.value }],
-  }));
-  const actionStyle = useAnimatedStyle(() => ({ opacity: actionOpacity.value, height: "100%" }));
+
   const commitPrimaryAction = useCallback(() => {
     primaryAction.onPress();
     if (!pendingDismissRef.current) swipeableRef.current?.close();
   }, [primaryAction]);
+
   const handleRelease = useCallback(
     (translation: SharedValue<number>) => {
       "worklet";
-      if (dismissing.value) return true;
+      if (isDismissing) return true;
       if (fullSwipeAction === "primary" && -translation.value >= fullSwipeThreshold) {
         runOnJS(commitPrimaryAction)();
         return true;
       }
       return false;
     },
-    [commitPrimaryAction, dismissing, fullSwipeAction, fullSwipeThreshold],
+    [commitPrimaryAction, fullSwipeAction, fullSwipeThreshold, isDismissing],
   );
+
   const handleFullSwipeArmedChange = useCallback((armed: boolean) => {
     if (armed && !fullSwipeArmedRef.current) {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
@@ -420,88 +467,257 @@ function ThreadSwipeableRow(props: ThreadSwipeableProps) {
     fullSwipeArmedRef.current = armed;
   }, []);
 
-  return (
-    <Animated.View style={dismissStyle}>
-      <View
-        onLayout={({ nativeEvent: { layout } }) => {
-          rowHeight.set(layout.height);
-          rowWidth.set(layout.width);
-        }}
-      >
-        <ReanimatedSwipeable
-          ref={swipeableRef}
-          animationOptions={THREAD_SWIPE_SPRING}
-          childrenContainerStyle={{ backgroundColor: props.backgroundColor }}
-          containerStyle={[{ backgroundColor: props.backgroundColor }, props.containerStyle]}
-          dragOffsetFromRight={-8}
-          enabled={!isDismissing && props.enabled !== false && gateEnabled}
-          enableTrackpadTwoFingerGesture={props.enableTrackpadSwipe ?? true}
-          // Fail the swipe once the pan is vertically dominant (patched-in RNGH
-          // prop) — otherwise trackpad scrolls with ~8px of horizontal drift
-          // start opening rows because the swipe pan runs simultaneously with
-          // the list scroll gesture and never gets disqualified by Y movement.
-          failOffsetY={[-10, 10]}
-          friction={1}
-          onSwipeableClose={() => {
-            fullSwipeArmedRef.current = false;
-            if (swipeableRef.current) {
-              props.onSwipeableClose?.(swipeableRef.current);
-            }
-          }}
-          onSwipeableRelease={handleRelease}
-          onSwipeableOpenStartDrag={() => {
-            if (swipeableRef.current) {
-              props.onSwipeableWillOpen?.(swipeableRef.current);
-            }
-          }}
-          onSwipeableWillOpen={() => {
-            const methods = swipeableRef.current;
-            if (!methods) {
-              return;
-            }
+  const handleRowLayout = useCallback(({ nativeEvent: { layout } }: LayoutChangeEvent) => {
+    lastLayoutRef.current = layout;
+  }, []);
 
-            props.onSwipeableWillOpen?.(methods);
-            if (fullSwipeArmedRef.current && fullSwipeAction !== "primary") {
-              fullSwipeArmedRef.current = false;
-              methods.close();
-              props.onDelete();
-            }
-          }}
-          overshootFriction={1}
-          overshootRight
-          renderRightActions={(_progress, translation, methods) => (
-            <Animated.View
-              ref={() => {
-                activeTranslationRef.current = translation;
+  const actionSlotStyle = useMemo(
+    () => ({ width: actionsWidth, height: "100%" as const }),
+    [actionsWidth],
+  );
+  const childrenContainerStyle = useMemo(
+    () => ({ backgroundColor: props.backgroundColor }),
+    [props.backgroundColor],
+  );
+  const swipeableContainerStyle = useMemo(
+    () => [{ backgroundColor: props.backgroundColor }, props.containerStyle],
+    [props.backgroundColor, props.containerStyle],
+  );
+
+  const renderRightActions = useCallback(
+    (
+      _progress: SharedValue<number>,
+      translation: SharedValue<number>,
+      methods: SwipeableMethods,
+    ) => (
+      <View style={actionSlotStyle}>
+        {actionsMounted ? (
+          <SwipeActionSlot activeSlotRef={activeSwipeSlotRef} translation={translation}>
+            <ThreadSwipeActions
+              backgroundColor={props.backgroundColor}
+              compact={props.compactActions === true}
+              fullSwipeAction={fullSwipeAction}
+              fullSwipeThreshold={fullSwipeThreshold}
+              onFullSwipeArmedChange={handleFullSwipeArmedChange}
+              primaryAction={{
+                ...primaryAction,
+                onPress: commitPrimaryAction,
               }}
-              style={actionStyle}
-            >
-              <ThreadSwipeActions
-                backgroundColor={props.backgroundColor}
-                compact={props.compactActions === true}
-                fullSwipeAction={fullSwipeAction}
-                fullSwipeThreshold={fullSwipeThreshold}
-                onFullSwipeArmedChange={handleFullSwipeArmedChange}
-                primaryAction={{
-                  ...primaryAction,
-                  onPress: commitPrimaryAction,
-                }}
-                secondaryAction={resolveSecondaryAction({
-                  close: () => methods.close(),
-                  onDelete: props.onDelete,
-                  secondaryAction: props.secondaryAction,
-                  threadTitle: props.threadTitle,
-                })}
-                translation={translation}
-              />
-            </Animated.View>
-          )}
-          rightThreshold={actionsWidth * 0.42}
-          simultaneousWith={props.simultaneousWith}
-        >
-          {props.children(close)}
-        </ReanimatedSwipeable>
+              secondaryAction={resolveSecondaryAction({
+                close: () => methods.close(),
+                onDelete,
+                secondaryAction: props.secondaryAction,
+                threadTitle: props.threadTitle,
+              })}
+              translation={translation}
+            />
+          </SwipeActionSlot>
+        ) : null}
       </View>
+    ),
+    [
+      actionSlotStyle,
+      actionsMounted,
+      commitPrimaryAction,
+      fullSwipeAction,
+      fullSwipeThreshold,
+      handleFullSwipeArmedChange,
+      onDelete,
+      primaryAction,
+      props.backgroundColor,
+      props.compactActions,
+      props.secondaryAction,
+      props.threadTitle,
+    ],
+  );
+
+  const rowBody = (
+    <View onLayout={handleRowLayout}>
+      <ReanimatedSwipeable
+        ref={attachSwipeable}
+        animationOptions={THREAD_SWIPE_SPRING}
+        childrenContainerStyle={childrenContainerStyle}
+        containerStyle={swipeableContainerStyle}
+        dragOffsetFromRight={-8}
+        enabled={!isDismissing && props.enabled !== false && gateEnabled}
+        enableTrackpadTwoFingerGesture={props.enableTrackpadSwipe ?? true}
+        // Fail the swipe once the pan is vertically dominant (patched-in RNGH
+        // prop) — otherwise trackpad scrolls with ~8px of horizontal drift
+        // start opening rows because the swipe pan runs simultaneously with
+        // the list scroll gesture and never gets disqualified by Y movement.
+        failOffsetY={FAIL_OFFSET_Y}
+        friction={1}
+        onSwipeableClose={() => {
+          fullSwipeArmedRef.current = false;
+          if (!dismissalRef.current) setActionsMounted(false);
+          if (swipeableRef.current) {
+            onSwipeableClose?.(swipeHandle);
+          }
+        }}
+        onSwipeableRelease={handleRelease}
+        onSwipeableOpenStartDrag={() => {
+          if (!dismissalRef.current) setActionsMounted(true);
+          if (swipeableRef.current) {
+            onSwipeableWillOpen?.(swipeHandle);
+          }
+        }}
+        onSwipeableWillOpen={() => {
+          const methods = swipeableRef.current;
+          if (!methods) {
+            return;
+          }
+          if (!dismissalRef.current) setActionsMounted(true);
+          onSwipeableWillOpen?.(swipeHandle);
+          if (fullSwipeArmedRef.current && fullSwipeAction !== "primary") {
+            fullSwipeArmedRef.current = false;
+            methods.close();
+            onDelete();
+          }
+        }}
+        overshootFriction={1}
+        overshootRight
+        renderRightActions={renderRightActions}
+        rightThreshold={actionsWidth * 0.42}
+        simultaneousWith={props.simultaneousWith}
+      >
+        {props.children(close)}
+      </ReanimatedSwipeable>
+    </View>
+  );
+
+  // Idle rows stay plain Views with zero Reanimated shared values or Animated.Views.
+  return (
+    <View pointerEvents={isDismissing ? "none" : "auto"}>
+      {dismissState?.kind === "fallback-slide" ? (
+        <FallbackDismissRow
+          height={dismissState.height}
+          width={dismissState.width}
+          onFinished={finishDismiss}
+        >
+          {rowBody}
+        </FallbackDismissRow>
+      ) : dismissState?.kind === "collapse-height" ? (
+        <DismissCollapseView height={dismissState.height} onFinished={finishDismiss} />
+      ) : (
+        rowBody
+      )}
+    </View>
+  );
+}
+
+function FallbackDismissRow(props: {
+  readonly children: ReactNode;
+  readonly height: number;
+  readonly width: number;
+  readonly onFinished: () => void;
+}) {
+  const { height, width, onFinished } = props;
+  const translateX = useSharedValue(0);
+  const collapse = useSharedValue(0);
+  const collapsing = useSharedValue(false);
+
+  useLayoutEffect(() => {
+    runOnUI(() => {
+      "worklet";
+      const timing = {
+        duration: 220,
+        easing: Easing.out(Easing.cubic),
+        reduceMotion: ReduceMotion.System,
+      };
+      translateX.set(
+        withTiming(-width, timing, (finished) => {
+          if (!finished) return;
+          if (height <= 0) {
+            runOnJS(onFinished)();
+            return;
+          }
+          collapsing.set(true);
+          collapse.set(
+            withTiming(1, { ...timing, duration: 180 }, (collapsed) => {
+              if (collapsed) runOnJS(onFinished)();
+            }),
+          );
+        }),
+      );
+    })();
+    return () => {
+      cancelAnimation(translateX);
+      cancelAnimation(collapse);
+    };
+  }, [collapse, collapsing, height, onFinished, translateX, width]);
+
+  const style = useAnimatedStyle(() => ({
+    height: collapsing.value && height > 0 ? height * (1 - collapse.value) : "auto",
+    pointerEvents: "none",
+    overflow: "hidden",
+    transform: [{ translateX: translateX.value }],
+  }));
+
+  return <Animated.View style={style}>{props.children}</Animated.View>;
+}
+
+function DismissCollapseView(props: { readonly height: number; readonly onFinished: () => void }) {
+  const { height, onFinished } = props;
+  const collapse = useSharedValue(0);
+
+  useLayoutEffect(() => {
+    if (height <= 0) {
+      onFinished();
+      return;
+    }
+    runOnUI(() => {
+      "worklet";
+      collapse.set(
+        withTiming(
+          1,
+          {
+            duration: 180,
+            easing: Easing.out(Easing.cubic),
+            reduceMotion: ReduceMotion.System,
+          },
+          (collapsed) => {
+            if (collapsed) runOnJS(onFinished)();
+          },
+        ),
+      );
+    })();
+    return () => {
+      cancelAnimation(collapse);
+    };
+  }, [collapse, height, onFinished]);
+
+  const style = useAnimatedStyle(() => ({
+    height: height * (1 - collapse.value),
+    pointerEvents: "none",
+    overflow: "hidden",
+  }));
+
+  return <Animated.View style={style} />;
+}
+
+function SwipeActionSlot({
+  activeSlotRef,
+  children,
+  translation,
+}: {
+  readonly activeSlotRef: RefObject<ActiveSwipeSlot | null>;
+  readonly children: ReactNode;
+  readonly translation: SharedValue<number>;
+}) {
+  const actionOpacity = useSharedValue(1);
+  const style = useAnimatedStyle(() => ({ opacity: actionOpacity.value, height: "100%" }));
+  const attach = useCallback(() => {
+    const slot: ActiveSwipeSlot = { translation, actionOpacity };
+    activeSlotRef.current = slot;
+    return () => {
+      cancelAnimation(actionOpacity);
+      if (activeSlotRef.current === slot) activeSlotRef.current = null;
+    };
+  }, [actionOpacity, activeSlotRef, translation]);
+
+  return (
+    <Animated.View ref={attach} style={style}>
+      {children}
     </Animated.View>
   );
 }

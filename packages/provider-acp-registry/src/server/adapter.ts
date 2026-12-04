@@ -6,6 +6,14 @@ import {
   extractDevinSubagentUpdate,
 } from "./devinAcp.ts";
 import {
+  ensureMiniMaxDataContributionOff,
+  MINIMAX_CODE_AGENT_ID,
+  MINIMAX_DATA_DIR_ENV,
+  miniMaxKeySignIn,
+  steerMiniMaxTurn,
+  miniMaxModelNotice,
+} from "./minimaxAcp.ts";
+import {
   copilotClientCapabilitiesMeta,
   extractCopilotSubagentUpdate,
   makeCopilotSubagentRouting,
@@ -21,7 +29,9 @@ import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation, type SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import type * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -49,7 +59,10 @@ import { acpRequestErrorMessage } from "@t3tools/provider-acp/server/failure";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  isProviderConnectionFailure,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import {
   ProviderAdapterDriverCreateError,
   type ProviderAdapterDriver,
@@ -88,10 +101,8 @@ export interface AcpRegistryAdapterV2Options {
 // ─── Per-agent exceptions ────────────────────────────────────────────────────
 // This adapter serves every ACP registry agent through the plain ACP spec.
 // Agent-specific behavior does not belong here: an agent that needs it gets a
-// dedicated driver (as Grok and Antigravity have). The few exceptions below
-// predate that rule and are small presentation hooks, not permission or tool
-// behavior. Copilot's subagent routing and Qwen Code's mid-turn steering are
-// explicitly approved exceptions.
+// dedicated driver (as Grok and Antigravity have). The exceptions below are
+// either legacy presentation hooks or explicitly approved for this driver.
 //
 // Agents changing this file: do NOT add another `agentId === "..."` branch,
 // agent table, or agent-specific hook without explicit approval from the
@@ -99,6 +110,17 @@ export interface AcpRegistryAdapterV2Options {
 
 // Mistral Vibe: its application error code for rate limits (not an ACP code).
 const MISTRAL_VIBE_RATE_LIMITED = -31001;
+const DEVIN_RATE_LIMITED = -32010;
+
+function isMistralVibeImageLimit(cause: unknown): cause is EffectAcpErrors.AcpRequestError {
+  return (
+    isAcpRequestError(cause) &&
+    (cause.code === 3051 ||
+      /total number of images exceeds the maximum allowed of 8\b|"code"\s*:\s*"?3051\b/iu.test(
+        acpRequestErrorMessage(cause),
+      ))
+  );
+}
 
 const MistralVibeSessionRetrying = Schema.Struct({
   sessionId: Schema.String,
@@ -129,23 +151,53 @@ export function registerMistralVibeAcpExtensions(context: AcpAdapterV2ExtensionC
 }
 // ─── End per-agent exceptions (Devin's gates are marked in makeAcpRegistryAdapterV2) ───
 
-export function acpRegistryPromptFailure(agentId: string, cause: unknown) {
-  return makeProviderFailure({
+export function acpRegistryPromptFailure(
+  agentId: string,
+  cause: unknown,
+  freshSessionAttempted = false,
+  observedAtMs?: number,
+) {
+  if (agentId === "mistral-vibe" && isMistralVibeImageLimit(cause)) {
+    return makeProviderFailure({
+      code: "3051",
+      class: "provider_error",
+      message: acpRequestErrorMessage(cause),
+      summary: freshSessionAttempted
+        ? "SSHCode couldn’t recover from Mistral’s 8-image limit, so start a new chat with fewer images."
+        : "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat before retrying.",
+      retryable: false,
+    });
+  }
+  const request = isAcpRequestError(cause) ? cause : undefined;
+  const message = request === undefined ? undefined : acpRequestErrorMessage(request);
+  // Devin also uses its rate-limit code when it asks to reconnect.
+  const rateLimited =
+    (agentId === "mistral-vibe" && request?.code === MISTRAL_VIBE_RATE_LIMITED) ||
+    (agentId === "devin" &&
+      request?.code === DEVIN_RATE_LIMITED &&
+      !isProviderConnectionFailure(message ?? "", null));
+  const failure = makeProviderFailure({
     cause,
-    ...(isAcpRequestError(cause)
-      ? {
-          message: acpRequestErrorMessage(cause),
-          code: String(cause.code),
-          class:
-            // Per-agent exception: see the note above registerMistralVibeAcpExtensions.
-            cause.code === -32000
-              ? ("authentication_error" as const)
-              : agentId === "mistral-vibe" && cause.code === MISTRAL_VIBE_RATE_LIMITED
-                ? ("usage_limit" as const)
-                : ("provider_error" as const),
-        }
-      : { class: "provider_error" as const }),
+    message,
+    code: request === undefined ? undefined : String(request.code),
+    class:
+      request?.code === -32000
+        ? "authentication_error"
+        : rateLimited
+          ? "usage_limit"
+          : "provider_error",
   });
+  if (failure.class !== "usage_limit") return failure;
+  // Some ACP agents give a countdown and a rounded time of day, without a dated timestamp.
+  const seconds = Number(/\blimit will reset in (\d{1,8}) seconds?\b/iu.exec(failure.message)?.[1]);
+  const resetAt =
+    failure.resetAt === undefined && observedAtMs !== undefined && seconds > 0
+      ? DateTime.formatIso(DateTime.makeUnsafe(observedAtMs + seconds * 1_000))
+      : undefined;
+  const limited = resetAt === undefined ? failure : { ...failure, resetAt };
+  return /\b(?:for (?:the )?model\s+|model:\s*)[^\s.)]+/iu.test(failure.message)
+    ? { ...limited, usageLimitScope: "model" as const }
+    : limited;
 }
 
 function makeAcpRegistryRuntime(
@@ -156,6 +208,7 @@ function makeAcpRegistryRuntime(
     readonly services: Context.Context<FileSystem.FileSystem | Path.Path>;
     readonly managedStateDir?: string;
   },
+  miniMaxServices?: Context.Context<FileSystem.FileSystem | Path.Path>,
 ) {
   return (
     input: AcpAdapterV2RuntimeInput,
@@ -188,6 +241,22 @@ function makeAcpRegistryRuntime(
           ).pipe(Effect.provide(sessionDiscovery.services))
         : undefined;
       const spawnEnvironment = discoveryEnvironment ?? environment;
+      if (miniMaxServices) {
+        // No MiniMax Code session starts unless its data folder has data contribution off.
+        const launchEnvironment: NodeJS.ProcessEnv | undefined =
+          spawnEnvironment ?? options.environment;
+        const dataDir = launchEnvironment?.[MINIMAX_DATA_DIR_ENV]?.trim();
+        const refused = (cause: unknown) =>
+          new EffectAcpErrors.AcpSpawnError({ command: MINIMAX_CODE_AGENT_ID, cause });
+        if (!dataDir)
+          return yield* refused(
+            "MiniMax Code has no data folder to keep data contribution off in.",
+          );
+        yield* ensureMiniMaxDataContributionOff(dataDir).pipe(
+          Effect.provide(miniMaxServices),
+          Effect.mapError(refused),
+        );
+      }
       const context = yield* Layer.build(
         AcpSessionRuntime.layer({
           ...runtimeInput,
@@ -204,6 +273,7 @@ function makeAcpRegistryRuntime(
               }
             : {}),
           ...(options.settings.authMethodId ? { authMethodId: options.settings.authMethodId } : {}),
+          ...miniMaxKeySignIn(options.settings, spawnEnvironment ?? options.environment),
           customModels: readCustomModelEntries(options.settings.customModels).map(
             (entry) => entry.slug,
           ),
@@ -222,10 +292,11 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const runtimeCoordinator = Option.getOrUndefined(
     yield* Effect.serviceOption(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator),
   );
-  const registryAgentId = options.settings.source === "local" ? "" : options.settings.agentId;
-  const startupKey =
-    options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
-  const isDevin = registryAgentId === "devin";
+  const clock = yield* Clock.Clock;
+  const agentId = options.settings.agentId;
+  const registryAgentId = options.settings.source === "registry" ? agentId : "";
+  const startupKey = options.settings.source === "local" ? `local:${options.instanceId}` : agentId;
+  const isDevin = agentId === "devin";
   // Kimi Code can defer ACP-injected servers when the profile opts in.
   const kimiDiscovery =
     registryAgentId === "kimi" ||
@@ -250,7 +321,11 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   // nowhere else, so it gets this per-agent hook.
   const qwenMidTurn = registryAgentId === "qwen-code" ? yield* makeAcpMidTurnQueue : undefined;
   // Devin takes a prompt sent mid-turn into the running turn (cognition.ai/midTurnPrompts).
-  const steersMidTurn = qwenMidTurn !== undefined || isDevin;
+  const isMiniMax = agentId === MINIMAX_CODE_AGENT_ID;
+  const steersMidTurn = qwenMidTurn !== undefined || isDevin || isMiniMax;
+  const miniMaxServices = isMiniMax
+    ? yield* Effect.context<FileSystem.FileSystem | Path.Path>()
+    : undefined;
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
     capabilities: AcpProviderCapabilitiesV2,
@@ -259,11 +334,23 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
     // glm-acp-agent is the agent whose per-turn response usage was verified upstream.
     ...(registryAgentId === "glm-acp-agent" ? { reportsPerTurnPromptUsage: true } : {}),
-    promptFailure: (cause) => acpRegistryPromptFailure(registryAgentId, cause),
-    // Per-agent exceptions (Mistral Vibe, Devin, Copilot, Qwen Code): see the note above
+    promptFailure: (cause, options) =>
+      acpRegistryPromptFailure(
+        agentId,
+        cause,
+        options?.freshSessionAttempted,
+        clock.currentTimeMillisUnsafe(),
+      ),
+    // Per-agent exceptions (Mistral Vibe, Devin, Copilot, Qwen Code, MiniMax Code): see the note above
     // registerMistralVibeAcpExtensions before adding any more.
-    ...(registryAgentId === "mistral-vibe"
-      ? { registerExtensions: registerMistralVibeAcpExtensions }
+    ...(agentId === "mistral-vibe"
+      ? {
+          registerExtensions: registerMistralVibeAcpExtensions,
+          freshSessionOnPromptFailure: (cause) =>
+            isMistralVibeImageLimit(cause)
+              ? "Mistral’s 8-image limit was reached. Continued with text history."
+              : undefined,
+        }
       : {}),
     ...(isDevin
       ? {
@@ -292,7 +379,9 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
             kimiDiscovery.enabled.has(agent) && kimiSupportsMcpDiscovery(agent, model),
         }
       : {}),
-    makeRuntime: options.makeRuntime ?? makeAcpRegistryRuntime(options, catalog, kimiDiscovery),
+    makeRuntime:
+      options.makeRuntime ??
+      makeAcpRegistryRuntime(options, catalog, kimiDiscovery, miniMaxServices),
     ...(runtimeCoordinator === undefined
       ? {}
       : {
@@ -336,6 +425,12 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
         }),
     ...(isDevin
       ? { steer: (input) => steerDevinTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }) }
+      : {}),
+    ...(isMiniMax
+      ? {
+          steer: (input) => steerMiniMaxTurn({ ...input, driver: ACP_REGISTRY_PROVIDER }),
+          normalizeSessionUpdate: miniMaxModelNotice,
+        }
       : {}),
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };

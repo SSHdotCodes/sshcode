@@ -526,15 +526,13 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
           >
             <RequestActionButton
               label={
-                props.deliveryStatus
-                  ? isResponding
-                    ? props.deliveryStatus
-                    : "Try again"
-                  : isResponding
-                    ? "Sending…"
-                    : asks
+                isResponding
+                  ? "Sending…"
+                  : props.deliveryStatus
+                    ? "Try again"
+                    : questionCount === 1
                       ? "Send answer"
-                      : "Submit answers"
+                      : "Send answers"
               }
               size="large"
               tone={!sendDisabled && !isResponding ? "primary" : "secondary"}

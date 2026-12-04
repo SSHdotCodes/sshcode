@@ -90,6 +90,10 @@ vi.mock("expo-constants", () => ({
 
 vi.mock("expo/fetch", () => ({ fetch: globalThis.fetch }));
 
+// The runtime's E2E client loads the Keychain store and native AES, which only exist on a phone.
+vi.mock("../e2e/nativeNoisePrimitives", () => ({ phoneNoisePrimitives: () => ({}) }));
+vi.mock("../e2e/nativeSecureStore", () => ({ phoneTrustStore: () => ({}) }));
+
 vi.mock("react-native", () => ({
   Platform: {
     OS: "ios",
@@ -97,6 +101,7 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("./protectedData", () => ({
+  isProtectedDataAvailableNow: () => true,
   whenProtectedDataAvailable: () => Promise.resolve(),
 }));
 

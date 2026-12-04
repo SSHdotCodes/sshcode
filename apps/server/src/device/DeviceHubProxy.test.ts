@@ -339,3 +339,21 @@ it.each(["/panel/2/stream.avcc", "/panel/1/webrtc/offer", "/panel/3/exec"])(
     expect(requests).toEqual([]);
   },
 );
+
+it.each([
+  "..%2f..%2fapi",
+  "%2e%2e%2fexec",
+  "U%2F1",
+  "foo%3fbar=1",
+  "foo%23bar",
+  "..%5capi",
+  "..",
+  ".",
+])("rejects percent-encoded or traversal udid segment %s", async (udid) => {
+  const { handler, requests } = fixture([AuthOrchestrationReadScope]);
+  const response = await handler(
+    new Request(`http://t3.test/api/device-hub/vendor/serve-sim/helper/${udid}/health`),
+  );
+  expect(response.status).toBe(404);
+  expect(requests).toEqual([]);
+});

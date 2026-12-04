@@ -19,6 +19,7 @@ import { groupComparisonThreads } from "@t3tools/client-runtime/state/model-comp
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
 import { harnessMascotIdentity } from "@t3tools/shared/harnessThemes";
 import { markLoad } from "@t3tools/client-runtime/load-marks";
+import { perfProbe } from "../../lib/perf-probe-hooks";
 import { useAndroidControlSizing } from "../../components/useAndroidControlSizing";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import { computeThreadMoveAvailability } from "../threads/threadOrder";
@@ -122,6 +123,18 @@ import {
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
 import { refreshHomeThreads } from "./home-refresh";
 import { deriveHomeEmptyState } from "./home-empty-state";
+import {
+  captureHomeFirstScreenSnapshot,
+  homeFirstScreenFilterKey,
+  homeFirstScreenSignature,
+  readHomeBootFirstScreenSync,
+} from "./home-boot-snapshot";
+import {
+  holdLaunchSplashForHomeRows,
+  markLaunchSplashHomeBootSnapshotRowsRendered,
+  settleLaunchSplashHomeRows,
+} from "./home-launch-splash";
+import { updateBootSnapshot } from "../../persistence/boot-snapshot";
 import { createSwipeRowActivation } from "./swipe-row-activation";
 import { SwipeableScrollGateProvider, useSwipeableScrollGate } from "./thread-swipe-actions";
 import { useMaterialFabScroll } from "./MaterialFabScrollContext";
@@ -139,7 +152,10 @@ interface HomeScreenProps {
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly catalogState: WorkspaceState;
   readonly environments: ReadonlyArray<
-    Pick<WorkspaceEnvironment, "environmentId" | "connectionState">
+    Pick<
+      WorkspaceEnvironment,
+      "environmentId" | "connectionState" | "environmentLabel" | "isEnabled"
+    >
   >;
   readonly searchQuery: string;
   readonly onSearchQueryChange: (query: string) => void;
@@ -302,19 +318,26 @@ function HomeScreenContent(allProps: HomeScreenProps) {
         : allProps.pendingTasks.filter((task) => task.environmentId === selectedMachine),
     [allProps.pendingTasks, selectedMachine],
   );
-  const props = { ...allProps, threads: filteredThreads, pendingTasks: filteredPending };
   // Chat tabs narrow the list to one tab's chats; search always covers every tab.
   const connectionPhases = useMemo(
     () =>
       new Map(
-        props.environments.map((environment) => [
+        allProps.environments.map((environment) => [
           environment.environmentId,
           environment.connectionState,
         ]),
       ),
-    [props.environments],
+    [allProps.environments],
   );
-  const chatTabs = useHomeChatTabs(props.threads, connectionPhases, selectedMachine);
+  const chatTabs = useHomeChatTabs(filteredThreads, connectionPhases, selectedMachine);
+  const bootFilterKey = homeFirstScreenFilterKey(selectedMachine, chatTabs.selected);
+  const bootFirstScreen =
+    allProps.threads.length === 0 && allProps.searchQuery.trim().length === 0
+      ? readHomeBootFirstScreenSync(bootFilterKey)
+      : null;
+  const usingBootFirstScreen = bootFirstScreen !== null;
+  const effectiveThreads = usingBootFirstScreen ? bootFirstScreen.threads : filteredThreads;
+  const props = { ...allProps, threads: effectiveThreads, pendingTasks: filteredPending };
   const [collapsedCategories, setCollapsedCategories] = useState<ReadonlySet<string>>(
     () => new Set(["Snoozed", "Settled"]),
   );
@@ -396,12 +419,16 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     [searchMatches],
   );
   const projects = useProjects();
+  const effectiveProjects =
+    projects.length === 0 && bootFirstScreen !== null ? bootFirstScreen.projects : projects;
   const projectByKey = useMemo(
     () =>
       new Map(
-        projects.map((project) => [`${project.environmentId}:${project.id}`, project] as const),
+        effectiveProjects.map(
+          (project) => [`${project.environmentId}:${project.id}`, project] as const,
+        ),
       ),
-    [projects],
+    [effectiveProjects],
   );
   const searchContextOf = useCallback(
     (thread: EnvironmentThreadShell) =>
@@ -470,6 +497,8 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     return () => timers.forEach(clearTimeout);
   }, [checkInsightsInView]);
   const listVisibleMarked = useRef(false);
+  const homeRowsCommittedMarked = useRef(false);
+  const homeRowsLoadedMarked = useRef(false);
   const [visibleRequest, setVisibleRequest] = useState<Pick<
     EnvironmentThreadShell,
     "id" | "environmentId"
@@ -482,6 +511,11 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       ) {
         listVisibleMarked.current = true;
         markLoad("home.list.visible");
+        settleLaunchSplashHomeRows();
+        if (!homeRowsLoadedMarked.current) {
+          homeRowsLoadedMarked.current = true;
+          perfProbe?.mark("home-rows-loaded");
+        }
       }
       if (Platform.OS !== "ios" || Platform.isPad) return;
       let pending: EnvironmentThreadShell | null = null;
@@ -699,12 +733,24 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
-    settlementEnvironmentIds,
-    snoozeEnvironmentIds,
-    pinningEnvironmentIds,
+    settlementEnvironmentIds: liveSettlementEnvironmentIds,
+    snoozeEnvironmentIds: liveSnoozeEnvironmentIds,
+    pinningEnvironmentIds: livePinningEnvironmentIds,
     pinReorderEnvironmentIds,
     titleRegenerationEnvironmentIds,
   } = listEnvironments;
+  const settlementEnvironmentIds =
+    usingBootFirstScreen && liveSettlementEnvironmentIds.size === 0
+      ? bootFirstScreen.settlementEnvironmentIds
+      : liveSettlementEnvironmentIds;
+  const snoozeEnvironmentIds =
+    usingBootFirstScreen && liveSnoozeEnvironmentIds.size === 0
+      ? bootFirstScreen.snoozeEnvironmentIds
+      : liveSnoozeEnvironmentIds;
+  const pinningEnvironmentIds =
+    usingBootFirstScreen && livePinningEnvironmentIds.size === 0
+      ? bootFirstScreen.pinningEnvironmentIds
+      : livePinningEnvironmentIds;
   const resolveProviderInstance = useThreadRowProviderInstanceResolver(providersByEnvironmentId);
   const pendingOrder = usePendingThreadOrder(nowMinute, snoozeWakeTick);
   // Up/down menu availability for every pinned row, computed once per rebuild
@@ -776,7 +822,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
         threads: visibleThreads,
         searchQuery: props.searchQuery,
         searchContextOf,
-        matchedThreadKeys: threadSearchMatchByKey,
+        matches: threadSearchMatchByKey,
         settlementEnvironmentIds,
         snoozeEnvironmentIds,
         queuedThreadKeys,
@@ -1271,12 +1317,67 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   // Settled threads are unarchived live shells, so the archived-at check
   // already covers them.
   const hasAnyThreads =
-    allProps.threads.some((thread) => thread.archivedAt === null) ||
+    effectiveThreads.some((thread) => thread.archivedAt === null) ||
     allProps.pendingTasks.length > 0;
+  const hasRenderableHomeRows =
+    hasAnyThreads &&
+    homeListItems.some((item) => item.type === "v2-thread" || item.type === "box-row");
+  const lastCapturedBootSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!hasRenderableHomeRows) return;
+    const release = holdLaunchSplashForHomeRows();
+    return release;
+  }, [hasRenderableHomeRows]);
+  useEffect(() => {
+    if (!hasRenderableHomeRows) return;
+    if (usingBootFirstScreen) {
+      markLaunchSplashHomeBootSnapshotRowsRendered();
+    }
+    if (perfProbe !== null && !homeRowsCommittedMarked.current) {
+      homeRowsCommittedMarked.current = true;
+      perfProbe.mark("home-rows-committed");
+    }
+  }, [hasRenderableHomeRows, usingBootFirstScreen]);
+  useEffect(() => {
+    if (usingBootFirstScreen || allProps.threads.length === 0 || hasSearchQuery) return;
+    if (threadListV2Items.length === 0) return;
+    const snapshot = captureHomeFirstScreenSnapshot({
+      filterKey: bootFilterKey,
+      items: threadListV2Items,
+      projectByKey,
+      settlementEnvironmentIds,
+      snoozeEnvironmentIds,
+      pinningEnvironmentIds,
+    });
+    if ((snapshot.shells?.length ?? 0) === 0) return;
+    const sig = homeFirstScreenSignature(snapshot);
+    if (sig === lastCapturedBootSigRef.current) return;
+    lastCapturedBootSigRef.current = sig;
+    updateBootSnapshot({ homeFirstScreen: snapshot });
+  }, [
+    allProps.threads.length,
+    bootFilterKey,
+    hasSearchQuery,
+    pinningEnvironmentIds,
+    projectByKey,
+    settlementEnvironmentIds,
+    snoozeEnvironmentIds,
+    threadListV2Items,
+    usingBootFirstScreen,
+  ]);
   // Connection state surfaces in the header title slot
   // (WorkspaceConnectionTitle) — nothing renders inside the list, so
   // reconnects never shift the rows.
-  const emptyState = deriveHomeEmptyState(props.catalogState);
+  const activeComputers = props.environments.filter((environment) => environment.isEnabled);
+  const computer =
+    props.catalogState.connectingEnvironments[0] ??
+    (activeComputers.length === 1 ? activeComputers[0] : undefined);
+  const emptyState = deriveHomeEmptyState(props.catalogState, computer?.environmentLabel);
+  useEffect(() => {
+    if (!hasAnyThreads && !hasSearchQuery && !emptyState.loading) {
+      settleLaunchSplashHomeRows();
+    }
+  }, [emptyState.loading, hasAnyThreads, hasSearchQuery]);
   // While a saved environment is still connecting, adding another is not the
   // way forward.
   const offerAddEnvironment = !props.catalogState.hasReadyEnvironment && !emptyState.loading;
@@ -1514,7 +1615,18 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           <GestureDetector gesture={homeScrollGesture}>
             <LegendList
               ref={listRef}
-              onLoad={() => activateVisibleRows(homeListItems)}
+              onLoad={() => {
+                activateVisibleRows(homeListItems);
+                if (
+                  homeListItems.some((item) => item.type === "v2-thread" || item.type === "box-row")
+                ) {
+                  settleLaunchSplashHomeRows();
+                  if (!homeRowsLoadedMarked.current) {
+                    homeRowsLoadedMarked.current = true;
+                    perfProbe?.mark("home-rows-loaded");
+                  }
+                }
+              }}
               onViewableItemsChanged={markListVisible}
               onTouchStart={(event) => trackListTouches(event, true)}
               onTouchEnd={(event) => trackListTouches(event, false)}

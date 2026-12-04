@@ -2,7 +2,7 @@ import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ pending: true }));
+const state = vi.hoisted(() => ({ pending: true, empty: false }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: unknown) =>
     atom === "presentations"
@@ -62,27 +62,29 @@ vi.mock("../../state/usage", () => ({
           timeZone: "America/New_York",
           sinceDay: "2026-10-19",
           untilDay: "2026-11-17",
-          buckets: [
-            {
-              day: "2026-11-17",
-              provider: "codex",
-              model: "test-model",
-              sourcePath: "/shared",
-              totals: {
-                uncachedInputTokens: 1000000,
-                cachedInputTokens: 0,
-                cacheCreationTokens: 0,
-                outputTokens: 1000000,
-                reasoningTokens: 0,
-              },
-              costUsd: 0.32,
-              cacheSavingsUsd: 0,
-              costSource: "modelPriced",
-              records: 1,
-              unpricedRecords: 0,
-              sessions: 1,
-            },
-          ],
+          buckets: state.empty
+            ? []
+            : [
+                {
+                  day: "2026-11-17",
+                  provider: "codex",
+                  model: "test-model",
+                  sourcePath: "/shared",
+                  totals: {
+                    uncachedInputTokens: 1000000,
+                    cachedInputTokens: 0,
+                    cacheCreationTokens: 0,
+                    outputTokens: 1000000,
+                    reasoningTokens: 0,
+                  },
+                  costUsd: 0.32,
+                  cacheSavingsUsd: 0,
+                  costSource: "modelPriced",
+                  records: 1,
+                  unpricedRecords: 0,
+                  sessions: 1,
+                },
+              ],
           sources: [
             {
               instanceId: "codex",
@@ -121,6 +123,7 @@ function renderedText(node: ReturnType<ReactTestRenderer["toJSON"]>): string {
 
 afterEach(async () => {
   await act(() => renderer?.unmount());
+  state.empty = false;
 });
 
 it("withholds partial plan totals and model prices until its own evidence window finishes", async () => {
@@ -144,4 +147,21 @@ it("withholds partial plan totals and model prices until its own evidence window
   });
   expect(renderedText(renderer!.toJSON())).toContain("of work at API prices");
   expect(renderedText(renderer!.toJSON())).not.toContain("Updating usage");
+});
+
+it("keeps the heading and evidence note when no picks are available", async () => {
+  state.pending = false;
+  state.empty = true;
+  await act(() => {
+    renderer = create(
+      <UsageBestModels
+        selectedEnvironmentIds={null}
+        hiddenProviders={new Set()}
+        now={Date.parse("2026-11-17T16:00:00Z")}
+      />,
+    );
+  });
+  expect(renderedText(renderer!.toJSON())).toContain("Best models for you");
+  expect(renderedText(renderer!.toJSON())).toContain("Not enough evidence yet");
+  expect(renderer!.root.findAllByType("article")).toHaveLength(0);
 });

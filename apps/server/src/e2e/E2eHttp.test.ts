@@ -209,9 +209,12 @@ const probeRoute = (seen: Seen[]) =>
     }).pipe(Effect.orDie),
   );
 
-/** Denied entries, stubbed: if the gate let a request through, these would answer 200. */
+/**
+ * Denied entries, stubbed: if the gate let a request through, these would answer 200.
+ * `/api/auth/session` is the exception, allowed inside for GET and HEAD.
+ */
 const decoys = Layer.mergeAll(
-  HttpRouter.add("GET", "/api/auth/session", HttpServerResponse.text("reached")),
+  HttpRouter.add("*", "/api/auth/session", HttpServerResponse.text("reached")),
   HttpRouter.add("POST", "/api/auth/websocket-ticket", HttpServerResponse.text("reached")),
   HttpRouter.add("POST", "/mcp", HttpServerResponse.text("reached")),
   HttpRouter.add("*", "/api/debug-log/*", HttpServerResponse.text("reached")),
@@ -809,9 +812,12 @@ it.live(
         }
         expect(await status(probe("/api/observability/v1/traces?ref=team%2Ffork"))).toBe(200);
         expect(await status(probe("/api/observability/v1/traces?file=a%2eb"))).toBe(200);
+        // The one credential route that answers inside: it reports the session itself, which is
+        // how a client on an encrypted route learns its scopes.
+        expect(await status({ m: "GET", p: "/api/auth/session" })).toBe(200);
         // Denied entries never answer inside, though a route is there.
         for (const [m, p] of [
-          ["GET", "/api/auth/session"],
+          ["POST", "/api/auth/session"],
           ["POST", "/api/auth/websocket-ticket"],
           ["POST", "/mcp"],
           ["POST", "/api/debug-log/session/token"],

@@ -44,7 +44,7 @@ describe("classifyScope", () => {
       "oom-killed",
     );
     // The agent pipe can close before systemd handles the kill.
-    expect(classifyScope({ ...running, oomKills: 1 })).toBe("stopping");
+    expect(classifyScope({ ...running, oomKills: 1 })).toBe("running");
     expect(classifyScope({ ...running, populated: false })).toBe("stopping");
     expect(classifyScope({ ...running, activeState: "deactivating" })).toBe("stopping");
   });
@@ -94,12 +94,14 @@ const withFakeSystemd = <A, E>(
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
     oomPolicy = true,
+    journalTimestamp,
     stopFails = false,
     swapKb = 2 * 1024 ** 2,
     noBinSh = false,
     noScopes = false,
   }: {
     readonly oomPolicy?: boolean;
+    readonly journalTimestamp?: string;
     readonly stopFails?: boolean;
     readonly noBinSh?: boolean;
     readonly noScopes?: boolean;
@@ -110,7 +112,7 @@ const withFakeSystemd = <A, E>(
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const bin = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-agent-scope-" });
-    for (const name of ["systemd-run", "systemctl", "agent", "sh"])
+    for (const name of ["systemd-run", "systemctl", "journalctl", "agent", "sh"])
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     const cgroupRoot = NodePath.join(bin, "cgroup");
     const units = new Map<string, FakeUnit>();
@@ -129,10 +131,13 @@ const withFakeSystemd = <A, E>(
       run: ({ command, args }) =>
         Effect.sync(() => {
           calls.push(args);
+          if (NodePath.basename(command) === "journalctl") {
+            return output(journalTimestamp ? journalTimestamp + " systemd: OOM" : "");
+          }
           if (
             !oomPolicy &&
             NodePath.basename(command) === "systemd-run" &&
-            args.includes("--property=OOMPolicy=stop")
+            args.includes("--property=OOMPolicy=continue")
           ) {
             return output("", 1);
           }
@@ -336,26 +341,33 @@ describe("AgentScope service", () => {
               threadId: "a",
             });
             const unit = unitOf(agent);
-            exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: undefined });
-            yield* scope.stop(unit);
-            expect(stopsOf(calls)).toEqual(
-              oomPolicy ? [] : [["--user", "stop", "--no-block", unit]],
-            );
-
-            // The kernel records the kill before systemd records the OOM result.
+            expect(agent.args.includes("--property=OOMPolicy=continue")).toBe(oomPolicy);
             exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1 });
+            expect(yield* scope.oomKilled("a")).toBe(false);
             yield* scope.stop(unit);
-            expect(stopsOf(calls)).toHaveLength(oomPolicy ? 0 : 2);
-
-            if (oomPolicy) {
-              units.set(unit, { activeState: "failed", result: "oom-kill" });
-              expect(yield* scope.oomKilled("a")).toBe(true);
-              units.delete(unit);
-              expect(yield* scope.oomKilled("a")).toBe(true);
-            }
+            expect(yield* scope.oomKilled("a")).toBe(false);
+            yield* scope.stop(unit, true);
+            expect(stopsOf(calls)).toHaveLength(2);
+            units.delete(unit);
+            expect(yield* scope.oomKilled("a")).toBe(true);
           }),
         { oomPolicy },
       ),
+  );
+
+  it.effect.each([
+    { timestamp: "0.000000", expected: true },
+    { timestamp: "60.000000", expected: false },
+  ])("correlates a collected scope with the agent exit ($timestamp)", ({ timestamp, expected }) =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          yield* scope.stop(unitOf(agent), true);
+          expect(yield* scope.oomKilled("a")).toBe(expected);
+        }),
+      { journalTimestamp: timestamp },
+    ),
   );
 
   it.effect("reports failed daemon cleanup without failing session teardown", () => {

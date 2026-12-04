@@ -2,6 +2,7 @@ import {
   defaultInstanceIdForDriver,
   OrchestratorMcpFailure,
   ProviderInstanceId,
+  type ThreadId,
   WorkflowEdgeId,
   WorkflowId,
   WorkflowNodeId,
@@ -25,6 +26,14 @@ import {
 } from "../../../workflows/workflowsBeta.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import {
+  assertFullAccess,
+  callerThreadAccess,
+  isTargetAllowedForCaller,
+  loadCaller,
+  refuseRestrictedCaller,
+  LINKED_THREAD_DENIED,
+} from "../../threadAccess.ts";
 import { WorkflowToolInput, WorkflowToolkit, type WorkflowBox } from "./tools.ts";
 
 const AGENT = { width: 240, height: 132 } as const;
@@ -193,7 +202,22 @@ const handle = Effect.fnUntraced(function* (input: typeof WorkflowToolInput.Type
   const toFailure = Effect.mapError((error: { readonly message: string }) => fail(error.message));
 
   if (input.action === "status") {
+    const caller = yield* loadCaller();
+    const access = yield* callerThreadAccess(caller.threads, caller.caller);
     const run = state?.runs.find((run) => run.id === input.id);
+    if (access.restricted) {
+      const allowed =
+        run !== undefined &&
+        (yield* isTargetAllowedForCaller(
+          caller.threads,
+          { ...access, localLinkPeerIds: new Set<ThreadId>() },
+          caller.caller,
+          run.leadThreadId,
+        ));
+      if (!allowed) {
+        return yield* fail(LINKED_THREAD_DENIED, "capability_denied");
+      }
+    }
     if (!run) return yield* fail("Run not found.");
     return { runId: run.id, status: run.status, diagnostics: run.diagnostics ?? [] };
   }
@@ -232,6 +256,13 @@ const handle = Effect.fnUntraced(function* (input: typeof WorkflowToolInput.Type
     return { runId: started.runId, taskId: started.taskId, leadThreadId: started.childThreadId };
   }
 
+  const caller = yield* loadCaller();
+  yield* assertFullAccess(caller, "Saving workflows requires full-access/default mode.");
+  yield* refuseRestrictedCaller(
+    caller.threads,
+    caller.caller,
+    "A linked chat cannot save or edit server workflows.",
+  );
   if (!input.boxes?.length) return yield* fail("Pass boxes to save.");
   const existing = find(input.id);
   if (input.id !== undefined && !existing) return yield* fail(`No workflow ${input.id}.`);

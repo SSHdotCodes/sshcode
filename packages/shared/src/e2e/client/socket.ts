@@ -1,7 +1,10 @@
+import * as Base64Url from "effect/encoding/Base64Url";
+
 import { deriveEnrollmentPsk, type EnrollmentSecret } from "../enrollment.ts";
 import type { MacPin } from "../keyStores.ts";
 import {
   createNoiseHandshake,
+  E2E_PROTOCOL_VERSION,
   NoiseIdentity,
   NoiseStaticKeyMismatch,
   sshCodeNoisePrologue,
@@ -32,10 +35,13 @@ import {
   type E2eDevicesChanged,
   type E2eReady,
   type RemoteCloseReason,
+  type SessionCredential,
+  type SessionLogin,
 } from "./protocol.ts";
 import { ClientTrustError, type ClientTrustStore, type PreparedEnrollment } from "./trustStore.ts";
 
 export { resolveOwnerE2eRoute } from "./protocol.ts";
+export type { SessionCredential, SessionLogin } from "./protocol.ts";
 
 export interface E2eWireSocket {
   /** Subscribe immediately after construction, before the platform dispatches socket events. */
@@ -91,7 +97,8 @@ export type E2eFailure =
         | "device-unknown"
         | "device-removed"
         | "protocol-incompatible"
-        | "web-origin-not-allowed";
+        | "web-origin-not-allowed"
+        | "session-invalid";
       readonly message?: string;
       readonly trustUpdateFailed?: true;
     };
@@ -129,6 +136,15 @@ export interface E2eClientOptions {
     readonly codeOrigin?: string;
   };
   readonly enrollment?: Enrollment;
+  /**
+   * Session mode. With no pin for the environment and no enrollment, the client carries this
+   * login inside message 3 instead of stopping at `enrollment-required`. It uses a key made
+   * for that one socket, expects the server key it remembered (none on first use) and
+   * remembers the key of the first `ready`. A pin always wins: an enrolled device never
+   * sends a login. The login is made per handshake and names it (`SessionLogin`). A ticket is
+   * single use, so a caller whose login holds one owns the retries.
+   */
+  readonly session?: SessionLogin;
   readonly onEvent: (event: E2eClientEvent) => void;
   readonly onActivity?: () => void;
   readonly textCodec?: StreamTextCodec;
@@ -138,6 +154,15 @@ export interface E2eClientOptions {
   readonly onRetry?: (failure: Extract<E2eFailure, { state: "transient" }>) => void;
   /** Return undefined to leave retry ownership with the caller. Defaults to bounded backoff. */
   readonly retryDelay?: (attempt: number) => number | undefined;
+}
+
+/**
+ * Inside one run: this attempt stopped before message 3 because the other protocol version is
+ * the right one, and the next attempt starts with it at once.
+ */
+interface VersionSwitch {
+  readonly state: "switch-version";
+  readonly version: 1 | 2;
 }
 
 function storeFailure(error: unknown): E2eFailure {
@@ -197,32 +222,71 @@ export function startE2eClient(options: E2eClientOptions) {
         }
         let outcome: E2eOutcome = transient("store-unavailable");
         let opened = false;
-        let pinned: MacPin | undefined;
-        let identity: NoiseIdentity | undefined;
-        try {
-          if (enrollment) {
-            prepared ??= await trust.prepareEnrollment(environmentId, () =>
-              generateKeyPair(primitives),
-            );
-            pinned = prepared.pin;
-            identity = new NoiseIdentity(primitives, prepared.key.privateKey);
-          } else {
-            pinned = await trust.readPin(environmentId);
-            if (!pinned) return { state: "blocked", reason: "enrollment-required" };
-            const key = await trust.readDeviceKey();
-            if (!key) return { state: "blocked", reason: "enrollment-required" };
-            try {
-              identity = new NoiseIdentity(primitives, key.privateKey);
-            } finally {
-              key.privateKey.fill(0);
-            }
-          }
-        } catch (error) {
-          outcome = storeFailure(error);
-        }
-        if (identity) {
+        // Version 2 is the hybrid handshake. Enrollment has only version 1, as does a
+        // runtime without ML-KEM.
+        const newest = primitives.kem && !enrollment ? E2E_PROTOCOL_VERSION : 1;
+        let version: 1 | 2 | undefined;
+        let knownServerVersion: number | undefined;
+        let switches = 0;
+        let abandoned = false;
+        // One pass per protocol version tried. A server that runs a newer version than the
+        // one started with says so in message 2 (sealed under its key), and a server from
+        // before version 2 closes on its first byte: either way the other version follows
+        // at once, before anything of the login or the device has been sent.
+        for (;;) {
+          let pinned: MacPin | undefined;
+          let identity: NoiseIdentity | undefined;
+          let login: SessionLogin | undefined;
+          let remembered: Uint8Array | undefined;
           try {
-            if (stopped || invalidated) break;
+            if (version === undefined) {
+              // A hint only: it saves the first pass, and nothing trusts it.
+              // Enrollment runs version 1 whatever the store says, so it reads nothing here.
+              knownServerVersion =
+                newest > 1
+                  ? await trust.readServerVersion(environmentId).catch(() => undefined)
+                  : undefined;
+              version = newest > 1 && (knownServerVersion ?? 1) > 1 ? 2 : 1;
+            }
+            if (enrollment) {
+              prepared ??= await trust.prepareEnrollment(environmentId, () =>
+                generateKeyPair(primitives),
+              );
+              pinned = prepared.pin;
+              identity = new NoiseIdentity(primitives, prepared.key.privateKey);
+            } else {
+              pinned = await trust.readPin(environmentId);
+              if (!pinned && options.session) {
+                // Session mode: nothing of this device is enrolled, so nothing of it is reused.
+                remembered = await trust.readServerKey(environmentId);
+                const key = generateKeyPair(primitives);
+                try {
+                  identity = new NoiseIdentity(primitives, key.privateKey);
+                } finally {
+                  key.privateKey.fill(0);
+                }
+                login = options.session;
+              } else {
+                if (!pinned) return { state: "blocked", reason: "enrollment-required" };
+                const key = await trust.readDeviceKey();
+                if (!key) return { state: "blocked", reason: "enrollment-required" };
+                try {
+                  identity = new NoiseIdentity(primitives, key.privateKey);
+                } finally {
+                  key.privateKey.fill(0);
+                }
+              }
+            }
+          } catch (error) {
+            outcome = storeFailure(error);
+          }
+          if (!identity || version === undefined) break;
+          let ended: E2eOutcome | VersionSwitch;
+          try {
+            if (stopped || invalidated) {
+              abandoned = true;
+              break;
+            }
             const attempt = connect({
               options,
               primitives,
@@ -232,7 +296,15 @@ export function startE2eClient(options: E2eClientOptions) {
               psk,
               pinned,
               prepared,
-              expectedRemoteKey: enrollment ? expectedEnrollmentKey : pinned?.publicKey,
+              login,
+              version,
+              newest,
+              knownServerVersion,
+              expectedRemoteKey: enrollment
+                ? expectedEnrollmentKey
+                : login
+                  ? remembered
+                  : pinned?.publicKey,
               onOpen: () => {
                 opened = true;
                 prepared?.key.privateKey.fill(0);
@@ -241,11 +313,22 @@ export function startE2eClient(options: E2eClientOptions) {
             });
             interrupt = attempt.stop;
             if (stopped || invalidated) attempt.stop();
-            outcome = await attempt.done;
+            ended = await attempt.done;
           } finally {
             identity.close();
           }
+          if (ended.state !== "switch-version") {
+            outcome = ended;
+            break;
+          }
+          // Up, down and up again at most: a path that keeps cutting one version cannot spin.
+          if (++switches > 2) {
+            outcome = transient("message-2");
+            break;
+          }
+          version = ended.version;
         }
+        if (abandoned) break;
         if (outcome.state === "blocked" && outcome.reason === "device-removed") return outcome;
         if (stopped || invalidated) break;
         interrupt = undefined;
@@ -294,6 +377,13 @@ interface AttemptInput {
   readonly psk: Uint8Array | undefined;
   readonly pinned: MacPin | undefined;
   readonly prepared: PreparedEnrollment | undefined;
+  /** Session mode: makes the login for message 3. Its presence is what makes this attempt one. */
+  readonly login: SessionLogin | undefined;
+  /** The protocol version this attempt runs, and the newest this client runs. */
+  readonly version: 1 | 2;
+  readonly newest: number;
+  /** What the store held for this server's newest version, to write only a change. */
+  readonly knownServerVersion: number | undefined;
   readonly expectedRemoteKey: Uint8Array | undefined;
   readonly onOpen: () => void;
 }
@@ -324,7 +414,7 @@ function wireFailure(phase: Phase): Extract<E2eFailure, { state: "transient" }>[
 }
 
 function connect(input: AttemptInput) {
-  const { options, codec, primitives, identity, psk, prepared } = input;
+  const { options, codec, primitives, identity, psk, prepared, login } = input;
   const { clock, environmentId, enrollment } = options;
   let phase: Phase = "opening";
   let socket: E2eWireSocket | undefined;
@@ -337,12 +427,13 @@ function connect(input: AttemptInput) {
   let peerStatic: Uint8Array | undefined;
   const waiting: Uint8Array[] = [];
   let waitingBytes = 0;
-  let resolve!: (outcome: E2eOutcome | Promise<E2eOutcome>) => void;
-  const done = new Promise<E2eOutcome>((pass) => {
+  const hybrid = input.version === 2;
+  let resolve!: (outcome: E2eOutcome | VersionSwitch | Promise<E2eOutcome>) => void;
+  const done = new Promise<E2eOutcome | VersionSwitch>((pass) => {
     resolve = pass;
   });
 
-  function terminate(outcome: E2eOutcome | Promise<E2eOutcome>) {
+  function terminate(outcome: E2eOutcome | VersionSwitch | Promise<E2eOutcome>) {
     if (phase === "closed") return;
     phase = "closed";
     cancelTimer?.();
@@ -379,10 +470,13 @@ function connect(input: AttemptInput) {
     phase = "writing-1";
     try {
       const mode = psk ? { pattern: "XXpsk3" as const, psk } : { pattern: "XX" as const };
+      // Version 2 offers the newest version this client runs; the prologue binds the offer.
+      const offer = hybrid ? input.newest : undefined;
       handshake = createNoiseHandshake(primitives, {
         role: "initiator",
         identity,
-        prologue: sshCodeNoisePrologue(mode.pattern, environmentId),
+        prologue: sshCodeNoisePrologue(mode.pattern, environmentId, offer),
+        hybrid,
         ...(input.expectedRemoteKey ? { expectedRemoteStaticKey: input.expectedRemoteKey } : {}),
         ...mode,
       });
@@ -390,7 +484,7 @@ function connect(input: AttemptInput) {
       if (isClosed()) return;
       phase = "message-2";
       arm("message-2");
-      socket!.send(frameMessage1(body, psk !== undefined));
+      socket!.send(frameMessage1(body, psk !== undefined, offer));
     } catch {
       terminate(transient("unreachable"));
     }
@@ -404,22 +498,48 @@ function connect(input: AttemptInput) {
     phase = "checking-2";
     let reason: "message-2" | "ready" = "message-2";
     try {
-      const payload = await handshake!.readMessage(message2Body(packet));
+      const payload = await handshake!.readMessage(message2Body(packet, hybrid));
+      let serverNewest: number;
       try {
-        checkMessage2Payload(codec, payload);
+        serverNewest = checkMessage2Payload(codec, payload, input.version);
       } finally {
         payload.fill(0);
       }
       if (isClosed()) return;
+      // The server, speaking under its own static key, runs a newer version than this
+      // handshake and so does this client. Stop here, before message 3 and whatever it
+      // carries, and run that one. This is also what makes a forced downgrade visible: no
+      // one on the path can produce this message.
+      if (Math.min(serverNewest, input.newest) > input.version) {
+        terminate({ state: "switch-version", version: 2 });
+        return;
+      }
       reason = "ready";
+      // The login is made now, for this handshake: its proof names the transcript so far, so
+      // a login read by anyone but the server it was meant for opens nothing.
+      let session: SessionCredential | undefined;
+      if (login) {
+        const transcript = handshake!.handshakeHash();
+        try {
+          session = await login(Base64Url.encode(transcript));
+        } catch {
+          terminate({ state: "blocked", reason: "session-invalid" });
+          return;
+        } finally {
+          transcript.fill(0);
+        }
+        if (isClosed()) return;
+      }
       const { surface, appVersion, deviceModel, os, connectionMethod, codeOrigin } = options.client;
       const metadata = codec.encode(
         JSON.stringify({
-          v: 1,
-          vmax: 1,
+          v: input.version,
+          vmax: input.newest,
           op: options.orchestrationProtocol,
           client: { surface, appVersion, deviceModel, os, connectionMethod, codeOrigin },
           ...(enrollment ? { enroll: { label: enrollment.label, kind: enrollment.kind } } : {}),
+          // Encrypted to the server's static key, checked against the remembered one above.
+          ...(session ? { session } : {}),
         }),
       );
       let message: Uint8Array;
@@ -521,7 +641,7 @@ function connect(input: AttemptInput) {
       try {
         if (isClosed()) return;
         peerStatic = result.remoteStaticKey;
-        first = parseFirstRecord(codec, firstRecord);
+        first = parseFirstRecord(codec, firstRecord, input.version);
       } finally {
         firstRecord.data.fill(0);
       }
@@ -544,11 +664,27 @@ function connect(input: AttemptInput) {
           return;
         }
         authenticatedPin = pin;
+      } else if (login) {
+        // The first `ready` fixes the key; a different one later is refused before message 3.
+        if (!input.expectedRemoteKey) {
+          try {
+            await options.trust.rememberServerKey(environmentId, peerStatic, options.enrolledAt());
+          } catch (error) {
+            terminate(storeFailure(error));
+            return;
+          }
+        }
       } else if (first.deviceId !== authenticatedPin?.deviceId) {
         terminate({ state: "blocked", reason: "device-unknown" });
         return;
       }
       if (isClosed()) return;
+      if (first.newest !== (input.knownServerVersion ?? 1) && primitives.kem) {
+        // Next time starts with the right version, also after an enrollment, which itself
+        // runs version 1. Losing this write costs one round trip. A server that runs only
+        // version 1 and was never known otherwise writes nothing.
+        void options.trust.rememberServerVersion(environmentId, first.newest).catch(() => {});
+      }
       const writer = createStreamSession({
         role: "client",
         transport: result.transport,
@@ -559,13 +695,19 @@ function connect(input: AttemptInput) {
         ...(options.inflateRpc ? { inflateRpc: options.inflateRpc } : {}),
       });
       session = writer;
-      await writer.sendControl({ t: "pinned", deviceId: first.deviceId });
+      // `pinned` reports a committed pin (S2); a login pins nothing.
+      if (!login) await writer.sendControl({ t: "pinned", deviceId: first.deviceId });
       if (isClosed()) return;
       phase = "open";
       input.onOpen();
       options.onEvent({
         type: "open",
-        ready: { deviceId: first.deviceId, require: first.require, mixed: first.mixed },
+        ready: {
+          deviceId: first.deviceId,
+          require: first.require,
+          mixed: first.mixed,
+          version: input.version,
+        },
         session: {
           openStream: (head, config) => writer.openStream(head, config),
           writeRpc: (message) => writer.writeRpc(message),
@@ -585,7 +727,7 @@ function connect(input: AttemptInput) {
       if (typeof data === "string") throw new Error("Expected E2E binary frame");
       switch (stage) {
         case "message-2":
-          message2Body(data);
+          message2Body(data, hybrid);
           void readSecond(Uint8Array.from(data));
           return;
         case "ready":
@@ -611,6 +753,12 @@ function connect(input: AttemptInput) {
   }
 
   function outerFailure() {
+    // A server from before version 2 closes on message 1's version byte. Version 1 follows
+    // at once; if the server does run version 2 after all, its message 2 will say so.
+    if (hybrid && phase === "message-2") {
+      terminate({ state: "switch-version", version: 1 });
+      return;
+    }
     terminate(transient(wireFailure(phase)));
   }
 

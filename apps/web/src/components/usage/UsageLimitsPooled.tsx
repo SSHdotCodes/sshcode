@@ -915,11 +915,14 @@ export function UsageLimitsPooled({
             <GaugeIcon aria-hidden />
           </EmptyMedia>
           <EmptyHeader>
-            <EmptyTitle>No subscription limits</EmptyTitle>
+            <EmptyTitle>No limits to show</EmptyTitle>
             <EmptyDescription>
-              No provider on the selected environments reports subscription limits.
+              None of the agents on these computers report a plan limit.
             </EmptyDescription>
           </EmptyHeader>
+          <Button variant="outline" size="sm" render={<Link to="/settings/providers" />}>
+            Sign in to an agent
+          </Button>
         </Empty>
       ) : null}
       {pools.map((pool, index) => (

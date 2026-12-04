@@ -11,6 +11,10 @@ vi.mock("./native-glass", () => ({
   },
 }));
 
+// The shell state pulls in React Native; here the cached chat list counts as read.
+vi.mock("../state/shell", () => ({ shellCachesReadAtom: {} }));
+vi.mock("@effect/atom-react", () => ({ useAtomValue: () => true }));
+
 import { NavigationStartup } from "./NavigationStartup";
 
 beforeEach(() => {

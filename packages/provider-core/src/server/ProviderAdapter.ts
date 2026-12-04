@@ -508,6 +508,11 @@ export interface ProviderAdapterV2TurnInput {
   readonly message: ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+  /** Read only when a failed native session must be replaced mid-turn. */
+  readonly recoveryHistory?: Effect.Effect<
+    ReadonlyArray<OrchestrationV2HistoricalMessage>,
+    unknown
+  >;
   /**
    * What the thread's MCP Apps want the agent to know (`ui/update-model-context`),
    * latest per app, keyed stably per app. Adapters that host apps deliver it as

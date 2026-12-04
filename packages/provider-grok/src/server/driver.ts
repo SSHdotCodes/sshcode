@@ -128,7 +128,7 @@ export const GrokDriver: ProviderDriver<
       const { cwd } = host.paths;
       const effectiveConfig = { ...config, enabled } satisfies GrokSettings;
       const baseEnv = yield* mergeProviderInstanceEnvironment(environment);
-      yield* linkGrokHomeToMain(effectiveConfig, baseEnv);
+      yield* linkGrokHomeToMain(effectiveConfig, baseEnv, true);
       const processEnv = yield* makeGrokEnvironment(effectiveConfig, baseEnv);
       const settings = yield* host.settings.get.pipe(
         Effect.mapError(
@@ -217,10 +217,17 @@ export const GrokDriver: ProviderDriver<
         ),
       );
       const textGeneration = yield* makeGrokTextGeneration(effectiveConfig, processEnv);
+      const readAccount = readGrokAccount(effectiveConfig, processEnv).pipe(
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+      );
       const searchX = yield* makeGrokXSearch({
         grokSettings: effectiveConfig,
         environment: processEnv,
         cwd: path.join(host.paths.stateDir, "x-search"),
+        usageLimits: readAccount.pipe(Effect.map((account) => account.usageLimits)),
         homeDirectory:
           processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory),
       });
@@ -228,7 +235,7 @@ export const GrokDriver: ProviderDriver<
       const checkProvider = checkGrokProviderStatus(effectiveConfig, processEnv, cwd).pipe(
         Effect.flatMap((snapshot) =>
           effectiveConfig.enabled && snapshot.installed && snapshot.auth.status === "authenticated"
-            ? readGrokAccount(processEnv).pipe(
+            ? readAccount.pipe(
                 Effect.map(({ email, usageLimits }) => ({
                   ...snapshot,
                   auth: email ? { ...snapshot.auth, email } : snapshot.auth,

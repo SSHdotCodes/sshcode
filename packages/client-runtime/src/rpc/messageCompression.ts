@@ -14,6 +14,12 @@ import { Inflate, DecodeUTF8 } from "fflate";
 
 import { loadMarksEnabled, markLoad } from "../loadMarks.ts";
 
+// Raw DEFLATE expands at most about 1032x. Feed up to 8 KiB when far from the limit,
+// shrinking back to 1 KiB near maxOutputBytes so worst-case overshoot stays roughly 1 MiB.
+const MAX_DEFLATE_EXPANSION_RATIO = 1032;
+const MIN_INFLATE_INPUT_SLICE = 1024;
+const MAX_INFLATE_INPUT_SLICE = 8192;
+
 /**
  * Inflate raw DEFLATE, feeding bounded input pieces so a single inflate allocation cannot
  * expand the entire message. Throws once the output passes `maxOutputBytes`, on invalid
@@ -33,9 +39,13 @@ export function inflateRawBounded(
     }
     onPart(part, final);
   });
-  // Raw DEFLATE expands at most about 1032x, bounding each output to roughly 1 MiB.
-  for (let offset = 0; offset < data.byteLength; offset += 1024) {
-    inflater.push(data.subarray(offset, offset + 1024), offset + 1024 >= data.byteLength);
+  let offset = 0;
+  while (offset < data.byteLength) {
+    const budgetStep = Math.floor((maxOutputBytes - size) / MAX_DEFLATE_EXPANSION_RATIO);
+    const step = Math.max(MIN_INFLATE_INPUT_SLICE, Math.min(MAX_INFLATE_INPUT_SLICE, budgetStep));
+    const end = offset + step;
+    inflater.push(data.subarray(offset, end), end >= data.byteLength);
+    offset = end;
   }
 }
 
@@ -118,21 +128,27 @@ export const inflatingJson = RpcSerialization.RpcSerialization.of({
 /** Frames at least this long are worth a timing mark. */
 const LARGE_FRAME_CHARS = 64 * 1024;
 
-/** Bounded type labels identify large pushes without logging content or re-encoding it. */
+/** Bounded type labels identify large pushes and RPC exits without logging content or re-encoding it. */
 function frameSources(decoded: ReadonlyArray<unknown>): string {
   const sources = new Set<string>();
   for (const message of decoded.slice(0, 8)) {
-    if (!Predicate.isObject(message) || !Array.isArray(message.values)) continue;
-    for (const value of message.values.slice(0, 8)) {
-      if (!Predicate.isObject(value)) continue;
-      const event = Predicate.isObject(value.event) ? value.event : value;
-      const type =
-        typeof event.type === "string"
-          ? event.type
-          : typeof value.kind === "string"
-            ? value.kind
-            : "rpc";
-      sources.add(type.slice(0, 64));
+    if (!Predicate.isObject(message)) continue;
+    if (Array.isArray(message.values)) {
+      for (const value of message.values.slice(0, 8)) {
+        if (!Predicate.isObject(value)) continue;
+        const event = Predicate.isObject(value.event) ? value.event : value;
+        const type =
+          typeof event.type === "string"
+            ? event.type
+            : typeof value.kind === "string"
+              ? value.kind
+              : "rpc";
+        sources.add(type.slice(0, 64));
+      }
+      continue;
+    }
+    if (typeof message._tag === "string") {
+      sources.add(message._tag.slice(0, 64));
     }
   }
   return [...sources].join(",");

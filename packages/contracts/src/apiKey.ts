@@ -36,6 +36,8 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
     "invalid_key",
     "invalid_ticket",
   ]),
+  /** An `invalid_ticket` that was redeemed before: each ticket works once. */
+  used: Schema.optional(Schema.Boolean),
 }) {
   override get message(): string {
     switch (this.reason) {
@@ -48,7 +50,9 @@ export class ApiKeyError extends Schema.TaggedError<ApiKeyError>()("ApiKeyError"
       case "invalid_key":
         return "Enter a nonempty API key without null characters (up to 16 KB).";
       case "invalid_ticket":
-        return "This API key ticket expired or was already used. Call prepare_api_key again.";
+        return this.used === true
+          ? "This API key ticket was already used; each ticket works once. Call prepare_api_key again for a new one."
+          : "This API key ticket expired or was already used. Call prepare_api_key again.";
     }
   }
 }

@@ -1,6 +1,38 @@
-import { describe, expect, it } from "vite-plus/test";
+// @vitest-environment jsdom
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { nextPlanTipDisplay, planTipCopy, planTipKey } from "@t3tools/client-runtime/plan-tip";
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import { PlanTip } from "./PlanTip";
+
+const { save, config } = vi.hoisted(() => ({
+  save: vi.fn(),
+  config: {
+    threadAccountTipDismissal: undefined as true | undefined,
+  },
+}));
+vi.mock("../../state/server", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    serverEnvironment: {
+      updateSettings: "updateSettings",
+      configValueAtom: () => Atom.make({ environment: { capabilities: config } }),
+    },
+  };
+});
+vi.mock("../../state/threads", () => ({ threadEnvironment: { updateMetadata: "updateMetadata" } }));
+vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => save }));
+vi.mock("../../hooks/useNowMinute", () => ({ useNowMinute: () => "2026-11-16T12:00" }));
+vi.mock("../../lib/observeResize", () => ({ observeResize: () => () => {} }));
 
 describe("web plan tip visibility", () => {
   const pair = { fromInstanceId: "claudeAgent", toInstanceId: "claudeAgent_work" };
@@ -55,6 +87,97 @@ describe("web plan tip visibility", () => {
     const seen = new Set<string>();
     expect(nextPlanTipDisplay(key, null, true, seen, now)).toBeNull();
     expect(nextPlanTipDisplay(key, null, false, seen, now)?.key).toBe(key);
+  });
+
+  it.each(["new", "legacy"])("saves the dismissal on %s builds", async (build) => {
+    const supportsMetadata = build !== "legacy";
+    config.threadAccountTipDismissal = build === "new" ? true : undefined;
+    save.mockClear();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const surface = document.body.appendChild(document.createElement("div"));
+    const anchor = surface.appendChild(document.createElement("button"));
+    const root = createRoot(surface.appendChild(document.createElement("div")));
+    const model = "claude-fable-5-2";
+    const makeAccount = (id: string, displayName: string, usedPercent: number): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(id),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName,
+      continuation: { groupKey: "claude:home:/synthetic/.claude" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", label: "Claude Ultra Subscription" },
+      checkedAt: new Date(now).toISOString(),
+      models: [{ slug: model, name: "Fable 5.2", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: new Date(now).toISOString(),
+        windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent }],
+      },
+    });
+    const thread = {
+      environmentId: EnvironmentId.make("tower"),
+      projectId: ProjectId.make("project"),
+      id: ThreadId.make("tower-chat"),
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [pair.toInstanceId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+      },
+    };
+    const render = (dismissed: boolean) =>
+      act(() =>
+        root.render(
+          createElement(PlanTip, {
+            chatKey: key,
+            providers: [
+              makeAccount(pair.fromInstanceId, "Max 1", 97),
+              makeAccount(pair.toInstanceId, "Max 2", 20),
+            ],
+            selection: { instanceId: pair.fromInstanceId, model },
+            anchor,
+            surfaceRef: { current: surface },
+            blocked: false,
+            thread: {
+              ...thread,
+              source: dismissed && supportsMetadata ? { accountTipDismissed: true } : {},
+            },
+            settings:
+              dismissed && !supportsMetadata
+                ? { ...settings, accountTipDismissedThreads: [thread.id] }
+                : settings,
+            onSelect: () => {},
+          }),
+        ),
+      );
+    const dismiss = () => document.querySelector<HTMLButtonElement>('[aria-label="Dismiss tip"]');
+    let accept!: (result: { _tag: "Success" }) => void;
+    const pending = new Promise<{ _tag: "Success" }>((resolve) => {
+      accept = resolve;
+    });
+    save.mockReturnValueOnce(pending);
+    try {
+      render(false);
+      expect(document.body.textContent).toContain("Max 1 has 3% of its Weekly limit left.");
+      act(() => dismiss()!.click());
+      expect(dismiss()).toBeNull();
+      expect(save).toHaveBeenCalledWith({
+        environmentId: thread.environmentId,
+        input: supportsMetadata
+          ? { threadId: thread.id, accountTipDismissed: true }
+          : { patch: { dismissAccountTipForThread: thread.id } },
+      });
+      render(true);
+      await act(async () => accept({ _tag: "Success" }));
+      expect(dismiss()).toBeNull();
+    } finally {
+      act(() => root.unmount());
+      surface.remove();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("uses the Runs in plan names and the requested copy in both directions", () => {

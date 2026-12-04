@@ -85,6 +85,7 @@ export const HeavySlots = Schema.Int.check(
   Schema.isBetween({ minimum: MIN_HEAVY_SLOTS, maximum: MAX_HEAVY_SLOTS }),
 );
 export type HeavySlots = typeof HeavySlots.Type;
+// A missing field from an older server meant two. Current servers send their machine default.
 const DEFAULT_HEAVY_SLOTS: HeavySlots = 2;
 
 export const MIN_SIDEBAR_THREAD_PREVIEW_COUNT = 1;
@@ -1373,8 +1374,7 @@ export const ServerSettings = Schema.Struct({
   heavySlots: HeavySlots.pipe(Schema.withDecodingDefault(Effect.succeed(DEFAULT_HEAVY_SLOTS))),
   /** Optional runner command template for `t3 heavy --remote`; empty uses local slots. */
   heavyRemote: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
-  // Chats whose "use your other account" tip the user closed. Kept here, not on a device, so
-  // a tip closed on the phone stays closed on the Mac for the lifetime of that chat.
+  /** Account-tip dismissals saved by older clients. Current clients use thread metadata. */
   accountTipDismissedThreads: Schema.Array(Schema.String).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
@@ -1418,9 +1418,10 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
   ),
   /**
-   * Mounts the end-to-end encrypted socket `GET /api/e2e/ws`. Read once at
-   * server start; absent means off. Written only by editing settings.json
-   * (not in `ServerSettingsPatch`) until the end-to-end switch ships.
+   * `false` unmounts the end-to-end encrypted socket `GET /api/e2e/ws` and
+   * its require rule; absent or `true`, both are on. Read once at server
+   * start. Written only by editing settings.json (not in
+   * `ServerSettingsPatch`): it is the way back, not a feature switch.
    */
   e2eSocket: Schema.optionalKey(Schema.Boolean),
   /**
@@ -1876,7 +1877,7 @@ export const ServerSettingsPatch = Schema.Struct({
   heavySlots: Schema.optionalKey(HeavySlots),
   heavyRemote: Schema.optionalKey(TrimmedString),
   accountTipDismissedThreads: Schema.optionalKey(Schema.Array(Schema.String)),
-  /** Append against the latest server list; avoids replacing another device's dismissal. */
+  /** Legacy client command to append against the latest server list. */
   dismissAccountTipForThread: Schema.optionalKey(TrimmedNonEmptyString),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
   providerIncidentsEnabled: Schema.optionalKey(Schema.Boolean),

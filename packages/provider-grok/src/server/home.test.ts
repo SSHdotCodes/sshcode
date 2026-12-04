@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -52,12 +53,9 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
         const second = path.join(root, "second");
         const shared = [
           "sessions",
-          "config.toml",
           "skills",
           "installed-plugins",
           "marketplace-cache",
-          "trusted_folders.toml",
-          "sandbox.toml",
           "pager.toml",
           "bin",
           "vendor",
@@ -95,6 +93,8 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
         for (const entry of [...shared, ...privateEntries])
           yield* fs.makeDirectory(path.join(main, entry));
         yield* fs.writeFileString(path.join(main, "sessions", "chat.jsonl"), "chat");
+        for (const name of ["config.toml", "trusted_folders.toml", "sandbox.toml"])
+          yield* fs.writeFileString(path.join(main, name), "");
         const config = { homePath: second, shareMainFolder: true };
         const environment = { GROK_HOME: main };
         yield* linkGrokHomeToMain({ ...config, shareMainFolder: false }, environment);
@@ -102,7 +102,9 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
         yield* linkGrokHomeToMain({ homePath: main, shareMainFolder: true }, environment);
         expect(yield* fs.exists(second)).toBe(false);
         yield* linkGrokHomeToMain(config, environment);
-        expect((yield* fs.readDirectory(second)).sort()).toEqual(shared.sort());
+        expect((yield* fs.readDirectory(second)).sort()).toEqual(
+          [...shared, "config.toml", "trusted_folders.toml", "sandbox.toml"].sort(),
+        );
         expect(yield* fs.readFileString(path.join(second, "sessions", "chat.jsonl"))).toBe("chat");
         for (const entry of shared)
           expect(yield* fs.realPath(path.join(second, entry))).toBe(
@@ -125,6 +127,93 @@ it.layer(NodeServices.layer)("Grok home", (it) => {
           "synthetic second login",
         );
       }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "migrates owned links to sandbox-compatible files and refreshes them across launches",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const main = yield* fs.makeTempDirectoryScoped();
+        const second = yield* fs.makeTempDirectoryScoped();
+        const config = { homePath: second, shareMainFolder: true };
+        const environment = { GROK_HOME: main };
+        const names = ["config.toml", "trusted_folders.toml", "sandbox.toml"];
+        for (const name of names) {
+          yield* fs.writeFileString(path.join(main, name), "enabled = true\n");
+          yield* fs.symlink(path.join(main, name), path.join(second, name));
+        }
+        yield* linkGrokHomeToMain(config, environment);
+        for (const name of names) {
+          expect(yield* fs.realPath(path.join(second, name))).toBe(
+            path.join(yield* fs.realPath(second), name),
+          );
+          expect(yield* fs.readFileString(path.join(second, name))).toContain("enabled = true");
+        }
+        yield* fs.writeFileString(path.join(main, "config.toml"), "enabled = false\n");
+        yield* fs.remove(path.join(main, "trusted_folders.toml"));
+        yield* linkGrokHomeToMain(config, environment);
+        expect(yield* fs.readFileString(path.join(second, "config.toml"))).toContain(
+          "enabled = false",
+        );
+        expect(yield* fs.readFileString(path.join(second, "trusted_folders.toml"))).not.toContain(
+          "enabled = true",
+        );
+        yield* fs.remove(path.join(second, "sandbox.toml"));
+        yield* fs.symlink(path.join(main, "unrelated"), path.join(second, "sandbox.toml"));
+        yield* linkGrokHomeToMain(config, environment);
+        expect(yield* fs.readLink(path.join(second, "sandbox.toml"))).toBe(
+          path.join(main, "unrelated"),
+        );
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("mirrors a main config replacement while the linked instance is running", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const main = path.join(root, "main");
+      const second = path.join(root, "second");
+      const source = path.join(main, "config.toml");
+      const target = path.join(second, "config.toml");
+      yield* fs.makeDirectory(main);
+      yield* fs.writeFileString(source, "enabled = false\n");
+      const updated = yield* Deferred.make<void>();
+      const edit = "enabled = true\n";
+      const observedFs = FileSystem.make({
+        ...fs,
+        rename: (from, to) =>
+          fs
+            .rename(from, to)
+            .pipe(
+              Effect.tap(() =>
+                to === target
+                  ? fs
+                      .readFileString(target)
+                      .pipe(
+                        Effect.flatMap((contents) =>
+                          contents.endsWith(edit)
+                            ? Deferred.succeed(updated, undefined)
+                            : Effect.void,
+                        ),
+                      )
+                  : Effect.void,
+              ),
+            ),
+      });
+      yield* linkGrokHomeToMain(
+        { homePath: second, shareMainFolder: true },
+        { GROK_HOME: main },
+        true,
+      ).pipe(Effect.provideService(FileSystem.FileSystem, observedFs));
+      expect(yield* fs.readFileString(target)).toContain("enabled = false");
+      yield* fs.writeFileString(source + ".new", edit);
+      yield* fs.rename(source + ".new", source);
+      yield* Deferred.await(updated);
+      expect(yield* fs.readFileString(target)).toContain(edit);
+    }).pipe(Effect.scoped),
   );
 
   it.effect(

@@ -91,8 +91,8 @@ export function resolveGitActionProgressPresentation(input: {
       currentLabel && currentLabel !== "Running source control action"
         ? currentLabel
         : isPull
-          ? "Pulling latest changes..."
-          : "Starting source control action...",
+          ? "Pulling latest changes…"
+          : "Starting source control action…",
     output: !isPull && output ? output : null,
     startedAtMs: isPull
       ? input.phaseStartedAtMs
@@ -125,12 +125,12 @@ export function buildGitActionProgressStages(input: {
   terminology?: ChangeRequestTerminology;
 }): string[] {
   const terminology = input.terminology ?? sourceControlClients.get(undefined).changeRequest;
-  const branchStages = input.featureBranch ? ["Preparing feature ref..."] : [];
-  const pushStage = input.pushTarget ? `Pushing to ${input.pushTarget}...` : "Pushing...";
+  const branchStages = input.featureBranch ? ["Preparing feature ref…"] : [];
+  const pushStage = input.pushTarget ? `Pushing to ${input.pushTarget}…` : "Pushing…";
   const prStages = [
-    `Preparing ${terminology.shortLabel}...`,
-    `Generating ${terminology.shortLabel} content...`,
-    `Creating ${terminology.singular}...`,
+    `Preparing ${terminology.shortLabel}…`,
+    `Generating ${terminology.shortLabel} content…`,
+    `Creating ${terminology.singular}…`,
   ];
 
   if (input.action === "push") {
@@ -144,8 +144,8 @@ export function buildGitActionProgressStages(input: {
   const commitStages = !shouldIncludeCommitStages
     ? []
     : input.hasCustomCommitMessage
-      ? ["Committing..."]
-      : ["Generating commit message...", "Committing..."];
+      ? ["Committing…"]
+      : ["Generating commit message…", "Committing…"];
   if (input.action === "commit") {
     return [...branchStages, ...commitStages];
   }

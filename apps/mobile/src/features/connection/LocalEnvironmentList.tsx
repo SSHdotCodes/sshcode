@@ -13,6 +13,7 @@ export function LocalEnvironmentList({
   environments,
   expandedId,
   onToggle,
+  showEmptyState,
   ...rowActions
 }: Pick<
   EnvironmentRowProps,
@@ -21,8 +22,11 @@ export function LocalEnvironmentList({
   readonly environments: ReadonlyArray<EnvironmentRowProps["environment"]>;
   readonly expandedId: EnvironmentId | null;
   readonly onToggle: (environmentId: EnvironmentId) => void;
+  /** False where other connected environments are listed beside this one (T3 Connect). */
+  readonly showEmptyState?: boolean;
 }) {
   if (environments.length === 0) {
+    if (showEmptyState === false) return null;
     return (
       <View
         collapsable={false}

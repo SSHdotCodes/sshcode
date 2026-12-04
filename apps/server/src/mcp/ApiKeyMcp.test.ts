@@ -17,12 +17,13 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerConfig from "../config.ts";
 import * as ApiKeyStore from "../secrets/ApiKeyStore.ts";
 import * as ApiKeyVault from "../secrets/ApiKeyVault.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "./ThreadMetadataMcpService.ts";
 import * as MonitorMcpService from "./MonitorMcpService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { liveThreadsLayer } from "./McpToolAccess.testkit.ts";
+import { testThreadLink, liveThreadShell, liveThreadsLayer } from "./McpToolAccess.testkit.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import * as Handlers from "./toolkits/orchestrator/handlers.ts";
 
@@ -276,6 +277,95 @@ it.effect(
         )![1]!;
         yield* TestClock.adjust(60_000);
         expect((yield* store.redeem(ticket).pipe(Effect.flip)).reason).toBe("invalid_ticket");
+      }).pipe(Effect.provide(layerToolkit));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpServer.McpServer.layer,
+          NodeHttpServer.layerTest,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+      Effect.scoped,
+    ),
+);
+
+it.effect(
+  "linked chats keep chat-scoped keys and cannot list or prepare environment-wide keys",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "api-key-d1-test-" });
+      const state = {
+        linked: false,
+      };
+      const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) =>
+          Effect.succeed({
+            ...liveThreadShell(id),
+            ...(state.linked && id === threadId ? { threadLink: testThreadLink(threadId) } : {}),
+          }),
+        mayHaveThreadLink: () => Effect.sync(() => state.linked),
+      });
+      const configLayer = ServerConfig.layerTest(directory, directory);
+      const layerToolkit = McpHttpServer.toolkitRegistration(
+        OrchestratorToolkit,
+        Handlers.layer,
+      ).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            threadsLayer,
+            configLayer,
+            Layer.mock(ThreadMetadataMcpService.ThreadMetadataMcpService)({}),
+            Layer.mock(MonitorMcpService.MonitorMcpService)({}),
+            Layer.mock(OrchestratorMcpService.OrchestratorMcpService)({}),
+            ApiKeyStore.layer.pipe(
+              Layer.provide(Layer.mergeAll(ApiKeyVault.layerMemory, configLayer)),
+            ),
+          ),
+        ),
+      );
+      return yield* Effect.gen(function* () {
+        const store = yield* ApiKeyStore.ApiKeyStore;
+        yield* store.save({
+          name: "CHAT_KEY",
+          label: "Chat scoped",
+          scope: "chat",
+          threadId,
+          expiresAt: null,
+          value: Redacted.make("fake-chat-secret"),
+        });
+        yield* store.save({
+          name: "ALL_KEY",
+          label: "All chats",
+          scope: "all",
+          threadId,
+          expiresAt: null,
+          value: Redacted.make("fake-all-secret"),
+        });
+
+        const server = yield* McpServer.McpServer;
+        const invoke = (name: string, args: Record<string, unknown>) =>
+          server
+            .callTool({ name, arguments: args })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+        const listedNames = Effect.map(invoke("list_api_keys", {}), (res) =>
+          ((res.structuredContent as { keys: Array<{ name: string }> }).keys ?? []).map(
+            (k) => k.name,
+          ),
+        );
+
+        // Baseline: private chat sees and can prepare both keys.
+        expect(yield* listedNames).toEqual(["CHAT_KEY", "ALL_KEY"]);
+        expect((yield* invoke("prepare_api_key", { name: "ALL_KEY" })).isError).toBe(false);
+        state.linked = true;
+        expect(yield* listedNames).toEqual(["CHAT_KEY"]);
+        expect((yield* invoke("prepare_api_key", { name: "CHAT_KEY" })).isError).toBe(false);
+        expect((yield* invoke("prepare_api_key", { name: "ALL_KEY" })).isError).toBe(true);
       }).pipe(Effect.provide(layerToolkit));
     }).pipe(
       Effect.provide(

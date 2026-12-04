@@ -1,3 +1,4 @@
+import { replaceVisibleTurnItem } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import {
   deriveTimelineWorking,
   findRecordedWorktreeSetup,
@@ -39,7 +40,11 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 
 import type { Thread, TurnDiffSummary } from "../types";
-import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
+import {
+  makeStreamingTimelineFixture,
+  makeThreadFixture,
+  makeThreadProjectionFixture,
+} from "../test-fixtures";
 import {
   agentControlledBrowserCloseConfirmation,
   reconcileHeldWorktreeSetup,
@@ -76,6 +81,7 @@ import {
   createLocalDispatchSnapshot,
   APP_MONITOR_TASK_PREFIX,
   deriveCommittedServerUserMessageIds,
+  projectVisibleUserItems,
   hasCompactableConversation,
   deriveServerAcknowledgedUserMessageIds,
   resolveBackgroundWorkBannerStops,
@@ -619,6 +625,25 @@ describe("startNewThreadForProject", () => {
 });
 
 describe("hasServerAcknowledgedLocalDispatch", () => {
+  it("acknowledges a steer when a newer steer is already the latest message", () => {
+    const messageId = MessageId.make("local-steer");
+    const newerSteerId = MessageId.make("remote-steer");
+    const input = {
+      localDispatch: createLocalDispatchSnapshot(makeThread(), { messageId }),
+      phase: "running" as const,
+      latestRun: null,
+      latestUserMessageId: newerSteerId,
+      serverUserItems: [{ messageId }, { messageId: newerSteerId }],
+      runtime: null,
+      hasPendingApproval: false,
+      hasPendingUserInput: false,
+      threadError: null,
+    };
+
+    expect(hasServerAcknowledgedLocalDispatch(input)).toBe(true);
+    expect(hasServerAcknowledgedLocalDispatch({ ...input, serverUserItems: [] })).toBe(false);
+  });
+
   it("only the submitted message can acknowledge a send before its RPC returns", () => {
     const messageId = MessageId.make("mine");
     const input = {
@@ -899,6 +924,38 @@ describe("deriveCommittedServerUserMessageIds", () => {
     expect(deriveCommittedServerUserMessageIds(visibleTurnItems)).toEqual(
       new Set([turnStartId, steerId]),
     );
+  });
+
+  it("keeps user items stable through assistant chunks and refreshes them after user changes", () => {
+    const { visibleTurnItems } = makeStreamingTimelineFixture("Reviewing.");
+    const initial = projectVisibleUserItems({ visibleTurnItems }, null);
+    const assistantIndex = visibleTurnItems.length - 1;
+    const assistant = visibleTurnItems[assistantIndex]!;
+    if (assistant.item.type !== "assistant_message") throw new Error("Expected assistant item");
+    const streamed = replaceVisibleTurnItem(visibleTurnItems, assistantIndex, {
+      ...assistant,
+      item: { ...assistant.item, text: "Reviewing. Still going." },
+    });
+    const afterChunk = projectVisibleUserItems({ visibleTurnItems: streamed }, initial);
+    expect(afterChunk.items).toBe(initial.items);
+    expect(afterChunk.messageCount).toBe(2);
+
+    const user = streamed[0]!;
+    if (user.item.type !== "user_message") throw new Error("Expected user item");
+    const updated = replaceVisibleTurnItem(streamed, 0, {
+      ...user,
+      item: { ...user.item, text: "Review the logs" },
+    });
+    const afterEdit = projectVisibleUserItems({ visibleTurnItems: updated }, afterChunk);
+    expect(afterEdit.items[0]?.text).toBe("Review the logs");
+    expect(afterEdit.messageCount).toBe(2);
+    const older = { ...user, item: { ...user.item, messageId: MessageId.make("older") } };
+    const afterPaging = projectVisibleUserItems(
+      { visibleTurnItems: [older, ...updated] },
+      afterEdit,
+    );
+    expect(afterPaging.items[0]).toBe(older.item);
+    expect(afterPaging.messageCount).toBe(3);
   });
 });
 

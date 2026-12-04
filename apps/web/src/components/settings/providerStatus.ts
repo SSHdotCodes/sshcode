@@ -10,21 +10,27 @@ import {
  * Visual treatment for each server-reported provider status. Centralized so
  * the default-driver card and per-instance cards share the same language.
  */
+/** `badge` is the Badge variant the provider editor's header uses for the state. */
 export const PROVIDER_STATUS_STYLES = {
   disabled: {
     dot: "bg-muted-foreground/50",
+    badge: "outline",
   },
   error: {
     dot: "bg-destructive",
+    badge: "error",
   },
   neutral: {
     dot: "bg-muted-foreground",
+    badge: "outline",
   },
   ready: {
     dot: "bg-success",
+    badge: "success",
   },
   warning: {
     dot: "bg-warning",
+    badge: "warning",
   },
 } as const;
 

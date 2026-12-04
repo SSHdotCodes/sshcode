@@ -19,7 +19,7 @@ import {
 import { isMarkdownPlainValue } from "@t3tools/shared/markdownPlainValues";
 import { isNonFormulaShellDollarSpan } from "@t3tools/shared/shellDollarSpan";
 import { isAbsolutePath } from "@t3tools/shared/path";
-import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
+import { usePullRequestLinkActions } from "~/hooks/usePullRequestLinking";
 import { AuthFilesystemReadScope, AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import {
   CHAT_MARKDOWN_REMARK_PLUGINS,
@@ -2472,7 +2472,7 @@ function useChatMarkdownState({
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
-  const pullRequestLinking = usePullRequestLinking(threadRef?.environmentId);
+  const pullRequestLinking = usePullRequestLinkActions(threadRef?.environmentId);
   const environmentId = threadRef?.environmentId ?? explicitEnvironmentId ?? null;
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
@@ -2524,7 +2524,7 @@ function useChatMarkdownState({
     [createAssetUrl, cwd, expandMedia, preparedConnection, threadRef],
   );
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
-  const projects = useProjects();
+  const pullRequestsEnabled = serverConfig?.environment.capabilities.pullRequests === true;
   const availableEditors = serverConfig?.availableEditors ?? [];
   const [preferredEditor] = usePreferredEditor(availableEditors);
   const preferredEditorMenuLabel = openInEditorMenuLabel(preferredEditor);
@@ -2847,11 +2847,10 @@ function useChatMarkdownState({
       openDeferredMarkdownLink,
       openExternalLinkInPreview,
       openMarkdownMedia,
-      projects,
       linkedThreadPullRequestFor,
+      pullRequestsEnabled,
       resolveThreadPullRequest,
       resolvedTheme,
-      serverConfig,
       skills,
       threadRef,
       updateThreadPullRequestLink,
@@ -2881,11 +2880,10 @@ function useChatMarkdownState({
       openDeferredMarkdownLink,
       openExternalLinkInPreview,
       openMarkdownMedia,
-      projects,
       linkedThreadPullRequestFor,
+      pullRequestsEnabled,
       resolveThreadPullRequest,
       resolvedTheme,
-      serverConfig,
       skills,
       threadRef,
       updateThreadPullRequestLink,
@@ -2898,6 +2896,62 @@ function useChatMarkdownState({
     localMediaPreview,
     setLocalMediaPreview,
   };
+}
+
+function MarkdownPullRequestAnchorPreview({
+  environmentId,
+  pullRequestCandidateUrl,
+  presentedLink,
+  href,
+  confirmBeforeOpen,
+  openChangeRequestLink,
+  openDeferredMarkdownLink,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly pullRequestCandidateUrl: string;
+  readonly presentedLink: React.ReactElement<React.ComponentPropsWithoutRef<"a">>;
+  readonly href: string;
+  readonly confirmBeforeOpen: boolean;
+  readonly openChangeRequestLink: ReturnType<typeof useOpenChangeRequestLink>;
+  readonly openDeferredMarkdownLink: ReturnType<typeof useOpenLink>;
+}) {
+  const projects = useProjects();
+  const pullRequestPreviewTarget = resolvePullRequestPreviewTarget({
+    environmentId,
+    projects,
+    pullRequestsEnabled: true,
+    url: pullRequestCandidateUrl,
+  });
+  if (pullRequestPreviewTarget !== null) {
+    return (
+      <PullRequestLinkPreview
+        link={presentedLink}
+        originalUrl={href}
+        target={pullRequestPreviewTarget}
+        confirmBeforeOpen={confirmBeforeOpen}
+        onOpenPullRequest={(targetUrl) =>
+          openChangeRequestLink(
+            {
+              metaKey: false,
+              ctrlKey: false,
+              preventDefault: () => undefined,
+              stopPropagation: () => undefined,
+            },
+            targetUrl,
+            undefined,
+            environmentId ?? undefined,
+          )
+        }
+        onOpenFallback={openDeferredMarkdownLink}
+      />
+    );
+  }
+  return (
+    <Tooltip>
+      <TooltipTrigger render={presentedLink} />
+      <TooltipPopup side="top">{href}</TooltipPopup>
+    </Tooltip>
+  );
 }
 
 const ChatMarkdownTextContext = React.createContext("");
@@ -3032,10 +3086,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
       openDeferredMarkdownLink,
       linkTargetPreference,
       openExternalLinkInPreview,
-      projects,
       linkedThreadPullRequestFor,
+      pullRequestsEnabled,
       resolveThreadPullRequest,
-      serverConfig,
       updateThreadPullRequestLink,
       fileLinkChip,
       renderContextReference,
@@ -3094,14 +3147,10 @@ const CHAT_MARKDOWN_COMPONENTS = {
       const confirmBeforeOpen = pullRequestAutolink === "reference";
       const pullRequestCandidateUrl =
         confirmBeforeOpen && href ? pullRequestCandidateUrlFromReferenceAutolink(href) : href;
-      const pullRequestPreviewTarget = pullRequestCandidateUrl
-        ? resolvePullRequestPreviewTarget({
-            environmentId,
-            projects,
-            pullRequestsEnabled: serverConfig?.environment.capabilities.pullRequests === true,
-            url: pullRequestCandidateUrl,
-          })
-        : null;
+      const isPullRequestCandidate =
+        pullRequestsEnabled &&
+        pullRequestCandidateUrl != null &&
+        parseChangeRequestUrl(pullRequestCandidateUrl) !== null;
       const isSameDocumentLink = href?.startsWith("#") ?? false;
       const onClick = props.onClick;
       const canOpenInPreview =
@@ -3266,27 +3315,16 @@ const CHAT_MARKDOWN_COMPONENTS = {
       if (!faviconHost || !href) {
         return presentedLink;
       }
-      if (pullRequestPreviewTarget !== null) {
+      if (isPullRequestCandidate && pullRequestCandidateUrl != null) {
         return (
-          <PullRequestLinkPreview
-            link={presentedLink}
-            originalUrl={href}
-            target={pullRequestPreviewTarget}
+          <MarkdownPullRequestAnchorPreview
+            environmentId={environmentId}
+            pullRequestCandidateUrl={pullRequestCandidateUrl}
+            presentedLink={presentedLink}
+            href={href}
             confirmBeforeOpen={confirmBeforeOpen}
-            onOpenPullRequest={(targetUrl) =>
-              openChangeRequestLink(
-                {
-                  metaKey: false,
-                  ctrlKey: false,
-                  preventDefault: () => undefined,
-                  stopPropagation: () => undefined,
-                },
-                targetUrl,
-                undefined,
-                environmentId ?? undefined,
-              )
-            }
-            onOpenFallback={openDeferredMarkdownLink}
+            openChangeRequestLink={openChangeRequestLink}
+            openDeferredMarkdownLink={openDeferredMarkdownLink}
           />
         );
       }

@@ -25,7 +25,8 @@ const target = () => ({ desktop: "niri" as const, path, appId });
 beforeEach(async () => {
   directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-capture-config-"));
   path = NodePath.join(directory, "config.kdl");
-  await NodeFSP.writeFile(path, "binds {\n    Mod+Q { quit; }\n}\n", { mode: 0o640 });
+  await NodeFSP.writeFile(path, "binds {\n    Mod+Q { quit; }\n}\n");
+  await NodeFSP.chmod(path, 0o640);
   tools.validateNiri.mockReset().mockResolvedValue(undefined);
   tools.hyprlandBindings.mockReset().mockResolvedValue([]);
   tools.reloadHyprland.mockReset().mockResolvedValue(undefined);
@@ -106,10 +107,19 @@ it("preserves symlink-managed dotfiles and identifies their actual target", asyn
   await NodeFSP.symlink(path, link);
   const preview = await setup.preview({ ...target(), path: link }, install);
   expect(preview.path).toBe(link);
-  expect(preview.resolvedPath).toBe(path);
+  expect(preview.resolvedPath).toBe(await NodeFSP.realpath(path));
   await setup.apply(preview.id, "niri");
   expect((await NodeFSP.lstat(link)).isSymbolicLink()).toBe(true);
   expect(await NodeFSP.readFile(link, "utf8")).toBe(preview.after);
+});
+it("applies a config selected through a symlink to its directory", async () => {
+  const alias = NodePath.join(directory, "config-directory");
+  await NodeFSP.symlink(directory, alias);
+  const selected = { ...target(), path: NodePath.join(alias, "config.kdl") };
+  const preview = await setup.preview(selected, install);
+  await setup.apply(preview.id, "niri");
+  expect(await NodeFSP.readFile(path, "utf8")).toBe(preview.after);
+  expect(tools.validateNiri).toHaveBeenCalledOnce();
 });
 it("refuses a symlink retargeted since preview", async () => {
   const link = NodePath.join(directory, "linked.kdl");

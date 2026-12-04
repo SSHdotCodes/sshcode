@@ -26,7 +26,11 @@ import {
 } from "@t3tools/contracts";
 import type { MuseSettings } from "../settings.ts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import {
+  thinkingLevelCandidates,
+  thinkingFallbackNotice,
+  getModelSelectionStringOptionValue,
+} from "@t3tools/shared/model";
 import { resolveT3McpDispatch } from "@t3tools/shared/t3McpToolPresentation";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -443,6 +447,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           instructionRecord = { sessionId: nativeSessionId, compacted: true };
       };
       // The session's standing reasoning effort, as last set by this host.
+      const reportedEfforts = new Set<string>();
       let standingEffort: string | undefined;
       // A turn Muse started on its own, held until the continuation run T3 opens for it takes it.
       let wake:
@@ -1841,12 +1846,23 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         });
         // Finalizers run in reverse order: reap detached work after closing the host.
         const scopeUnit = launch.unit;
+        let agentWasKilled = false;
         const stopScope =
-          scopeUnit === undefined ? Effect.void : yield* Effect.cached(agentScope.stop(scopeUnit));
+          scopeUnit === undefined
+            ? Effect.void
+            : yield* Effect.cached(
+                Effect.suspend(() => agentScope.stop(scopeUnit, agentWasKilled)),
+              );
         yield* Scope.addFinalizer(scope, stopScope);
         const processExited = yield* Deferred.make<ProcessExit>();
         // Observe raw exit before acquisition: inherited stdout can also block startup cleanup.
-        yield* Deferred.await(processExited).pipe(Effect.andThen(stopScope), Effect.forkIn(scope));
+        yield* Deferred.await(processExited).pipe(
+          Effect.flatMap((exit) => {
+            agentWasKilled = exit.signal === "SIGKILL";
+            return stopScope;
+          }),
+          Effect.forkIn(scope),
+        );
         const created = yield* Effect.acquireRelease(
           createMuseSdkHostEffect(
             {
@@ -2068,7 +2084,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           thread = withInstructionRecord(thread);
           session = {
             ...session,
-            model: result.session.modelId ?? args.modelSelection.model,
+            model: result.session.modelId ?? (requestedId ? null : (startModel ?? null)),
           };
           yield* emit({
             type: "provider_thread.updated",
@@ -2122,10 +2138,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         const selected = getModelSelectionStringOptionValue(selection, "reasoningEffort");
         // With no saved choice, the model's own default applies. A model the catalog
         // does not list yet (its check is pending or failed) keeps the choice as is.
-        return resolveMuseReasoningEffort(
-          catalog.find((entry) => entry.slug === model)?.capabilities,
-          selected,
+        const capabilities = catalog.find((entry) => entry.slug === model)?.capabilities;
+        const effort = resolveMuseReasoningEffort(capabilities, selected);
+        const descriptor = capabilities?.optionDescriptors?.find(
+          (option) => option.id === "reasoningEffort",
         );
+        const candidates =
+          effort === undefined
+            ? []
+            : descriptor?.type === "select"
+              ? thinkingLevelCandidates(
+                  effort,
+                  descriptor.options.map((option) => option.id),
+                )
+              : [effort];
+        return { selected, candidates, known: capabilities != null };
       });
       /**
        * T3's rules for its own tools (wait with monitors instead of sleeping, how to
@@ -2251,7 +2278,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           turnInput.message.createdBy === "agent" &&
           turnInput.message.creationSource === "provider";
         const adopted = continuation ? wake : undefined;
-        const effort = continuation ? undefined : yield* selectionEffort(turnInput.modelSelection);
+        const selection = continuation
+          ? undefined
+          : yield* selectionEffort(turnInput.modelSelection);
+        let effort: string | undefined;
         const parts = compact || continuation ? [] : yield* prompt(turnInput.message);
         const targetModel = continuation
           ? undefined
@@ -2261,19 +2291,42 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             model: { modelId: targetModel, providerId: "meta" },
           });
           session = { ...session, model: targetModel };
+          standingEffort = undefined;
         }
         // `turn/start` effort covers that turn only. Turns Muse starts itself (a workflow's
         // report) use the session's standing default, so it follows the user's choice too.
-        if (effort && standingEffort !== effort) {
-          // The turn's own effort still applies if a host cannot set the default.
-          yield* request("session/setReasoningEffort", { reasoningEffort: effort }).pipe(
-            Effect.timeout(STANDING_EFFORT_TIMEOUT),
-            Effect.tap(() => Effect.sync(() => (standingEffort = effort))),
-            Effect.catch((cause) =>
-              Effect.logWarning("Muse did not take the standing reasoning effort", cause),
-            ),
-          );
+        for (const candidate of selection?.candidates ?? []) {
+          if (candidate !== standingEffort) {
+            const accepted = yield* request("session/setReasoningEffort", {
+              reasoningEffort: candidate,
+            }).pipe(
+              Effect.timeout(STANDING_EFFORT_TIMEOUT),
+              Effect.tap(() => Effect.sync(() => (standingEffort = candidate))),
+              Effect.as(true),
+              Effect.catch((cause) => {
+                if (
+                  isProtocolError(cause) &&
+                  cause.payload instanceof MspError &&
+                  (cause.payload.kind === "invalidParams" ||
+                    cause.payload.kind === "commandRejected")
+                )
+                  return Effect.succeed(false);
+                // Older hosts may only support the per-turn setting.
+                return Effect.logWarning(
+                  "Muse did not take the standing reasoning effort",
+                  cause,
+                ).pipe(Effect.as(true));
+              }),
+            );
+            if (!accepted) continue;
+          }
+          effort = candidate;
+          break;
         }
+        const notice =
+          selection?.known && selection.selected !== undefined && selection.selected !== effort
+            ? thinkingFallbackNotice(selection.selected, effort, "Muse")
+            : undefined;
         const nativeId = adopted?.nativeId ?? host.connection.mintCommandId();
         const startedAt = yield* DateTime.now;
         const providerTurn: OrchestrationV2ProviderTurn = {
@@ -2335,6 +2388,21 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             lastRunOrdinal: turnInput.runOrdinal,
           });
           yield* updateSession("running");
+          if (notice && !reportedEfforts.has(notice)) {
+            yield* emit({
+              type: "turn_item.updated",
+              driver: MUSE_PROVIDER,
+              turnItem: {
+                ...baseItem(turn, "thinking-fallback", startedAt),
+                type: "system_notice",
+                title: null,
+                status: "completed",
+                completedAt: startedAt,
+                message: notice,
+              },
+            });
+            reportedEfforts.add(notice);
+          }
           // A user turn takes a held Muse turn: Muse runs it first, so this run shows it
           // (and its approvals), and the continuation asked for it is no longer needed.
           const held = wake;

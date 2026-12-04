@@ -8,6 +8,8 @@ export function mobileNetworkChanged(
   return (
     previous !== undefined &&
     next.isConnected === true &&
-    (previous.isConnected === false || previous.type !== next.type)
+    (previous.isConnected !== true ||
+      previous.type !== next.type ||
+      (previous.isInternetReachable === false && next.isInternetReachable === true))
   );
 }

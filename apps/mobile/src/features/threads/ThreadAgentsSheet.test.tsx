@@ -48,8 +48,18 @@ vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  Pressable: ({ children, onPress }: { children: ReactNode; onPress: () => void }) => (
-    <button onClick={onPress}>{children}</button>
+  Pressable: ({
+    children,
+    onPress,
+    accessibilityLabel,
+  }: {
+    children: ReactNode;
+    onPress: () => void;
+    accessibilityLabel?: string;
+  }) => (
+    <button aria-label={accessibilityLabel} onClick={onPress}>
+      {children}
+    </button>
   ),
   AppState: {
     get currentState() {
@@ -200,6 +210,22 @@ it("suspends every agent timer in the background and catches up immediately on f
   appState("active");
   expect(host.textContent).toBe("5m 10s");
   expect(vi.getTimerCount()).toBe(1);
+});
+
+it("opens and closes a provider subagent's task and latest output in the sheet", () => {
+  harness.subagents = [
+    { ...harness.subagents[0]!, title: "Timer review", progress: "Read the clock" },
+  ];
+  mount();
+  expect(host.textContent).not.toContain("Read the clock");
+  const button = host.querySelector<HTMLButtonElement>('button[aria-label="Timer review"]');
+  expect(button).not.toBeNull();
+  act(() => button!.click());
+  expect(host.textContent).toContain("Check thread timers");
+  expect(host.textContent).toContain("Latest outputRead the clock");
+  expect(harness.dispatch).not.toHaveBeenCalled();
+  act(() => button!.click());
+  expect(host.textContent).not.toContain("Read the clock");
 });
 
 it("stops ticking when another route covers the sheet", () => {

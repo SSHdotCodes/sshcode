@@ -16,6 +16,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -1094,6 +1095,76 @@ testOnly(
       assert.deepEqual(yield* f.slots(), []);
       assert.isFalse(yield* f.fs.exists(slot!));
     }).pipe(Effect.provide(layer)),
+);
+
+testOnly("resolves one shared chat path once per ownership check", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const shared = f.path.join(f.repo, "shared");
+    f.published.set(ThreadId.make("parent"), shared);
+    f.published.set(ThreadId.make("child"), shared);
+    let resolutions = 0;
+    const pool = yield* f.makePool().pipe(
+      Effect.provideService(Path.Path, {
+        ...f.path,
+        resolve: (...parts) => {
+          if (parts.length === 1 && parts[0] === shared) resolutions++;
+          return f.path.resolve(...parts);
+        },
+      }),
+    );
+    assert.equal(yield* pool.recycle({ cwd: f.repo, path: f.repo }), "in-use");
+    assert.equal(resolutions, 1);
+    assert.equal(yield* pool.recycle({ cwd: f.repo, path: f.repo }), "in-use");
+    assert.equal(resolutions, 2);
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("reports the last disk check separately from the claim outcome", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool();
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    f.setFree(19_999_999_999);
+    yield* pool.maintain;
+    const spans: Tracer.NativeSpan[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        if (span.name === "WarmWorktreePool.claim") spans.push(span);
+        return span;
+      },
+    });
+    const request = f.userRequest("observed");
+    assert.isNull(yield* pool.claim(request).pipe(Effect.withTracer(tracer)));
+    assert.equal(spans[0]?.attributes.get("orchestration_v2.thread_id"), request.threadId);
+    assert.equal(spans[0]?.attributes.get("worktree.claim"), "pool-empty");
+    assert.equal(spans[0]?.attributes.get("worktree.last_refill_check"), "disk-floor");
+    f.setFree(20_000_000_000);
+    yield* pool.maintain;
+    const lease = yield* pool.claim(request).pipe(Effect.withTracer(tracer));
+    assert.isTrue(lease?.setupReady);
+    assert.equal(spans[1]?.attributes.get("worktree.claim"), "hit");
+    yield* lease!.publish;
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("rechecks capacity after preparing a spare without waiting for the minute poll", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool("2");
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.awaitDemand;
+    yield* pool.maintain;
+    assert.lengthOf(yield* f.slots(), 1);
+    const next = yield* pool.awaitDemand.pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 millis");
+    // A blocked awaitDemand would still be waiting on the test clock.
+    assert.isDefined(next.pollUnsafe());
+    yield* Fiber.join(next);
+    yield* pool.tick;
+    assert.lengthOf(yield* f.slots(), 2);
+  }).pipe(Effect.provide(layer)),
 );
 
 testOnly("two concurrent starts claim both ready spares when spareWorktrees is two", () =>

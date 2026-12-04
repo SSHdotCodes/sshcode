@@ -244,7 +244,11 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         }
       }
     }).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: file.path, readonly: true })),
+      // Reading even one page from a cold WAL database can block for seconds.
+      NodeSqliteClient.readOnly,
+      Effect.provide(
+        NodeSqliteClient.layer({ filename: file.path, readonly: true, readerWorker: true }),
+      ),
       Effect.catchTags({
         SqlError: () => {
           error = true;

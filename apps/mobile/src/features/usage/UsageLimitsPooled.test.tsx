@@ -125,6 +125,54 @@ it("renders the Step Code subscription's monthly credits from provider status", 
   }
 });
 
+it("shows one Limits account and one status ring for the same unnamed Mistral plan on Mac and Tower", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const checkedAt = "2026-12-02T19:00:00.000Z";
+  const now = Date.parse(checkedAt);
+  const vibe: ServerProvider = {
+    instanceId: ProviderInstanceId.make("mistral-vibe"),
+    driver: ProviderDriverKind.make("acpRegistry"),
+    displayName: "Mistral Vibe",
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      windows: [{ id: "monthly", kind: "monthly", label: "Monthly", usedPercent: 34 }],
+    },
+  };
+  state.accounts = null;
+  state.presentations = new Map(
+    ["Mac", "Tower"].map((label) => [
+      EnvironmentId.make(label.toLowerCase()),
+      { entry: { target: { label } }, serverConfig: { providers: [vibe] } },
+    ]),
+  );
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+    expect(host.textContent?.match(/Account details/g)).toHaveLength(1);
+    expect(host.textContent).toContain("Mac, Tower");
+    const pools = collectLimitPools(collectLimitAccounts(state.presentations), now);
+    const rings = statusRowRings(summarizeProviderLimits(pools), undefined, undefined);
+    expect(rings).toHaveLength(1);
+    expect(rings[0]?.limits.pool.accounts).toHaveLength(1);
+  } finally {
+    act(() => root.unmount());
+    state.presentations = new Map();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("shows the recent run-out sentence in the phone's pooled limits", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const now = Date.parse("2026-11-10T12:00:00Z");
@@ -402,6 +450,43 @@ it("shows remaining magicubes balance on the phone limits screen without a ring 
     expect(host.textContent).toContain("2,999.5 magicubes left");
   } finally {
     act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("routes from the empty limits state to provider settings", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const now = Date.parse("2026-11-30T12:00:00.000Z");
+  state.accounts = [];
+  const computer = {
+    entry: { target: { label: "Mac" } },
+    serverConfig: null,
+    connection: { phase: "offline" },
+  };
+  state.presentations = new Map([[EnvironmentId.make("mac"), computer]]);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    act(() =>
+      root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
+    );
+    expect(container.textContent).toContain("No limits to show");
+    expect(container.textContent).toContain(
+      "None of the agents on these computers report a plan limit.",
+    );
+    const signIn = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Sign in to an agent",
+    );
+    expect(signIn).toBeDefined();
+    act(() => signIn?.click());
+    expect(state.navigate).toHaveBeenCalledWith("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsProviderAccounts", initial: false },
+    });
+  } finally {
+    act(() => root.unmount());
+    state.accounts = null;
+    state.presentations = new Map();
     vi.unstubAllGlobals();
   }
 });

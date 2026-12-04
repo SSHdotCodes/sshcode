@@ -377,8 +377,9 @@ export function ComposerEditor({
       forceNativeEventRender((sequence) => sequence + 1);
     },
   }));
-  const themeJson = JSON.stringify(createNativeComposerTheme(theme));
-  const resolvedTextStyle = StyleSheet.flatten(textStyle) ?? {};
+  const themeJson = useMemo(() => JSON.stringify(createNativeComposerTheme(theme)), [theme]);
+  const resolvedTextStyle = useMemo(() => StyleSheet.flatten(textStyle) ?? {}, [textStyle]);
+  const resolvedStyle = useMemo(() => StyleSheet.flatten(style) ?? {}, [style]);
   const fontSize =
     (typeof resolvedTextStyle.fontSize === "number"
       ? resolvedTextStyle.fontSize
@@ -391,7 +392,7 @@ export function ComposerEditor({
     contentHeight,
     lineHeight,
     contentInsetVertical,
-    style: StyleSheet.flatten(style) ?? {},
+    style: resolvedStyle,
   });
   return (
     <NativeView

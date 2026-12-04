@@ -61,7 +61,11 @@ export class HtmlRenderFileTooLargeError extends Schema.TaggedError<HtmlRenderFi
 }
 
 export type HtmlRenderSource =
-  | { readonly html: string }
+  | {
+      readonly html: string;
+      /** When set, local image inlining is restricted to realpaths inside these roots (plus attachmentsDir). */
+      readonly allowedImageRoots?: ReadonlyArray<string> | undefined;
+    }
   | { readonly path: string; readonly workspaceRoot: string };
 
 export class HtmlRenderImagesNotFoundError extends Schema.TaggedError<HtmlRenderImagesNotFoundError>()(
@@ -70,6 +74,15 @@ export class HtmlRenderImagesNotFoundError extends Schema.TaggedError<HtmlRender
 ) {
   override get message(): string {
     return `These local images could not be read: ${this.paths.join(", ")}. Use absolute paths to existing image files, or remove them.`;
+  }
+}
+
+export class HtmlRenderImagesOutsideWorkspaceError extends Schema.TaggedError<HtmlRenderImagesOutsideWorkspaceError>()(
+  "HtmlRenderImagesOutsideWorkspaceError",
+  { paths: Schema.Array(Schema.String) },
+) {
+  override get message(): string {
+    return "Images outside this chat's folder need a full-access chat.";
   }
 }
 
@@ -130,6 +143,7 @@ export class HtmlRenderStoreError extends Schema.TaggedError<HtmlRenderStoreErro
 
 export type HtmlRenderPrepareError =
   | HtmlRenderImagesNotFoundError
+  | HtmlRenderImagesOutsideWorkspaceError
   | HtmlRenderImageTooLargeError
   | HtmlRenderPageTooLargeError
   | HtmlRenderViewportHeightError;
@@ -290,22 +304,94 @@ const afterDoctype = (text: string, from: number) => {
   return -1;
 };
 
+const containsPath = (path: Path.Path, root: string, candidate: string) => {
+  const relative = path.relative(root, candidate);
+  return (
+    relative !== "" &&
+    relative !== ".." &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+};
+
 /** Replaces every local image reference with a data URI; unreadable paths stay as written. */
-const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (html: string) {
+const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
+  html: string,
+  allowedImageRoots?: ReadonlyArray<string>,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const references = findLocalImages(html);
+  const uniquePaths = [...new Set(references.map((reference) => reference.path))];
+
+  let canonicalRoots: ReadonlyArray<string> | undefined;
+  let requestedRoots: ReadonlyArray<string> | undefined;
+  if (allowedImageRoots !== undefined && uniquePaths.length > 0) {
+    const rawRoots = allowedImageRoots.filter((root) => root.length > 0);
+    canonicalRoots = (yield* Effect.forEach(rawRoots, (root) =>
+      fileSystem.realPath(root).pipe(Effect.option),
+    ))
+      .filter(Option.isSome)
+      .map((resolved) => resolved.value);
+    requestedRoots = [...rawRoots, ...canonicalRoots];
+  }
+
   const files = yield* Effect.forEach(
-    [...new Set(references.map((reference) => reference.path))],
-    (path) =>
-      fileSystem.stat(filePathFor(path)).pipe(
-        Effect.map((info) => ({
-          path,
-          size: info.type === "File" ? Number(info.size) : undefined,
-        })),
-        Effect.orElseSucceed(() => ({ path, size: undefined })),
-      ),
+    uniquePaths,
+    (referencePath) =>
+      Effect.gen(function* () {
+        let targetPath = filePathFor(referencePath);
+        if (requestedRoots !== undefined && canonicalRoots !== undefined) {
+          const resolved = path.resolve(targetPath);
+          if (!requestedRoots.some((root) => containsPath(path, root, resolved))) {
+            return {
+              path: referencePath,
+              readPath: targetPath,
+              size: undefined,
+              disallowed: true,
+            };
+          }
+          const real = yield* fileSystem.realPath(resolved).pipe(Effect.option);
+          // A path that doesn't resolve is missing, never read as written: reading it would let
+          // the OS follow a symlink (`<ws>/l/../outside/x.png`) or one created after this check.
+          if (Option.isNone(real))
+            return {
+              path: referencePath,
+              readPath: targetPath,
+              size: undefined,
+              disallowed: false,
+            };
+          if (!canonicalRoots.some((root) => containsPath(path, root, real.value))) {
+            return {
+              path: referencePath,
+              readPath: targetPath,
+              size: undefined,
+              disallowed: true,
+            };
+          }
+          targetPath = real.value;
+        }
+        return yield* fileSystem.stat(targetPath).pipe(
+          Effect.map((info) => ({
+            path: referencePath,
+            readPath: targetPath,
+            size: info.type === "File" ? Number(info.size) : undefined,
+            disallowed: false,
+          })),
+          Effect.orElseSucceed(() => ({
+            path: referencePath,
+            readPath: targetPath,
+            size: undefined,
+            disallowed: false,
+          })),
+        );
+      }),
     { concurrency: 8 },
   );
+  const disallowed = files.filter((file) => file.disallowed).map((file) => file.path);
+  if (disallowed.length > 0) {
+    return yield* new HtmlRenderImagesOutsideWorkspaceError({ paths: disallowed });
+  }
   const oversized = files.find((file) => file.size !== undefined && file.size > MAX_IMAGE_BYTES);
   if (oversized?.size !== undefined) {
     return yield* new HtmlRenderImageTooLargeError({
@@ -334,7 +420,7 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (h
     (file) =>
       Effect.gen(function* () {
         const read = yield* fileSystem
-          .stream(filePathFor(file.path), { bytesToRead: MAX_IMAGE_BYTES + 1 })
+          .stream(file.readPath, { bytesToRead: MAX_IMAGE_BYTES + 1 })
           .pipe(Stream.mkUint8Array, Effect.option);
         if (Option.isNone(read) || !isImageBytes(read.value)) return [];
         const bytes = read.value;
@@ -516,12 +602,18 @@ const make = Effect.gen(function* () {
   });
 
   // The bootstrap goes in first so its head scan never runs over inlined image data.
-  const inline = (html: string) =>
-    inlineLocalImages(injectHtmlRenderBootstrap(html)).pipe(Effect.provideContext(services));
+  const inline = (html: string, allowedImageRoots?: ReadonlyArray<string>) =>
+    inlineLocalImages(
+      injectHtmlRenderBootstrap(html),
+      allowedImageRoots === undefined ? undefined : [...allowedImageRoots, config.attachmentsDir],
+    ).pipe(Effect.provideContext(services));
 
-  const prepare = Effect.fn("HtmlRender.prepare")(function* (html: string) {
+  const prepare = Effect.fn("HtmlRender.prepare")(function* (
+    html: string,
+    allowedImageRoots?: ReadonlyArray<string>,
+  ) {
     yield* rejectViewportHeight(html);
-    const inlined = yield* inline(html);
+    const inlined = yield* inline(html, allowedImageRoots);
     if (inlined.missing.length > 0) {
       return yield* new HtmlRenderImagesNotFoundError({ paths: inlined.missing });
     }
@@ -536,7 +628,8 @@ const make = Effect.gen(function* () {
     },
   ) {
     const source = yield* readSource(input);
-    const html = yield* prepare(source);
+    const allowedImageRoots = "html" in input ? input.allowedImageRoots : undefined;
+    const html = yield* prepare(source, allowedImageRoots);
     // The `-html` id suffix makes the asset route serve it as a sandboxed text/html document.
     const attachmentId = createAttachmentId(input.threadId, "html");
     const filePath =
@@ -602,7 +695,8 @@ const make = Effect.gen(function* () {
     const appearance = input.appearance ?? "dark";
     const source = yield* readSource(input);
     yield* rejectViewportHeight(source);
-    const inlined = yield* inline(source);
+    const allowedImageRoots = "html" in input ? input.allowedImageRoots : undefined;
+    const inlined = yield* inline(source, allowedImageRoots);
     const executable = yield* previewBrowser.executable;
     const theme = htmlRenderTheme(
       appearance === "light" ? T3_CODE_LIGHT_THEME_COLORS : T3_CODE_DARK_THEME_COLORS,

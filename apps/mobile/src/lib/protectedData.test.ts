@@ -19,6 +19,10 @@ vi.mock("expo", () => ({
   }),
 }));
 vi.mock("expo/fetch", () => ({ fetch: globalThis.fetch }));
+// The runtime's E2E client loads the Keychain store and native AES, which only exist on a phone.
+vi.mock("expo-constants", () => ({ default: { expoConfig: { version: "1.2.3" } } }));
+vi.mock("../e2e/nativeNoisePrimitives", () => ({ phoneNoisePrimitives: () => ({}) }));
+vi.mock("../e2e/nativeSecureStore", () => ({ phoneTrustStore: () => ({}) }));
 vi.mock("react-native", () => ({
   Platform: {
     get OS() {
@@ -55,9 +59,10 @@ vi.mock("../features/cloud/publicConfig", () => ({
 vi.mock("../features/observability/tracing", async () => ({
   layer: (await import("effect/Layer")).empty,
 }));
-vi.mock("@t3tools/client-runtime/rpc", async () => {
+vi.mock("@t3tools/client-runtime/rpc", async (importActual) => {
   const Layer = await import("effect/Layer");
-  return { layerRemoteHttpClient: () => Layer.empty };
+  const actual = await importActual<typeof import("@t3tools/client-runtime/rpc")>();
+  return { ...actual, layerRemoteHttpClient: () => Layer.empty };
 });
 
 let runtime: typeof import("./runtime").runtime | undefined;

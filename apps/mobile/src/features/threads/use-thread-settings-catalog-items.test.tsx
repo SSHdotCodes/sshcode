@@ -2,11 +2,13 @@
 import { act, useLayoutEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
+  EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerConfig,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { favoriteModelOptions } from "@t3tools/client-runtime/model-favorites";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -210,7 +212,7 @@ describe("useThreadSettingsCatalogItems", () => {
 
   it("updates model rows when account limits or the staged account/route change", () => {
     const first = makeAccount("claudeAgent", "Max 1", 90);
-    const second = makeAccount("claudeAgent_max2", "Max 2", 10);
+    const second = makeAccount("claudeAgent_work", "Max 2", 10);
     const providers = [first, second];
     const allOptions = toOptions(providers);
     const catalog = buildModelOptionMakerCatalog(allOptions, { providers });
@@ -240,7 +242,7 @@ describe("useThreadSettingsCatalogItems", () => {
     act(() => root.render(<Probe session={baseSession} />));
     const initialModel = latestItems.find((item) => item.kind === "model");
     expect(initialModel?.kind === "model" && initialModel.option.selection.instanceId).toBe(
-      "claudeAgent_max2",
+      "claudeAgent_work",
     );
 
     // Switching accountSession (e.g. picking Max 1 in Runs in) must update the row immediately.
@@ -262,7 +264,7 @@ describe("useThreadSettingsCatalogItems", () => {
     // Updating provider usage limits while the sheet stays open must update the balanced route.
     const flippedProviders = [
       makeAccount("claudeAgent", "Max 1", 5),
-      makeAccount("claudeAgent_max2", "Max 2", 95),
+      makeAccount("claudeAgent_work", "Max 2", 95),
     ];
     act(() =>
       root.render(
@@ -329,5 +331,637 @@ describe("useThreadSettingsCatalogItems", () => {
         order.map((key) => (key.startsWith("codex") ? "GPT-6.2-Sol" : "Claude Opus 5.5")),
       );
     }
+  });
+
+  it("folds multi-plan providers into one row per model across Favorites, search, and browsing (real Mac snapshot)", () => {
+    const snapNow = Date.parse("2026-12-03T22:44:20.485Z");
+    const claudeMax1: ServerProvider = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      displayName: "Max 1",
+      continuation: { groupKey: "claude:home:/synthetic/.claude" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", label: "Claude Ultra Subscription" },
+      checkedAt: "2026-12-03T22:40:34.060Z",
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+        { slug: "claude-fable-5-2", name: "Claude Fable 5.2", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:34.060Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 35,
+            resetsAt: "2026-12-09T12:00:00.271Z",
+            windowDurationMins: 10_080,
+          },
+          {
+            id: "seven_day_fable",
+            kind: "weekly",
+            label: "Weekly · Fable",
+            usedPercent: 45,
+            resetsAt: "2026-12-09T12:00:00.271Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const claudeMax2: ServerProvider = {
+      ...claudeMax1,
+      instanceId: ProviderInstanceId.make("claudeAgent_work"),
+      displayName: "Max 2",
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:34.335Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 22,
+            resetsAt: "2026-12-10T14:00:00.419Z",
+            windowDurationMins: 10_080,
+          },
+          {
+            id: "seven_day_fable",
+            kind: "weekly",
+            label: "Weekly · Fable",
+            usedPercent: 39,
+            resetsAt: "2026-12-10T14:00:00.419Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const codexPro10: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Home",
+      continuation: { groupKey: "codex:home:/synthetic/.codex" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", label: "ChatGPT Pro 10x Subscription" },
+      checkedAt: "2026-12-03T22:40:33.598Z",
+      models: [
+        { slug: "gpt-6.2-astra", name: "GPT-6.2-Astra", isCustom: false, capabilities: null },
+        { slug: "gpt-6.2-sol", name: "GPT-6.2-Sol", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:33.598Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 31,
+            resetsAt: "2026-12-10T07:45:49.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const codexPro20: ServerProvider = {
+      ...codexPro10,
+      instanceId: ProviderInstanceId.make("codex_work"),
+      displayName: "Work",
+      auth: { status: "authenticated", label: "ChatGPT Pro 20x Subscription" },
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:33.594Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 24,
+            resetsAt: "2026-12-10T07:36:29.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    // Real order from Mac server: antigravity_pro appears BEFORE antigravity, with distinct continuation keys.
+    const googlePro: ServerProvider = {
+      instanceId: ProviderInstanceId.make("antigravity_pro"),
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Google Pro",
+      continuation: { groupKey: "antigravity:instance:antigravity_pro" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Pro" },
+      checkedAt: "2026-12-03T22:28:59.995Z",
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          isDefault: true,
+          capabilities: null,
+        },
+        { slug: "claude-opus-5-5", name: "Claude Opus 5.5", isCustom: false, capabilities: null },
+      ],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-12-03T22:28:59.995Z",
+        unavailable: {
+          reason: "unsupported",
+          message: "Google doesn't share limits with apps yet",
+        },
+        windows: [],
+      },
+    };
+    const googleUltra: ServerProvider = {
+      ...googlePro,
+      instanceId: ProviderInstanceId.make("antigravity"),
+      displayName: "Google Ultra",
+      continuation: { groupKey: "antigravity:instance:antigravity" },
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Ultra" },
+      usageLimits: {
+        checkedAt: "2026-12-03T22:29:10.469Z",
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini · 5-hour",
+            modelIds: ["gemini-4-neon"],
+            usedPercent: 5.16,
+            limited: false,
+            resetsAt: "2026-12-04T02:03:44.000Z",
+            windowDurationMins: 300,
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Gemini · Weekly",
+            modelIds: ["gemini-4-neon"],
+            usedPercent: 23.56,
+            limited: false,
+            resetsAt: "2026-12-08T06:10:11.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const devin: ServerProvider = {
+      instanceId: ProviderInstanceId.make("acpRegistry_devin"),
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Devin",
+      continuation: { groupKey: "acpRegistry:instance:acpRegistry_devin" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-03T22:40:35.000Z",
+      models: [
+        {
+          slug: "claude-opus-5-5-medium",
+          name: "Claude Opus 5.5",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const grok1: ServerProvider = {
+      instanceId: ProviderInstanceId.make("grok_grok_build"),
+      driver: ProviderDriverKind.make("grok"),
+      displayName: "Home",
+      continuation: { groupKey: "grok:home:/synthetic/.grok" },
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-03T22:40:35.960Z",
+      models: [{ slug: "grok-4.7", name: "Grok 4.7", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:35.960Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 11.85,
+            limited: false,
+            resetsAt: "2026-12-07T23:37:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const grok2: ServerProvider = {
+      ...grok1,
+      instanceId: ProviderInstanceId.make("grok_work"),
+      displayName: "Work",
+      usageLimits: {
+        checkedAt: "2026-12-03T22:40:35.946Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 100,
+            limited: true,
+            resetsAt: "2026-12-04T23:51:17.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+
+    const runWithProviders = (
+      providers: ReadonlyArray<ServerProvider>,
+      overrides: Partial<ThreadSettingsCatalogSession> = {},
+    ) => {
+      const macId = EnvironmentId.make("mac");
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: Object.fromEntries(
+          providers.map((p) => [
+            p.instanceId,
+            {
+              driver: p.driver,
+              enabled: true,
+              config: p.instanceId === "acpRegistry_devin" ? { agentId: "devin" } : {},
+            },
+          ]),
+        ),
+        favorites: [
+          { provider: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+          { provider: ProviderInstanceId.make("antigravity"), model: "gemini-4-neon" },
+          { provider: ProviderInstanceId.make("codex_work"), model: "gpt-6.2-astra" },
+          { provider: ProviderInstanceId.make("claudeAgent"), model: "claude-fable-5-2" },
+          { provider: ProviderInstanceId.make("codex_work"), model: "gpt-6.2-sol" },
+        ],
+      };
+      const config = { settings, providers } as unknown as ServerConfig;
+      const options = buildModelOptions(config, null, undefined, null);
+      const starred = favoriteModelOptions(
+        options,
+        new Map([[macId, { providers, settings }]]),
+        macId,
+        [],
+      );
+      const favoriteKeys = new Set(starred.map((option) => option.key));
+      const catalog = buildModelOptionMakerCatalog(options, {
+        providers,
+        providerInstances: settings.providerInstances,
+        favorites: starred.map(({ selection }) => ({
+          instanceId: selection.instanceId,
+          slug: selection.model,
+        })),
+        search: overrides.searchQuery ?? "",
+      });
+      const session: ThreadSettingsCatalogSession = {
+        providers,
+        accountSession: { now: snapNow, instanceId: null, balance: true, selection: null },
+        makerGroups: catalog.groups,
+        providerGroups: groupByProvider(options),
+        displayedOption: null,
+        routeMemory: {},
+        favoriteKeys,
+        isApplied: () => false,
+        isDisplayed: () => false,
+        manageHidden: false,
+        providerExpansionOverrides: new Set(),
+        providerFilter: null,
+        searchQuery: "",
+        showLegacy: false,
+        ...overrides,
+      };
+      act(() => root.render(<Probe session={session} />));
+      return latestItems;
+    };
+
+    const providers = [
+      codexPro10,
+      codexPro20,
+      claudeMax1,
+      claudeMax2,
+      googlePro,
+      googleUltra,
+      grok1,
+      grok2,
+      devin,
+    ];
+    const items = runWithProviders(providers);
+    const favRows = items.flatMap((item) =>
+      item.kind === "model" && item.key.startsWith("favorite:")
+        ? [
+            {
+              label: item.option.label,
+              subtitle: item.option.subtitle,
+              isDefault: item.option.isDefault,
+            },
+          ]
+        : [],
+    );
+    // Exactly 5 favorite rows (one per model per provider), never duplicated per plan.
+    expect(favRows).toEqual([
+      { label: "Claude Opus 5.5", subtitle: "Max 1", isDefault: true },
+      { label: "Gemini 4 Neon", subtitle: "Google Ultra", isDefault: true },
+      { label: "GPT-6.2-Astra", subtitle: "Work", isDefault: false },
+      { label: "Claude Fable 5.2", subtitle: "Max 1", isDefault: false },
+      { label: "GPT-6.2-Sol", subtitle: "Work", isDefault: false },
+    ]);
+    // Reversing provider order must produce the exact same plan picks.
+    const reversedProviders = providers.reduceRight<ServerProvider[]>((acc, entry) => {
+      acc.push(entry);
+      return acc;
+    }, []);
+    const reversedItems = runWithProviders(reversedProviders);
+    const reversedFavRows = reversedItems.flatMap((item) =>
+      item.kind === "model" && item.key.startsWith("favorite:")
+        ? [
+            {
+              label: item.option.label,
+              subtitle: item.option.subtitle,
+              isDefault: item.option.isDefault,
+            },
+          ]
+        : [],
+    );
+    expect(reversedFavRows).toEqual(favRows);
+
+    // Search for "opus": one row per harness (Claude Code, Antigravity, Devin), never per plan.
+    const opusSearch = runWithProviders(providers, { searchQuery: "opus" }).flatMap((item) =>
+      item.kind === "model" ? [{ label: item.option.label, subtitle: item.option.subtitle }] : [],
+    );
+    expect(opusSearch).toEqual([
+      { label: "Claude Opus 5.5", subtitle: "Max 1" },
+      { label: "Claude Opus 5.5", subtitle: "Google Ultra" },
+      { label: "Claude Opus 5.5", subtitle: "Devin" },
+    ]);
+
+    // Search for "gemini 4 neon": one row ("Google Ultra"), never both Google Ultra and Google Pro.
+    const geminiSearch = runWithProviders(providers, { searchQuery: "gemini 4 neon" }).flatMap(
+      (item) =>
+        item.kind === "model" ? [{ label: item.option.label, subtitle: item.option.subtitle }] : [],
+    );
+    expect(geminiSearch).toEqual([{ label: "Gemini 4 Neon", subtitle: "Google Ultra" }]);
+
+    // Running chat or hand-picked pin wins for its provider, still one row.
+    const pinnedMax2 = runWithProviders(providers, {
+      accountSession: {
+        now: snapNow,
+        instanceId: "claudeAgent_work",
+        balance: true,
+        selection: null,
+      },
+    }).flatMap((item) =>
+      item.kind === "model" &&
+      item.key.startsWith("favorite:") &&
+      item.option.label === "Claude Opus 5.5"
+        ? [item.option.subtitle]
+        : [],
+    );
+    expect(pinnedMax2).toEqual(["Max 2"]);
+
+    const pinnedGooglePro = runWithProviders(providers, {
+      accountSession: {
+        now: snapNow,
+        instanceId: "antigravity_pro",
+        balance: true,
+        selection: null,
+      },
+    }).flatMap((item) =>
+      item.kind === "model" &&
+      item.key.startsWith("favorite:") &&
+      item.option.label === "Gemini 4 Neon"
+        ? [item.option.subtitle]
+        : [],
+    );
+    expect(pinnedGooglePro).toEqual(["Google Pro"]);
+
+    // With balancing off, still folds into one row per provider.
+    const balanceOff = runWithProviders(providers, {
+      accountSession: { now: snapNow, instanceId: null, balance: false, selection: null },
+    }).flatMap((item) =>
+      item.kind === "model" && item.key.startsWith("favorite:") ? [item.option.label] : [],
+    );
+    expect(balanceOff).toEqual([
+      "Claude Opus 5.5",
+      "Gemini 4 Neon",
+      "GPT-6.2-Astra",
+      "Claude Fable 5.2",
+      "GPT-6.2-Sol",
+    ]);
+
+    // Searching a folded plan's name ("max 2", "google pro") still finds the single row.
+    const max2Search = runWithProviders(providers, { searchQuery: "max 2" }).flatMap((item) =>
+      item.kind === "model" ? [{ label: item.option.label, subtitle: item.option.subtitle }] : [],
+    );
+    expect(max2Search).toEqual([
+      { label: "Claude Opus 5.5", subtitle: "Max 1" },
+      { label: "Claude Fable 5.2", subtitle: "Max 1" },
+    ]);
+
+    // Folded favorite rows carry every plan's option in `routes` so unstarring clears every plan.
+    const opusFav = items.find(
+      (item) =>
+        item.kind === "model" &&
+        item.key.startsWith("favorite:") &&
+        item.option.label === "Claude Opus 5.5",
+    );
+    expect(
+      opusFav?.kind === "model"
+        ? opusFav.routes?.map((option) => option.selection.instanceId).sort()
+        : [],
+    ).toEqual(["claudeAgent", "claudeAgent_work"]);
+
+    // Tower snapshot with separate own sign-ins (unlinked Claude + separate Google profiles):
+    // still folds into one row per model per provider.
+    const towerProviders = [
+      { ...claudeMax2, continuation: { groupKey: "claude:home:/tower/.claude-max2" } },
+      { ...claudeMax1, continuation: { groupKey: "claude:home:/tower/.claude" } },
+      googlePro,
+      googleUltra,
+    ];
+    const towerFavs = runWithProviders(towerProviders).flatMap((item) =>
+      item.kind === "model" && item.key.startsWith("favorite:")
+        ? [{ label: item.option.label, subtitle: item.option.subtitle }]
+        : [],
+    );
+    expect(towerFavs).toEqual([
+      { label: "Claude Opus 5.5", subtitle: "Max 1" },
+      { label: "Gemini 4 Neon", subtitle: "Google Ultra" },
+      { label: "Claude Fable 5.2", subtitle: "Max 1" },
+    ]);
+  });
+
+  it("keeps a pinned account when its model is temporarily unavailable", () => {
+    const first = makeAccount("claudeAgent", "Max 1", 20);
+    const second = makeAccount("claudeAgent_work", "Max 2", 20);
+    const options = toOptions([first, second]).map((option) =>
+      option.selection.instanceId === second.instanceId
+        ? { ...option, isUnavailable: true }
+        : option,
+    );
+    const catalog = buildModelOptionMakerCatalog(options, {
+      providers: [first, second],
+      selected: [{ instanceId: second.instanceId, slug: MODEL }],
+    });
+    const renderMode = (overrides: { providerFilter: string | null; searchQuery: string }) => {
+      act(() => {
+        root.render(
+          <Probe
+            session={{
+              providers: [first, second],
+              accountSession: { now: NOW, instanceId: second.instanceId, balance: true },
+              makerGroups: catalog.groups,
+              providerGroups: groupByProvider(options),
+              displayedOption: options[1]!,
+              routeMemory: {},
+              favoriteKeys: new Set(options.map((option) => option.key)),
+              isApplied: () => false,
+              isDisplayed: () => false,
+              manageHidden: false,
+              providerExpansionOverrides: new Set(),
+              showLegacy: false,
+              ...overrides,
+            }}
+          />,
+        );
+      });
+      return latestItems.flatMap((item) =>
+        item.kind === "model"
+          ? [
+              {
+                instanceId: item.option.selection.instanceId,
+                isUnavailable: item.option.isUnavailable,
+              },
+            ]
+          : [],
+      );
+    };
+
+    expect(renderMode({ providerFilter: null, searchQuery: "opus" })).toEqual([
+      { instanceId: second.instanceId, isUnavailable: true },
+    ]);
+    expect(renderMode({ providerFilter: "@favorites", searchQuery: "" })).toEqual([
+      { instanceId: second.instanceId, isUnavailable: true },
+    ]);
+  });
+
+  it("names the same plan across browsing, Favorites, and search for an unpinned active model", () => {
+    const max1 = makeAccount("claudeAgent", "Max 1", 35);
+    const max2 = {
+      ...makeAccount("claudeAgent_work", "Max 2", 22),
+      usageLimits: {
+        checkedAt: "2026-11-17T08:00:00.000Z",
+        windows: [
+          {
+            id: "seven_day",
+            kind: "weekly" as const,
+            label: "Weekly",
+            usedPercent: 22,
+            resetsAt: "2026-11-24T06:00:00.000Z",
+            windowDurationMins: 10_080,
+          },
+        ],
+      },
+    };
+    const options = toOptions([max1, max2]);
+    const catalog = buildModelOptionMakerCatalog(options, {
+      providers: [max1, max2],
+      selected: [{ instanceId: max2.instanceId, slug: MODEL }],
+    });
+    const run = (overrides: {
+      providerFilter: string | null;
+      searchQuery: string;
+      keptInstanceId: string | null;
+      balance?: boolean;
+    }) => {
+      act(() => {
+        root.render(
+          <Probe
+            session={{
+              providers: [max1, max2],
+              accountSession: {
+                now: NOW,
+                instanceId: overrides.keptInstanceId,
+                balance: overrides.balance ?? true,
+              },
+              makerGroups: catalog.groups,
+              providerGroups: groupByProvider(options),
+              // Draft is seeded on Max 2, unpinned when keptInstanceId is null.
+              displayedOption: options[1]!,
+              routeMemory: {},
+              favoriteKeys: new Set(options.map((option) => option.key)),
+              isApplied: () => false,
+              isDisplayed: () => false,
+              manageHidden: false,
+              providerExpansionOverrides: new Set(),
+              providerFilter: overrides.providerFilter,
+              searchQuery: overrides.searchQuery,
+              showLegacy: false,
+            }}
+          />,
+        );
+      });
+      return latestItems
+        .filter((item) => item.kind === "model")
+        .map((item) => ({ key: item.key, instanceId: item.option.selection.instanceId }));
+    };
+
+    // Unpinned draft seeded on Max 2: browsing, Favorites, and Search all agree on Max 1
+    // whether balancing is on or off.
+    for (const balance of [true, false]) {
+      const unpinnedBrowse = run({
+        providerFilter: null,
+        searchQuery: "",
+        keptInstanceId: null,
+        balance,
+      });
+      const unpinnedFav = unpinnedBrowse.find((row) => row.key.startsWith("favorite:"));
+      const unpinnedMaker = unpinnedBrowse.find((row) => !row.key.startsWith("favorite:"));
+      const unpinnedSearch = run({
+        providerFilter: null,
+        searchQuery: "opus",
+        keptInstanceId: null,
+        balance,
+      });
+      expect(unpinnedMaker?.instanceId).toBe("claudeAgent");
+      expect(unpinnedFav?.instanceId).toBe("claudeAgent");
+      expect(unpinnedSearch[0]?.instanceId).toBe("claudeAgent");
+    }
+
+    // Pinned to Max 2: browsing, Favorites, and Search all agree on Max 2.
+    const pinnedBrowse = run({
+      providerFilter: null,
+      searchQuery: "",
+      keptInstanceId: max2.instanceId,
+    });
+    const pinnedMaker = pinnedBrowse.find((row) => !row.key.startsWith("favorite:"));
+    const pinnedSearch = run({
+      providerFilter: null,
+      searchQuery: "opus",
+      keptInstanceId: max2.instanceId,
+    });
+    expect(pinnedMaker?.instanceId).toBe("claudeAgent_work");
+    expect(pinnedSearch[0]?.instanceId).toBe("claudeAgent_work");
   });
 });

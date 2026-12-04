@@ -432,7 +432,7 @@ export interface ThreadFeedProps {
   readonly onAskAboutText?: ((text: string) => void) | undefined;
   /** A bot's home chat: turns fold into one plain line and SSHCode's notes read as inbound notes. */
   readonly botChat?: boolean;
-  /** Replaces the "No messages yet" placeholder; stays tappable. */
+  /** Replaces the empty chat placeholder; stays tappable. */
   readonly emptyState?: ReactNode;
 }
 
@@ -495,11 +495,18 @@ function AssistantForkButton(props: {
   readonly projectedItem: OrchestrationV2ProjectedTurnItem;
   readonly sourceTitle: string;
 }) {
-  const support = useV2ItemSupport({
-    environmentId: props.environmentId,
-    sourceThreadId: props.projectedItem.sourceThreadId,
-    sourceItemId: props.projectedItem.sourceItemId,
-  });
+  const item = props.projectedItem.item;
+  const mayFork =
+    item.type === "assistant_message" && item.runId !== null && item.status === "completed";
+  const support = useV2ItemSupport(
+    mayFork
+      ? {
+          environmentId: props.environmentId,
+          sourceThreadId: props.projectedItem.sourceThreadId,
+          sourceItemId: props.projectedItem.sourceItemId,
+        }
+      : null,
+  );
   const forkFromRun = useAtomCommand(threadEnvironment.forkFromRun, "fork from response");
   const navigation = useNavigation();
   const [busy, setBusy] = useState(false);
@@ -2645,9 +2652,9 @@ function ThreadFeedPlaceholder(props: {
   readonly bottomInset: number;
   readonly detail: string;
   readonly horizontalPadding: number;
-  readonly title: string;
+  readonly title?: string;
   readonly topInset: number;
-  readonly icon: AppSymbolName;
+  readonly icon?: AppSymbolName;
 }) {
   return (
     <View
@@ -2662,14 +2669,20 @@ function ThreadFeedPlaceholder(props: {
       }}
     >
       <View className="max-w-[320px] items-center gap-2">
-        <View
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          className="mb-1 size-[44px] items-center justify-center rounded-[14px] border-continuous bg-subtle"
-        >
-          <SymbolView name={props.icon} size={20} tintColorClassName="accent-icon-muted" />
-        </View>
-        <Text className="text-center text-lg font-t3-medium text-foreground">{props.title}</Text>
+        {props.icon ? (
+          <View
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            className="mb-1 size-[44px] items-center justify-center rounded-[14px] border-continuous bg-subtle"
+          >
+            <SymbolView name={props.icon} size={20} tintColorClassName="accent-icon-muted" />
+          </View>
+        ) : (
+          <HarnessMascot state="idle" size={72} />
+        )}
+        {props.title ? (
+          <Text className="text-center text-lg font-t3-medium text-foreground">{props.title}</Text>
+        ) : null}
         <Text className="text-center text-sm leading-normal text-foreground-muted">
           {props.detail}
         </Text>
@@ -4399,9 +4412,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
               </View>
             ) : (
               <ThreadFeedPlaceholder
-                title="No messages yet"
                 detail="Send a message to start this chat."
-                icon="bubble.left"
                 topInset={topContentInset}
                 bottomInset={bottomContentInset}
                 horizontalPadding={horizontalPadding}

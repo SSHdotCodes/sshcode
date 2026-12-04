@@ -3,7 +3,7 @@ import { TERMINAL_PALETTES, terminalOutputSpans } from "@t3tools/shared/terminal
 import { useMemo } from "react";
 
 import { useTheme } from "../../hooks/useTheme";
-import { useServerConfigs } from "../../state/entities";
+import { useServerConfig } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { ToolOutputText } from "./ToolOutputText";
@@ -31,9 +31,7 @@ const renderTerminalOutput = (text: string) => <TerminalOutputText text={text} /
 
 /** True when the environment streams command output; older servers only return final output. */
 export function useCommandOutputStreaming(environmentId: EnvironmentId): boolean {
-  return (
-    useServerConfigs().get(environmentId)?.environment.capabilities.commandOutputStreaming === true
-  );
+  return useServerConfig(environmentId)?.environment.capabilities.commandOutputStreaming === true;
 }
 
 /**

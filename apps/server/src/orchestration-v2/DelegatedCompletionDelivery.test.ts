@@ -6,6 +6,7 @@ import { taskReference } from "./taskReference.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -597,7 +598,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         now,
       });
       const task = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
-      const full = `Result head: ${character.repeat(7000)} END`;
+      const full = `Result head: ${character.repeat(17_000)} END`;
       yield* sink.write({
         events: [firstId, secondId].map((id) => ({
           id: EventId.make(`event:cap:${id}`),
@@ -628,18 +629,24 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       });
       const projection = yield* orchestrator.getThreadProjection(threadId);
       const text = projection.messages.find((row) => row.id === messageId)!.text;
+      assert.isAtMost(Buffer.byteLength(text, "utf8"), 24 * 1024);
       const results = text.split("\n\n");
       assert.lengthOf(results, 2);
+      const perResultBudget = (24 * 1024 - 2) / 2;
       for (const [index, result] of results.entries()) {
-        assert.isAtMost(Buffer.byteLength(result, "utf8"), 6144);
-        assert.isAbove(Buffer.byteLength(result, "utf8"), 6144 - Buffer.byteLength(character));
+        assert.isAtMost(Buffer.byteLength(result, "utf8"), perResultBudget);
+        assert.isAbove(Buffer.byteLength(result, "utf8"), perResultBudget - 8);
         assert.include(result, "Result head:");
         assert.notInclude(result, " END");
         assert.notInclude(result, "�");
         const reference = taskReference([firstId, secondId][index]!);
-        const [preview, rest] = result.split("\n… rest: ");
-        const shown = preview!.slice(preview!.indexOf("Result head:"));
-        assert.equal(rest, `task_status({taskId:"${reference}",summaryOffset:${shown.length}})`);
+        const continuation = result.split("\n", 1)[0];
+        const shown = result.slice(result.indexOf("Result head:"));
+        const omitted = Buffer.byteLength(full) - Buffer.byteLength(shown);
+        assert.equal(
+          continuation,
+          `… ${omitted} report bytes omitted. Continue with task_status({taskId:"${reference}",summaryOffset:${shown.length}}).`,
+        );
         assert.equal(shown + full.slice(shown.length), full);
       }
     }),
@@ -1289,6 +1296,275 @@ const seedRestartCancelledChild = (input: {
 it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
   "subagent follow-ups",
   (it) => {
+    it.effect("batches 39 staggered subagent results into six bounded lead turns", () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:completion-window");
+        const runId = RunId.make("run:completion-window");
+        const rootNodeId = NodeId.make("node:completion-window");
+        yield* seedParentWithTerminalTask({
+          threadId,
+          runId,
+          rootNodeId,
+          taskId: NodeId.make("node:completion-window-seed"),
+          projectId: ProjectId.make("project:completion-window"),
+          deliveryState: "acknowledged",
+          now,
+        });
+        const parent = yield* orchestrator.getThreadProjection(threadId);
+        yield* sink.write({
+          events: [
+            {
+              ...runEvent({ threadId, runId, ordinal: 1, status: "completed", now }),
+              payload: { ...parent.runs[0]!, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        const spawnRunsByTask = new Map<number, RunId>();
+        const taskAt = (index: number) => ({
+          ...parent.subagents[0]!,
+          runId: spawnRunsByTask.get(index) ?? runId,
+          id: NodeId.make(`node:completion-window:${index}`),
+          childThreadId: ThreadId.make(`thread:completion-window:${index}`),
+          remote: { environmentId: EnvironmentId.make("completion-window-remote") },
+          completionDelivery: undefined,
+          completionWake: "always" as const,
+          status: "running" as const,
+          result: null,
+          completedAt: null,
+        });
+        const syncTask = (index: number, status: "running" | "completed" | "failed") =>
+          Effect.gen(function* () {
+            const task = taskAt(index);
+            yield* orchestrator.dispatch({
+              type: "delegated_task.remote.sync",
+              commandId: CommandId.make(`${status}:${task.id}`),
+              threadId,
+              task:
+                status === "running"
+                  ? task
+                  : {
+                      ...task,
+                      status,
+                      result: `Result ${index}`,
+                      completedAt: yield* DateTime.now,
+                    },
+            });
+          });
+        const siblings = Array.from({ length: 39 }, (_, index) => taskAt(index));
+        yield* Effect.forEach(siblings, (_, index) => syncTask(index, "running"), {
+          discard: true,
+        });
+
+        const offers: Array<
+          NonNullable<
+            ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+          >
+        > = [];
+        yield* requests.take.pipe(
+          Effect.tap(({ delegatedCompletion }) =>
+            Effect.sync(() => {
+              if (delegatedCompletion !== undefined) offers.push(delegatedCompletion);
+            }),
+          ),
+          Effect.forever,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const turns: Array<{ at: number; ids: ReadonlyArray<NodeId> }> = [];
+        let elapsed = 0;
+        const advanceTo = (seconds: number) =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust((seconds - elapsed) * 1_000);
+            elapsed = seconds;
+            for (const delivery of offers.splice(0)) {
+              const deliveredAt = yield* DateTime.now;
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`deliver:${delivery.messageId}`),
+                threadId,
+                messageId: delivery.messageId,
+                text: "Subagents finished.",
+                attachments: [],
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "agent",
+                creationSource: "server",
+                delegatedCompletion: { ...delivery, taskIds: [] },
+              });
+              const projection = yield* orchestrator.getThreadProjection(threadId);
+              const message = projection.messages.find(({ id }) => id === delivery.messageId)!;
+              const wake = projection.runs.find(({ id }) => id === message.runId)!;
+              assert.equal(wake.userMessageId, message.id);
+              assert.notEqual(wake.status, "queued");
+              turns.push({ at: elapsed, ids: message.delegatedCompletion!.taskIds });
+              yield* orchestrator.dispatch({
+                type: "notification.delivery.accept",
+                commandId: CommandId.make(`accept:${message.id}`),
+                threadId,
+                messageId: message.id,
+              });
+              yield* sink.write({
+                events: [
+                  {
+                    ...runEvent({
+                      threadId,
+                      runId: wake.id,
+                      ordinal: wake.ordinal,
+                      status: "completed",
+                      now: deliveredAt,
+                    }),
+                    payload: { ...wake, status: "completed", completedAt: deliveredAt },
+                  },
+                ],
+              });
+            }
+          });
+        const arrivals = [
+          ...Array.from({ length: 32 }, (_, index) => index * 6),
+          210,
+          216,
+          222,
+          228,
+          260,
+          266,
+          272,
+        ];
+        const deadlines = new Set([45, 93, 141, 189, 243]);
+        for (const second of [...new Set([...arrivals, ...deadlines])].sort((a, b) => a - b)) {
+          yield* advanceTo(second);
+          const index = arrivals.indexOf(second);
+          if (index < 0) continue;
+          yield* syncTask(index, "completed");
+          yield* advanceTo(second);
+        }
+        yield* advanceTo(320);
+        assert.deepEqual(
+          turns.flatMap(({ ids }) => ids),
+          siblings.map(({ id }) => id),
+        );
+        for (const { at, ids } of turns) {
+          for (const id of ids) {
+            assert.isAtMost(at - arrivals[siblings.findIndex((task) => task.id === id)]!, 45);
+          }
+        }
+        assert.lengthOf(turns, 6);
+        assert.deepEqual(
+          turns.map(({ at }) => at),
+          [45, 93, 141, 189, 243, 272],
+        );
+
+        // Keep an ordinary child running so each urgent case bypasses the window on its own.
+        yield* syncTask(39, "running");
+        for (const [index, urgent] of (
+          ["user message", "subagent question", "failed subagent"] as const
+        ).entries()) {
+          const pendingIndex = 40 + index * 2;
+          yield* syncTask(pendingIndex, "running");
+          yield* syncTask(pendingIndex, "completed");
+          const start = turns.length;
+          yield* advanceTo(elapsed);
+          assert.lengthOf(turns, start);
+          if (urgent === "failed subagent") {
+            yield* syncTask(pendingIndex + 1, "running");
+            yield* syncTask(pendingIndex + 1, "failed");
+          } else {
+            const messageId = MessageId.make(`message:urgent:${index}`);
+            const user = urgent === "user message";
+            const input = yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`command:urgent:${index}`),
+              threadId,
+              messageId,
+              text: urgent,
+              attachments: [],
+              ...(user
+                ? {
+                    createdBy: "user",
+                    creationSource: "web",
+                    dispatchMode: { type: "start_immediately" },
+                  }
+                : {
+                    createdBy: "agent",
+                    creationSource: "server",
+                    dispatchMode: { type: "queue_after_active" },
+                    notification: {
+                      source: { kind: "delegated_task", taskIds: [taskAt(39).id] },
+                      outcome: "updated",
+                      summary: urgent,
+                    },
+                  }),
+            });
+            const started = input.storedEvents.find(
+              ({ event }) =>
+                event.type === "run.created" && event.payload.userMessageId === messageId,
+            )?.event;
+            assert.isTrue(started?.type === "run.created" && started.payload.status !== "queued");
+            if (started?.type !== "run.created") return;
+            const run = started.payload;
+            const finishedAt = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  ...runEvent({
+                    threadId,
+                    runId: run.id,
+                    ordinal: run.ordinal,
+                    status: "completed",
+                    now: finishedAt,
+                  }),
+                  payload: { ...run, status: "completed", completedAt: finishedAt },
+                },
+              ],
+            });
+          }
+          yield* advanceTo(elapsed);
+          const expected = [taskAt(pendingIndex).id];
+          if (urgent === "failed subagent") expected.push(taskAt(pendingIndex + 1).id);
+          assert.deepEqual(turns.slice(start), [{ at: elapsed, ids: expected }], urgent);
+        }
+
+        const start = turns.length;
+        const before = elapsed;
+        const latest = yield* orchestrator.getThreadProjection(threadId);
+        const latestOrdinal = Math.max(...latest.runs.map((run) => run.ordinal));
+        const crossRunTasks = [46, 47, 48];
+        for (const [offset, index] of crossRunTasks.entries()) {
+          const id = RunId.make(`run:completion-window:spawn:${index}`);
+          const ordinal = latestOrdinal + offset + 1;
+          const event = runEvent({ threadId, runId: id, ordinal, status: "completed", now });
+          yield* sink.write({
+            events: [
+              {
+                ...event,
+                payload: { ...event.payload, providerThreadId: parent.runs[0]!.providerThreadId },
+              },
+            ],
+          });
+          spawnRunsByTask.set(index, id);
+          yield* syncTask(index, "running");
+        }
+        for (const [offset, index] of crossRunTasks.entries()) {
+          yield* advanceTo(before + offset * 2);
+          yield* syncTask(index, "completed");
+        }
+        yield* advanceTo(before + 19);
+        assert.deepEqual(turns.slice(start), [
+          {
+            at: before + 19,
+            ids: crossRunTasks.map((index) => taskAt(index).id),
+          },
+        ]);
+        const delivered = yield* orchestrator.getThreadProjection(threadId);
+        for (const index of crossRunTasks) {
+          const task = delivered.subagents.find((row) => row.id === taskAt(index).id);
+          assert.equal(task?.completionDelivery?.state, "acknowledged");
+          assert.equal(task?.runId, spawnRunsByTask.get(index));
+        }
+      }),
+    );
+
     it.effect("recovers a reserved delivery without loading conversation history", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1585,6 +1861,7 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
             outcome === "stopped" ? "disposed" : "claimed",
           );
           if (outcome !== "stopped") {
+            if (outcome === "overlapping") yield* TestClock.adjust("15 seconds");
             let wake = yield* requests.take;
             while (
               wake.threadId !== parentThreadId ||
@@ -4008,6 +4285,67 @@ it.layer(layerTest)("delegated tasks whose wait ends without a run", (it) => {
       const seeded = yield* seedStuckTask("stuck-at-startup", yield* DateTime.now);
       yield* orchestrator.recoverDelegatedTasks;
       yield* assertSettledQuietly(seeded);
+    }),
+  );
+
+  it.effect("settles a burst of 70 children without rereading sibling records", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const now = yield* DateTime.now;
+      const first = yield* seedFinishedChild("completion-burst", now);
+      const siblings = yield* Effect.forEach(
+        Array.from({ length: 69 }, (_, i) => i),
+        (i) =>
+          seedRestartCancelledChild({
+            parentThreadId: first.threadId,
+            projectId: first.projectId,
+            parentRunId: first.runId,
+            rootNodeId: NodeId.make("node:completion-burst-root"),
+            name: `completion-burst-${i}`,
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now,
+          }),
+      );
+      const children = [first, ...siblings];
+      const { statements, tracer } = traceSqlStatements();
+      yield* Effect.forEach(
+        children,
+        (child) => orchestrator.recoverDelegatedTask(child.childThreadId),
+        { concurrency: "unbounded", discard: true },
+      ).pipe(Effect.withTracer(tracer));
+
+      const projection = yield* orchestrator.getThreadProjection(first.threadId);
+      const completed = projection.subagents.filter((task) =>
+        children.some(({ taskId }) => taskId === task.id),
+      );
+      assert.lengthOf(completed, children.length);
+      assert.isTrue(completed.every((task) => task.status === "completed"));
+      assert.lengthOf(
+        projection.contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+        children.length,
+      );
+      assert.sameMembers(
+        [
+          ...(projection.runs.find((run) => run.id === first.runId)?.delegatedCompletion?.delivery
+            ?.taskIds ?? []),
+        ],
+        children.map((child) => child.taskId),
+      );
+      assert.isFalse(
+        statements.some(
+          (sql) =>
+            sql.includes("WITH retained AS (") &&
+            sql.includes("orchestration_v2_projection_context_transfers"),
+        ),
+      );
+      assert.lengthOf(
+        statements.filter((sql) =>
+          sql.includes("orchestration_v2_projection_subagents_child_thread_idx"),
+        ),
+        children.length,
+      );
     }),
   );
 

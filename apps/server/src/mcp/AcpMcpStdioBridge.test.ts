@@ -5,7 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 
-import { describe, expect, it } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -14,6 +14,7 @@ import {
   AcpMcpBridgeError,
   callAcpMcpTool,
   renderAcpMcpToolResult,
+  runAcpMcpCliFastPath,
   runAcpMcpStdioBridge,
 } from "./AcpMcpStdioBridge.ts";
 
@@ -204,6 +205,37 @@ describe("AcpMcpStdioBridge", () => {
       expect(failure.cause).toBe(source);
     }),
   );
+
+  it("prints the server validation message and exits unsuccessfully for a rejected terminal call", async () => {
+    const exitCode = process.exitCode;
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.stubEnv("T3_ACP_MCP_ENDPOINT", "http://bridge.invalid/mcp");
+    vi.stubEnv("T3_ACP_MCP_AUTHORIZATION", "Bearer bridge-test");
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const request = JSON.parse(String(init.body)) as { method: string; id?: string };
+      if (request.method === "notifications/initialized")
+        return new Response(null, { status: 202 });
+      return Response.json({
+        jsonrpc: "2.0",
+        id: request.id,
+        ...(request.method === "initialize"
+          ? { result: {} }
+          : { error: { code: -32602, message: "Post text is 317 characters. Limit is 280." } }),
+      });
+    });
+    try {
+      await runAcpMcpCliFastPath("acp-mcp-call", ["team_board", "{}"]);
+      expect(process.exitCode).toBe(1);
+      expect(stderr.mock.calls.map(([line]) => line).join("")).toBe(
+        "Post text is 317 characters. Limit is 280.\n",
+      );
+    } finally {
+      process.exitCode = exitCode;
+      stderr.mockRestore();
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.effect("calls one tool through a fresh authenticated MCP session", () =>
     Effect.gen(function* () {

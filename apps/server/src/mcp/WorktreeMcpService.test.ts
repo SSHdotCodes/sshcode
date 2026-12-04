@@ -58,6 +58,8 @@ interface ThreadFixture {
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
   readonly deletedAt?: string | null;
+  readonly runtimeMode?: "full-access" | "approval-required" | "auto-accept-edits" | "auto";
+  readonly interactionMode?: "default" | "plan";
 }
 
 const makeProjection = (overrides: ThreadFixture = {}): OrchestrationV2ThreadProjection =>
@@ -70,6 +72,8 @@ const makeProjection = (overrides: ThreadFixture = {}): OrchestrationV2ThreadPro
       worktreePath: null,
       archivedAt: null,
       deletedAt: null,
+      runtimeMode: "full-access",
+      interactionMode: "default",
       ...overrides,
     },
   }) as OrchestrationV2ThreadProjection;
@@ -519,6 +523,7 @@ describe("t3_worktree_handoff", () => {
       expect(harness.fetchRemote).toHaveBeenCalledWith({
         cwd: workspaceRoot,
         remoteName: "origin",
+        refName: "dev",
       });
       expect(harness.resolveRemoteTrackingCommit).toHaveBeenCalledWith({
         cwd: workspaceRoot,
@@ -746,6 +751,16 @@ describe("t3_worktree_handoff", () => {
         force: true,
       });
       expect(harness.dispatch).not.toHaveBeenCalled();
+    });
+  });
+
+  it.effect("preserves the new checkout if the thread already adopted that path", () => {
+    const harness = makeHarness({ threadAttachedOnRecheck: true });
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(runHandoff(harness, { branch: "raced" }));
+      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "already_in_worktree" });
+      expect(harness.removeWorktree).not.toHaveBeenCalled();
+      expect(harness.deleteLocalBranch).not.toHaveBeenCalled();
     });
   });
 
@@ -1067,4 +1082,22 @@ describe("WorktreeMcpHandoffInput schema", () => {
       expect(Exit.isFailure(exit)).toBe(true);
     }),
   );
+});
+
+describe("t3_worktree_handoff mode enforcement", () => {
+  it.effect.each([
+    ["approval-required", "default"],
+    ["full-access", "plan"],
+    ["auto-accept-edits", "default"],
+  ] as const)("refuses worktree handoff in %s/%s mode", ([runtimeMode, interactionMode]) => {
+    const harness = makeHarness({ thread: { runtimeMode, interactionMode } });
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(
+        runHandoff(harness, { branch: "feature/unauthorized", path: "/tmp/unauthorized" }),
+      );
+      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "capability_denied" });
+      expect(harness.createWorktree).not.toHaveBeenCalled();
+      expect(harness.runForThread).not.toHaveBeenCalled();
+    });
+  });
 });

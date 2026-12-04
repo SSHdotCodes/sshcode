@@ -1,3 +1,4 @@
+import { nobleMlKem768 } from "./kem.ts";
 import {
   checkedAeadKeyImporter,
   noblePrimitives,
@@ -16,9 +17,12 @@ export function webCryptoNoisePrimitives(crypto: Crypto = globalThis.crypto): No
   const subtle = crypto?.subtle;
   if (!subtle || typeof crypto.getRandomValues !== "function") throw new WebCryptoUnavailable();
 
+  const randomBytes: NoisePrimitives["randomBytes"] = (size) =>
+    crypto.getRandomValues(new Uint8Array(size));
   return {
     ...noblePrimitives,
-    randomBytes: (size) => crypto.getRandomValues(new Uint8Array(size)),
+    randomBytes,
+    kem: nobleMlKem768(randomBytes),
     importAeadKey: checkedAeadKeyImporter(async (raw) => {
       const key = await subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
       function crypt(writing: boolean) {

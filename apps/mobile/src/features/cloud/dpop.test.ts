@@ -82,8 +82,29 @@ describe("mobile DPoP", () => {
 
       expect(second.thumbprint).toBe(first.thumbprint);
       expect(second.privateJwk).toEqual(first.privateJwk);
+      const persisted = JSON.parse(secureStore.get("t3code.cloud.dpop-proof-key")!) as {
+        readonly verified?: boolean;
+        readonly thumbprint?: string;
+      };
+      expect(persisted.verified).toBe(true);
+      expect(persisted.thumbprint).toBe(first.thumbprint);
     }).pipe(Effect.provide(Dpop.layer)),
   );
+
+  it("matches Node SHA-256 across empty, multi-block, and boundary inputs", () => {
+    for (const input of [
+      "",
+      "abc",
+      "a".repeat(55),
+      "a".repeat(56),
+      "a".repeat(64),
+      "x".repeat(200),
+    ]) {
+      expect(Buffer.from(Dpop.sha256Sync(new TextEncoder().encode(input))).toString("hex")).toBe(
+        NodeCrypto.createHash("sha256").update(input).digest("hex"),
+      );
+    }
+  });
 
   it.effect("rejects malformed persisted proof keys", () =>
     Effect.gen(function* () {
@@ -131,6 +152,66 @@ describe("mobile DPoP", () => {
           nowEpochSeconds: proofIat(bootstrap.proof),
         }),
       ).toMatchObject({ ok: true, thumbprint: proofKey.thumbprint });
+    }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect("names the end-to-end handshake a login's proof is made for", () =>
+    Effect.gen(function* () {
+      // Bug covered: a signer that drops the handshake, which leaves the phone unable to carry
+      // its login inside an encrypted socket (the server refuses a proof that names none).
+      const proofKey = yield* generateDpopProofKeyPair();
+      const url = "https://tunnel.example.test/api/e2e/ws";
+      const proof = yield* createDpopProof({
+        method: "GET",
+        url,
+        accessToken: "access-token",
+        handshake: "transcript-a",
+        proofKey,
+      });
+      const check = (expectedHandshake?: string) =>
+        verifyDpopProof({
+          proof: proof.proof,
+          method: "GET",
+          url,
+          expectedThumbprint: proofKey.thumbprint,
+          expectedAccessToken: "access-token",
+          nowEpochSeconds: proofIat(proof.proof),
+          ...(expectedHandshake === undefined ? {} : { expectedHandshake }),
+        }).ok;
+      expect(check("transcript-a")).toBe(true);
+      expect(check("transcript-b")).toBe(false);
+      expect(check()).toBe(false);
+    }).pipe(Effect.provide(Dpop.layer)),
+  );
+
+  it.effect("signs the user's choice to connect without encryption into a socket's proof", () =>
+    Effect.gen(function* () {
+      // Bug covered: a signer that drops the choice. The server then refuses the unencrypted
+      // socket the user asked for, and the environment cannot be reached at all.
+      const proofKey = yield* generateDpopProofKeyPair();
+      const url = "https://tunnel.example.test/ws";
+      const chosen = (plaintextChosen?: true) =>
+        createDpopProof({
+          method: "GET",
+          url,
+          accessToken: "access-token",
+          ...(plaintextChosen ? { plaintextChosen } : {}),
+          proofKey,
+        }).pipe(
+          Effect.map((proof) => {
+            const result = verifyDpopProof({
+              proof: proof.proof,
+              method: "GET",
+              url,
+              expectedThumbprint: proofKey.thumbprint,
+              expectedAccessToken: "access-token",
+              nowEpochSeconds: proofIat(proof.proof),
+            });
+            return result.ok && result.plaintextChosen;
+          }),
+        );
+      expect(yield* chosen(true)).toBe(true);
+      expect(yield* chosen()).toBe(false);
     }).pipe(Effect.provide(Dpop.layer)),
   );
 

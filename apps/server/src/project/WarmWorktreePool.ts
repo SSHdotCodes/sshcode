@@ -110,7 +110,13 @@ class WarmWorktreeError extends Schema.TaggedError<WarmWorktreeError>()("WarmWor
 }) {}
 const isWarmWorktreeError = Schema.is(WarmWorktreeError);
 
+interface RefillCheck {
+  readonly at: number;
+  readonly reason: string;
+}
+
 interface ClaimInput {
+  readonly onMiss?: (reason: string, lastRefill: RefillCheck | undefined) => void;
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
   readonly cwd: string;
@@ -233,6 +239,8 @@ export const make = (options?: {
     const recentGate = yield* Semaphore.make(1);
     const wake = yield* Queue.sliding<void>(1);
     const maintenanceGate = yield* Semaphore.make(1);
+    // Context for a miss. An earlier refill decision need not be the cause of this claim.
+    let lastRefillCheck: RefillCheck | undefined;
     let foreground = 0;
     let foregroundStarted = Deferred.makeUnsafe<void>();
     let refillAfter = (yield* Clock.currentTimeMillis) + REFILL_QUIET_MS;
@@ -813,8 +821,8 @@ export const make = (options?: {
         includeDeleted,
       });
       const used = yield* Effect.forEach(
-        worktrees,
-        ({ worktreePath }) => resolveDeepestRealPath(worktreePath, path),
+        new Set(worktrees.map(({ worktreePath }) => worktreePath)),
+        (worktreePath) => resolveDeepestRealPath(worktreePath, path),
         { concurrency: 8 },
       );
       if (used.some(holds)) return true;
@@ -946,7 +954,7 @@ export const make = (options?: {
       const slot = newSlotPath(target.cwd, yield* crypto.randomUUIDv4());
       if (occupied.has(slot)) return;
       occupied.add(slot);
-      yield* Effect.gen(function* () {
+      return yield* Effect.gen(function* () {
         const registration: Slot = {
           gitDir: target.gitDir,
           commit: target.commit,
@@ -1006,6 +1014,7 @@ export const make = (options?: {
             preparedAt: yield* Clock.currentTimeMillis,
           },
         });
+        return true;
       }).pipe(Effect.ensuring(Effect.sync(() => occupied.delete(slot))));
     });
 
@@ -1033,6 +1042,7 @@ export const make = (options?: {
     const maintainOwned = Effect.fn("WarmWorktreePool.maintain")(function* () {
       yield* loadRecent;
       const now = yield* Clock.currentTimeMillis;
+      lastRefillCheck = { at: now, reason: "maintenance" };
       for (const target of recent.values()) {
         if (now - target.usedAt >= MAX_IDLE_MS) {
           recent.delete(target.gitDir);
@@ -1092,7 +1102,11 @@ export const make = (options?: {
         yield* retire(kept.shift()!.slot);
         free = yield* availableBytes(root);
       }
-      if (limit === 0 || (free ?? 0) < MIN_FREE_BYTES || foreground > 0) return;
+      if (limit === 0 || foreground > 0) return;
+      if ((free ?? 0) < MIN_FREE_BYTES) {
+        lastRefillCheck = { at: now, reason: free === null ? "disk-unknown" : "disk-floor" };
+        return;
+      }
       if (target === undefined || Option.isNone(planned) || planned.value === null) return;
       if ((attempted.get(target.gitDir) ?? -1) >= target.usedAt) return;
       const setupPlan = planned.value;
@@ -1103,7 +1117,7 @@ export const make = (options?: {
       // A repository folder name too long for a record file can never hold a spare.
       if (recordPath(newSlotPath(target.cwd, NIL_SLOT_NAME)) === null) return;
       const start = foregroundStarted;
-      yield* prepare(target, setupPlan).pipe(
+      const prepared = yield* prepare(target, setupPlan).pipe(
         Effect.catch((error) =>
           Effect.sync(() => {
             // Disk pressure clears by itself; it must not hold off the next quiet pass.
@@ -1113,13 +1127,24 @@ export const make = (options?: {
           }),
         ),
       );
+      // Recheck disk and foreground load before the next fill, without an idle-minute gap.
+      if (prepared && records.length + 1 < limit) Queue.offerUnsafe(wake, undefined);
     });
 
     const maintain = Effect.gen(function* () {
-      if (blind || !(yield* options?.hostIdle ?? Effect.succeed(true))) return;
-      yield* acquireOwner;
+      if (blind) return;
       const now = yield* Clock.currentTimeMillis;
-      if (!ownsPool || foreground > 0 || now < refillAfter) return;
+      if (!(yield* options?.hostIdle ?? Effect.succeed(true))) {
+        lastRefillCheck = { at: now, reason: "host-busy" };
+        return;
+      }
+      yield* acquireOwner;
+      if (!ownsPool) return;
+      if (foreground > 0 || now < refillAfter) {
+        lastRefillCheck = { at: now, reason: foreground > 0 ? "foreground" : "quiet-period" };
+        return;
+      }
+      lastRefillCheck = { at: now, reason: "setup-busy-or-recent" };
       yield* Effect.raceFirst(
         setup.whenIdle(maintainOwned(), REFILL_QUIET_MS),
         Deferred.await(foregroundStarted),
@@ -1171,14 +1196,30 @@ export const make = (options?: {
 
     const claim: WarmWorktreePool["Service"]["claim"] = Effect.fn("WarmWorktreePool.claim")(
       function* (input) {
-        if (blind || !ownsPool || (yield* capacity) === 0) return null;
+        const refillAtStart = lastRefillCheck;
+        const miss = (reason: string) => {
+          input.onMiss?.(reason, refillAtStart);
+          return Effect.annotateCurrentSpan("worktree.claim", reason).pipe(Effect.as(null));
+        };
+        yield* Effect.annotateCurrentSpan({
+          "orchestration_v2.thread_id": input.threadId,
+          "worktree.claim": "claim-error",
+          ...(lastRefillCheck && {
+            "worktree.last_refill_check": lastRefillCheck.reason,
+            "worktree.last_refill_check_ms": lastRefillCheck.at,
+          }),
+        });
+        if (blind || !ownsPool) return yield* miss("pool-unavailable");
+        if ((yield* capacity) === 0) return yield* miss("disabled");
         const identity = yield* identify(input.cwd);
         yield* loadRecent;
         const previous = recent.get(identity.gitDir);
         const usedAt = yield* Clock.currentTimeMillis;
-        if (!previous || usedAt - previous.usedAt >= MAX_IDLE_MS) return null;
+        if (!previous || usedAt - previous.usedAt >= MAX_IDLE_MS)
+          return yield* miss("no-recent-demand");
         const { activeSince } = previous;
-        const candidates = (yield* slots).flatMap(({ slot, record }) =>
+        const records = yield* slots;
+        const candidates = records.flatMap(({ slot, record }) =>
           record?.gitDir === identity.gitDir &&
           record.ready?.activeSince === activeSince &&
           usedAt - (record.ready.preparedAt ?? activeSince) < MAX_IDLE_MS &&
@@ -1189,9 +1230,16 @@ export const make = (options?: {
             ? [{ slot, ready: record.ready }]
             : [],
         );
-        if (candidates.length === 0) return null;
+        if (candidates.length === 0)
+          return yield* miss(
+            records.some(({ record }) => record?.ready && record.gitDir !== identity.gitDir)
+              ? "other-repository"
+              : records.length === 0
+                ? "pool-empty"
+                : "no-ready-spare",
+          );
         const ref = yield* git.resolveCommit({ cwd: input.cwd, revision: input.ref });
-        if (!isGitCommit(ref.commitSha)) return null;
+        if (!isGitCommit(ref.commitSha)) return yield* miss("invalid-ref");
         const target = {
           gitDir: identity.gitDir,
           cwd: input.cwd,
@@ -1201,7 +1249,7 @@ export const make = (options?: {
           activeSince,
         };
         const setupPlan = yield* plan(target);
-        if (!setupPlan) return null;
+        if (!setupPlan) return yield* miss("setup-ineligible");
         // Local branches and tags can use their resolved commit. Keep Git's
         // cold path for remote tracking, DWIM refs and revision expressions.
         if (input.ref !== "HEAD" && input.ref !== target.commit) {
@@ -1213,7 +1261,7 @@ export const make = (options?: {
             input.ref,
           ]);
           if (!symbolic.startsWith("refs/heads/") && !symbolic.startsWith("refs/tags/"))
-            return null;
+            return yield* miss("unsupported-ref");
         }
         const ranked = yield* Effect.forEach(candidates, (candidate) =>
           sameInputs(target, candidate.ready, setupPlan).pipe(
@@ -1226,7 +1274,7 @@ export const make = (options?: {
         const slot = ranked
           .filter((candidate) => !occupied.has(candidate.slot))
           .sort((a, b) => Number(b.same) - Number(a.same))[0]?.slot;
-        if (slot === undefined) return null;
+        if (slot === undefined) return yield* miss("occupied");
         occupied.add(slot);
         let handedOver = false;
         const release = Effect.sync(() => {
@@ -1242,7 +1290,7 @@ export const make = (options?: {
               record.removing !== undefined ||
               record.claim
             )
-              return null;
+              return yield* miss("reservation-changed");
             const ready = record.ready;
             let journaled: Slot | undefined;
             let setupReady = false;
@@ -1330,7 +1378,7 @@ export const make = (options?: {
                 ),
               ),
             );
-            if (!claimable || journaled === undefined) return null;
+            if (!claimable || journaled === undefined) return yield* miss("checkout-unavailable");
             const claimJournal = journaled;
             const lease: WorktreeLease = {
               path: slot,
@@ -1343,6 +1391,10 @@ export const make = (options?: {
               ),
               abandon: rollback(slot, claimJournal).pipe(Effect.ensuring(release)),
             };
+            yield* Effect.annotateCurrentSpan({
+              "worktree.claim": "hit",
+              "worktree.setup_ready": setupReady,
+            });
             input.onClaimed(lease);
             handedOver = true;
             return lease;

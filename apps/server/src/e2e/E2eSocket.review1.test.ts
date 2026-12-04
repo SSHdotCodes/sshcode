@@ -540,8 +540,14 @@ it.live(
           raw.write(encodeClientFrame(0x02, true, wrongM3));
           // Yield briefly so server moves to phase="authorize" and enters the 1 s wrong-M3 hold.
           yield* Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
-          // Flood 500 complete 200-byte binary frames (~103 KiB > 400x WIRE_SLACK.authorize=256 B),
-          // spacing writes slightly so each chunk stays <= 256 B and gets credited into `buffered`.
+          // Nagle's algorithm off, so each frame leaves as its own small segment. With it on,
+          // Linux keeps the frames in this client's kernel while message 3 is unacknowledged (the
+          // server's delayed ACK takes 40 ms) and releases about 32 KiB at once: the server sees
+          // one large chunk, and the count below measures this client's TCP stack.
+          raw.socket.setNoDelay(true);
+          // Flood up to 500 complete 200-byte binary frames (~103 KiB), one small chunk each: the
+          // shape that used to be credited to the handshake's slack. Each frame gets a moment to
+          // be read and answered with the drop, so `sent` counts frames the server let pass.
           const junkFrame = encodeClientFrame(0x02, true, new Uint8Array(200).fill(0x55));
           let sent = 0;
           const started = performance.now();
@@ -549,9 +555,9 @@ it.live(
             if (raw.isClosed()) break;
             raw.write(junkFrame);
             sent++;
-            if (i % 1 === 0) {
-              yield* Effect.promise(() => new Promise((r) => setImmediate(r)));
-            }
+            yield* Effect.promise(() =>
+              Promise.race([raw.closedDone, new Promise((r) => setTimeout(r, 20))]),
+            );
             // Stop well before the 1 s enroll hold finishes so we test budget enforcement, not the hold expiry.
             if (performance.now() - started > 600) break;
           }

@@ -5,11 +5,7 @@ import { useEnvironmentServerSettings, useUpdateEnvironmentSettings } from "~/ho
 import { Switch } from "../ui/switch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 
-/**
- * Links with other computers are opt-in (server setting `remoteLinks`). Shown whenever the server
- * reports the setting, which a server that knows it always does, so it works on servers with or
- * without guest sharing and is not tied to the link capability (absent while the switch is off).
- */
+/** Show the switch whenever the server recognizes the setting, including while links are off. */
 export function RemoteLinksSwitchSetting({ environmentId }: { environmentId: EnvironmentId }) {
   const settings = useEnvironmentServerSettings(environmentId);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);

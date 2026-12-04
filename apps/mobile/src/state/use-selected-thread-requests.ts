@@ -32,6 +32,7 @@ import { threadEnvironment } from "../state/threads";
 import { scopedThreadKey, scopedRequestKey } from "../lib/scopedEntities";
 import {
   buildPendingUserInputAnswers,
+  restorePendingUserInputAnswer,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
@@ -187,17 +188,18 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       restoredPendingAnswerIds.get(requestKey) !== queuedAnswer.id
     ) {
       restoredPendingAnswerIds.set(requestKey, queuedAnswer.id);
-      restored = { ...drafts };
-      for (const question of activePendingUserInput.questions) {
-        const answer = queuedAnswer.answers[question.id];
-        if (typeof answer === "string") {
-          restored[question.id] = question.options.some((option) => option.label === answer)
-            ? { selectedOptionValues: [answer] }
-            : { customAnswer: answer };
-        } else if (Array.isArray(answer) && answer.every((value) => typeof value === "string")) {
-          restored[question.id] = { selectedOptionValues: answer };
-        }
-      }
+      restored = {
+        ...drafts,
+        ...Object.fromEntries(
+          activePendingUserInput.questions.flatMap((question) => {
+            const draft = restorePendingUserInputAnswer(
+              question,
+              queuedAnswer.answers[question.id],
+            );
+            return draft === undefined ? [] : [[question.id, draft]];
+          }),
+        ),
+      };
     }
     const composerKey =
       composerDraftKey ??
@@ -208,6 +210,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     );
     if (
       existing[requestKey] === undefined &&
+      queuedAnswer === undefined &&
       question?.allowCustomAnswer !== false &&
       question &&
       text.length > 0
@@ -413,7 +416,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     }
     const optionSelected =
       question &&
-      drafts[question.id]?.customAnswer === "" &&
+      !drafts[question.id]?.customAnswer &&
       (drafts[question.id]?.selectedOptionValues?.length ?? 0) > 0;
     let typedAnswer: string | null = null;
     if (question && question.allowCustomAnswer !== false && !optionSelected) {

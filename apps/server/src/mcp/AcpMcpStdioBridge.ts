@@ -162,11 +162,15 @@ export function callAcpMcpTool(
     const response = responses.find((entry) => asEnvelope(entry)?.id === callId);
     const envelope = asEnvelope(response);
     if (envelope === null || envelope.error !== undefined) {
-      return yield* Effect.fail(
-        new AcpMcpBridgeError(
-          `SSHCode MCP tool call failed${envelope?.error === undefined ? "." : `: ${JSON.stringify(envelope.error)}`}`,
-        ),
-      );
+      const error = envelope?.error;
+      const message =
+        typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof error.message === "string"
+          ? error.message
+          : "SSHCode MCP tool call failed.";
+      return yield* Effect.fail(new AcpMcpBridgeError(message));
     }
     return envelope.result;
   });
@@ -489,7 +493,12 @@ export async function runAcpMcpCliFastPath(
       authorization,
       tool,
       arguments: parsed as Record<string, unknown>,
-    }),
+    }).pipe(Effect.result),
   );
-  process.stdout.write(`${await renderAcpMcpToolResult(result)}\n`);
+  if (result._tag === "Failure") {
+    process.stderr.write(`${result.failure.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`${await renderAcpMcpToolResult(result.success)}\n`);
 }

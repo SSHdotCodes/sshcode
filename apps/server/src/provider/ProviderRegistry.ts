@@ -396,7 +396,15 @@ const mergeProviderModels = (
     if (!previousModel) {
       return model;
     }
-    const retainCapabilities = !hasModelCapabilities(model) && hasModelCapabilities(previousModel);
+    // Antigravity reports thinking choices for the selected model. Older snapshots
+    // copied those choices without a current level onto models that had never reported any.
+    const retainCapabilities =
+      provider.driver === "antigravity" && !model.isCustom
+        ? model.capabilities === null &&
+          previousModel.capabilities?.optionDescriptors?.some(
+            (option) => option.currentValue !== undefined,
+          )
+        : !hasModelCapabilities(model) && hasModelCapabilities(previousModel);
     const retainDefault = preserveDefault && previousModel.isDefault === true;
     if (!retainCapabilities && !retainDefault) {
       return model;

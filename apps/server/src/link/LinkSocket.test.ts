@@ -22,8 +22,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   LINK_OUTBOUND_BUFFER_HIGH_WATER_BYTES,
+  LinkSocketSendError,
   makeLiveLinkDialerTransport,
   wrapNodeWebSocket,
+  type LinkDialerTransport,
 } from "./LinkDialerTransport.ts";
 import {
   enqueueOutboxEntry,
@@ -2012,6 +2014,355 @@ describe("LinkSocket protocol & persistence negative tests (§6.6-6.9, §7, §10
         expect(removed).toBe(1);
         expect(yield* store.getLink("old-ended")).toBeUndefined();
         expect((yield* store.getLink("still-active"))?.state).toBe("active");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+      ),
+  );
+
+  it.effect(
+    "offline dialer unlink keeps credential and retries if sending the unlink frame fails on reconnect",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-unlink-retry-" });
+        const secrets = makeMemorySecretStore();
+
+        const firstPair = makeInMemoryWirePair();
+        const failingPair = makeInMemoryWirePair();
+        const thirdPair = makeInMemoryWirePair();
+
+        const firstHelloReceived = yield* Deferred.make<void>();
+        const wait1Entered = yield* Deferred.make<void>();
+        const gate1 = yield* Deferred.make<void>();
+        const failingAttempted = yield* Deferred.make<void>();
+        const wait2Entered = yield* Deferred.make<void>();
+        const gate2 = yield* Deferred.make<void>();
+        const thirdUnlinkReceived = yield* Deferred.make<string>();
+        const linkEnded = yield* Deferred.make<void>();
+
+        let dialAttempt = 0;
+        const transport: LinkDialerTransport = {
+          redeemInvite: () =>
+            Effect.succeed({ accessToken: "retry-unlink-token", matchCode: "1234" }),
+          openSocket: () =>
+            Effect.sync(() => {
+              dialAttempt += 1;
+              if (dialAttempt === 1) {
+                return firstPair.a.socket;
+              }
+              if (dialAttempt === 2) {
+                // Half-open reconnect socket: fails when sending the unlink frame.
+                return {
+                  ...failingPair.a.socket,
+                  send: () =>
+                    Effect.gen(function* () {
+                      yield* Deferred.succeed(failingAttempted, undefined);
+                      return yield* Effect.fail(
+                        new LinkSocketSendError({ message: "half-open socket broken" }),
+                      );
+                    }),
+                };
+              }
+              return thirdPair.a.socket;
+            }),
+        };
+
+        firstPair.b.socket.onMessage((data) => {
+          if (typeof data !== "string") return;
+          const frame = JSON.parse(data) as { t?: string };
+          if (frame.t === "hello") {
+            Deferred.doneUnsafe(firstHelloReceived, Exit.succeed(undefined));
+          }
+        });
+        thirdPair.b.socket.onMessage((data) => {
+          if (typeof data !== "string") return;
+          const frame = JSON.parse(data) as { t?: string; reason?: string };
+          if (frame.t === "unlink") {
+            Deferred.doneUnsafe(thirdUnlinkReceived, Exit.succeed(frame.reason ?? ""));
+          }
+        });
+
+        let waitCount = 0;
+        const runtime = yield* makeLinkRuntime({
+          stateDir,
+          transport,
+          counterFlushIntervalMs: 0,
+          waitBeforeReconnect: () => {
+            waitCount += 1;
+            return waitCount === 1
+              ? Deferred.succeed(wait1Entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate1)),
+                )
+              : Deferred.succeed(wait2Entered, undefined).pipe(
+                  Effect.andThen(Deferred.await(gate2)),
+                );
+          },
+          messageSeam: {
+            onMessage: () => Effect.succeed("delivered" as const),
+            onLinkStateChanged: (_id, snap) =>
+              snap.state === "ended" ? Deferred.succeed(linkEnded, undefined) : Effect.void,
+          },
+        }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, secrets.service));
+
+        yield* runtime.acceptInvite({
+          linkId: "link-unlink-retry",
+          inviteUrl: `https://${TEST_HOST_NAME}/link#v=1&s=invite-secret-unlink`,
+          localFacts: DIALER_FACTS,
+        });
+        yield* Deferred.await(firstHelloReceived);
+
+        // Drop the first socket so the dialer goes offline and pauses before reconnect #2.
+        yield* firstPair.b.socket.close(1006, "dropped");
+        yield* Deferred.await(wait1Entered);
+
+        // Unlink while offline: transitions to "unlinking" and keeps the credential.
+        yield* runtime.unlink("link-unlink-retry", "user-requested");
+        expect((yield* runtime.getLink("link-unlink-retry"))?.state).toBe("unlinking");
+        expect(secrets.has(linkCredentialSecretName("link-unlink-retry"))).toBe(true);
+
+        // Reconnect attempt #2 fails to send the unlink frame: credential must stay, state remains "unlinking".
+        yield* Deferred.succeed(gate1, undefined);
+        yield* Deferred.await(failingAttempted);
+        yield* Deferred.await(wait2Entered);
+        expect((yield* runtime.getLink("link-unlink-retry"))?.state).toBe("unlinking");
+        expect(secrets.has(linkCredentialSecretName("link-unlink-retry"))).toBe(true);
+
+        // Reconnect attempt #3 succeeds: peer receives the unlink frame, credential is deleted, link ends.
+        yield* Deferred.succeed(gate2, undefined);
+        const reason = yield* Deferred.await(thirdUnlinkReceived);
+        yield* Deferred.await(linkEnded);
+        expect(reason).toBe("user-requested");
+        expect(dialAttempt).toBe(3);
+        expect((yield* runtime.getLink("link-unlink-retry"))?.state).toBe("ended");
+        expect((yield* runtime.getLink("link-unlink-retry"))?.endedReason).toBe("local-unlinked");
+        expect(secrets.has(linkCredentialSecretName("link-unlink-retry"))).toBe(false);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),
+      ),
+  );
+
+  it.effect(
+    "keepalive sends ping after idle silence, stays open when pong arrives, and closes half-open zombie sockets on timeout",
+    () =>
+      Effect.gen(function* () {
+        // 1. Live peer replies pong -> session stays healthy across multiple idle windows.
+        const livePair = makeInMemoryWirePair();
+        const pingsReceived: Array<number> = [];
+        livePair.b.socket.onMessage((data) => {
+          if (typeof data !== "string") return;
+          const frame = JSON.parse(data) as { t?: string; n?: number };
+          if (frame.t === "ping" && typeof frame.n === "number") {
+            pingsReceived.push(frame.n);
+            livePair.b.socket.send(JSON.stringify({ t: "pong", n: frame.n })).pipe(Effect.runSync);
+          }
+        });
+        const liveRegistry = new LinkSocketRegistry();
+        const liveFiber = yield* runLinkSocketSession({
+          linkId: "keepalive-live",
+          role: "dialer",
+          socket: livePair.a.socket,
+          registry: liveRegistry,
+          getLinkState: () => "active",
+          lookupSeenMessage: () => undefined,
+          recordSeenMessage: () => Effect.void,
+          checkMessageRate: () => true,
+          checkFileOpRate: () => true,
+          keepaliveIntervalMs: 30_000,
+          keepaliveTimeoutMs: 10_000,
+          callbacks: {},
+        }).pipe(Effect.forkChild);
+
+        yield* TestClock.adjust("29 seconds");
+        expect(pingsReceived).toEqual([]);
+        yield* TestClock.adjust("1 second");
+        expect(pingsReceived).toEqual([1]);
+        // Waiting past keepaliveTimeoutMs does NOT close because pong arrived.
+        yield* TestClock.adjust("15 seconds");
+        expect(livePair.a.socket.isOpen()).toBe(true);
+        // After another 15s (30s total since pong), a second ping goes out and is answered.
+        yield* TestClock.adjust("15 seconds");
+        expect(pingsReceived).toEqual([1, 2]);
+        expect(livePair.a.socket.isOpen()).toBe(true);
+        yield* livePair.a.socket.close(1000, "done");
+        yield* Fiber.join(liveFiber);
+
+        // 2. Half-open blackhole peer drops pings silently -> closes with 1001 after interval + timeout.
+        const zombiePair = makeInMemoryWirePair();
+        const zombiePings: Array<number> = [];
+        zombiePair.b.socket.onMessage((data) => {
+          if (typeof data !== "string") return;
+          const frame = JSON.parse(data) as { t?: string; n?: number };
+          if (frame.t === "ping" && typeof frame.n === "number") zombiePings.push(frame.n);
+          // Deliberately do NOT reply pong (simulates NAT/Cloudflare silent blackhole).
+        });
+        const zombieRegistry = new LinkSocketRegistry();
+        const zombieFiber = yield* runLinkSocketSession({
+          linkId: "keepalive-zombie",
+          role: "dialer",
+          socket: zombiePair.a.socket,
+          registry: zombieRegistry,
+          getLinkState: () => "active",
+          lookupSeenMessage: () => undefined,
+          recordSeenMessage: () => Effect.void,
+          checkMessageRate: () => true,
+          checkFileOpRate: () => true,
+          keepaliveIntervalMs: 30_000,
+          keepaliveTimeoutMs: 10_000,
+          callbacks: {},
+        }).pipe(Effect.forkChild);
+
+        yield* TestClock.adjust("30 seconds");
+        expect(zombiePings).toEqual([1]);
+        expect(zombiePair.a.socket.isOpen()).toBe(true);
+        yield* TestClock.adjust("9 seconds");
+        expect(zombiePair.a.socket.isOpen()).toBe(true);
+        yield* TestClock.adjust("1 second");
+        const zombieResult = yield* Fiber.join(zombieFiber);
+        expect(zombieResult.closeCode).toBe(1001);
+        expect(zombieResult.closeReason).toBe("Keepalive timeout");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "paced outbox flush stays under 20 frames/s without 1008 close and preserves FIFO order for sends during flush",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const hostDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-pace-host-" });
+        const dialerDir = yield* fs.makeTempDirectoryScoped({ prefix: "link-pace-dialer-" });
+        const hostSecrets = makeMemorySecretStore();
+        const dialerSecrets = makeMemorySecretStore();
+
+        const pair1 = makeInMemoryWirePair();
+        const pair2 = makeInMemoryWirePair();
+        const reconnectWaitEntered = yield* Deferred.make<void>();
+        const reconnectGate = yield* Deferred.make<void>();
+        const dialerActive = yield* Deferred.make<void>();
+        const hostDelivered: Array<string> = [];
+        const batch1Delivered = yield* Deferred.make<void>();
+        const batch2Delivered = yield* Deferred.make<void>();
+        const allQueuedAndFreshDelivered = yield* Deferred.make<void>();
+        const postFlushDelivered = yield* Deferred.make<void>();
+
+        let dialCount = 0;
+        const dialerTransport: LinkDialerTransport = {
+          redeemInvite: () => Effect.succeed({ accessToken: "pace-token", matchCode: "4321" }),
+          openSocket: () =>
+            Effect.sync(() => {
+              dialCount += 1;
+              return dialCount === 1 ? pair1.a.socket : pair2.a.socket;
+            }),
+        };
+
+        const hostRuntime = yield* makeLinkRuntime({
+          stateDir: hostDir,
+          transport: dialerTransport,
+          counterFlushIntervalMs: 0,
+          messageSeam: {
+            onMessage: (_linkId, frame) =>
+              Effect.gen(function* () {
+                hostDelivered.push(frame.id);
+                if (hostDelivered.length === 10)
+                  yield* Deferred.succeed(batch1Delivered, undefined);
+                if (hostDelivered.length === 20)
+                  yield* Deferred.succeed(batch2Delivered, undefined);
+                if (hostDelivered.length === 26)
+                  yield* Deferred.succeed(allQueuedAndFreshDelivered, undefined);
+                if (hostDelivered.length === 27)
+                  yield* Deferred.succeed(postFlushDelivered, undefined);
+                return "delivered" as const;
+              }),
+          },
+        }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, hostSecrets.service));
+
+        const dialerRuntime = yield* makeLinkRuntime({
+          stateDir: dialerDir,
+          transport: dialerTransport,
+          counterFlushIntervalMs: 0,
+          waitBeforeReconnect: () =>
+            Deferred.succeed(reconnectWaitEntered, undefined).pipe(
+              Effect.andThen(Deferred.await(reconnectGate)),
+            ),
+          messageSeam: {
+            onMessage: () => Effect.succeed("delivered" as const),
+            onLinkStateChanged: (_id, snap) =>
+              snap.state === "active" && snap.offlineSince === undefined
+                ? Deferred.succeed(dialerActive, undefined)
+                : Effect.void,
+          },
+        }).pipe(Effect.provideService(ServerSecretStore.ServerSecretStore, dialerSecrets.service));
+
+        // 1. Initial connect and active handshake (attach host side first so it sees dialer's hello).
+        yield* hostRuntime.attachHostSocket({
+          linkId: "link-pace",
+          socket: pair1.b.socket,
+          initialState: "active",
+          localFacts: HOST_FACTS,
+        });
+        yield* dialerRuntime.acceptInvite({
+          linkId: "link-pace",
+          inviteUrl: `https://${TEST_HOST_NAME}/link#v=1&s=invite-secret-pace`,
+          localFacts: DIALER_FACTS,
+        });
+        yield* Deferred.await(dialerActive);
+
+        // 2. Drop socket and queue 25 messages while offline (exceeds 20 frames/s cap if unpaced).
+        yield* pair1.b.socket.close(1006, "offline");
+        yield* Deferred.await(reconnectWaitEntered);
+        for (let i = 0; i < 25; i++) {
+          yield* dialerRuntime.sendMessage("link-pace", `queued-${i}`, `queued-${i}`);
+        }
+
+        // 3. Reconnect on pair2 and track close codes to verify no 1008 frame-rate disconnect.
+        const closeCodes: Array<number> = [];
+        pair2.b.socket.onClose((code) => {
+          closeCodes.push(code);
+        });
+        yield* hostRuntime.attachHostSocket({
+          linkId: "link-pace",
+          socket: pair2.b.socket,
+          initialState: "active",
+          localFacts: HOST_FACTS,
+        });
+        yield* Deferred.succeed(reconnectGate, undefined);
+
+        // First batch of 10 goes out immediately.
+        yield* Deferred.await(batch1Delivered);
+        expect(hostDelivered).toEqual(Array.from({ length: 10 }, (_, i) => `queued-${i}`));
+
+        // Sending a fresh message mid-flush must queue behind queued-10..24 (no overtaking).
+        const freshResult = yield* dialerRuntime.sendMessage(
+          "link-pace",
+          "written during flush",
+          "fresh",
+        );
+        expect(freshResult.delivery).toBe("queued");
+
+        // Second paced batch after 1,050 ms: queued-10..19.
+        yield* TestClock.adjust("1050 millis");
+        yield* Deferred.await(batch2Delivered);
+        expect(hostDelivered).toEqual(Array.from({ length: 20 }, (_, i) => `queued-${i}`));
+
+        // Third paced batch after another 1,050 ms: queued-20..24, followed by "fresh".
+        yield* TestClock.adjust("1050 millis");
+        yield* Deferred.await(allQueuedAndFreshDelivered);
+        expect(hostDelivered).toEqual([
+          ...Array.from({ length: 25 }, (_, i) => `queued-${i}`),
+          "fresh",
+        ]);
+        expect(closeCodes).not.toContain(1008);
+
+        // After the paced flush drains, a subsequent send goes directly to the open socket (0 ms).
+        const postFlushResult = yield* dialerRuntime.sendMessage(
+          "link-pace",
+          "written after flush",
+          "after-flush",
+        );
+        expect(postFlushResult.delivery).toBe("sent");
+        yield* Deferred.await(postFlushDelivered);
+        expect(hostDelivered[26]).toBe("after-flush");
       }).pipe(
         Effect.scoped,
         Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, linksOn)),

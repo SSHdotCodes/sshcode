@@ -55,46 +55,166 @@ export function accountPinAfterPick(input: {
   return input.accountPick || (input.pinned && input.previousInstanceId === input.nextInstanceId);
 }
 
-/** The `account` step for `defaultModelRoute`. */
+const naturalCollator = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
+const compareExact = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
+
+/**
+ * Groups plans of the same provider for one model (for example, Home and Work), while keeping
+ * distinct harnesses (Claude Code vs Antigravity vs Devin), distinct gateways
+ * (OpenCode Go vs OpenRouter) as separate rows.
+ */
+export function providerPlanGroupKey(route: ModelRoute<ModelRouteSource>): string {
+  if (route.source.driver === "acpRegistry") return route.key;
+  return `${route.source.driver}\u0000${route.source.slug.toLowerCase()}`;
+}
+
+function compareCanonicalRoutes<T extends ModelRouteSource>(
+  left: ModelRoute<T>,
+  right: ModelRoute<T>,
+): number {
+  const leftMain = left.source.instanceId === left.source.driver ? 0 : 1;
+  const rightMain = right.source.instanceId === right.source.driver ? 0 : 1;
+  return (
+    leftMain - rightMain ||
+    naturalCollator.compare(left.source.instanceName, right.source.instanceName) ||
+    naturalCollator.compare(left.source.instanceId, right.source.instanceId) ||
+    compareExact(left.source.instanceId, right.source.instanceId)
+  );
+}
+
+/**
+ * Picks the single plan route to display and select for a provider-plan group.
+ * A running chat or hand-picked pin (`session.instanceId`) always wins when present
+ * in the group — even if that plan is temporarily unavailable, disabled, or out — so
+ * tapping the row never stages a sibling or clears the pin. Otherwise the balancer picks
+ * order-independently among runnable plans; when balancing is off, `preferredInstanceId`
+ * (e.g. remembered route) or the canonical main account wins.
+ */
+export function pickProviderPlanRoute<T extends ModelRouteSource>(
+  group: ReadonlyArray<ModelRoute<T>>,
+  providers: ReadonlyArray<ServerProvider>,
+  session: AccountRouteSession | null | undefined,
+  isRunnable: (route: ModelRoute<T>) => boolean = () => true,
+  preferredInstanceId?: string | null | undefined,
+): ModelRoute<T> | null {
+  if (group.length === 0) return null;
+
+  const current = session?.instanceId;
+  if (current !== null && current !== undefined) {
+    const kept = group.find((candidate) => candidate.source.instanceId === current);
+    if (kept !== undefined) return kept;
+  }
+
+  const runnable = group.filter(isRunnable);
+  const candidates = runnable.length > 0 ? runnable : group;
+  if (candidates.length === 1) return candidates[0]!;
+
+  const ordered = candidates.slice().sort(compareCanonicalRoutes);
+  if (!session || session.balance === false) {
+    if (preferredInstanceId !== null && preferredInstanceId !== undefined) {
+      const remembered = candidates.find(
+        (candidate) => candidate.source.instanceId === preferredInstanceId,
+      );
+      if (remembered !== undefined) return remembered;
+    }
+    return ordered[0]!;
+  }
+
+  const seed = ordered[0]!;
+  const active = session.selection;
+  const activeInGroup =
+    active !== null &&
+    active !== undefined &&
+    active.options !== undefined &&
+    active.options.length > 0 &&
+    active.model === seed.source.slug &&
+    candidates.some((candidate) => candidate.source.instanceId === active.instanceId);
+  const selected: AccountSelection = activeInGroup
+    ? active
+    : { instanceId: seed.source.instanceId, model: seed.source.slug };
+
+  const allowedIds = new Set(candidates.map((candidate) => candidate.source.instanceId));
+  const pick = pickAccountForNewSession(providers, selected, {
+    now: session.now,
+    accepts: (provider) => allowedIds.has(provider.instanceId),
+    preferAsked: false,
+  });
+  if (pick !== null) {
+    const picked = candidates.find((candidate) => candidate.source.instanceId === pick.instanceId);
+    if (picked !== undefined) return picked;
+  }
+  if (activeInGroup) {
+    const activeRoute = candidates.find(
+      (candidate) => candidate.source.instanceId === active.instanceId,
+    );
+    if (activeRoute !== undefined) return activeRoute;
+  }
+  return ordered[0]!;
+}
+
+export interface FoldedProviderPlanRoute<T extends ModelRouteSource> {
+  /** The chosen plan's route for this model on this provider. */
+  readonly route: ModelRoute<T>;
+  /** Every plan route in this provider group (for stars, checkmarks, and search matching). */
+  readonly routes: ReadonlyArray<ModelRoute<T>>;
+}
+
+/**
+ * Collapses plans of the same provider into one row per model per provider while keeping
+ * different harnesses separate.
+ */
+export function foldProviderPlanRoutes<T extends ModelRouteSource>(
+  routes: ReadonlyArray<ModelRoute<T>>,
+  providers: ReadonlyArray<ServerProvider>,
+  session: AccountRouteSession | null | undefined,
+  isRunnable: (route: ModelRoute<T>) => boolean = () => true,
+  preferredInstanceId?: string | null | undefined,
+): ReadonlyArray<FoldedProviderPlanRoute<T>> {
+  const groups = new Map<string, Array<ModelRoute<T>>>();
+  for (const route of routes) {
+    const key = providerPlanGroupKey(route);
+    const list = groups.get(key);
+    if (list) list.push(route);
+    else groups.set(key, [route]);
+  }
+  const folded: Array<FoldedProviderPlanRoute<T>> = [];
+  for (const group of groups.values()) {
+    const chosen = pickProviderPlanRoute(
+      group,
+      providers,
+      session,
+      isRunnable,
+      preferredInstanceId,
+    );
+    if (chosen !== null) folded.push({ route: chosen, routes: group });
+  }
+  return folded;
+}
+
+/** The `account` step for `defaultModelRoute` — uses the exact same `pickProviderPlanRoute` rule as Search & Favorites, whether balancing is on or off. */
 export function accountRouteStep<T extends ModelRouteSource>(
   providers: ReadonlyArray<ServerProvider>,
   session: AccountRouteSession,
-): (route: ModelRoute<T>, candidates: ReadonlyArray<ModelRoute<T>>) => ModelRoute<T> | null {
-  return (route, candidates) => {
-    const selection = { instanceId: route.source.instanceId, model: route.source.slug };
-    const onAccount = (instanceId: string) =>
-      candidates.find(
-        (candidate) =>
-          candidate.source.instanceId === instanceId &&
-          candidate.sources.some((source) => source.slug === selection.model),
-      ) ?? null;
-    const current = session.instanceId;
-    if (current !== null && current !== undefined) {
-      if (current === selection.instanceId) return null;
-      const kept = accountPool(providers, selection).some(
-        (provider) => provider.instanceId === current,
-      )
-        ? onAccount(current)
-        : null;
-      if (kept !== null) return kept;
-    }
-    if (session.balance === false) return null;
-    const active = session.selection;
-    const selected =
-      active?.options?.length &&
-      active.model === selection.model &&
-      onAccount(active.instanceId) &&
-      accountPool(providers, selection).some(
-        (provider) => provider.instanceId === active.instanceId,
-      )
-        ? active
-        : selection;
-    const pick = pickAccountForNewSession(providers, selected, {
-      now: session.now,
-      accepts: (provider) => onAccount(provider.instanceId) !== null,
-    });
-    const instanceId = pick?.instanceId ?? selected.instanceId;
-    return instanceId !== selection.instanceId ? onAccount(instanceId) : null;
+): (
+  route: ModelRoute<T>,
+  candidates: ReadonlyArray<ModelRoute<T>>,
+  allRoutes?: ReadonlyArray<ModelRoute<T>>,
+  preferredInstanceId?: string | null | undefined,
+) => ModelRoute<T> | null {
+  return (route, candidates, allRoutes, preferredInstanceId) => {
+    const key = providerPlanGroupKey(route);
+    const pool = allRoutes ?? candidates;
+    const group = pool.filter((candidate) => providerPlanGroupKey(candidate) === key);
+    if (group.length < 2) return null;
+    const candidateKeys = allRoutes ? new Set(candidates.map((candidate) => candidate.key)) : null;
+    const chosen = pickProviderPlanRoute(
+      group,
+      providers,
+      session,
+      candidateKeys ? (candidate) => candidateKeys.has(candidate.key) : undefined,
+      preferredInstanceId,
+    );
+    return chosen !== null && chosen.key !== route.key ? chosen : null;
   };
 }
 
@@ -126,13 +246,17 @@ export function accountStandings(
   /** For under the account rows of a new chat: "New chats start on Personal: it has …." */
   readonly newChatNote: string | null;
 } {
-  const pick = pickAccountForNewSession(providers, selection, { now, accepts });
+  const pick = pickAccountForNewSession(providers, selection, {
+    now,
+    accepts,
+    preferAsked: false,
+  });
   // The named rows remain available for an intentional change of account and options.
   const rows = selection.options?.length
     ? pickAccountForNewSession(
         providers,
         { instanceId: selection.instanceId, model: selection.model },
-        { now, accepts },
+        { now, accepts, preferAsked: false },
       )
     : pick;
   const why = pick === null ? null : accountPickSummary(pick, nameOf);

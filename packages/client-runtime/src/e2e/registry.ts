@@ -22,8 +22,17 @@ type State =
 interface Entry {
   readonly environmentId: string;
   forgotten?: true;
+  /** `open` names the newest of `live`. */
   state: State;
-  readonly listeners: Map<EncryptedStream, StreamListener>;
+  /**
+   * Every open session, oldest first. A connection check or a route race opens a second
+   * connection beside the live one and drops the one it does not keep.
+   */
+  live: E2eSessionHandle[];
+  readonly listeners: Map<
+    EncryptedStream,
+    { readonly handle: E2eSessionHandle; readonly listener: StreamListener }
+  >;
   readonly waiters: Set<() => void>;
 }
 
@@ -51,6 +60,7 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
       found = {
         environmentId,
         state: { kind: "opening" },
+        live: [],
         listeners: new Map(),
         waiters: new Set(),
       };
@@ -58,16 +68,15 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
     }
     return found;
   };
-  const set = (found: Entry | undefined, state: State) => {
-    if (!found) return;
-    const previous = found.state;
+  const set = (found: Entry, state: State) => {
     found.state = state;
-    if (previous.kind === "open" && (state.kind !== "open" || state.handle !== previous.handle)) {
-      const listeners = [...found.listeners.values()];
-      found.listeners.clear();
-      for (const listener of listeners) listener({ type: "session-ended" });
-    }
     for (const wake of found.waiters) wake();
+  };
+  /** Ends the requests of `sessions`: only a session that is gone ends its own requests. */
+  const endRequests = (found: Entry, sessions: ReadonlyArray<E2eSessionHandle>) => {
+    const ended = [...found.listeners].filter(([, watching]) => sessions.includes(watching.handle));
+    for (const [stream] of ended) found.listeners.delete(stream);
+    for (const [, watching] of ended) watching.listener({ type: "session-ended" });
   };
 
   return {
@@ -81,13 +90,18 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
       if (found.state.kind !== "open") set(found, { kind: "opening" });
       return true;
     },
+    /** A connection opened a session. Sessions already open stay usable until they end. */
     opened(environmentId: string, handle: E2eSessionHandle) {
-      set(entry(environmentId), { kind: "open", handle });
+      const found = entry(environmentId);
+      if (!found) return;
+      if (!found.live.includes(handle)) found.live.push(handle);
+      set(found, { kind: "open", handle });
     },
     /**
      * A connection ended. A blocked error fails waiting requests at once; others keep waiting.
-     * `session` is the one this connection opened, if any: the end of an older or losing
-     * connection never removes a different open session (H4).
+     * `session` is the one this connection opened, if any. Its requests end with it. While
+     * another session is open the environment stays open on that one: neither an older nor a
+     * newer connection ending removes a session that is still live (H4).
      */
     ended(
       environmentId: string,
@@ -95,13 +109,20 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
       session?: E2eSessionHandle,
     ) {
       const found = entry(environmentId);
-      if (found?.state.kind === "open" && found.state.handle !== session) return;
-      set(found, { kind: "ended", error });
+      if (!found) return;
+      if (session !== undefined && found.live.includes(session)) {
+        found.live = found.live.filter((open) => open !== session);
+        endRequests(found, [session]);
+      }
+      const newest = found.live[found.live.length - 1];
+      if (newest === undefined) set(found, { kind: "ended", error });
+      else if (found.state.kind !== "open" || found.state.handle !== newest) {
+        set(found, { kind: "open", handle: newest });
+      }
     },
-    /** Whether `handle` is still the open session for `label`. */
+    /** Whether `handle` is still an open session for `label`. */
     isCurrent(label: string, handle: E2eSessionHandle) {
-      const found = entries.get(label);
-      return found?.state.kind === "open" && found.state.handle === handle;
+      return entries.get(label)?.live.includes(handle) === true;
     },
     /** The environment is gone: its label is free again and waiting requests fail now (L1). */
     forget(environmentId: string) {
@@ -109,15 +130,18 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
       if (found?.environmentId !== environmentId) return;
       entries.delete(pseudoOriginLabel(environmentId));
       found.forgotten = true;
+      const sessions = found.live;
+      found.live = [];
+      endRequests(found, sessions);
       set(found, { kind: "ended", error: undefined });
     },
     dispatch(environmentId: string, event: E2eStreamEvent) {
       const found = entries.get(pseudoOriginLabel(environmentId));
       if (found?.environmentId !== environmentId) return;
-      const listener = found.listeners.get(event.stream);
-      if (!listener) return;
+      const watching = found.listeners.get(event.stream);
+      if (!watching) return;
       if (event.type === "stream-end") found.listeners.delete(event.stream);
-      listener(event);
+      watching.listener(event);
     },
     /** Route a stream's events to `listener` until it ends or its session goes. */
     watch(
@@ -127,17 +151,18 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
       listener: StreamListener,
     ) {
       const found = entries.get(label);
-      if (!found || found.state.kind !== "open" || found.state.handle !== handle) {
+      if (!found || !found.live.includes(handle)) {
         listener({ type: "session-ended" });
         return () => {};
       }
-      found.listeners.set(stream, listener);
+      found.listeners.set(stream, { handle, listener });
       return () => {
-        if (found.listeners.get(stream) === listener) found.listeners.delete(stream);
+        if (found.listeners.get(stream)?.listener === listener) found.listeners.delete(stream);
       };
     },
     /**
-     * The open session for `label`, other than `after` (a session a request already failed on).
+     * The newest open session for `label`, other than `after` (a session a request already
+     * failed on).
      * Waits while opening or reconnecting, up to `SESSION_WAIT_MS` or the signal.
      */
     acquire(
@@ -165,8 +190,9 @@ export function makeE2eSessionRegistry(clock: StreamClock) {
           settle(() => reject(options.signal?.reason ?? new DOMException("Aborted", "AbortError")));
         function check() {
           const state = found!.state;
-          if (state.kind === "open" && state.handle !== options.after) {
-            settle(() => resolve(state.handle));
+          const handle = found!.live.findLast((open) => open !== options.after);
+          if (handle !== undefined) {
+            settle(() => resolve(handle));
           } else if (found!.forgotten) {
             settle(() =>
               reject(new E2eSessionUnavailable("Not connected with end-to-end encryption.")),

@@ -1,5 +1,6 @@
 import { rankSidebarSearchResults, withoutRemovedCheckout } from "./Sidebar.logic";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
+import { ALL_CHATS_TAB } from "@t3tools/client-runtime/state/chat-tabs";
 import * as DateTime from "effect/DateTime";
 import { deriveActiveWorkStartedAt } from "../session-logic.ts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -14,6 +15,7 @@ import {
   buildMultiSelectThreadContextMenuItems,
   createThreadJumpHintVisibilityController,
   deleteSelectedThreadEntries,
+  filterSidebarSearchArchives,
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
   filterSidebarThreads,
@@ -78,6 +80,8 @@ import {
   msUntilQuiet,
   resolveLastActivityAt,
   SIDEBAR_QUIET_AFTER_MS,
+  deriveSidebarThreadCapabilitiesSignature,
+  parseSidebarThreadCapabilities,
 } from "./Sidebar.logic";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -2444,7 +2448,8 @@ describe("navigation after parking a thread", () => {
     ["snooze", null, "2099-01-01T00:00:00.000Z", "thread", true],
     ["snooze", null, null, "thread", false],
     ["snooze", null, "2026-09-12T09:00:00.000Z", "thread", false],
-    ["snooze", null, "2099-01-01T00:00:00.000Z", "thread", false, true],
+    // A chat waiting on the user still moves to Snoozed: snooze only moves it down and mutes it.
+    ["snooze", null, "2099-01-01T00:00:00.000Z", "thread", true, true],
     ["snooze", null, "2099-01-01T00:00:00.000Z", "other-thread", false],
   ] as const)(
     "%s with state %s / %s on %s navigates: %s",
@@ -3044,6 +3049,35 @@ describe("holdSidebarOrder", () => {
   });
 });
 
+it("keeps archived search rows inside the selected machine and All Chats", () => {
+  const mac = EnvironmentId.make("mac");
+  const tower = EnvironmentId.make("tower");
+  const archive = (id: string, environmentId: EnvironmentId) =>
+    makeThreadFixture({
+      environmentId,
+      id: ThreadId.make(id),
+      title: "Release checks",
+      archivedAt: "2026-11-27T12:00:00.000Z",
+    });
+  const inside = archive("release", mac);
+  const otherMachine = archive("release", tower);
+  const live = makeThreadFixture({ environmentId: mac, id: ThreadId.make("live") });
+  const threads = [inside, otherMachine, live];
+  const search = (tab: string, machine: string) =>
+    rankSidebarSearchResults({
+      known: [
+        ...filterSidebarSearchArchives(threads, tab, machine, (thread) => thread.environmentId),
+        live,
+      ],
+      matches: [],
+      query: "release checks",
+    });
+  expect(search(ALL_CHATS_TAB, mac)).toEqual([inside]);
+  expect(search(ALL_CHATS_TAB, tower)).toEqual([otherMachine]);
+  expect(search(ALL_CHATS_TAB, "all")).toEqual([inside, otherMachine]);
+  expect(search("release", "all")).toEqual([]);
+});
+
 it("merges loaded chats and archived matches by topic, then by the row activity", () => {
   const chat = (id: string, title: string, latestUserMessageAt: string, worktreePath?: string) => ({
     environmentId: localEnvironmentId,
@@ -3086,6 +3120,52 @@ it("merges loaded chats and archived matches by topic, then by the row activity"
     "pinned-old-title",
     "newer-mention",
     "archived-mention",
+  ]);
+});
+
+it("keeps title relevance when merging loaded chats and archived search hits", () => {
+  const known = [
+    {
+      id: ThreadId.make("mention"),
+      title: "SSHCode megathread",
+      activityAt: "2026-12-02T12:00:00.000Z",
+      matchStrength: 1,
+    },
+    {
+      id: ThreadId.make("wanted"),
+      title: "Find the Prompt for Bhbench",
+      activityAt: "2026-11-25T12:00:00.000Z",
+      matchStrength: 3,
+    },
+  ].map((chat) => ({
+    ...chat,
+    environmentId: localEnvironmentId,
+    createdAt: chat.activityAt,
+    updatedAt: chat.activityAt,
+  }));
+  const matches = [
+    ...known.map((chat) => ({ ...chat, threadId: chat.id })),
+    {
+      environmentId: localEnvironmentId,
+      threadId: ThreadId.make("archived"),
+      title: "AI Tracker Bot megathread",
+      archived: true,
+      matchStrength: 0,
+      activityAt: "2026-12-01T12:00:00.000Z",
+    },
+  ].map((chat) => ({
+    ...chat,
+    projectId: ProjectId.make("p"),
+    source: "assistant" as const,
+    snippet: "Black hole prompt",
+    messageCreatedAt: null,
+    about: false,
+  }));
+  const result = rankSidebarSearchResults({ query: "find black hole prompt", known, matches });
+  expect(result.map(({ title }) => title)).toEqual([
+    "Find the Prompt for Bhbench",
+    "SSHCode megathread",
+    "AI Tracker Bot megathread",
   ]);
 });
 
@@ -3153,5 +3233,34 @@ describe("quiet turns", () => {
     expect(msUntilQuiet(last, last + SIDEBAR_QUIET_AFTER_MS - 1)).toBe(1);
     expect(msUntilQuiet(last, last + SIDEBAR_QUIET_AFTER_MS)).toBe(0);
     expect(msUntilQuiet(last, last + SIDEBAR_QUIET_AFTER_MS * 4)).toBe(0);
+  });
+});
+
+describe("sidebar thread capabilities signature", () => {
+  it("retains capabilities for environment IDs containing newlines or tabs", () => {
+    const newlineEnv = EnvironmentId.make("custom\nmac");
+    const tabEnv = EnvironmentId.make("custom\ttower");
+    const capabilities = {
+      threadSettlement: true,
+      threadSnooze: true,
+      threadActiveReorder: true,
+      threadPinning: true,
+      threadPinReorder: true,
+    };
+    const partial = {
+      threadSettlement: false,
+      threadSnooze: true,
+      threadActiveReorder: false,
+      threadPinning: true,
+      threadPinReorder: false,
+    };
+    const serverConfigs = new Map([
+      [newlineEnv, { environment: { capabilities } }],
+      [tabEnv, { environment: { capabilities: partial } }],
+    ]);
+    const signature = deriveSidebarThreadCapabilitiesSignature(serverConfigs);
+    const parsed = parseSidebarThreadCapabilities(signature);
+    expect(parsed.get(newlineEnv)).toEqual(capabilities);
+    expect(parsed.get(tabEnv)).toEqual(partial);
   });
 });

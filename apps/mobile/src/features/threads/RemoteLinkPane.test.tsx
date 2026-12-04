@@ -16,20 +16,23 @@ const harness = vi.hoisted(() => ({
         choices?: ReadonlyArray<{ text: string; onPress?: () => void }>,
       ) => void
     >(),
-  guestSharing: true as boolean | undefined,
   invites: "ok" as "ok" | "no-guest-address" | "encryption-required" | undefined,
   remote: vi.fn(async (value: { input: { action: string } }) => ({
     _tag: "Success" as const,
-    value:
-      value.input.action === "create-invite"
-        ? {
-            linkId: "remote-link",
-            inviteUrl: "sshcode-link://invite/secret",
-            inviteExpiresAt: "2026-11-30T20:00:00Z",
-          }
-        : value.input.action === "paste-invite"
-          ? { matchCode: "4821" }
-          : {},
+    value: (value.input.action === "create-invite"
+      ? {
+          linkId: "remote-link",
+          inviteUrl: "sshcode-link://invite/secret",
+          inviteExpiresAt: "2026-11-30T20:00:00Z",
+        }
+      : value.input.action === "paste-invite"
+        ? { matchCode: "4821" }
+        : {}) as {
+      linkId?: string;
+      inviteUrl?: string;
+      inviteExpiresAt?: string;
+      matchCode?: string;
+    },
   })),
 }));
 
@@ -108,7 +111,6 @@ vi.mock("../../state/entities", () => ({
   useEnvironmentServerConfig: () => ({
     environment: {
       capabilities: {
-        ...(harness.guestSharing === undefined ? {} : { guestSharing: harness.guestSharing }),
         threadLinksRemote: true,
         ...(harness.invites === undefined ? {} : { threadLinksRemoteInvites: harness.invites }),
         threadLinks: true,
@@ -159,7 +161,6 @@ afterEach(() => {
   harness.writing = false;
   harness.thread = null;
   harness.alert.mockClear();
-  harness.guestSharing = true;
   harness.invites = "ok";
   harness.remote.mockClear();
   vi.unstubAllGlobals();
@@ -169,7 +170,7 @@ it("hides invite creation without a guest address and explains what to do", () =
   harness.invites = "no-guest-address";
   act(() => root.render(<RemoteLinkPane source={source} />));
   expect(host.textContent).toContain(
-    "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.",
+    "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below.",
   );
   expect(
     [...host.querySelectorAll("button")].some((button) => button.textContent === "Create invite"),
@@ -243,11 +244,12 @@ it("waits for the phone confirmation before enabling writing in link settings", 
   );
 });
 
-it("shows the public-address line without Create invite on a dialer-only server and keeps paste", () => {
-  harness.guestSharing = undefined;
+it("shows the T3 Connect line without Create invite on a dialer-only server and keeps paste", () => {
   harness.invites = "no-guest-address";
   act(() => root.render(<RemoteLinkPane source={source} />));
-  expect(host.textContent).toContain("To invite someone, use a computer with a public address.");
+  expect(host.textContent).toContain(
+    "Sign in to T3 Connect in Settings › Connections to create invites here.",
+  );
   expect(
     [...host.querySelectorAll("button")].some((button) => button.textContent === "Create invite"),
   ).toBe(false);
@@ -307,4 +309,30 @@ it("shows the exact paste-success match-code state", async () => {
   );
   expect(host.textContent).toContain("Waiting for approval. Match code 4821");
   expect(host.textContent).toContain("Tell the other person this code.");
+});
+
+it("shows the match code once an older host sends it on the link", async () => {
+  harness.remote.mockResolvedValueOnce({ _tag: "Success", value: { linkId: "remote-link" } });
+  act(() => root.render(<RemoteLinkPane source={source} />));
+  const input = host.querySelector("input") as HTMLInputElement;
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  act(() => {
+    setValue?.call(input, "sshcode-link://invite/other");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const link = [...host.querySelectorAll("button")].find((button) => button.textContent === "Link");
+  await act(async () => link?.click());
+  expect(host.textContent).toContain("Waiting for approval. Match code …");
+  const live = {
+    ...source,
+    threadLinks: [
+      {
+        id: "remote-link",
+        memberIds: [source.id],
+        remote: { state: "pending", role: "dialer", peerName: "", matchCode: "7319" },
+      },
+    ],
+  } as unknown as EnvironmentThreadShell;
+  act(() => root.render(<RemoteLinkPane source={live} />));
+  expect(host.textContent).toContain("Waiting for approval. Match code 7319");
 });

@@ -8,9 +8,9 @@ import { act, useLayoutEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { useUsage, type EnvironmentUsageStatus, type UsageView } from "./usage";
+import { reuseUsageStatuses, useUsage, type EnvironmentUsageStatus, type UsageView } from "./usage";
 
-const testState = vi.hoisted(() => ({ environments: [] as EnvironmentUsageStatus[] }));
+const testState = vi.hoisted(() => ({ environments: [] as readonly EnvironmentUsageStatus[] }));
 vi.mock("@effect/atom-react", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@effect/atom-react")>()),
   useAtomValue: () => testState.environments,
@@ -124,6 +124,23 @@ afterEach(async () => {
 });
 
 describe("usage environment selection", () => {
+  it("keeps the merged totals through a quota-only refresh and publishes usage changes", async () => {
+    const previous = testState.environments;
+    const merged = latest.merged;
+    const refreshed = previous.map((entry) => ({ ...entry }));
+    const unchanged = reuseUsageStatuses(previous, refreshed);
+    expect(unchanged).toBe(previous);
+    testState.environments = unchanged;
+    await act(() => renderer?.update(<Probe selected={null} />));
+    expect(latest.merged).toBe(merged);
+
+    const answered = [environment("a", 45), ...previous.slice(1)];
+    testState.environments = reuseUsageStatuses(previous, answered);
+    await act(() => renderer?.update(<Probe selected={null} />));
+    expect(latest.merged.costUsd).toBe(65);
+    expect(latest.merged).not.toBe(merged);
+  });
+
   it("starts with all environments and adds results as they arrive", async () => {
     expect(latest.merged.costUsd).toBe(30);
     expect(latest.isPending).toBe(false);

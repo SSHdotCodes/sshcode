@@ -5614,6 +5614,66 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect("keeps Claude’s synthetic API error out of assistant replies", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-claude-certificate"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      const reason = "Unable to connect to API: SSL certificate hostname mismatch";
+      const result = `API Error: ${reason}`;
+      const uuid = "00000000-0000-4000-8000-000000000663";
+      yield* Queue.offerAll(harness.sdkMessages, [
+        makeAssistantTextFrame({ uuid: "00000000-0000-4000-8000-000000000664", text: "Working." }),
+        claudeSdkFrame({
+          type: "assistant",
+          uuid,
+          parent_tool_use_id: null,
+          session_id: WAKE_NATIVE_SESSION,
+          error: "server_error",
+          is_api_error_message: true,
+          message: {
+            id: uuid,
+            model: "<synthetic>",
+            role: "assistant",
+            type: "message",
+            content: [{ type: "text", text: result }],
+          },
+        }),
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000665",
+          result,
+          isError: true,
+          terminalReason: "api_error",
+        }),
+      ]);
+      const terminal = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(terminal.status, "failed");
+      if (terminal.status !== "failed") return;
+      assert.equal(terminal.failure.message, reason);
+      assert.isTrue(terminal.failure.retryable);
+      assert.deepEqual(
+        harness.events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "assistant_message"
+            ? [event.turnItem.text]
+            : [],
+        ),
+        ["Working."],
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+      ),
+    ),
+  );
+
   it.effect("shows a 403 permission error instead of the login hint", () =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -9239,48 +9299,53 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("fails a turn still retrying after the ten-minute retry budget", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeWakeHarness;
-      yield* harness.runtime.startTurn(
-        makeClaudeTestTurnInput({
-          threadId: harness.threadId,
-          providerThread: harness.providerThread,
-          now: yield* DateTime.now,
-          attemptId: RunAttemptId.make("attempt-claude-retry-budget"),
-          text: "keep trying",
-          attachments: [],
-        }),
-      );
-      // Each attempt hangs for minutes before the CLI retries, so silence never lasts long.
-      for (let attempt = 1; attempt <= 6; attempt += 1) {
-        yield* harness.offerAndWait(
-          claudeSdkFrame({
-            type: "system",
-            subtype: "api_retry",
-            attempt,
-            max_retries: 10,
-            retry_delay_ms: 1_500,
-            error_status: 529,
-            error: "overloaded",
-            uuid: `00000000-0000-4000-8000-00000000021${attempt}`,
-            session_id: WAKE_NATIVE_SESSION,
+  it.effect(
+    "keeps an actively retrying Claude turn and fails it after ten minutes of silence",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: (messages) => Queue.shutdown(messages).pipe(Effect.asVoid),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-retry-budget"),
+            text: "keep trying",
+            attachments: [],
           }),
         );
-        if (attempt < 6) yield* settleClock("110 seconds");
-      }
-      assert.lengthOf(harness.terminalEvents(), 0);
-      yield* settleClock("2 minutes");
-      yield* settleClock("1 minute");
-      const [terminal] = harness.terminalEvents();
-      assert.equal(terminal?.status, "failed");
-      assert.equal(terminal?.failure?.retryable, false);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        // Each attempt hangs for minutes before the CLI retries, so silence never lasts long.
+        for (let attempt = 1; attempt <= 6; attempt += 1) {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              type: "system",
+              subtype: "api_retry",
+              attempt,
+              max_retries: 10,
+              retry_delay_ms: 1_500,
+              error_status: 529,
+              error: "overloaded",
+              uuid: `00000000-0000-4000-8000-00000000021${attempt}`,
+              session_id: WAKE_NATIVE_SESSION,
+            }),
+          );
+          if (attempt < 6) yield* settleClock("110 seconds");
+        }
+        assert.lengthOf(harness.terminalEvents(), 0);
+        yield* settleClock("2 minutes");
+        assert.lengthOf(harness.terminalEvents(), 0);
+        yield* TestClock.adjust("8 minutes");
+        const terminal = yield* Queue.take(harness.terminalReceipts);
+        assert.equal(terminal.status, "failed");
+        if (terminal.status === "failed") assert.equal(terminal.failure.retryable, false);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, NodeServices.layer),
+        ),
       ),
-    ),
   );
 
   it.effect("offers a later wake after an earlier wake's continuation dispatch failed", () =>

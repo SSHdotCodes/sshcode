@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const MonitorStartInput = Schema.Struct({
   command: TrimmedNonEmptyString.check(Schema.isMaxLength(64_000)),
@@ -50,6 +50,8 @@ export const MonitorInfo = Schema.Struct({
   logPath: Schema.optional(Schema.String),
   restartable: Schema.optional(Schema.Boolean),
   silenceMs: Schema.optional(Schema.NullOr(Schema.Number)),
+  lastEventAt: Schema.optional(IsoDateTime),
+  lastEventSummary: Schema.optional(TrimmedNonEmptyString),
   /** Bounded recent stdout/stderr, available without waking the agent. */
   output: Schema.optional(Schema.String),
 });

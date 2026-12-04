@@ -6,7 +6,8 @@ import {
   ProviderInstanceId,
   RunId,
   type RuntimeMode,
-  type ThreadId,
+  ThreadId,
+  CommandId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -64,6 +65,12 @@ export const liveThreadShell = (
   };
 };
 
+export const testThreadLink = (threadId: ThreadId) => ({
+  id: CommandId.make("fixture-link"),
+  anchorThreadId: threadId,
+  memberIds: [threadId, ThreadId.make("fixture-peer")],
+});
+
 /**
  * `ThreadManagementService` that answers only the access gate's lookups,
  * every thread a live full-access one. For tests of a tool rather than of who
@@ -71,6 +78,7 @@ export const liveThreadShell = (
  */
 export const liveThreadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
   getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
+  mayHaveThreadLink: () => Effect.succeed(false),
   // A waiting tool watches its caller for a steer; nobody steers in these tests.
   getThreadEventSequence: () => Effect.succeed(0),
   streamStoredEventsFrom: () => Stream.never,

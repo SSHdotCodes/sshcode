@@ -576,12 +576,16 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
       // macOS hands the default browser every web link.
       assert.strictEqual(open("https://example.com/page"), 1);
       assert.strictEqual(open("http://localhost:3000/"), 1);
-      // Prompt and thread links ride the same queue; the renderer routes them in the app.
-      assert.strictEqual(open(promptLinkDeepLink("/new?prompt=hi")), 1);
+      // Prompt, thread, and remote link invite links ride the same queue; the renderer routes
+      // or pre-fills them in memory (never auto-accepting link invites).
+      assert.strictEqual(open("sshcode://new?prompt=hi"), 1);
       assert.strictEqual(open("sshcode://threads/env-1/thread-1"), 1);
-      // Anything else is not a web page; Electron keeps its own handling.
+      assert.strictEqual(open("sshcode://link/box.example.dev#v=1&s=ABCDEFGHJKLM"), 1);
+      // Anything else (including a link invite carrying the secret in the query string) is rejected.
       assert.strictEqual(open("mailto:hello@example.com"), 0);
       assert.strictEqual(open("sshcode://somewhere-else"), 0);
+      assert.strictEqual(open("sshcode://link/box.example.dev?v=1&s=LEAKED"), 0);
+      assert.strictEqual(open("sshcode://link/box.example.dev"), 0);
       assert.strictEqual(open("t3code://new?prompt=hi"), 0);
       yield* Effect.yieldNow;
       assert.deepStrictEqual(received, [
@@ -589,10 +593,48 @@ it.effect("hands web and app links to the renderer and leaves other links alone"
         "http://localhost:3000/",
         "sshcode://new?prompt=hi",
         "sshcode://threads/env-1/thread-1",
+        "sshcode://link/box.example.dev#v=1&s=ABCDEFGHJKLM",
       ]);
     }).pipe(
       Effect.provide(layerDesktopClerk(true, [], "darwin")),
       Effect.provideService(HostProcess.Arguments, ["t3"]),
+      Effect.provideService(ElectronApp.ElectronApp, electronApp),
+      Effect.provideService(
+        ElectronWindow.ElectronWindow,
+        {} as ElectronWindow.ElectronWindow["Service"],
+      ),
+      Effect.provideService(DesktopWindow.DesktopWindow, ignoreDesktopWindow),
+      Effect.provide(DesktopState.layer),
+      Effect.provideService(
+        DesktopWebLinks.DesktopWebLinks,
+        DesktopWebLinks.DesktopWebLinks.of({
+          receive: (url) => Effect.sync(() => void received.push(url)),
+          setRendererReady: () => Effect.void,
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("scrubs cold-launch remote link invite secret from process arguments after handoff", () =>
+  Effect.gen(function* () {
+    storageMock.mockReturnValue(storageAdapter);
+    createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
+    const electronApp = {
+      whenReady: Effect.void,
+      on: () => Effect.void,
+    } as unknown as ElectronApp.ElectronApp["Service"];
+    const launchArgs = ["t3", "sshcode://link/box.example.dev#v=1&s=COLDSECRET123"];
+    const received: Array<string> = [];
+    yield* Effect.gen(function* () {
+      const clerk = yield* DesktopClerk.DesktopClerk;
+      yield* clerk.configure;
+      yield* Effect.yieldNow;
+      assert.deepStrictEqual(received, ["sshcode://link/box.example.dev#v=1&s=COLDSECRET123"]);
+      assert.deepStrictEqual(launchArgs, ["t3", "sshcode://link/box.example.dev#<redacted>"]);
+    }).pipe(
+      Effect.provide(layerDesktopClerk(true, [], "linux")),
+      Effect.provideService(HostProcess.Arguments, launchArgs),
       Effect.provideService(ElectronApp.ElectronApp, electronApp),
       Effect.provideService(
         ElectronWindow.ElectronWindow,

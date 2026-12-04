@@ -11,6 +11,10 @@
       "types": "./src/guestPrompt.ts",
       "import": "./src/guestPrompt.ts"
     },
+    "./linkInviteDeepLink": {
+      "types": "./src/linkInviteDeepLink.ts",
+      "import": "./src/linkInviteDeepLink.ts"
+    },
     "./messagePreview": {
       "types": "./src/messagePreview.ts",
       "import": "./src/messagePreview.ts"
@@ -110,6 +114,10 @@
     "./e2e/primitives": {
       "types": "./src/e2e/primitives.ts",
       "import": "./src/e2e/primitives.ts"
+    },
+    "./e2e/kem": {
+      "types": "./src/e2e/kem.ts",
+      "import": "./src/e2e/kem.ts"
     },
     "./e2e/node": {
       "types": "./src/e2e/node.ts",
@@ -787,6 +795,7 @@
   "dependencies": {
     "@noble/curves": "catalog:",
     "@noble/hashes": "catalog:",
+    "@noble/post-quantum": "catalog:",
     "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
     "jose": "catalog:",

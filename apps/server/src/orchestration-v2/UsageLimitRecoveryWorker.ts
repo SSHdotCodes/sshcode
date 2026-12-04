@@ -52,12 +52,7 @@ export function limitRecoveryCommand(
       },
     };
   }
-  if (
-    !recovery.autoResume ||
-    resetMs > nowMs ||
-    (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
-  )
-    return null;
+  if (!recovery.autoResume || resetMs > nowMs) return null;
   const deliveryIdentity = `${identity}:${recovery.requestId ?? "legacy"}`;
   return {
     type: "message.dispatch",
@@ -68,7 +63,7 @@ export function limitRecoveryCommand(
     ...(recovery.requestId === undefined
       ? {}
       : { usageLimitRecoveryRequestId: recovery.requestId }),
-    text: "Continue where you left off.",
+    text: "Your usage limit has reset. Continue the task from where it stopped; this is not a request for a status update.",
     attachments: [],
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",

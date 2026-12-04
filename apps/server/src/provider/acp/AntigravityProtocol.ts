@@ -904,11 +904,13 @@ function verificationFailure(error: NonNullable<EffectAcpSchema.PromptResponse["
     const decoded = decodeVerificationDetail(detail);
     if (Option.isNone(decoded)) continue;
     const url = decoded.value.metadata?.validation_url;
+    const message = "Verify your Google account, then retry this turn.";
     return {
       ...makeProviderFailure({
         class: "permission_error",
         code: "VALIDATION_REQUIRED",
-        message: "Verify your Google account, then retry this turn.",
+        message,
+        summary: message,
         retryable: false,
       }),
       ...(isGoogleAccountVerificationUrl(url) ? { verificationUrl: url } : {}),

@@ -16,6 +16,7 @@ import {
 } from "./model.ts";
 import {
   connectionCatalogDisplayUrl,
+  connectionEncryptionText,
   environmentMcpUrl,
   connectionStatusText,
   connectionWorkStatus,
@@ -262,6 +263,49 @@ describe("connection presentation", () => {
       error: null,
       traceId: null,
     });
+  });
+
+  it("says whether a live T3 Connect connection is encrypted, and offers the choice it failed for", () => {
+    // Bug covered: nothing in the app told an encrypted connection from a plaintext one.
+    const connected = (encryption?: SupervisorConnectionState["encryption"]) =>
+      presentEnvironmentConnection(
+        supervisorState({
+          phase: "connected",
+          stage: null,
+          generation: 1,
+          ...(encryption === undefined ? {} : { encryption }),
+        }),
+      );
+    expect(connected("end-to-end")).toMatchObject({ phase: "connected", encryption: "end-to-end" });
+    expect(connectionEncryptionText(connected("end-to-end"))).toBe("Encrypted");
+    expect(connectionEncryptionText(connected("none"))).toBe("Not encrypted");
+    expect(connectionEncryptionText(connected("none-chosen"))).toBe("Not encrypted");
+    // A LAN, tailnet, SSH or local route: nobody else carries it, and nothing is said.
+    expect(connectionEncryptionText(connected())).toBeNull();
+    // The status words themselves stay as they were.
+    expect(connectionStatusText(connected("none"))).toBe("Connected");
+
+    const refused = new ConnectionTransientError({
+      reason: "transport",
+      detail: "Can't make an encrypted connection to Studio.",
+      plaintextOffer: true,
+    });
+    expect(
+      presentEnvironmentConnection(
+        supervisorState({ phase: "backoff", stage: null, attempt: 2, lastFailure: refused }),
+      ),
+    ).toMatchObject({ phase: "reconnecting", plaintextOffer: true, error: refused.detail });
+    // An ordinary failure offers nothing.
+    expect(
+      presentEnvironmentConnection(
+        supervisorState({
+          phase: "backoff",
+          stage: null,
+          attempt: 2,
+          lastFailure: new ConnectionTransientError({ reason: "network", detail: "Offline." }),
+        }),
+      ).plaintextOffer,
+    ).toBeUndefined();
   });
 
   it("preserves an explicitly available environment while offline", () => {

@@ -2,6 +2,7 @@ import {
   type PendingSubagentRequest,
   presentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { pendingSubagentRequestsByThread } from "@t3tools/client-runtime/state/threads";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate, useParams } from "@tanstack/react-router";
@@ -163,12 +164,15 @@ function EnvironmentNotifications({
     strict: false,
   });
   const previous = useRef(new Map<ThreadId, NotificationState>());
+  const reconnecting = useRef(false);
 
   useEffect(() => {
     if (threads === null) {
-      previous.current.clear();
+      reconnecting.current = true;
       return;
     }
+    const resumed = reconnecting.current;
+    reconnecting.current = false;
     const next = new Map<ThreadId, NotificationState>();
     const activeRef =
       activeEnvironmentId && activeThreadId
@@ -190,7 +194,13 @@ function EnvironmentNotifications({
       ) {
         continue;
       }
-      const prior = previous.current.get(rawThread.id);
+      const last = previous.current.get(rawThread.id);
+      // After reconnect, compare only a run we saw in progress. Other rows establish a baseline.
+      const prior =
+        !resumed ||
+        (last?.raw.activeRunId != null && last.raw.activeRunId === rawThread.latestRunId)
+          ? last
+          : undefined;
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;
       // The same object cannot produce a new notification.
       if (prior?.raw === rawThread && prior.subagentRequest === subagentRequest) {
@@ -215,7 +225,13 @@ function EnvironmentNotifications({
           ? completedAt
           : (prior?.completion ?? null);
       next.set(thread.id, { raw: rawThread, subagentRequest, attention, completion });
-      if (!prior || thread.archivedAt !== null) continue;
+      // A snoozed chat keeps working but stays quiet until its wake time.
+      if (
+        !prior ||
+        thread.archivedAt !== null ||
+        effectiveSnoozed(thread, { now: new Date().toISOString() })
+      )
+        continue;
       const kind =
         attention && attention !== prior.attention
           ? "input"

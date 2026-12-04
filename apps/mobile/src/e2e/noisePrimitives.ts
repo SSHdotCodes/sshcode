@@ -4,6 +4,7 @@ import {
   TAG_BYTES,
   type NoisePrimitives,
 } from "@t3tools/shared/e2e/primitives";
+import { nobleMlKem768 } from "@t3tools/shared/e2e/kem";
 import * as Base64 from "effect/encoding/Base64";
 
 interface NativeAesKey {
@@ -44,6 +45,7 @@ export function expoNoisePrimitives(
   return {
     ...noblePrimitives,
     randomBytes,
+    kem: nobleMlKem768(randomBytes),
     importAeadKey: checkedAeadKeyImporter(async (raw) => {
       const key = await aes.EncryptionKey.import(raw);
       return {

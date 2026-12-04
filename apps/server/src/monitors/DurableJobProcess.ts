@@ -88,7 +88,13 @@ const make = Effect.gen(function* () {
     io(operation, async () => {
       if (platform === "linux") {
         const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
-          if (error instanceof Error && "code" in error && error.code === "ENOENT") return "";
+          // The process can disappear either before opening stat or during the read.
+          if (
+            error instanceof Error &&
+            "code" in error &&
+            (error.code === "ENOENT" || error.code === "ESRCH")
+          )
+            return "";
           throw error;
         });
         const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");

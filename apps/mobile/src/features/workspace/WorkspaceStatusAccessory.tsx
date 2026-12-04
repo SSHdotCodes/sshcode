@@ -12,7 +12,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import * as Haptics from "expo-haptics";
 import { AsyncResult } from "effect/reactivity";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -47,23 +47,12 @@ import {
 } from "../../lib/statusAccessoryItems";
 import type { ConnectionSummary } from "./statusAccessory";
 import { useConnectionAccessoryStatus } from "./useConnectionAccessoryStatus";
+import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
 
 const CAPSULE_HEIGHT = 44;
 const ITEM_GAP = 16;
 const CAPSULE_PADDING = 16;
 const RING_SIZE = 24;
-const MINUTE = 60_000;
-
-/** Re-reads the clock once a minute while a countdown is on screen. */
-function useMinuteClock(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    const interval = setInterval(() => setNow(Date.now()), MINUTE);
-    return () => clearInterval(interval);
-  }, [active]);
-  return now;
-}
 
 function LimitRing(props: { readonly limits: ProviderLimits }) {
   const { tightest, driver, pool } = props.limits;
@@ -89,17 +78,21 @@ function LimitRing(props: { readonly limits: ProviderLimits }) {
           strokeWidth={stroke}
           fill="none"
         />
-        <Circle
-          cx={RING_SIZE / 2}
-          cy={RING_SIZE / 2}
-          r={radius}
-          stroke={LIMIT_TONE_COLOR[limitTone(used)]}
-          strokeWidth={stroke}
-          strokeLinecap="round"
-          strokeDasharray={`${(used / 100) * circumference} ${circumference}`}
-          fill="none"
-          transform={`rotate(-90 ${RING_SIZE / 2} ${RING_SIZE / 2})`}
-        />
+        {used > 0 ? (
+          <Circle
+            cx={RING_SIZE / 2}
+            cy={RING_SIZE / 2}
+            r={radius}
+            stroke={LIMIT_TONE_COLOR[limitTone(used)]}
+            strokeWidth={stroke}
+            strokeLinecap="round"
+            strokeDasharray={
+              used < 100 ? `${(used / 100) * circumference} ${circumference}` : undefined
+            }
+            fill="none"
+            transform={`rotate(-90 ${RING_SIZE / 2} ${RING_SIZE / 2})`}
+          />
+        ) : null}
       </Svg>
       <View style={StyleSheet.absoluteFill} className="items-center justify-center">
         <ProviderIcon provider={driver} iconUrl={limitPoolIconUrl(pool)} size={11} />
@@ -177,7 +170,9 @@ export function WorkspaceStatusAccessory(props: {
   const threads = useWithoutBotThreads(useNavigationThreadShells());
   const previewCounts = useAtomValue(shellPreviewPresentation.countsAtom);
   // The rings pool windows by the minute too, so they share the countdown's clock.
-  const now = useMinuteClock(statusAccessoryItemsNeedClock(items));
+  const now = useVisibleMinuteClock(
+    !props.hidden && visible && statusAccessoryItemsNeedClock(items),
+  );
 
   // Hours each plan's chats and subagents ran this past week, as their servers count them.
   const recentUse = useMemo(() => recentUseBySource(presentations), [presentations]);

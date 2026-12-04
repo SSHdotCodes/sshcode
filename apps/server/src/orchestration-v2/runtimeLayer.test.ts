@@ -1018,18 +1018,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       supportsActiveSteering: true,
       interruptsTools: false,
       subagentQuestion: false,
+      secretAnswer: false,
     },
     {
       name: "queued delivery",
       supportsActiveSteering: false,
       interruptsTools: false,
       subagentQuestion: false,
+      secretAnswer: false,
     },
     {
       name: "non-interrupting delivery",
       supportsActiveSteering: true,
       interruptsTools: true,
       subagentQuestion: false,
+      secretAnswer: false,
     },
     // A parent keeps working while its subagents run, so a subagent's
     // question has to reach it mid-turn like a monitor update.
@@ -1038,16 +1041,41 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       supportsActiveSteering: true,
       interruptsTools: false,
       subagentQuestion: true,
+      secretAnswer: false,
     },
     {
       name: "a subagent question queued",
       supportsActiveSteering: false,
       interruptsTools: false,
       subagentQuestion: true,
+      secretAnswer: false,
+    },
+    // A secret the user saved mid-turn reaches the asking agent as a steer,
+    // not as a queued turn after it.
+    {
+      name: "a secret answer steered",
+      supportsActiveSteering: true,
+      interruptsTools: false,
+      subagentQuestion: false,
+      secretAnswer: true,
+    },
+    {
+      name: "a secret answer queued",
+      supportsActiveSteering: false,
+      interruptsTools: false,
+      subagentQuestion: false,
+      secretAnswer: true,
+    },
+    {
+      name: "a secret answer queued when steering interrupts tools",
+      supportsActiveSteering: true,
+      interruptsTools: true,
+      subagentQuestion: false,
+      secretAnswer: true,
     },
   ])(
     "delivers monitor notifications with $name",
-    ({ name, supportsActiveSteering, interruptsTools, subagentQuestion }) =>
+    ({ name, supportsActiveSteering, interruptsTools, subagentQuestion, secretAnswer }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const sink = yield* EventSink.EventSinkV2;
@@ -1185,31 +1213,42 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           assert.deepEqual(yield* outbox.listByCommandId(noticeId), []);
           assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
         }
-        const commandId = CommandId.make(`${key}:update`);
-        const messageId = MessageId.make(`${key}:update`);
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
+        const commandId = CommandId.make(
+          secretAnswer ? `server:secret-request-answer:${key}` : `${key}:update`,
+        );
+        const messageId = MessageId.make(
+          secretAnswer ? `message:secret-request-answer:${key}` : `${key}:update`,
+        );
+        const answer = {
+          type: "message.dispatch" as const,
           commandId,
           threadId,
           messageId,
-          text: "Build: ready",
+          text: secretAnswer
+            ? 'The user saved "API key". secretRef: secret-ref:fakefakefakefakefakefakefakefake'
+            : "Build: ready",
           notification: {
-            source: subagentQuestion
-              ? {
-                  kind: "delegated_task",
-                  taskIds: [NodeId.make(`${key}:task`)],
-                  childThreadId: ThreadId.make(`${key}:child`),
-                }
-              : { kind: "monitor" },
-            outcome: "updated",
-            summary: "Build: output",
+            source: secretAnswer
+              ? { kind: "system" as const }
+              : subagentQuestion
+                ? {
+                    kind: "delegated_task" as const,
+                    taskIds: [NodeId.make(`${key}:task`)],
+                    childThreadId: ThreadId.make(`${key}:child`),
+                  }
+                : { kind: "monitor" as const },
+            outcome: secretAnswer ? ("completed" as const) : ("updated" as const),
+            summary: secretAnswer ? 'The user saved "API key".' : "Build: output",
             detail: "ready",
           },
           attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
-        });
+          dispatchMode: { type: "queue_after_active" as const },
+          createdBy: "agent" as const,
+          creationSource: "server" as const,
+        };
+        yield* orchestrator.dispatch(answer);
+        // A replay after process loss reuses the stable identity and delivers once.
+        if (secretAnswer) yield* orchestrator.dispatch(answer);
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.lengthOf(after.runs, steers ? 1 : 2);
         assert.equal(
@@ -1223,6 +1262,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           ),
           steers,
         );
+        if (secretAnswer) {
+          assert.equal(after.messages.filter((message) => message.id === messageId).length, 1);
+          assert.equal(
+            (yield* outbox.listByCommandId(commandId)).filter(
+              (effect) => effect.request.type === "provider-turn.steer",
+            ).length,
+            steers ? 1 : 0,
+          );
+        }
         if (steers) {
           assert.isTrue(
             after.turnItems.some((item) => item.type === "notification" && item.detail === "ready"),
@@ -4305,7 +4353,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect(
-    "admits restart continuations once and rejects stale delivery after putting a chat away",
+    "admits restart continuations once, also while snoozed, and rejects them after settling",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4375,27 +4423,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           dispatchMode: { type: "start_immediately" as const },
           restartContinuationOfRunId: original.id,
         };
-        // Snooze commits after the recovery worker selected the source run.
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make("restart-snooze"),
-          threadId,
-          snoozedUntil: DateTime.formatIso(DateTime.add(now, { minutes: 10 })),
-        });
-        yield* orchestrator.dispatch({
-          ...command,
-          commandId: CommandId.make("restart-snoozed-delivery"),
-          messageId: MessageId.make("restart-snoozed-delivery"),
-        });
-        const snoozed = yield* orchestrator.getThreadProjection(threadId);
-        assert.lengthOf(snoozed.runs, 1);
-        assert.isNotNull(snoozed.thread.snoozedUntil);
-        yield* orchestrator.dispatch({
-          type: "thread.unsnooze",
-          commandId: CommandId.make("restart-unsnooze"),
-          reason: "user",
-          threadId,
-        });
+        // Settling commits after the recovery worker selected the source run.
         yield* orchestrator.dispatch({
           type: "thread.settle",
           commandId: CommandId.make("restart-settle"),
@@ -4415,11 +4443,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           reason: "user",
           threadId,
         });
+        // Snooze only moves a chat down and mutes it: the continuation runs and the chat stays snoozed.
+        yield* orchestrator.dispatch({
+          type: "thread.snooze",
+          commandId: CommandId.make("restart-snooze"),
+          threadId,
+          snoozedUntil: DateTime.formatIso(DateTime.add(now, { minutes: 10 })),
+        });
         yield* orchestrator.dispatch(command);
         yield* orchestrator.dispatch(command);
         const admitted = yield* orchestrator.getThreadProjection(threadId);
         assert.lengthOf(admitted.runs, 2);
         assert.equal(admitted.runs[1]?.restartContinuationOfRunId, original.id);
+        assert.isNotNull(admitted.thread.snoozedUntil);
         // The timeline shows a work log row; the prompt stays in its detail.
         const continuationItems = admitted.turnItems.filter(
           (item) => item.runId === admitted.runs[1]?.id,
@@ -6321,7 +6357,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("pending provider interruption", (
 
 it.layer(layerTest)("snooze queued runs", (it) => {
   it.effect.each(["notification", "delegated-completion", "user"] as const)(
-    "only user messages block snooze with a held %s run",
+    "snoozes a chat with a held %s run without touching the queue",
     (kind) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -6438,26 +6474,20 @@ it.layer(layerTest)("snooze queued runs", (it) => {
           threadId,
           snoozedUntil,
         });
-        if (kind === "user") {
-          const error = yield* snooze.pipe(Effect.flip);
-          assert.equal(error._tag, "OrchestratorDispatchError");
-          assert.equal(error.cause, `Thread ${threadId} has a queued run and cannot be snoozed.`);
-          assert.isNull((yield* orchestrator.getThreadProjection(threadId)).thread.snoozedUntil);
-        } else {
-          yield* snooze;
-          const snoozed = yield* orchestrator.getThreadProjection(threadId);
-          assert.equal(DateTime.formatIso(snoozed.thread.snoozedUntil!), snoozedUntil);
-          assert.deepEqual(snoozed.runs, beforeSnooze.runs);
-          yield* orchestrator.dispatch({
-            type: "thread.unsnooze",
-            commandId: CommandId.make(`unsnooze:${threadId}`),
-            threadId,
-            reason: "user",
-          });
-          const awake = yield* orchestrator.getThreadProjection(threadId);
-          assert.isNull(awake.thread.snoozedUntil);
-          assert.deepEqual(awake.runs, beforeSnooze.runs);
-        }
+        // Snooze only moves a chat down and mutes it, so queued work never blocks it.
+        yield* snooze;
+        const snoozed = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(DateTime.formatIso(snoozed.thread.snoozedUntil!), snoozedUntil);
+        assert.deepEqual(snoozed.runs, beforeSnooze.runs);
+        yield* orchestrator.dispatch({
+          type: "thread.unsnooze",
+          commandId: CommandId.make(`unsnooze:${threadId}`),
+          threadId,
+          reason: "user",
+        });
+        const awake = yield* orchestrator.getThreadProjection(threadId);
+        assert.isNull(awake.thread.snoozedUntil);
+        assert.deepEqual(awake.runs, beforeSnooze.runs);
       }),
   );
 
@@ -7413,22 +7443,12 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           threadId,
           snoozedUntil: wakeAt,
         });
+        // Snooze only moves a chat down and mutes it: the resume runs once and the snooze stays.
         yield* orchestrator.dispatch(resume!);
-        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
-        yield* TestClock.adjust("1 minute");
-        const current = (yield* orchestrator.getShellSnapshot()).threads.find(
-          (thread) => thread.id === threadId,
-        )!;
-        const freshResume = limitRecoveryCommand(
-          current,
-          true,
-          DateTime.toEpochMillis(yield* DateTime.now),
-        );
-        assert.isNotNull(freshResume);
-        assert.notEqual(freshResume!.commandId, resume!.commandId);
-        yield* orchestrator.dispatch(freshResume!);
-        yield* orchestrator.dispatch(freshResume!);
-        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+        yield* orchestrator.dispatch(resume!);
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(resumed.runs, 2);
+        assert.isNotNull(resumed.thread.snoozedUntil);
       }
       if (scenario === "expired-snooze") {
         const staleSnooze = yield* orchestrator

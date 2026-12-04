@@ -25,6 +25,7 @@ import {
   dedupeShellEnrichment,
   loadShellSnapshotParts,
   omitIdleSubagentShells,
+  projectIdentitiesDigest,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -738,5 +739,56 @@ describe("omitIdleSubagentShells", () => {
         shell: idleChild,
       }),
     ).toMatchObject({ kind: "thread.updated", sequence: 21, thread: { id: idleChild.id } });
+  });
+});
+
+describe("projectIdentitiesDigest", () => {
+  it("is stable across project ordering and changes when repository identity changes", () => {
+    const a = {
+      id: ProjectId.make("project-a"),
+      workspaceRoot: "/repo/a",
+      repositoryIdentity: {
+        canonicalKey: "github.com/org/a",
+        locator: {
+          source: "git-remote" as const,
+          remoteName: "origin",
+          remoteUrl: "https://github.com/org/a.git",
+        },
+        displayName: "org/a",
+      },
+    };
+    const b = {
+      id: ProjectId.make("project-b"),
+      workspaceRoot: "/repo/b",
+      repositoryIdentity: null,
+    };
+    const ab = projectIdentitiesDigest([a, b]);
+    const ba = projectIdentitiesDigest([b, a]);
+    expect(ab).toBe(ba);
+    expect(ab).toHaveLength(16);
+    expect(
+      projectIdentitiesDigest([a, { ...b, repositoryIdentity: a.repositoryIdentity }]),
+    ).not.toBe(ab);
+  });
+
+  it("propagates projectIdentities onto initial and resume snapshot frames", () => {
+    const initial = shellStreamItemsFromInitialSnapshot({
+      snapshot: emptyShellSnapshot,
+      resolvedRepositoryIdentityRoots: [],
+      projectIdentities: "0123456789abcdef",
+    });
+    expect(initial[0]).toMatchObject({
+      kind: "snapshot",
+      projectIdentities: "0123456789abcdef",
+    });
+    const resume = shellStreamItemsFromResumeSnapshot({
+      snapshot: emptyShellSnapshot,
+      resolvedRepositoryIdentityRoots: ["/repo/a"],
+      projectIdentities: "fedcba9876543210",
+    });
+    expect(resume[0]).toMatchObject({
+      kind: "snapshot",
+      projectIdentities: "fedcba9876543210",
+    });
   });
 });

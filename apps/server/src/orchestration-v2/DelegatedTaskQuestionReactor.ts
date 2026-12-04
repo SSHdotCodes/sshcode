@@ -137,6 +137,9 @@ const make = Effect.gen(function* () {
   const handle: DelegatedTaskQuestionReactor["Service"]["handle"] = (event) =>
     Effect.gen(function* () {
       if (event.type === "run.updated") {
+        // Not interrupted, cancelled or rolled back: those are the user's Stop or
+        // rollback, and a question wake would queue a new lead turn right after it.
+        // The question still reaches the lead when its next turn ends.
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
         const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"]);
         if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
@@ -152,9 +155,13 @@ const make = Effect.gen(function* () {
           ) {
             continue;
           }
-          const child = yield* projections.getThreadRecords(task.childThreadId, [
-            "runtimeRequests",
-          ]);
+          const child = yield* projections.getThreadRecords(
+            task.childThreadId,
+            ["runtimeRequests"],
+            {
+              pendingRuntimeRequestsOnly: true,
+            },
+          );
           for (const request of child.runtimeRequests) {
             if (
               request.kind !== "user_input" ||

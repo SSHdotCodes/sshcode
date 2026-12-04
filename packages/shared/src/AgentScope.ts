@@ -45,13 +45,22 @@ export interface AgentScopeShape {
    * Reaps processes left after the owning agent exits, including setsid
    * descendants outside its process group. Preserves systemd OOM diagnosis.
    */
-  readonly stop: (unit: string) => Effect.Effect<void>;
+  readonly stop: (unit: string, exitedBySigkill?: boolean) => Effect.Effect<void>;
   /**
    * Forgets the thread's scope. The session manager calls it before it opens
    * a provider session, so a scope only answers for the session that launched
    * it, even when the next session runs without one (Cursor, OpenCode).
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
+}
+
+/** Effect's Node spawner represents a signal exit as a PlatformError with this native cause. */
+export function agentExitWasSigkill(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.cause instanceof Error &&
+    error.cause.message === "Process interrupted due to receipt of signal: 'SIGKILL'"
+  );
 }
 
 export interface AgentScopeCommand {
@@ -105,7 +114,7 @@ export interface AgentSystemdScope {
   readonly slice: string;
   readonly unit: string;
   readonly runtimeDir: string;
-  /** Extra `systemd-run` options, such as `--property=OOMPolicy=stop`. */
+  /** Extra `systemd-run` options, such as `--property=OOMPolicy=continue`. */
   readonly options: ReadonlyArray<string>;
 }
 

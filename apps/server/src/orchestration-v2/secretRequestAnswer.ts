@@ -1,6 +1,12 @@
 import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts";
 import type { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
 
+/**
+ * The steer upgrade keys on this prefix so no other `system` notice steers.
+ * The id is the command's replay identity, so a replayed dispatch keys the same way.
+ */
+export const SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX = "message:secret-request-answer:";
+
 /** A stable mailbox identity makes a replay after process loss deliver once. */
 export function secretRequestAnswerCommand(
   threadId: ThreadId,

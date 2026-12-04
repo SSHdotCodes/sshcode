@@ -17,6 +17,7 @@ import {
   ServerAuthInvalidCredentialError,
   type ServerAuthInternalError,
 } from "./EnvironmentAuth.ts";
+import { requestOriginUrl } from "../requestOriginUrl.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import { withDpopReplayLock } from "./DpopReplayLock.ts";
 
@@ -61,13 +62,16 @@ export const prepareRequestDpopProof = (input: {
   readonly proof?: string;
   readonly expectedThumbprint?: string;
   readonly expectedAccessToken?: string;
+  /** The end-to-end handshake the proof must name; absent, it must name none. */
+  readonly expectedHandshake?: string;
 }) =>
   Effect.gen(function* () {
     const proof = input.proof ?? input.request.headers.dpop;
-    const url = HttpServerRequest.toURL(input.request);
+    const url = requestOriginUrl(input.request);
     if (Option.isNone(url)) {
       return yield* new ServerAuthInvalidCredentialError({
         diagnostic: "Invalid DPoP request URL.",
+        dpopFailureReason: "request_mismatch",
       });
     }
     const now = yield* DateTime.now;
@@ -78,6 +82,7 @@ export const prepareRequestDpopProof = (input: {
       nowEpochSeconds: Math.floor(now.epochMilliseconds / 1_000),
       ...(input.expectedThumbprint ? { expectedThumbprint: input.expectedThumbprint } : {}),
       ...(input.expectedAccessToken ? { expectedAccessToken: input.expectedAccessToken } : {}),
+      ...(input.expectedHandshake ? { expectedHandshake: input.expectedHandshake } : {}),
     });
     if (!result.ok) {
       yield* Effect.annotateCurrentSpan({
@@ -102,6 +107,7 @@ export const prepareRequestDpopProof = (input: {
     );
     return {
       thumbprint: result.thumbprint,
+      plaintextChosen: result.plaintextChosen,
       recordReplay: recordDpopReplayMarker(secretStore, replayDigest).pipe(
         Effect.catchIf(ServerSecretStore.isSecretStoreError, (error) => {
           const mapped = mapDpopReplayStoreError(error);
@@ -164,7 +170,15 @@ export const recordDpopReplayMarker = (
     yield* replace ? store.set(vacant, value) : store.create(vacant, value);
   }).pipe((task) => withDpopReplayLock(store, task));
 
-export const verifyRequestDpopProof = (input: Parameters<typeof prepareRequestDpopProof>[0]) =>
+/** Verifies and spends a proof; what it says beside its key comes back with the thumbprint. */
+export const verifyRequestDpopProofClaims = (
+  input: Parameters<typeof prepareRequestDpopProof>[0],
+) =>
   prepareRequestDpopProof(input).pipe(
-    Effect.flatMap(({ thumbprint, recordReplay }) => recordReplay.pipe(Effect.as(thumbprint))),
+    Effect.flatMap(({ thumbprint, plaintextChosen, recordReplay }) =>
+      recordReplay.pipe(Effect.as({ thumbprint, plaintextChosen })),
+    ),
   );
+
+export const verifyRequestDpopProof = (input: Parameters<typeof prepareRequestDpopProof>[0]) =>
+  verifyRequestDpopProofClaims(input).pipe(Effect.map((claims) => claims.thumbprint));

@@ -37,9 +37,12 @@ const tlsServernameOption = (host: string): { readonly servername?: string } =>
 const formatUrlHost = (address: string): string =>
   address.includes(":") && !address.startsWith("[") ? `[${address}]` : address;
 
+const LINK_MATCH_CODE_PATTERN = /^\d{4}$/;
+
 const TokenExchangeResponse = Schema.Struct({
   access_token: Schema.String.check(Schema.isPattern(LINK_BEARER_TOKEN_PATTERN)),
   token_type: Schema.String,
+  match_code: Schema.optionalKey(Schema.String),
 });
 const decodeTokenResponse = Schema.decodeUnknownOption(
   Schema.fromJsonString(TokenExchangeResponse),
@@ -297,10 +300,15 @@ export const wrapNodeWebSocket = (
   };
 };
 
+export interface LinkRedeemResult {
+  readonly accessToken: string;
+  readonly matchCode?: string;
+}
+
 export interface LinkDialerTransport {
   readonly redeemInvite: (
     invite: ParsedLinkInvite,
-  ) => Effect.Effect<{ readonly accessToken: string }, LinkDialError>;
+  ) => Effect.Effect<LinkRedeemResult, LinkDialError>;
   readonly openSocket: (
     origin: string,
     token: string,
@@ -366,7 +374,7 @@ export const makeLiveLinkDialerTransport = (
       }).toString();
       const bodyBytes = Buffer.from(body, "utf8");
 
-      return yield* Effect.callback<{ readonly accessToken: string }, LinkDialError>((resume) => {
+      return yield* Effect.callback<LinkRedeemResult, LinkDialError>((resume) => {
         const agent = new NodeHttps.Agent({
           keepAlive: false,
           lookup: createPinnedLookup(addresses),
@@ -376,7 +384,7 @@ export const makeLiveLinkDialerTransport = (
           rejectUnauthorized: options.tls?.rejectUnauthorized ?? true,
         });
         let settled = false;
-        const done = (effect: Effect.Effect<{ readonly accessToken: string }, LinkDialError>) => {
+        const done = (effect: Effect.Effect<LinkRedeemResult, LinkDialError>) => {
           if (settled) return;
           settled = true;
           agent.destroy();
@@ -474,7 +482,17 @@ export const makeLiveLinkDialerTransport = (
               );
               return;
             }
-            done(Effect.succeed({ accessToken: decoded.value.access_token }));
+            const rawMatchCode = decoded.value.match_code;
+            const matchCode =
+              rawMatchCode !== undefined && LINK_MATCH_CODE_PATTERN.test(rawMatchCode)
+                ? rawMatchCode
+                : undefined;
+            done(
+              Effect.succeed({
+                accessToken: decoded.value.access_token,
+                ...(matchCode === undefined ? {} : { matchCode }),
+              }),
+            );
           });
           res.on("error", () => {
             done(

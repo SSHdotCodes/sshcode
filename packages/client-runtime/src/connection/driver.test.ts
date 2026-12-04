@@ -1,5 +1,11 @@
+import type { EncryptedStream } from "@t3tools/shared/e2e/streams";
+import { pseudoOrigin, pseudoOriginLabel } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import { makeEnvironmentFetch } from "../e2e/fetch.ts";
+import { makeE2eSessionRegistry, type E2eSessionHandle } from "../e2e/registry.ts";
 import * as Deferred from "effect/Deferred";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -1129,4 +1135,686 @@ describe("connectOverRoutes", () => {
         expect(routeId({ target: lease2.prepared.target, profile: Option.none() })).toBe("tailnet");
       }).pipe(Effect.scoped),
   );
+
+  it.effect("evicts a blackholed keep-alive descriptor check at 500ms and succeeds on retry", () =>
+    Effect.gen(function* () {
+      let attempt = 0;
+      const tailnetUrl = "https://mac.tailnet.ts.net:3773";
+      const driver = yield* ConnectionDriver.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.die("unused"),
+            }),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: () => Effect.die("unused"),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: () => Effect.die("unused"),
+            }),
+            RpcHttp.layerRemoteHttpClient(async () => {
+              attempt += 1;
+              if (attempt === 1) {
+                return await new Promise<Response>(() => {});
+              }
+              return Response.json({
+                environmentId: "desk",
+                label: "Desk",
+                platform: { os: "darwin", arch: "arm64" },
+                serverVersion: "0.0.0-test",
+                capabilities: { repositoryIdentity: true },
+              });
+            }),
+          ),
+        ),
+      );
+      const tailnetRoute: ConnectionRoute = {
+        target: routes[1]!.target,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: "tailnet",
+            environmentId: EnvironmentId.make("desk"),
+            label: "Desk",
+            httpBaseUrl: tailnetUrl,
+            wsBaseUrl: "wss://mac.tailnet.ts.net:3773",
+          }),
+        ),
+      };
+      const fiber = yield* driver.checkRoute(entry, tailnetRoute).pipe(Effect.forkChild);
+      yield* TestClock.adjust("500 millis");
+      expect(yield* Fiber.join(fiber)).toBe("answered");
+      expect(attempt).toBe(2);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "falls back to ticket auth when a header-authorized upgrade is refused with HTTP 401",
+    () =>
+      Effect.gen(function* () {
+        let refusedHost = false;
+        let connects = 0;
+        const refusedCalls: Array<{ readonly url: string; readonly refused: boolean }> = [];
+        const preparedHeader: PreparedConnection = {
+          target: entry.target,
+          environmentId: entry.target.environmentId,
+          label: "Desk",
+          httpBaseUrl: "https://mac.tailnet.ts.net:3773",
+          socketUrl: "wss://mac.tailnet.ts.net:3773/ws",
+          socketHeaders: { authorization: "Bearer token-1" },
+          httpAuthorization: { _tag: "Bearer", token: "token-1" },
+        };
+        const preparedTicket: PreparedConnection = {
+          target: entry.target,
+          environmentId: entry.target.environmentId,
+          label: "Desk",
+          httpBaseUrl: "https://mac.tailnet.ts.net:3773",
+          socketUrl: "wss://mac.tailnet.ts.net:3773/ws?wsTicket=ticket-1",
+          httpAuthorization: { _tag: "Bearer", token: "token-1" },
+        };
+        const driver = yield* ConnectionDriver.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+                authorizeBearer: () => Effect.die("unused"),
+                authorizeDpop: () => Effect.die("unused"),
+                authorizeDpopHttp: () => Effect.die("unused"),
+                renewDpopBeforeExpiry: () => Effect.die("unused"),
+                setUpgradeHeadersRefused: (url, refused) =>
+                  Effect.sync(() => {
+                    refusedHost = refused;
+                    refusedCalls.push({ url, refused });
+                  }),
+              }),
+              Layer.succeed(ConnectionResolver.ConnectionResolver, {
+                prepare: () => Effect.succeed(refusedHost ? preparedTicket : preparedHeader),
+                prepareForUpdate: () => Effect.die("unused"),
+              }),
+              Layer.succeed(RpcSession.RpcSessionFactory, {
+                connect: (prepared) =>
+                  Effect.suspend(() => {
+                    connects += 1;
+                    if (prepared.socketHeaders !== undefined) {
+                      return Effect.fail(
+                        new ConnectionTransientError({
+                          reason: "transport",
+                          detail: "Upgrade refused",
+                          httpStatus: 401,
+                        }),
+                      );
+                    }
+                    return Effect.succeed({
+                      client: {} as WsRpcProtocolClient,
+                      initialConfig: Effect.never,
+                      subscribeServerConfig: () => Stream.never,
+                      probe: Effect.void,
+                      closed: Effect.never,
+                      ready: Effect.void,
+                    });
+                  }),
+              }),
+              RpcHttp.layerRemoteHttpClient(fetch),
+            ),
+          ),
+        );
+        const winning = yield* driver.connect({ ...entry, alternateRoutes: [] }, () => Effect.void);
+        expect(connects).toBe(2);
+        expect(winning.prepared.socketUrl).toContain("wsTicket=ticket-1");
+        expect(refusedHost).toBe(true);
+        expect(refusedCalls).toEqual([{ url: "https://mac.tailnet.ts.net:3773", refused: true }]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "evicts a cached relay token and retries once when a skipped-descriptor relay socket fails",
+    () =>
+      Effect.gen(function* () {
+        const evicted: string[] = [];
+        let attempts = 0;
+        const driver = yield* ConnectionDriver.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+                authorizeBearer: () => Effect.die("unused"),
+                authorizeDpop: () => Effect.die("unused"),
+                authorizeDpopHttp: () => Effect.die("unused"),
+                renewDpopBeforeExpiry: () => Effect.never,
+                evictCachedDpopToken: (_envId, token) =>
+                  Effect.sync(() => {
+                    evicted.push(token);
+                  }),
+              }),
+              Layer.succeed(ConnectionResolver.ConnectionResolver, {
+                prepare: () =>
+                  Effect.sync(() => {
+                    attempts += 1;
+                    return attempts === 1
+                      ? ({
+                          target: entry.target,
+                          environmentId: entry.target.environmentId,
+                          label: "Desk",
+                          httpBaseUrl: "https://stale-tunnel.example.test",
+                          socketUrl: "wss://stale-tunnel.example.test/ws",
+                          socketHeaders: { authorization: "DPoP stale-token" },
+                          httpAuthorization: {
+                            _tag: "Dpop",
+                            accessToken: "stale-token",
+                            expiresAtEpochMs: 3_600_000,
+                          },
+                          fromCachedRelayToken: true,
+                        } satisfies PreparedConnection)
+                      : ({
+                          target: entry.target,
+                          environmentId: entry.target.environmentId,
+                          label: "Desk",
+                          httpBaseUrl: "https://fresh-tunnel.example.test",
+                          socketUrl: "wss://fresh-tunnel.example.test/ws",
+                          httpAuthorization: {
+                            _tag: "Dpop",
+                            accessToken: "fresh-token",
+                            expiresAtEpochMs: 3_600_000,
+                          },
+                        } satisfies PreparedConnection);
+                  }),
+                prepareForUpdate: () => Effect.die("unused"),
+              }),
+              Layer.succeed(RpcSession.RpcSessionFactory, {
+                connect: (prepared) =>
+                  prepared.fromCachedRelayToken === true
+                    ? Effect.fail(
+                        new ConnectionTransientError({
+                          reason: "transport",
+                          detail: "Dead tunnel",
+                        }),
+                      )
+                    : Effect.succeed({
+                        client: {} as WsRpcProtocolClient,
+                        initialConfig: Effect.never,
+                        subscribeServerConfig: () => Stream.never,
+                        probe: Effect.void,
+                        closed: Effect.never,
+                        ready: Effect.void,
+                      }),
+              }),
+              RpcHttp.layerRemoteHttpClient(fetch),
+            ),
+          ),
+        );
+        const winning = yield* driver.connect({ ...entry, alternateRoutes: [] }, () => Effect.void);
+        expect(attempts).toBe(2);
+        expect(evicted).toEqual(["stale-token"]);
+        expect(winning.prepared.httpBaseUrl).toBe("https://fresh-tunnel.example.test");
+      }).pipe(Effect.scoped),
+  );
 });
+
+it.effect("review: an encrypted HTTP response survives losing-route teardown after ready", () =>
+  Effect.gen(function* () {
+    const envId = entry.target.environmentId;
+    const registry = makeE2eSessionRegistry({ now: () => 0, schedule: () => () => {} });
+    const watched = yield* Deferred.make<EncryptedStream>();
+    const headers = yield* Deferred.make<void>();
+    const makeStream = (id: number): EncryptedStream => ({
+      id,
+      respond: async () => {},
+      writeBody: async () => {},
+      consume: () => {},
+      writeMessage: async () => {},
+      closeSocket: async () => {},
+      reset: () => {},
+    });
+    const selectedStream = makeStream(1);
+    const losingStream = makeStream(1);
+    const selectedHandle: E2eSessionHandle = { openStream: async () => selectedStream };
+    const losingHandle: E2eSessionHandle = { openStream: async () => losingStream };
+    const fetch = makeEnvironmentFetch({
+      fetch: async () => {
+        throw new Error("unexpected plain fetch");
+      },
+      sessions: {
+        ...registry,
+        watch: (...args) => {
+          const remove = registry.watch(...args);
+          Deferred.doneUnsafe(watched, Exit.succeed(args[2]));
+          return remove;
+        },
+      },
+    });
+    const respond = (stream: EncryptedStream) => {
+      registry.dispatch(envId, { type: "response", stream, head: { s: 200 }, fin: false });
+      if (stream === selectedStream) {
+        registry.dispatch(envId, {
+          type: "body",
+          stream,
+          bytes: new TextEncoder().encode("snapshot"),
+          fin: true,
+        });
+      }
+    };
+    const winnerStarted = yield* Deferred.make<void>();
+    const win = yield* Deferred.make<void>();
+    const loseReady = yield* Deferred.make<void>();
+    const releaseStarted = yield* Deferred.make<void>();
+    const finishRelease = yield* Deferred.make<void>();
+    // Mirror the multi-session stack from ed12a297ba so the test runs against both base
+    // single-handle registry.ts and the destination branch's live-handle registry.
+    const liveHandles: E2eSessionHandle[] = [];
+    const label = pseudoOriginLabel(envId);
+    const openSession = (handle: E2eSessionHandle) => {
+      if (!liveHandles.includes(handle)) liveHandles.push(handle);
+      registry.opened(envId, handle);
+    };
+    const endSession = (handle: E2eSessionHandle) => {
+      const index = liveHandles.indexOf(handle);
+      if (index >= 0) liveHandles.splice(index, 1);
+      registry.ended(envId, undefined, handle);
+      const fallback = liveHandles.at(-1);
+      if (fallback !== undefined && !registry.isCurrent(label, fallback)) {
+        registry.opened(envId, fallback);
+      }
+    };
+    const connection = yield* connectOverRoutes(
+      entry,
+      () => Effect.succeed("answered"),
+      (route) =>
+        routeId(route) === "lan"
+          ? Effect.sync(() => openSession(selectedHandle)).pipe(
+              Effect.andThen(Deferred.succeed(winnerStarted, undefined)),
+              Effect.andThen(Deferred.await(win)),
+              Effect.as(lease),
+            )
+          : Effect.acquireRelease(
+              Effect.sync(() => openSession(losingHandle)),
+              () =>
+                Deferred.succeed(releaseStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishRelease)),
+                  Effect.andThen(Effect.sync(() => endSession(losingHandle))),
+                ),
+            ).pipe(
+              Effect.andThen(Deferred.succeed(loseReady, undefined)),
+              Effect.andThen(Effect.never),
+            ),
+      () => Effect.void,
+      1_200,
+    ).pipe(
+      Effect.andThen(
+        Effect.tryPromise(async () => {
+          const response = await fetch(`${pseudoOrigin(envId)}/api/thread-snapshot`);
+          Deferred.doneUnsafe(headers, Exit.void);
+          return response.text();
+        }),
+      ),
+      Effect.forkScoped,
+    );
+    yield* Deferred.await(winnerStarted);
+    yield* TestClock.adjust("1200 millis");
+    yield* Deferred.await(loseReady);
+    yield* Deferred.succeed(win, undefined);
+    yield* Deferred.await(releaseStarted);
+    yield* TestClock.adjust("100 millis");
+    const beganBeforeLoserClosed = yield* Deferred.isDone(watched);
+    if (beganBeforeLoserClosed) {
+      respond(yield* Deferred.await(watched));
+      yield* Deferred.await(headers);
+    }
+    yield* Deferred.succeed(finishRelease, undefined);
+    if (!beganBeforeLoserClosed) respond(yield* Deferred.await(watched));
+    const result = yield* Effect.result(Fiber.join(connection));
+    expect(result).toMatchObject({ _tag: "Success", success: "snapshot" });
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect("review: cancelling an unfinished route attempt releases every started scope", () =>
+  Effect.gen(function* () {
+    const attemptScope = yield* Scope.make();
+    const firstStarted = yield* Deferred.make<void>();
+    const secondStarted = yield* Deferred.make<void>();
+    const released: string[] = [];
+    const attempt = yield* connectOverRoutes(
+      entry,
+      () => Effect.succeed("answered"),
+      (route) =>
+        Effect.acquireRelease(
+          Deferred.succeed(routeId(route) === "lan" ? firstStarted : secondStarted, undefined),
+          () =>
+            Effect.sync(() => {
+              released.push(routeId(route));
+            }),
+        ).pipe(Effect.andThen(Effect.never)),
+      () => Effect.void,
+      1_200,
+    ).pipe(Scope.provide(attemptScope), Effect.forkScoped);
+    yield* Deferred.await(firstStarted);
+    yield* TestClock.adjust("1200 millis");
+    yield* Deferred.await(secondStarted);
+    yield* Fiber.interrupt(attempt);
+    yield* Scope.close(attemptScope, Exit.void);
+    expect([...released].sort()).toEqual(["lan", "tailnet"]);
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect("does not hedge onto a silent route while an active route is still connecting", () =>
+  Effect.gen(function* () {
+    const relay = {
+      target: new RelayConnectionTarget({
+        environmentId: entry.target.environmentId,
+        label: "Tower",
+      }),
+      profile: Option.none(),
+    } satisfies ConnectionRoute;
+    const twoRoutes: ConnectionCatalogEntry = {
+      ...routes[0]!,
+      enabled: true,
+      alternateRoutes: [relay],
+    };
+    const started: string[] = [];
+    const finishRelay = yield* Deferred.make<void>();
+    const relayStarted = yield* Deferred.make<void>();
+    const fiber = yield* connectOverRoutes(
+      twoRoutes,
+      (route) =>
+        route.target._tag === "RelayConnectionTarget"
+          ? Effect.succeed<RouteCheck>("unchecked")
+          : Effect.sleep(2_500).pipe(Effect.as<RouteCheck>("silent")),
+      (route) =>
+        Effect.gen(function* () {
+          const id = route.target._tag === "RelayConnectionTarget" ? "relay" : routeId(route);
+          started.push(id);
+          if (id === "relay") {
+            yield* Deferred.succeed(relayStarted, undefined);
+            yield* Deferred.await(finishRelay);
+          }
+          return lease;
+        }),
+      () => Effect.void,
+      1_200,
+      "relay",
+    ).pipe(Effect.forkChild);
+
+    yield* Deferred.await(relayStarted);
+    // Past both the 1.2 s hedge delay and the 2.5 s silent route check timeout:
+    // the dead silent route must not start concurrently with the live relay connect.
+    yield* TestClock.adjust("3 seconds");
+    expect(started).toEqual(["relay"]);
+
+    yield* Deferred.succeed(finishRelay, undefined);
+    expect(yield* Fiber.join(fiber)).toBe(lease);
+    expect(started).toEqual(["relay"]);
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect.each([false, true])(
+  "reuses preflight authorization only when the host identity stays the same (changed: %s)",
+  (changed) =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("desk");
+      const tailnetUrl = "http://route.test:3774/";
+      const tailnetTarget = new BearerConnectionTarget({
+        environmentId,
+        label: "Tower",
+        connectionId: `learned:${environmentId}:http://route.test:3774`,
+      });
+      const tailnetRoute: ConnectionRoute = {
+        target: tailnetTarget,
+        profile: Option.some(
+          new BearerConnectionProfile({
+            connectionId: tailnetTarget.connectionId,
+            environmentId,
+            label: "Tower",
+            httpBaseUrl: tailnetUrl,
+            wsBaseUrl: "ws://route.test:3774/",
+            learned: true,
+            authorization: "t3-connect",
+            network: "tailscale",
+          }),
+        ),
+      };
+      const relayRoute: ConnectionRoute = {
+        target: new RelayConnectionTarget({ environmentId, label: "Tower" }),
+        profile: Option.none(),
+      };
+      const twoRouteEntry: ConnectionCatalogEntry = {
+        ...tailnetRoute,
+        enabled: true,
+        alternateRoutes: [relayRoute],
+      };
+      let descriptorRequests = 0;
+      let prepareCalls = 0;
+      let descriptorEnvironment = environmentId;
+      const openedTargets: string[] = [];
+      const prepared: PreparedConnection = {
+        environmentId,
+        label: "Tower",
+        httpBaseUrl: tailnetUrl,
+        socketUrl: "ws://route.test:3774/ws",
+        httpAuthorization: { _tag: "Bearer", token: "tok" },
+        target: tailnetTarget,
+      };
+      const fakeSession: RpcSession.RpcSession = {
+        client: {} as WsRpcProtocolClient,
+        initialConfig: Effect.succeed({
+          environment: { environmentId, label: "Tower", capabilities: {} },
+        } as never),
+        subscribeServerConfig: () => Stream.empty,
+        ready: Effect.void,
+        probe: Effect.void,
+        closed: Effect.never,
+      };
+      const fakeFetch: typeof globalThis.fetch = async (input) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.endsWith("/.well-known/t3/environment")) {
+          descriptorRequests += 1;
+          return Response.json({
+            environmentId: descriptorEnvironment,
+            label: "Tower",
+            platform: { os: "linux", arch: "x64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+      const layer = ConnectionDriver.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            RpcHttp.layerRemoteHttpClient(fakeFetch),
+            Layer.succeed(ConnectionResolver.ConnectionResolver, {
+              prepare: (route) =>
+                Effect.sync(() => {
+                  prepareCalls += 1;
+                  return route.target._tag === "RelayConnectionTarget"
+                    ? { ...prepared, target: route.target, httpAuthorization: null }
+                    : prepared;
+                }),
+              prepareForUpdate: () => Effect.die("unused"),
+            }),
+            Layer.succeed(RpcSession.RpcSessionFactory, {
+              connect: (connection) =>
+                Effect.sync(() => {
+                  openedTargets.push(connection.target._tag);
+                  return fakeSession;
+                }),
+            }),
+            Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+              authorizeBearer: () => Effect.die("unused"),
+              authorizeDpop: () => Effect.die("unused"),
+              authorizeDpopHttp: () => Effect.die("unused"),
+              renewDpopBeforeExpiry: () => Effect.never,
+            }),
+          ),
+        ),
+      );
+      const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+      expect(yield* driver.preflight(twoRouteEntry, tailnetRoute)).toBe(true);
+      expect(descriptorRequests).toBe(1);
+      expect(prepareCalls).toBe(1);
+
+      if (changed) descriptorEnvironment = EnvironmentId.make("new-network-other-host");
+      const connected = yield* driver.connect(twoRouteEntry, () => Effect.void);
+      expect(descriptorRequests).toBe(2);
+      if (changed) {
+        expect(openedTargets).toEqual(["RelayConnectionTarget"]);
+        expect(connected.prepared.target).toEqual(relayRoute.target);
+      } else {
+        expect(connected.prepared).toBe(prepared);
+        expect(prepareCalls).toBe(1);
+      }
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect("invalidates cached and in-flight preflight results when the network path changes", () =>
+  Effect.gen(function* () {
+    const environmentId = EnvironmentId.make("desk");
+    const tailnetUrl = "http://route.test:3774/";
+    const tailnetTarget = new BearerConnectionTarget({
+      environmentId,
+      label: "Tower",
+      connectionId: `learned:${environmentId}:http://route.test:3774`,
+    });
+    const tailnetRoute: ConnectionRoute = {
+      target: tailnetTarget,
+      profile: Option.some(
+        new BearerConnectionProfile({
+          connectionId: tailnetTarget.connectionId,
+          environmentId,
+          label: "Tower",
+          httpBaseUrl: tailnetUrl,
+          wsBaseUrl: "ws://route.test:3774/",
+          learned: true,
+          authorization: "t3-connect",
+          network: "tailscale",
+        }),
+      ),
+    };
+    const singleEntry: ConnectionCatalogEntry = { ...tailnetRoute, enabled: true };
+    const releasePrepare = yield* Deferred.make<void>();
+    const prepareStarted = yield* Deferred.make<void>();
+    let prepareCalls = 0;
+    const prepared: PreparedConnection = {
+      environmentId,
+      label: "Tower",
+      httpBaseUrl: tailnetUrl,
+      socketUrl: "ws://route.test:3774/ws",
+      httpAuthorization: { _tag: "Bearer", token: "tok" },
+      target: tailnetTarget,
+    };
+    const fakeSession: RpcSession.RpcSession = {
+      client: {} as WsRpcProtocolClient,
+      initialConfig: Effect.succeed({
+        environment: { environmentId, label: "Tower", capabilities: {} },
+      } as never),
+      subscribeServerConfig: () => Stream.empty,
+      ready: Effect.void,
+      probe: Effect.void,
+      closed: Effect.never,
+    };
+    const fakeFetch: typeof globalThis.fetch = async () =>
+      Response.json({
+        environmentId,
+        label: "Tower",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0-test",
+        capabilities: { repositoryIdentity: true },
+      });
+    const layer = ConnectionDriver.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          RpcHttp.layerRemoteHttpClient(fakeFetch),
+          Layer.succeed(ConnectionResolver.ConnectionResolver, {
+            prepare: () =>
+              Effect.gen(function* () {
+                prepareCalls += 1;
+                if (prepareCalls === 1) {
+                  yield* Deferred.succeed(prepareStarted, undefined);
+                  yield* Deferred.await(releasePrepare);
+                }
+                return prepared;
+              }),
+            prepareForUpdate: () => Effect.die("unused"),
+          }),
+          Layer.succeed(RpcSession.RpcSessionFactory, {
+            connect: () => Effect.succeed(fakeSession),
+          }),
+          Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, {
+            authorizeBearer: () => Effect.die("unused"),
+            authorizeDpop: () => Effect.die("unused"),
+            authorizeDpopHttp: () => Effect.die("unused"),
+            renewDpopBeforeExpiry: () => Effect.never,
+          }),
+        ),
+      ),
+    );
+    const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+    const preflightFiber = yield* driver
+      .preflight(singleEntry, tailnetRoute)
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(prepareStarted);
+    yield* driver.invalidatePrepared!(environmentId);
+    yield* Deferred.succeed(releasePrepare, undefined);
+    expect(yield* Fiber.join(preflightFiber)).toBe(false);
+
+    yield* driver.connect(singleEntry, () => Effect.void);
+    expect(prepareCalls).toBe(2);
+  }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);
+
+it.effect(
+  "hedges onto a working direct socket within 5s when a relay stalls after an inconclusive HTTP check, while never dialing an explicit identity mismatch",
+  () =>
+    Effect.gen(function* () {
+      const direct = routes[0]!;
+      const relay = {
+        target: new RelayConnectionTarget({
+          environmentId: entry.target.environmentId,
+          label: "Relay",
+        }),
+        profile: Option.none(),
+      } satisfies ConnectionRoute;
+      const relayStarted = yield* Deferred.make<void>();
+      const directStarted = yield* Deferred.make<void>();
+      const connection = yield* connectOverRoutes(
+        { ...direct, enabled: true, alternateRoutes: [relay] },
+        (route) =>
+          route === direct || routeId(route) === routeId(direct)
+            ? Effect.sleep("2500 millis").pipe(Effect.as<RouteCheck>("silent"))
+            : Effect.succeed<RouteCheck>("unchecked"),
+        (route) =>
+          route.target._tag === "RelayConnectionTarget"
+            ? Deferred.succeed(relayStarted, undefined).pipe(Effect.andThen(Effect.never))
+            : Deferred.succeed(directStarted, undefined).pipe(Effect.as(lease)),
+        () => Effect.void,
+        1_200,
+        "relay",
+      ).pipe(Effect.forkScoped);
+
+      yield* Deferred.await(relayStarted);
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Deferred.isDone(directStarted)).toBe(true);
+      expect(yield* Fiber.join(connection)).toBe(lease);
+
+      const mismatchRelayStarted = yield* Deferred.make<void>();
+      const mismatchDirectStarted = yield* Deferred.make<void>();
+      const mismatchConn = yield* connectOverRoutes(
+        { ...direct, enabled: true, alternateRoutes: [relay] },
+        (route) =>
+          route === direct || routeId(route) === routeId(direct)
+            ? Effect.succeed<RouteCheck>("mismatch")
+            : Effect.succeed<RouteCheck>("unchecked"),
+        (route) =>
+          route.target._tag === "RelayConnectionTarget"
+            ? Deferred.succeed(mismatchRelayStarted, undefined).pipe(Effect.andThen(Effect.never))
+            : Deferred.succeed(mismatchDirectStarted, undefined).pipe(Effect.as(lease)),
+        () => Effect.void,
+        1_200,
+        "relay",
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(mismatchRelayStarted);
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* Deferred.isDone(mismatchDirectStarted)).toBe(false);
+      yield* Fiber.interrupt(mismatchConn);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+);

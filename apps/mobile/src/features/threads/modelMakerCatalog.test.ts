@@ -1,10 +1,15 @@
-import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerConfig,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import { accountRouteStep, routeStanding } from "@t3tools/client-runtime/account-routes";
 import { groupModelsByMaker } from "@t3tools/client-runtime/model-makers";
 import Storage from "expo-sqlite/kv-store";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import type { ModelOption } from "../../lib/modelOptions";
+import { buildModelOptions, type ModelOption } from "../../lib/modelOptions";
 import {
   buildModelOptionMakerCatalog,
   makerModelRoute,
@@ -110,16 +115,26 @@ describe("mobile account routes", () => {
     ).toBe(second.instanceId);
   });
 
-  it("preserves a displayed manual choice in new and running chats", () => {
+  it("uses the same plan chooser for the displayed model: balancer when unpinned, kept plan when pinned or running", () => {
+    // Unpinned draft seeded on the busier plan follows the balancer (matching Search & Favorites).
     expect(
       makerModelRoute(makerModel, all[0]!, {}, accountRouteStep(providers, { now }))?.source.option,
+    ).toBe(all[1]);
+    // Pinned / running chat keeps its named plan.
+    expect(
+      makerModelRoute(
+        makerModel,
+        all[0]!,
+        {},
+        accountRouteStep(providers, { now, instanceId: first.instanceId }),
+      )?.source.option,
     ).toBe(all[0]);
     expect(
       makerModelRoute(
         makerModel,
         all[1]!,
         {},
-        accountRouteStep(providers, { now, instanceId: first.instanceId }),
+        accountRouteStep(providers, { now, instanceId: second.instanceId }),
       )?.source.option,
     ).toBe(all[1]);
   });
@@ -177,6 +192,28 @@ function options(providers: ReadonlyArray<ServerProvider>): ModelOption[] {
 }
 
 describe("mobile maker catalog", () => {
+  it("starts GLM on Mistral Vibe when that plan offers the model", () => {
+    const glm = (instanceId: string, driver: string, slug: string, displayName: string) => ({
+      ...provider(instanceId, driver, slug),
+      displayName,
+      models: [{ slug, name: "GLM-5.3 Flash", isCustom: false, capabilities: null }],
+    });
+    const pi = glm("pi", "pi", "openrouter/z-ai/glm-5.3-flash", "Pi");
+    const vibe = glm("mistral-vibe", "acpRegistry", "zai-glm-5-3-flash", "Mistral Vibe");
+    const pick = (providers: readonly ServerProvider[]) => {
+      const catalog = buildModelOptionMakerCatalog(
+        buildModelOptions({ providers } as ServerConfig, null, undefined, null),
+        { providers },
+      );
+      const model = catalog.groups
+        .flatMap(({ models }) => models)
+        .find(({ name }) => name === "GLM-5.3 Flash");
+      return makerModelRoute(model!, null, {})?.source.instanceId;
+    };
+    expect(pick([pi, vibe])).toBe(vibe.instanceId);
+    expect(pick([pi])).toBe(pi.instanceId);
+  });
+
   it("lists the makers used most lately first, like the web rail", () => {
     const providers = [
       provider("codex", "codex", "gpt-6.1-sol"),

@@ -11,7 +11,7 @@ import {
   resolveThreadListV2DisplayStatus,
   resolveThreadListV2Status,
 } from "../threads/threadListV2";
-import { isWorkflowThread } from "../workflows/workflowVisibility";
+import { isHiddenWorkflowThread } from "../workflows/workflowVisibility";
 
 // The bedside screen: a black clock over Home while the phone charges, listing
 // the chats that need the user, are working, or just finished.
@@ -116,7 +116,8 @@ export function buildBedsideSnapshot(input: {
   const entries: Array<BedsideRow & { readonly sortAt: number }> = [];
   for (const thread of input.threads) {
     if (thread.archivedAt !== null) continue;
-    if (thread.lineage.relationshipToParent === "subagent" || isWorkflowThread(thread)) continue;
+    if (thread.lineage.relationshipToParent === "subagent" || isHiddenWorkflowThread(thread))
+      continue;
     const entry = classify(thread, input.now, input.connectionPhases.get(thread.environmentId));
     if (entry === null) continue;
     entries.push({ key: `${thread.environmentId}:${thread.id}`, thread, ...entry });

@@ -4,6 +4,7 @@ import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts"
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -229,6 +230,37 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
           ],
         );
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("lists a model added to models.json at the next file check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pi-models-" });
+      const file = `${dir}/models.json`;
+      yield* fs.writeFileString(file, "{}");
+      const models: Array<unknown> = [{ provider: "test", id: "model" }];
+      const { spawner } = yield* makePiSpawner({ models });
+      const instance = yield* PiDriver.create({
+        instanceId: ProviderInstanceId.make("pi-models-file-test"),
+        displayName: "My Pi",
+        accentColor: "#abcdef",
+        environment: [{ name: "PI_CODING_AGENT_DIR", value: dir, sensitive: false }],
+        enabled: true,
+        config: { ...PiDriver.defaultConfig(), binaryPath: "custom-pi" },
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      yield* instance.snapshot.refresh;
+      const slugs = instance.snapshot.getSnapshot.pipe(
+        Effect.map((snapshot) => snapshot.models.map((model) => model.slug)),
+      );
+      assert.notInclude(yield* slugs, "test/added");
+      yield* TestClock.adjust("30 seconds");
+      models.push({ provider: "test", id: "added" });
+      yield* fs.writeFileString(file, JSON.stringify({ providers: { test: { models: [] } } }));
+      yield* TestClock.adjust("30 seconds");
+      for (let i = 0; i < 200 && !(yield* slugs).includes("test/added"); i++)
+        yield* Effect.yieldNow;
+      assert.include(yield* slugs, "test/added");
+    }).pipe(Effect.scoped),
   );
 
   it.effect(

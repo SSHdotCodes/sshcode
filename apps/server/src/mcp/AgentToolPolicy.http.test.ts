@@ -62,6 +62,7 @@ import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
+import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import { writeAgentQualityArtifact } from "../orchestration-v2/testkit/AgentQualityRecorder.ts";
 
 const layerStubServices = Layer.mergeAll(
@@ -70,7 +71,7 @@ const layerStubServices = Layer.mergeAll(
   Layer.mock(UsageLimitSources.UsageLimitSources)({}),
   Layer.mock(Orchestrator.OrchestratorV2)({}),
   Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-  Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+  McpToolAccessTestkit.liveThreadsLayer,
   Layer.mock(ProviderRegistry.ProviderRegistry)({}),
   Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
   Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),

@@ -16,7 +16,6 @@ import {
   MODEL_PICK_KINDS,
   type ModelPick,
   type ModelPickKind,
-  type ModelPicks,
   type PickRoute,
 } from "@t3tools/shared/modelPicks";
 import { AwardIcon, InfoIcon, PiggyBankIcon, ScaleIcon, ZapIcon } from "lucide-react";
@@ -74,17 +73,16 @@ function RouteIcon({ route }: { readonly route: PickRoute }) {
 
 function PickCard({
   pick,
-  picks,
   index,
+  description,
 }: {
-  readonly pick: ModelPick;
-  readonly picks: ModelPicks;
+  readonly pick: ModelPick & { readonly winner: NonNullable<ModelPick["winner"]> };
+  readonly description: NonNullable<ReturnType<typeof describePick>>;
   readonly index: number;
 }) {
   const [hovered, setHovered] = useState(false);
   const style = KIND_STYLE[pick.kind];
   const Icon = style.icon;
-  const description = describePick(pick, picks);
   const winner = pick.winner;
   const runners = pick.ranked.slice(1, 3);
 
@@ -102,7 +100,7 @@ function PickCard({
         color={style.color}
         intensity={cornerGlow}
         pulse={hovered}
-        revealKey={winner?.key ?? "none"}
+        revealKey={winner.key}
       />
       <div className="relative flex min-w-0 flex-1 flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -110,7 +108,7 @@ function PickCard({
             <Icon className="size-3.5" style={{ color: style.color }} aria-hidden />
             {pickTitle(pick.kind)}
           </span>
-          {description?.badge ? (
+          {description.badge ? (
             <span
               className="rounded-full border px-1.5 py-px text-3xs font-medium"
               style={{
@@ -123,88 +121,71 @@ function PickCard({
           ) : null}
         </div>
 
-        {winner && description ? (
-          <>
-            <div className="flex min-w-0 flex-col">
-              <span className="flex min-w-0 items-center gap-2">
-                <RouteIcon route={winner.route} />
-                <span className="truncate text-base font-semibold text-foreground">
-                  {winner.label}
+        <div className="flex min-w-0 flex-col">
+          <span className="flex min-w-0 items-center gap-2">
+            <RouteIcon route={winner.route} />
+            <span className="truncate text-base font-semibold text-foreground">{winner.label}</span>
+          </span>
+          <span className="truncate text-2xs text-muted-foreground">{winner.route.routeLabel}</span>
+        </div>
+        <div className="flex flex-wrap items-baseline gap-x-1.5">
+          <span className="text-3xl font-semibold text-foreground tabular-nums">
+            {description.headline.text}
+          </span>
+          <span className="text-xs text-muted-foreground">{description.headline.unit}</span>
+        </div>
+        {/* One reason on the card; the rest open on hover, so the cards stay scannable. */}
+        <div className="flex flex-col items-start gap-0.5 text-xs text-muted-foreground">
+          {description.lines[0] ? <span>{description.lines[0]}</span> : null}
+          {description.lines.length > 1 ? (
+            <Popover>
+              <PopoverTrigger
+                openOnHover
+                render={<InlineButton tone="muted" />}
+                aria-label={`More on why ${winner.label} was picked`}
+              >
+                +{description.lines.length - 1} more
+              </PopoverTrigger>
+              <PopoverPopup side="bottom" align="start" className="w-80 max-w-[calc(100vw-2rem)]">
+                <ul className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+                  {description.lines.slice(1).map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              </PopoverPopup>
+            </Popover>
+          ) : null}
+        </div>
+        {runners.length > 0 ? (
+          <ol className="mt-auto flex flex-col gap-1.5 border-t border-border/50 pt-2.5">
+            {runners.map((candidate, runnerIndex) => (
+              <li key={candidate.key} className="flex flex-col gap-1">
+                <span className="flex items-baseline justify-between gap-2 text-2xs">
+                  <span className="min-w-0 text-muted-foreground">
+                    <span className="tabular-nums">{pickRank(pick, runnerIndex + 1)}.</span>{" "}
+                    {candidate.label}
+                  </span>
+                  <span className="shrink-0 text-muted-foreground tabular-nums">
+                    {pickValueText(pick.kind, candidate, pick)}
+                  </span>
                 </span>
-              </span>
-              <span className="truncate text-2xs text-muted-foreground">
-                {winner.route.routeLabel}
-              </span>
-            </div>
-            <div className="flex flex-wrap items-baseline gap-x-1.5">
-              <span className="text-3xl font-semibold text-foreground tabular-nums">
-                {description.headline.text}
-              </span>
-              <span className="text-xs text-muted-foreground">{description.headline.unit}</span>
-            </div>
-            {/* One reason on the card; the rest open on hover, so the cards stay scannable. */}
-            <div className="flex flex-col items-start gap-0.5 text-xs text-muted-foreground">
-              {description.lines[0] ? <span>{description.lines[0]}</span> : null}
-              {description.lines.length > 1 ? (
-                <Popover>
-                  <PopoverTrigger
-                    openOnHover
-                    render={<InlineButton tone="muted" />}
-                    aria-label={`More on why ${winner.label} was picked`}
-                  >
-                    +{description.lines.length - 1} more
-                  </PopoverTrigger>
-                  <PopoverPopup
-                    side="bottom"
-                    align="start"
-                    className="w-80 max-w-[calc(100vw-2rem)]"
-                  >
-                    <ul className="flex flex-col gap-1.5 text-xs text-muted-foreground">
-                      {description.lines.slice(1).map((line) => (
-                        <li key={line}>{line}</li>
-                      ))}
-                    </ul>
-                  </PopoverPopup>
-                </Popover>
-              ) : null}
-            </div>
-            {runners.length > 0 ? (
-              <ol className="mt-auto flex flex-col gap-1.5 border-t border-border/50 pt-2.5">
-                {runners.map((candidate, runnerIndex) => (
-                  <li key={candidate.key} className="flex flex-col gap-1">
-                    <span className="flex items-baseline justify-between gap-2 text-2xs">
-                      <span className="min-w-0 text-muted-foreground">
-                        <span className="tabular-nums">{pickRank(pick, runnerIndex + 1)}.</span>{" "}
-                        {candidate.label}
-                      </span>
-                      <span className="shrink-0 text-muted-foreground tabular-nums">
-                        {pickValueText(pick.kind, candidate, pick)}
-                      </span>
-                    </span>
-                    <span className="h-0.5 overflow-hidden rounded-full bg-border/50">
-                      <span
-                        className="usage-bar-grow block h-full rounded-full"
-                        style={
-                          {
-                            width: `${Math.max(2, pickBarShare(pick.kind, candidate, pick) * 100)}%`,
-                            backgroundColor: style.color,
-                            opacity: 0.7,
-                            "--usage-rise-index": index + runnerIndex + 2,
-                          } as CSSProperties
-                        }
-                      />
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            ) : null}
-          </>
-        ) : (
-          <p className="text-xs text-muted-foreground">
-            Not enough evidence yet. This fills in as you use more models and your leads grade their
-            subagents.
-          </p>
-        )}
+                <span className="h-0.5 overflow-hidden rounded-full bg-border/50">
+                  <span
+                    className="usage-bar-grow block h-full rounded-full"
+                    style={
+                      {
+                        width: `${Math.max(2, pickBarShare(pick.kind, candidate, pick) * 100)}%`,
+                        backgroundColor: style.color,
+                        opacity: 0.7,
+                        "--usage-rise-index": index + runnerIndex + 2,
+                      } as CSSProperties
+                    }
+                  />
+                </span>
+              </li>
+            ))}
+          </ol>
+        ) : null}
       </div>
     </article>
   );
@@ -279,8 +260,13 @@ export function UsageBestModels({
       </section>
     );
   }
-  // Nothing ran in the window: the page's own empty state says so already.
-  if (picks.candidates.length === 0) return null;
+  const cards = MODEL_PICK_KINDS.flatMap((kind) => {
+    const pick = picks.picks[kind];
+    const description = describePick(pick, picks);
+    return pick.winner && description
+      ? [{ pick: { ...pick, winner: pick.winner }, description }]
+      : [];
+  });
 
   return (
     <section aria-label="Best models for you" className="flex flex-col gap-3">
@@ -289,14 +275,26 @@ export function UsageBestModels({
           Best models for you
           <HowPicked table={table} />
         </h2>
-        <p className="text-xs text-muted-foreground">{picksBasis(picks, table)}</p>
+        {cards.length > 0 ? (
+          <p className="text-xs text-muted-foreground">{picksBasis(picks, table)}</p>
+        ) : null}
+        {cards.length < MODEL_PICK_KINDS.length ? (
+          <p className="text-xs text-muted-foreground">
+            Not enough evidence yet for every pick. This fills in as you use more models and your
+            leads grade their subagents.
+          </p>
+        ) : null}
       </div>
-      <div className={cn("grid gap-3 sm:grid-cols-2 xl:grid-cols-4")}>
-        {MODEL_PICK_KINDS.map((kind, index) => (
-          <PickCard key={kind} pick={picks.picks[kind]} picks={picks} index={index} />
-        ))}
-      </div>
-      <UsagePlans picks={picks} providers={providers} prices={planPrices} />
+      {cards.length > 0 ? (
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {cards.map(({ pick, description }, index) => (
+            <PickCard key={pick.kind} pick={pick} description={description} index={index} />
+          ))}
+        </div>
+      ) : null}
+      {picks.candidates.length > 0 ? (
+        <UsagePlans picks={picks} providers={providers} prices={planPrices} />
+      ) : null}
     </section>
   );
 }

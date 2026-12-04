@@ -1,8 +1,13 @@
 import { useMemo } from "react";
-import { accountRouteStep, type AccountRouteSession } from "@t3tools/client-runtime/account-routes";
+import {
+  accountRouteStep,
+  foldProviderPlanRoutes,
+  type AccountRouteSession,
+} from "@t3tools/client-runtime/account-routes";
 import {
   modelMakerSearchNames,
   type ModelMakerLogo,
+  type ModelRoute,
   type ModelRouteMemory,
 } from "@t3tools/client-runtime/model-makers";
 import {
@@ -123,34 +128,35 @@ function makerCatalogItems(
     const rows = group.models.flatMap((model): Row[] => {
       const options = routeOptions(model);
       if (perRoute) {
-        const runnable = model.routes.filter(
-          (route) => !route.source.option.isUnavailable && !route.source.option.isHidden,
+        const isRunnable = (route: ModelRoute<ModelOptionRoute>) =>
+          !route.source.option.isUnavailable && !route.source.option.isHidden;
+        // One row per model per provider across all plans,
+        // keeping distinct harnesses (Claude Code vs Antigravity vs Devin) separate.
+        const folded = foldProviderPlanRoutes(
+          model.routes,
+          session.providers,
+          session.accountSession,
+          isRunnable,
+          session.routeMemory[model.key]?.instanceId,
         );
-        const shown = new Set<string>();
-        return model.routes.flatMap((listed): Row[] => {
-          const hasFavorite = listed.sources.some((source) =>
-            session.favoriteKeys.has(source.option.key),
+        return folded.flatMap(({ route, routes: planRoutes }): Row[] => {
+          const allOptions = planRoutes.flatMap((entry) =>
+            entry.sources.map((source) => source.option),
           );
+          const hasFavorite = allOptions.some((option) => session.favoriteKeys.has(option.key));
           if (favoritesOnly && !hasFavorite) return [];
-          const starred = routeRowOption(model, listed);
-          // A provider's accounts are one row, on the account the chat would use: accounts
-          // are picked by name under Runs in only.
-          const route = account(listed, runnable.length > 0 ? runnable : model.routes) ?? listed;
-          if (shown.has(route.key)) return [];
-          const option = route === listed ? starred : routeRowOption(model, route);
+          const option = routeRowOption(model, route);
+          const providerLabels = [
+            ...new Set(planRoutes.map((entry) => entry.source.option.providerLabel)),
+          ].join(" ");
           const matches = modelMatchesCatalogQuery({
             model: option,
-            providerLabel: `${modelMakerSearchNames(group.maker)} ${route.source.option.providerLabel}`,
+            providerLabel: `${modelMakerSearchNames(group.maker)} ${providerLabels}`,
             query: session.searchQuery,
           });
           if (!matches) return [];
-          shown.add(route.key);
-          // The star stays the one the user set, whichever account the row shows.
-          const routes = [
-            ...route.sources.map((source) => source.option),
-            ...(route === listed ? [] : listed.sources.map((source) => source.option)),
-          ];
-          return [{ option, routes }];
+          // The row owns every plan's star and selection state for this provider.
+          return [{ option, routes: allOptions }];
         });
       }
       const route = makerModelRoute(model, session.displayedOption, session.routeMemory, account);

@@ -14,6 +14,11 @@ import { desktopLinkScheme } from "@t3tools/shared/desktopLinkScheme";
 import { receiveCodexAuthCallback, CodexAuthCallbackError } from "./CodexAuthCallback.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import { providerAuthReturnUrl } from "@t3tools/shared/providerAuthReturnUrl";
+import {
+  isRemoteLinkInviteDeepLink,
+  parseRemoteLinkInviteDeepLink,
+  redactRemoteLinkInviteUrl,
+} from "@t3tools/shared/linkInviteDeepLink";
 import { promptLinkAppPath } from "@t3tools/shared/promptLinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
@@ -239,15 +244,37 @@ export const make = Effect.gen(function* () {
         );
         return true;
       };
-      // Prompt links and thread links (`sshcode://new?…`, `sshcode://threads/…`) reach the
-      // renderer through the same queue as web links; it routes them in the app.
+      // Prompt links (`sshcode://new?…`, `sshcode://threads/…`) and remote link invites
+      // (`sshcode://link/<host>#v=1&s=…`) reach the renderer through the same queue as web links;
+      // the renderer routes or pre-fills them in memory (never auto-accepting link invites).
       const openAppLink = (value: string | undefined, activate: boolean) => {
-        if (!value || promptLinkAppPath(value) === null) return false;
+        if (!value || (promptLinkAppPath(value) === null && !isRemoteLinkInviteDeepLink(value)))
+          return false;
         void runPromise(webLinks.receive(value, { activate }));
         return true;
       };
       const args = yield* HostProcess.Arguments;
-      args.some((value) => startProviderAuthHandoff(value) || openAppLink(value, false));
+      const mutableArgs = args as string[];
+      let handledLaunchArg = false;
+      for (let i = 0; i < args.length; i++) {
+        const value = args[i];
+        if (value === undefined) continue;
+        if (!handledLaunchArg) {
+          handledLaunchArg = startProviderAuthHandoff(value) || openAppLink(value, false);
+        }
+        // On Linux/Windows a cold-launch deep link arrives in process.argv. Scrub the secret
+        // fragment from the JS argv array right after handing it off so diagnostics, crash
+        // reporters, and later code never observe it. Note: Electron/Node without a native addon
+        // cannot overwrite the OS-level /proc/<pid>/cmdline (Linux) or PEB CommandLine (Windows)
+        // buffer; one-time redemption, 24 h expiry, and the host Approve gate mitigate that.
+        if (isRemoteLinkInviteDeepLink(value) || parseRemoteLinkInviteDeepLink(value) !== null) {
+          try {
+            mutableArgs[i] = redactRemoteLinkInviteUrl(value);
+          } catch {
+            // Ignore read-only/frozen arrays in tests.
+          }
+        }
+      }
       // As the default browser, macOS hands SSHCode every web link through the same event.
       const openWebLink = (url: string, activate: boolean) => {
         if (!DesktopWebLinks.isWebLink(url)) return false;

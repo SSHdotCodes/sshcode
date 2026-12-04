@@ -2,6 +2,8 @@ import {
   createClientTrustStore,
   PIN_ITEM_PREFIX,
   PLAIN_CHOICE_ITEM_PREFIX,
+  SERVER_KEY_ITEM_PREFIX,
+  SERVER_VERSION_ITEM_PREFIX,
   type ClientTrustStorage,
 } from "@t3tools/shared/e2e/client/trustStore";
 import type * as SecureStore from "expo-secure-store";
@@ -14,11 +16,13 @@ type SecureStoreApi = Pick<
 let pending = Promise.resolve();
 
 function secureStoreKey(key: string): string {
-  const prefix = key.startsWith(PIN_ITEM_PREFIX)
-    ? PIN_ITEM_PREFIX
-    : key.startsWith(PLAIN_CHOICE_ITEM_PREFIX)
-      ? PLAIN_CHOICE_ITEM_PREFIX
-      : undefined;
+  // Every item named after an environment id: the id may hold characters SecureStore refuses.
+  const prefix = [
+    PIN_ITEM_PREFIX,
+    PLAIN_CHOICE_ITEM_PREFIX,
+    SERVER_KEY_ITEM_PREFIX,
+    SERVER_VERSION_ITEM_PREFIX,
+  ].find((each) => key.startsWith(each));
   if (!prefix) return key;
   const id = key.slice(prefix.length);
   // Escape the delimiter and each unsupported UTF-16 code unit, including lone surrogates.

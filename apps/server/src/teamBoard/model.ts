@@ -1,3 +1,4 @@
+import { TeamBoardError } from "@t3tools/contracts";
 import type {
   NodeId,
   RunId,
@@ -8,6 +9,7 @@ import type {
 } from "@t3tools/contracts";
 import { TEAM_BOARD_CLAUSE_START } from "@t3tools/shared/teamBoardNote";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 export const POST_LIMIT = 300;
@@ -19,8 +21,10 @@ export const PINNED_BYTES = 560;
 export const PRESENCE_MS = 10 * 60_000;
 export const NOTICE_BATCH_MS = 2 * 60_000;
 export const TEAM_BOARD_TOOL = "team_board";
-export const TEAM_BOARD_DESCRIPTION =
-  "Claim path or path#symbol. Done releases claims. Reuse handoffs. Notices arrive by steer or tool result. Up to 3 direct or person notes carry for 24h on open boards. Read for details. Don't poll. Writes include unread posts.";
+const MAX_PATH_LIST_BYTES = 800;
+const MAX_SINGLE_PATH_BYTES = 420;
+// The path-list byte cap is stated in the rejection, not here: every session pays for this text.
+export const TEAM_BOARD_DESCRIPTION = `Post up to 480 characters and 10 repo-relative paths or path#symbol. Commit only on done. Done releases claims. Notices by steer or tool result. Up to 3 direct or person notes carry for 24h on open boards. Don't poll. Writes show unread posts.`;
 export const TEAM_BOARD_CLAUSE = `${TEAM_BOARD_CLAUSE_START} Ask the owner if held. Reuse handoffs. Post what changes a sibling's work. Notices arrive by steer or tool result. Up to 3 direct or person notes carry for 24h on open boards. Read for details. Don't poll. Writes include unread posts. Done releases claims. Reply to replace a pin.`;
 export const EMPTY_BOARD_READ = "Nothing new. New posts reach you automatically.";
 export const NO_BOARD_SIBLINGS = "No sibling subagents right now.";
@@ -270,7 +274,7 @@ export function pathsOverlap(left: string, right: string): boolean {
   return path === pathOf(right) && (left === right || left === path || right === path);
 }
 
-export function normalizePaths(files: ReadonlyArray<string>): ReadonlyArray<string> | undefined {
+export function normalizePaths(files: ReadonlyArray<string>) {
   const result = new Set<string>();
   for (const file of files) {
     const path = pathOf(file.trim())
@@ -285,11 +289,30 @@ export function normalizePaths(files: ReadonlyArray<string>): ReadonlyArray<stri
       suffix === "#" ||
       /\p{Cc}/u.test(file)
     )
-      return undefined;
-    result.add(`${path}${suffix}`);
+      return Effect.fail(
+        new TeamBoardError({
+          message: `Invalid path at position ${files.indexOf(file) + 1}. Use a repository-relative path or path#symbol.`,
+        }),
+      );
+    const entry = `${path}${suffix}`;
+    const entryBytes = jsonBytes([entry]);
+    if (entryBytes > MAX_SINGLE_PATH_BYTES)
+      return Effect.fail(
+        new TeamBoardError({
+          message: `Path at position ${files.indexOf(file) + 1} is ${entryBytes} JSON bytes. Limit is ${MAX_SINGLE_PATH_BYTES} JSON bytes.`,
+        }),
+      );
+    result.add(entry);
   }
   const normalized = [...result];
-  return jsonBytes(normalized) <= 420 ? normalized : undefined;
+  const bytes = jsonBytes(normalized);
+  return bytes <= MAX_PATH_LIST_BYTES
+    ? Effect.succeed(normalized)
+    : Effect.fail(
+        new TeamBoardError({
+          message: `File list is ${bytes} bytes. Limit is ${MAX_PATH_LIST_BYTES} JSON bytes. Send fewer paths.`,
+        }),
+      );
 }
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -363,7 +386,17 @@ const fragmentPost = (post: BoardToolPost): ReadonlyArray<BoardToolPost> => {
     part: fragments.length + 1,
     ...body,
   });
-  if (files !== undefined) fragments.push(next({ text: "", files }));
+  if (files !== undefined) {
+    let chunk: string[] = [];
+    for (const file of files) {
+      if (chunk.length > 0 && jsonBytes(next({ text: "", files: [...chunk, file] })) > 500) {
+        fragments.push(next({ text: "", files: chunk }));
+        chunk = [];
+      }
+      chunk.push(file);
+    }
+    if (chunk.length > 0) fragments.push(next({ text: "", files: chunk }));
+  }
   let pending = "";
   for (const character of text) {
     if (jsonBytes(next({ text: pending + character })) > 500) {
@@ -445,19 +478,70 @@ export function readPosts(input: {
   let notGranted: ReadonlyArray<string> | undefined;
   const delivered: string[] = [];
   let completed = 0;
-  let notice = input.notice;
-  const receipt = (): BoardReceipt => ({
-    ...(conflicts.length === 0 ? {} : { conflicts }),
-    ...(input.claimed === undefined ? {} : { claimed: input.claimed }),
-    ...(notGranted === undefined ? {} : { notGranted }),
-    ...(handoffs.length === 0 ? {} : { handoffs }),
-    posts: selected,
-    ...(completed === unread.length ? {} : { more: unread.length - completed }),
-    ...(notice === undefined ? {} : { notice }),
-  });
-  if (notice !== undefined && jsonBytes(receipt()) > RECEIPT_BYTES)
-    notice = Array.from(notice).slice(0, 80).join("");
-  if (jsonBytes(receipt()) > RECEIPT_BYTES) notice = undefined;
+  let baseNotice = input.notice;
+  let omittedPins = 0;
+  let includeConflictHint = false;
+  let conflictHandleLimit = Number.POSITIVE_INFINITY;
+  const conflictNotice = (): string | undefined => {
+    if (!includeConflictHint) return undefined;
+    const omitted = input.conflicts.slice(conflicts.length);
+    if (omitted.length === 0) return undefined;
+    const countLabel =
+      omitted.length === 1 ? "1 more conflict" : `${omitted.length} more conflicts`;
+    if (conflictHandleLimit > 0) {
+      const handles = [...new Set(omitted.map(({ owner, claim }) => `${owner} (${claim})`))];
+      const shown = handles.slice(0, conflictHandleLimit);
+      if (shown.length === handles.length && shown.length > 0) {
+        return `${countLabel}: ${shown.join(", ")}; read team_board.`;
+      }
+      if (shown.length > 0) {
+        return `${countLabel} (incl. ${shown.join(", ")}); read team_board.`;
+      }
+    }
+    return `${countLabel} omitted; read team_board.`;
+  };
+  const pinNotice = (): string | undefined =>
+    omittedPins === 0
+      ? undefined
+      : omittedPins === 1
+        ? "1 pinned post omitted; read team_board."
+        : `${omittedPins} pinned posts omitted; read team_board.`;
+  const effectiveNotice = (): string | undefined => {
+    const parts = [baseNotice, conflictNotice(), pinNotice()].filter(
+      (part): part is string => part !== undefined,
+    );
+    return parts.length === 0 ? undefined : parts.join(" ");
+  };
+  const receipt = (): BoardReceipt => {
+    const notice = effectiveNotice();
+    const remaining = unread.length - completed + omittedPins;
+    return {
+      ...(conflicts.length === 0 ? {} : { conflicts }),
+      ...(input.claimed === undefined ? {} : { claimed: input.claimed }),
+      ...(notGranted === undefined ? {} : { notGranted }),
+      ...(handoffs.length === 0 ? {} : { handoffs }),
+      posts: selected,
+      ...(remaining === 0 ? {} : { more: remaining }),
+      ...(notice === undefined ? {} : { notice }),
+    };
+  };
+  const dropPin = () => {
+    if (selected.length === 0) return false;
+    selected.pop();
+    omittedPins++;
+    return true;
+  };
+  const missingDeniedFiles = () => {
+    const covered = new Set(conflicts.map(({ file }) => file));
+    const remaining = [...new Set(input.conflicts.map(({ file }) => file))].filter(
+      (file) => !covered.has(file),
+    );
+    return remaining.length === 0 ? undefined : remaining;
+  };
+  if (baseNotice !== undefined && jsonBytes(receipt()) > RECEIPT_BYTES)
+    baseNotice = Array.from(baseNotice).slice(0, 80).join("");
+  if (jsonBytes(receipt()) > RECEIPT_BYTES) baseNotice = undefined;
+  while (jsonBytes(receipt()) > RECEIPT_BYTES && dropPin()) {}
   for (const conflict of input.conflicts) {
     conflicts.push(conflict);
     if (jsonBytes(receipt()) > RECEIPT_BYTES) {
@@ -466,15 +550,28 @@ export function readPosts(input: {
         break;
       }
       // A denied claim must always carry its owner and claim ID.
-      notice = undefined;
-      while (jsonBytes(receipt()) > RECEIPT_BYTES && selected.length > 0) selected.pop();
+      baseNotice = undefined;
+      while (jsonBytes(receipt()) > RECEIPT_BYTES && dropPin()) {}
     }
   }
-  if (input.claimed !== undefined && conflicts.length < input.conflicts.length) {
-    notGranted = [...new Set(input.conflicts.map(({ file }) => file))];
-    if (jsonBytes(receipt()) > RECEIPT_BYTES) notice = undefined;
-    while (jsonBytes(receipt()) > RECEIPT_BYTES && selected.length > 0) selected.pop();
-    while (jsonBytes(receipt()) > RECEIPT_BYTES && conflicts.length > 1) conflicts.pop();
+  if (conflicts.length < input.conflicts.length) {
+    includeConflictHint = true;
+    if (input.claimed !== undefined) notGranted = missingDeniedFiles();
+    if (jsonBytes(receipt()) > RECEIPT_BYTES) baseNotice = undefined;
+    while (jsonBytes(receipt()) > RECEIPT_BYTES && dropPin()) {}
+    while (jsonBytes(receipt()) > RECEIPT_BYTES && conflicts.length > 1) {
+      conflicts.pop();
+      if (input.claimed !== undefined) notGranted = missingDeniedFiles();
+    }
+    if (jsonBytes(receipt()) > RECEIPT_BYTES) {
+      const uniqueHandles = new Set(
+        input.conflicts.slice(conflicts.length).map(({ owner, claim }) => `${owner} (${claim})`),
+      ).size;
+      conflictHandleLimit = uniqueHandles;
+      while (jsonBytes(receipt()) > RECEIPT_BYTES && conflictHandleLimit > 0) {
+        conflictHandleLimit--;
+      }
+    }
   }
   // A sibling may claim a file after its owner finished and released it.
   // Keep the matching commit visible even when the full done post won't fit.
@@ -483,8 +580,10 @@ export function readPosts(input: {
     if (jsonBytes(receipt()) <= RECEIPT_BYTES) continue;
     handoffs[handoffs.length - 1] = { by: handoff.by, commit: handoff.commit };
     if (jsonBytes(receipt()) <= RECEIPT_BYTES) continue;
-    if (handoffs.length === 1)
-      while (jsonBytes(receipt()) > RECEIPT_BYTES && selected.length > 0) selected.pop();
+    if (handoffs.length === 1) {
+      if (jsonBytes(receipt()) > RECEIPT_BYTES) baseNotice = undefined;
+      while (jsonBytes(receipt()) > RECEIPT_BYTES && dropPin()) {}
+    }
     if (jsonBytes(receipt()) > RECEIPT_BYTES) handoffs.pop();
     break;
   }
@@ -500,7 +599,7 @@ export function readPosts(input: {
       selected.pop();
       // Let the next read try the complete post first unless it exceeds even
       // an otherwise empty receipt.
-      if (delivered.length > 0 || conflicts.length > 0 || notice !== undefined) break;
+      if (delivered.length > 0 || conflicts.length > 0 || effectiveNotice() !== undefined) break;
     }
     const parts = fragmentPost(full);
     for (const [index, part] of parts.entries()) {

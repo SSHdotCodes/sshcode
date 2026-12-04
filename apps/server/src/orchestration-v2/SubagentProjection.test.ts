@@ -1,6 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   type ModelSelection,
   NodeId,
   RunId,
@@ -84,6 +85,7 @@ function makeParentThread(): OrchestrationV2AppThread {
 it("keeps a subagent child awake when its parent thread is snoozed", () => {
   const parentThread: OrchestrationV2AppThread = {
     ...makeParentThread(),
+    accountTipDismissed: true,
     titleRegeneration: { requestId: CommandId.make("command:parent-title"), startedAt: snoozedAt },
   };
   const childProviderThreadId = ProviderThreadId.make("provider-thread:subagent-awake-child");
@@ -113,6 +115,7 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
   assert.deepEqual(childThread.modelSelection, childModelSelection);
   assert.equal(childThread.activeProviderThreadId, childProviderThreadId);
   assert.isUndefined(childThread.historyOrigin);
+  assert.isUndefined(childThread.accountTipDismissed);
   assert.deepEqual(childThread.lineage, {
     parentThreadId,
     relationshipToParent: "subagent",
@@ -122,6 +125,40 @@ it("keeps a subagent child awake when its parent thread is snoozed", () => {
     type: "node",
     nodeId: parentNodeId,
   });
+});
+
+it("creates subagents without their parent's move metadata", () => {
+  const environmentId = EnvironmentId.make("mac");
+  const movedAt = DateTime.formatIso(snoozedAt);
+  const parentThread: OrchestrationV2AppThread = {
+    ...makeParentThread(),
+    movedFrom: {
+      environmentId,
+      threadId: ThreadId.make("original-chat"),
+      label: "Mac",
+      movedAt,
+      estimatedContextTokens: 40_000,
+    },
+    movedTo: { environmentId, threadId: ThreadId.make("returned-chat"), movedAt },
+    moveImport: { commandId: CommandId.make("import"), total: 1, received: 1 },
+  };
+  const child = makeSubagentChildThread({
+    parentThread,
+    childThreadId,
+    parentNodeId: NodeId.make("node:subagent-parent"),
+    activeProviderThreadId: null,
+    providerInstanceId: childProviderInstanceId,
+    modelSelection: childModelSelection,
+    title: "New subagent",
+    now: childCreatedAt,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+
+  assert.isUndefined(child.movedFrom);
+  assert.isUndefined(child.movedTo);
+  assert.isUndefined(child.moveImport);
+  assert.isUndefined(child.historyOrigin);
 });
 
 it("attributes native subagent prompts to their parent thread", () => {

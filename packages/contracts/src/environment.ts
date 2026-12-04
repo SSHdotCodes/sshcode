@@ -212,6 +212,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadPullRequestLinking: Schema.optionalKey(Schema.Boolean),
   threadLinks: Schema.optionalKey(Schema.Boolean),
   /** Server accepts threadLinks.remote and projects remote link state on thread shells. */
+  threadAccountTipDismissal: Schema.optionalKey(Schema.Boolean),
   threadLinksRemote: Schema.optionalKey(Schema.Boolean),
   /** Can grant write access and undo edits made through Link. */
   threadLinksWrite: Schema.optionalKey(Schema.Boolean),
@@ -269,6 +270,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Server keeps its host awake while runs are active (`keepAwakeWhileAgentsWork`). Absent on
       desktop-hosted servers, whose app keeps the computer awake itself. */
   serverKeepAwake: Schema.optionalKey(Schema.Boolean),
+  /** Server takes an existing login inside the encrypted socket's handshake (`/api/e2e/ws`,
+      session mode), so a client with no enrolled key still encrypts end to end. Absent on older
+      servers and when the server's `e2eSocket` setting is off: clients connect as before. */
+  e2eSession: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

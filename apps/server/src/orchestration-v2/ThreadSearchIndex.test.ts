@@ -21,6 +21,59 @@ const threads = ["one", "two", "three"].map((threadId) => ({
   activityAt: threadId === "two" ? "2026-10-27T02:00:00.000Z" : "2026-10-27T01:00:00.000Z",
 }));
 
+it.effect("ranks title phrases and distinct title words before message hits across pages", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(
+      [
+        { threadId: "mention", title: "SSHCode megathread", activityAt: "2026-12-02" },
+        { threadId: "weak-title", title: "Prompt prompting prompt", activityAt: "2026-12-01" },
+        { threadId: "wanted", title: "Find the Prompt for Bhbench", activityAt: "2026-11-25" },
+        { threadId: "build", title: "Build a Black Hole Simulation", activityAt: "2026-11-24" },
+        { threadId: "reordered", title: "Black Hole Prompt Finder", activityAt: "2026-11-23" },
+        {
+          threadId: "phrase",
+          title: "Can we find black hole prompt details?",
+          activityAt: "2026-11-22",
+        },
+      ].map(({ activityAt, ...chat }) => ({
+        ...chat,
+        projectId: "project",
+        archived: false,
+        activityAt: `${activityAt}T12:00:00.000Z`,
+      })),
+    );
+    yield* index.upsert([
+      {
+        ...doc("mention", "mention", "We can find the black-hole prompt later"),
+        source: "assistant",
+      },
+      doc("weak-title", "weak-title", "We can find the black-hole prompt later"),
+    ]);
+    const query = "find black hole prompt";
+    const names = yield* index.names(query);
+    const first = yield* index.keyword(query, 2);
+    assert.isDefined(first.nextCursor);
+    const second = yield* index.keyword(query, 2, first.nextCursor);
+    assert.isDefined(second.nextCursor);
+    const { score, archived, updatedAt, threadId } = first.nextCursor!.names!;
+    assert.deepEqual(
+      yield* index.keyword(query, 2, { names: { score, archived, updatedAt, threadId } }),
+      second,
+    );
+    const third = yield* index.keyword(query, 2, second.nextCursor);
+    assert.deepEqual(
+      names.matches.map(({ threadId }) => threadId),
+      ["phrase", "reordered", "wanted", "build"],
+    );
+    assert.deepEqual(
+      [...first.matches, ...second.matches, ...third.matches].map(({ threadId }) => threadId),
+      ["phrase", "reordered", "wanted", "build", "weak-title", "mention"],
+    );
+    assert.isUndefined(third.nextCursor);
+  }).pipe(Effect.scoped),
+);
+
 it.effect("finds chats about BetterWright above newer passing mentions across pages", () =>
   Effect.gen(function* () {
     const index = yield* openSearchIndex(":memory:");

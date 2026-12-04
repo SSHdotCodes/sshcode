@@ -19,7 +19,7 @@ import {
   parseGrokModelsCliOutput,
 } from "@t3tools/provider-grok/testing";
 import { execScriptSource, writeFakeCli } from "@t3tools/provider-testing/fakeCli";
-import { grokUsageResponseToLimits, readGrokAccount } from "@t3tools/provider-grok/testing";
+import { grokUsageResponseToLimits, readLegacyGrokAccount } from "@t3tools/provider-grok/testing";
 
 const decodeGrokSettings = Schema.decodeSync(GrokSettings);
 const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -613,7 +613,7 @@ describe("Grok usage limits", () => {
   });
 });
 
-it.layer(NodeServices.layer)("readGrokAccount", (it) => {
+it.layer(NodeServices.layer)("readLegacyGrokAccount", (it) => {
   it.effect("reads the configured Grok home and prefers the current login scope to legacy", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -622,7 +622,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
         NodePath.join(directory, "auth.json"),
         '{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"session-token","auth_mode":"oauth"},"https://accounts.x.ai/sign-in":{"key":"legacy-token"}}',
       );
-      const { usageLimits: limits } = yield* readGrokAccount({
+      const { usageLimits: limits } = yield* readLegacyGrokAccount({
         GROK_HOME: directory,
         HOME: "/unrelated-home",
       }).pipe(
@@ -648,7 +648,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
   it.effect(
     "uses GROK_AUTH without reading stored credentials and accepts the legacy login scope",
     () =>
-      readGrokAccount({
+      readLegacyGrokAccount({
         GROK_AUTH: '{"https://accounts.x.ai/sign-in":{"key":"legacy-token"}}',
       }).pipe(
         Effect.provideService(
@@ -713,7 +713,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
           GROK_CONFIG_PATH: "/custom-config.toml",
         },
       ]) {
-        const { usageLimits: limits } = yield* readGrokAccount({
+        const { usageLimits: limits } = yield* readLegacyGrokAccount({
           HOME: "/definitely/not/a/grok-home",
           ...environment,
         }).pipe(
@@ -735,7 +735,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const directory = yield* fs.makeTempDirectoryScoped();
         const client = HttpClient.make(() => Effect.die("must not request without credentials"));
-        const { usageLimits: missing } = yield* readGrokAccount({ HOME: directory }).pipe(
+        const { usageLimits: missing } = yield* readLegacyGrokAccount({ HOME: directory }).pipe(
           Effect.provideService(HttpClient.HttpClient, client),
         );
         expect(missing.unavailable?.reason).toBe("unsupported");
@@ -743,7 +743,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
           "private-token-invalid-json",
           '{"https://accounts.x.ai/sign-in":{"key":42}}',
         ]) {
-          const { usageLimits: malformed } = yield* readGrokAccount({
+          const { usageLimits: malformed } = yield* readLegacyGrokAccount({
             GROK_HOME: directory,
             GROK_AUTH: contents,
           }).pipe(Effect.provideService(HttpClient.HttpClient, client));
@@ -764,7 +764,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
           '[grok_com_config]\nissuer = "https://custom.example"',
           'endpoints.proxy = "https://custom.example"',
         ]) {
-          const { usageLimits: limits } = yield* readGrokAccount({
+          const { usageLimits: limits } = yield* readLegacyGrokAccount({
             GROK_AUTH: '{"https://accounts.x.ai/sign-in":{"key":"stored-token"}}',
           }).pipe(
             Effect.provideService(
@@ -793,7 +793,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
         new Response("private response", { status: 401 }),
         Response.json({ config: { creditUsagePercent: "private-value" } }),
       ]) {
-        const { email, usageLimits: limits } = yield* readGrokAccount({
+        const { email, usageLimits: limits } = yield* readLegacyGrokAccount({
           HOME: "/definitely/not/a/grok-home",
           GROK_AUTH:
             '{"https://accounts.x.ai/sign-in":{"key":"private-token","email":"someone@example.com"}}',
@@ -816,7 +816,7 @@ it.layer(NodeServices.layer)("readGrokAccount", (it) => {
   );
 });
 
-it.layer(NodeServices.layer)("readGrokAccount email", (it) => {
+it.layer(NodeServices.layer)("readLegacyGrokAccount email", (it) => {
   it.effect("names the account whose limits were read, and nothing for other auth", () =>
     Effect.gen(function* () {
       const current = '"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828"';
@@ -848,7 +848,7 @@ it.layer(NodeServices.layer)("readGrokAccount email", (it) => {
         [{ GROK_AUTH: "not-json" }, undefined],
       ] as const;
       for (const [environment, expected] of cases) {
-        const { email, usageLimits } = yield* readGrokAccount({
+        const { email, usageLimits } = yield* readLegacyGrokAccount({
           HOME: "/definitely/not/a/grok-home",
           ...environment,
         }).pipe(

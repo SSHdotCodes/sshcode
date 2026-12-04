@@ -14,7 +14,7 @@ import {
   type ComposerRecentPathsByWorkspace,
 } from "@t3tools/client-runtime/composer-command-recency";
 import { useWithoutBotThreads } from "../bots/state";
-import { useThreadPickerShells } from "../../state/entities";
+import { useThreadPickerShells, useThreadShells } from "../../state/entities";
 import { formatModelLink } from "@t3tools/shared/modelLinks";
 import {
   createModelPickerCatalog,
@@ -526,7 +526,7 @@ export function useComposerCommandMenu({
   ownerKey,
   environmentId,
   sharedSkills,
-  threadShells = EMPTY_THREAD_SHELLS,
+  threadShells,
   currentThreadId = null,
   projectCwd,
   pullRequestProjectId = null,
@@ -762,7 +762,13 @@ export function useComposerCommandMenu({
   );
 
   // Bot home chats stay out of chat pickers, as they stay out of every chat list.
-  const chatShells = useWithoutBotThreads(threadShells);
+  // Subscribe to all thread shells only while `@` mention search is active so
+  // idle typing stays off the 1,000+ thread shell stream.
+  const needsShellMentions = trigger?.kind === "path" || trigger?.kind === "chat";
+  const liveThreadShells = useThreadShells(threadShells === undefined && needsShellMentions);
+  const chatShells = useWithoutBotThreads(
+    threadShells ?? (needsShellMentions ? liveThreadShells : EMPTY_THREAD_SHELLS),
+  );
   const threadPickerShells = useWithoutBotThreads(useThreadPickerShells(trigger?.kind === "path"));
   const mentionShells = threadPickerShells.length > 0 ? threadPickerShells : chatShells;
 

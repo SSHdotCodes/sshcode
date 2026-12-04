@@ -84,6 +84,7 @@ function modelWrites(requestLogPath: string): ReadonlyArray<string> {
 const writesPerSelection = (
   selections: ReadonlyArray<ModelSelection>,
   agentEnvironment: Readonly<Record<string, string>>,
+  notices: string[] = [],
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -196,6 +197,12 @@ const writesPerSelection = (
         }),
       );
       yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          Effect.sync(() => {
+            if (event.type === "turn_item.updated" && event.turnItem.type === "system_notice")
+              notices.push(event.turnItem.message);
+          }),
+        ),
         Stream.filter((event) => event.type === "turn.terminal"),
         Stream.runHead,
       );
@@ -222,7 +229,7 @@ describe("Grok reasoning effort", () => {
         ["set_model grok-4.6 effort=high"],
         [],
         ["set_model grok-4.6 effort=high"],
-        ["set_model grok-4.6-fast"],
+        ["set_model grok-4.6-fast effort=high"],
         ["set_model grok-4.6 effort=low"],
       ]);
     }),
@@ -241,6 +248,27 @@ describe("Grok reasoning effort", () => {
     }),
   );
 
+  it.live.each(["1", "2"])(
+    "reports one mismatch across repeated turns on protocol %s",
+    (protocol) =>
+      Effect.gen(function* () {
+        const notices: string[] = [];
+        yield* writesPerSelection(
+          [
+            select("grok-4.6", "low"),
+            select("grok-4.6", "low"),
+            select("grok-4.6-fast", "xhigh"),
+            select("grok-4.6-fast", "xhigh"),
+          ],
+          { T3_GROK_MOCK_PROTOCOL: protocol },
+          notices,
+        );
+        assert.lengthOf(notices, 1);
+        assert.include(notices[0]!, "xhigh");
+        assert.include(notices[0]!, "Using high");
+      }),
+  );
+
   it.live("an effort Grok refuses keeps the model switch and opens the session", () =>
     Effect.gen(function* () {
       const refused = [select("grok-4.6-fast", "low")];
@@ -249,7 +277,7 @@ describe("Grok reasoning effort", () => {
           T3_GROK_MOCK_PROTOCOL: "1",
           T3_GROK_MOCK_REJECT_EFFORT: "low",
         }),
-        [["set_model grok-4.6-fast effort=low", "set_model grok-4.6-fast"]],
+        [["set_model grok-4.6-fast effort=low", "set_model grok-4.6-fast effort=high"]],
       );
       assert.deepEqual(
         yield* writesPerSelection(refused, {

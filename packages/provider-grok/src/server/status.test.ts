@@ -14,6 +14,49 @@ import {
 } from "./status.ts";
 
 it.layer(NodeServices.layer)("Grok status", (it) => {
+  it.effect("trusts the ACP agent's cached login when the model listing reports signed out", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "grok",
+        source: `
+          import { createInterface } from "node:readline";
+          switch (process.argv[2]) {
+            case "--version": console.log("grok 1.0.97"); break;
+            case "models": console.log("You are not logged in."); break;
+            case "inspect": console.log(JSON.stringify({ skills: [] })); break;
+            case "agent": {
+              for await (const line of createInterface({ input: process.stdin })) {
+                const { id } = JSON.parse(line);
+                const result = {
+                  protocolVersion: 1,
+                  authMethods: [{ id: "cached_token", name: "Cached credentials" }],
+                  _meta: {
+                    modelState: {
+                      currentModelId: "grok-4.7",
+                      availableModels: [{ modelId: "grok-4.7", name: "Grok 4.7" }],
+                    },
+                  },
+                };
+                console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+              }
+              break;
+            }
+          }
+        `,
+      });
+      const snapshot = yield* checkGrokProviderStatus(
+        yield* Schema.decodeEffect(GrokSettings)({ enabled: true, binaryPath }),
+        { ...process.env, XAI_API_KEY: "" },
+      );
+      expect(snapshot.status).toBe("ready");
+      expect(snapshot.auth).toMatchObject({ status: "authenticated", type: "cached_token" });
+      expect(snapshot.models.map((model) => model.slug)).toEqual(["grok-4.7"]);
+    }),
+  );
+
   it.effect("discovers account models without initializing ACP in the server workspace", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

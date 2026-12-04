@@ -23,12 +23,39 @@ export function threadSearchFolderName(name: string): string {
   return dated.test(name) ? name.replace(dated, "").replace(/-[a-z0-9]{8}$/, "") : name;
 }
 
+/** Scores distinct title words. A complete phrase beats the same words in any other order. */
+export function makeThreadSearchTitleStrength(query: string): (title: string) => number {
+  const fold = (text: string) =>
+    text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim().replace(/\s+/g, " ");
+  const phrase = fold(query);
+  const terms = [...new Set(phrase.match(/[\p{L}\p{N}]+/gu) ?? [])].slice(0, 20);
+  // Single-word searches already distinguish title matches through the about tier.
+  if (terms.length < 2) return () => 0;
+  const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wholePhrase = new RegExp(`(?:^|[^\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u");
+  return (title) => {
+    const normalized = fold(title);
+    if (wholePhrase.test(normalized)) return terms.length + 1;
+    const words = normalized.match(/[\p{L}\p{N}]+/gu) ?? [];
+    return terms.filter((term) =>
+      words.some((word) => word === term || (term.length >= 3 && word.startsWith(term))),
+    ).length;
+  };
+}
+
+type ThreadSearchOrder = {
+  readonly about?: boolean;
+  readonly matchStrength?: number | undefined;
+  readonly activityAt?: string | null;
+};
+
 export function compareThreadSearchOrder(
-  left: { readonly about?: boolean; readonly activityAt?: string | null },
-  right: { readonly about?: boolean; readonly activityAt?: string | null },
+  left: ThreadSearchOrder,
+  right: ThreadSearchOrder,
 ): number {
   return (
     Number(right.about === true) - Number(left.about === true) ||
+    (right.matchStrength ?? 0) - (left.matchStrength ?? 0) ||
     (right.activityAt ?? "").localeCompare(left.activityAt ?? "")
   );
 }

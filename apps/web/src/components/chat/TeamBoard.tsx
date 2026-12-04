@@ -78,7 +78,7 @@ import {
   teamBoardOpenAtom,
   type TeamBoardView,
 } from "../../state/teamBoard";
-import { useServerConfigs } from "../../state/entities";
+import { useServerConfig } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
@@ -395,7 +395,7 @@ function TeamBoardPanel(props: {
   // The chat's task records, or the QA fixture's stand-ins.
   const subagents = useAtomValue(teamBoardEnvironment.membersAtom(ref));
   const drivers = useAuthorDrivers(subagents);
-  const providers = useServerConfigs().get(ref.environmentId)?.providers ?? EMPTY_PROVIDERS;
+  const providers = useServerConfig(ref.environmentId)?.providers ?? EMPTY_PROVIDERS;
   const navigate = useNavigate();
   const setBoardOpen = useAtomSet(teamBoardOpenAtom(threadKey(ref)));
   // A post opens its author's chat the way the subagent's row in the lead chat does.
@@ -671,7 +671,7 @@ const PostThread = memo(
 const KIND_CHIP_CLASS: Record<TeamBoardKindTone, string> = {
   claim: "bg-info/12 text-info-foreground",
   finding: "bg-violet-500/12 text-violet-700 dark:text-violet-300",
-  question: "bg-warning/14 text-warning-foreground",
+  question: "bg-warning/14 text-attention-foreground",
   done: "bg-success/12 text-success-foreground",
   muted: "bg-muted text-muted-foreground",
   decision: "bg-foreground/8 text-foreground",

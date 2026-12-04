@@ -81,6 +81,7 @@ const registrationRecordStore = vi.hoisted(() => ({
     readonly identity: string;
     readonly signature: string;
     readonly pushToStartToken?: string;
+    readonly registeredAtMs?: number;
   } | null,
 }));
 
@@ -842,6 +843,67 @@ describe("makeRelayDeviceRegistrationRequest", () => {
       yield* refreshAgentAwarenessRegistration();
       expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
       expect(saveAgentAwarenessRegistrationRecord).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layerRelayTest));
+  });
+
+  it.effect("refreshes a stale iOS registration and retains it when token lookup fails", () => {
+    Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test/" } };
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"), "user-a");
+
+    return Effect.gen(function* () {
+      yield* runBackgroundOperations();
+      const accepted = registrationRecordStore.current;
+      expect(accepted).not.toBeNull();
+
+      vi.mocked(saveAgentAwarenessRegistrationRecord).mockClear();
+      vi.mocked(Notifications.getDevicePushTokenAsync).mockRejectedValueOnce(
+        new Error("APNs is temporarily unavailable"),
+      );
+      yield* refreshAgentAwarenessRegistration();
+      expect(saveAgentAwarenessRegistrationRecord).not.toHaveBeenCalled();
+      expect(registrationRecordStore.current).toBe(accepted);
+      expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
+
+      registrationRecordStore.current = { ...accepted!, registeredAtMs: 0 };
+      appStateMock.listeners.at(-1)?.("active");
+      yield* runBackgroundOperations();
+      expect(saveAgentAwarenessRegistrationRecord).toHaveBeenCalledTimes(1);
+    }).pipe(Effect.provide(layerRelayTest));
+  });
+
+  it.effect("only saves push registrations that the relay accepts", () => {
+    Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test/" } };
+    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"), "user-a");
+    const activity = {
+      getId: () => "activity-1",
+      getPushToken: () => Promise.resolve("activity-token"),
+      addPushTokenListener: vi.fn(),
+    };
+
+    return Effect.gen(function* () {
+      const client = yield* ManagedRelay.ManagedRelayClient;
+      let ok = false;
+      const registerLiveActivity = vi.fn(() => Effect.succeed({ ok }));
+      yield* Effect.gen(function* () {
+        yield* refreshAgentAwarenessRegistration();
+        expect(getAgentAwarenessRegistrationStatus()).toBe("failed");
+        expect(registrationRecordStore.current).toBeNull();
+        const registerActivity = registerLiveActivityPushToken({ activity: activity as never });
+        expect(yield* registerActivity).toBe(false);
+
+        ok = true;
+        yield* refreshAgentAwarenessRegistration();
+        expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
+        expect(registrationRecordStore.current).not.toBeNull();
+        expect(yield* registerActivity).toBe(true);
+        expect(registerLiveActivity).toHaveBeenCalledTimes(2);
+      }).pipe(
+        Effect.provideService(ManagedRelay.ManagedRelayClient, {
+          ...client,
+          registerDevice: () => Effect.succeed({ ok }),
+          registerLiveActivity,
+        }),
+      );
     }).pipe(Effect.provide(layerRelayTest));
   });
 

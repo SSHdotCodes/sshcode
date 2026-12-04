@@ -27,6 +27,7 @@ import {
 } from "./probe.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
+import { miniMaxKeySignIn } from "./minimaxAcp.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
@@ -104,6 +105,10 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
               terminal: false,
             },
             clientInfo: { name: "t3-code-provider-auth", version: "0.0.0" },
+            ...(options.settings.authMethodId
+              ? { authMethodId: options.settings.authMethodId }
+              : {}),
+            ...miniMaxKeySignIn(options.settings, options.environment),
           }).pipe(
             Layer.provide(
               Layer.mergeAll(

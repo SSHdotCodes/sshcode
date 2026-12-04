@@ -140,6 +140,42 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (
 });
 
 describe("remote thread lifecycle commands", () => {
+  it.effect.each([true, false])(
+    "hides the account tip immediately and reconciles the server result (accepted=%s)",
+    (accepted) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const visibleDismissal = () =>
+          h.registry.get(h.visibleAtom)?.threads[0]?.accountTipDismissed;
+        const saving = h.commands.updateMetadata.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, accountTipDismissed: true },
+        });
+        expect(visibleDismissal()).toBe(true);
+        const request = yield* Queue.take(h.requests);
+        expect(request.command).toMatchObject({
+          type: "thread.metadata.update",
+          threadId: THREAD_ID,
+          accountTipDismissed: true,
+        });
+        if (!accepted) {
+          yield* Deferred.fail(request.reply, new Error("Chat update rejected"));
+          expect((yield* Effect.promise(() => saving))._tag).toBe("Failure");
+          expect(visibleDismissal()).toBeUndefined();
+          return;
+        }
+        yield* Deferred.succeed(request.reply, { sequence: 2 });
+        expect((yield* Effect.promise(() => saving))._tag).toBe("Success");
+        expect(visibleDismissal()).toBe(true);
+        h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+          ...SNAPSHOT,
+          snapshotSequence: 2,
+          threads: [{ ...SNAPSHOT.threads[0]!, accountTipDismissed: true }],
+        });
+        expect(visibleDismissal()).toBe(true);
+      }),
+  );
+
   it.effect("dispatches an answer while the same chat is still fetching older history", () =>
     Effect.gen(function* () {
       const reading = yield* Deferred.make<void>();

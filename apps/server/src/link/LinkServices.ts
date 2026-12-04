@@ -8,31 +8,27 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
-import {
-  layerFromLinkRuntime,
-  type RemoteLinkHostSeam,
-} from "../orchestration-v2/RemoteLinkRuntime.ts";
+import { layerFromLinkRuntime } from "../orchestration-v2/RemoteLinkRuntime.ts";
 import { RemoteLinkService } from "../orchestration-v2/RemoteLinkService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as LinkFolderReader from "../workspace/LinkFolderReader.ts";
 import { makeLiveLinkDialerTransport, type LinkDialerTransport } from "./LinkDialerTransport.ts";
+import { LinkHost } from "./LinkHost.ts";
 import {
   alwaysOffLinkRequireGate,
+  LinkRuntime,
   linkRequireGateFromE2eStore,
   makeLinkRuntime,
 } from "./LinkRuntime.ts";
+import {
+  LINK_DEFAULT_KEEPALIVE_INTERVAL_MS,
+  LINK_DEFAULT_KEEPALIVE_TIMEOUT_MS,
+} from "./LinkSocketSession.ts";
 import { peerModelNames } from "./peerModelName.ts";
-
-/**
- * Links to chats on other computers in the running server: L4's socket runtime, L5's remote
- * peer service on it, and an optional host service (`RemoteLinkHost`, provided by guest sharing
- * when present). Without `RemoteLinkHost`, the server runs as a dialer-only Link server: it can
- * accept invites and use every linked-chat feature, while creating invites is refused.
- */
 
 export type RemoteLinkInvitesStatus = "ok" | "no-guest-address" | "encryption-required";
 
-// The switch lives in its own module so guest sharing and the link runtime can read it too.
+// The host and dialer share the same switch.
 export { RemoteLinksSwitch, layerFixed, layerSwitch } from "./RemoteLinksSwitch.ts";
 import { RemoteLinksSwitch, layerSwitch } from "./RemoteLinksSwitch.ts";
 
@@ -54,34 +50,10 @@ export class RemoteLinkInvites extends Context.Service<
   RemoteLinkInvites,
   {
     readonly status: Effect.Effect<RemoteLinkInvitesStatus>;
-    /** Emits whenever the status may have changed (guest address setup, encryption require). */
+    /** Emits whenever the status may have changed (T3 Connect sign-in, encryption require). */
     readonly changes: Stream.Stream<RemoteLinkInvitesStatus>;
   }
 >()("t3/link/LinkServices/RemoteLinkInvites") {}
-
-/**
- * Optional host-side service for remote links (invite creation, approval bookkeeping, host
- * redactor, and public-address availability). Builds without guest sharing omit this service and
- * operate as dialer-only Link servers.
- */
-export interface RemoteLinkHostShape {
-  readonly seam: RemoteLinkHostSeam;
-  readonly redactor?: Effect.Effect<(text: string) => string>;
-  readonly pendingRequests: Stream.Stream<{
-    readonly linkId: CommandId;
-    readonly matchCode: string;
-  }>;
-  readonly linkEnds: Stream.Stream<{
-    readonly linkId: CommandId;
-    readonly reason: ThreadLinkRemoteEndedReason;
-  }>;
-  readonly invitesReady: Effect.Effect<boolean>;
-  readonly inviteChanges: Stream.Stream<void>;
-}
-
-export class RemoteLinkHost extends Context.Service<RemoteLinkHost, RemoteLinkHostShape>()(
-  "t3/link/LinkServices/RemoteLinkHost",
-) {}
 
 /**
  * Both services on a given dialer transport. The server uses `layer` (the hardened public
@@ -92,7 +64,7 @@ export const layerWithTransport = (transport: LinkDialerTransport) =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
       const e2e = yield* Effect.serviceOption(E2eDeviceStore.E2eDeviceStore);
-      const host = yield* Effect.serviceOption(RemoteLinkHost);
+      const host = yield* Effect.serviceOption(LinkHost);
       const providers = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
       const requireGate = Option.isSome(e2e)
         ? linkRequireGateFromE2eStore(e2e.value)
@@ -116,6 +88,8 @@ export const layerWithTransport = (transport: LinkDialerTransport) =>
             requireGate,
             messageSeam,
             ...(fileSeam === undefined ? {} : { fileSeam }),
+            keepaliveIntervalMs: LINK_DEFAULT_KEEPALIVE_INTERVAL_MS,
+            keepaliveTimeoutMs: LINK_DEFAULT_KEEPALIVE_TIMEOUT_MS,
           }),
         requireGate,
         ...(Option.isSome(host) ? { host: host.value.seam } : {}),
@@ -131,6 +105,8 @@ export const layerWithTransport = (transport: LinkDialerTransport) =>
             ? { redactor: host.value.redactor }
             : {}),
           enabled: remoteLinks.enabled,
+          ...(remoteLinks.turnOn === undefined ? {} : { enableRemoteLinks: remoteLinks.turnOn }),
+          ...(remoteLinks.turnOff === undefined ? {} : { disableRemoteLinks: remoteLinks.turnOff }),
         },
       });
       const bridge = Layer.effectDiscard(
@@ -169,6 +145,27 @@ export const layerWithTransport = (transport: LinkDialerTransport) =>
               Effect.forkScoped,
             );
           }
+          if (Option.isSome(host)) {
+            const runtime = yield* LinkRuntime;
+            yield* host.value.linkEndsInternal.pipe(
+              Stream.runForEach((ended) =>
+                Effect.gen(function* () {
+                  yield* runtime.unlink(ended.shareId, ended.reason).pipe(Effect.ignore);
+                  if (ended.unlinkLocally) {
+                    yield* sink
+                      .commandThreadLink({
+                        action: "unlink",
+                        commandId: CommandId.make(`link-host-unlink:${ended.shareId}`),
+                        threadId: ended.threadId,
+                        linkId: CommandId.make(ended.shareId),
+                      })
+                      .pipe(Effect.ignore);
+                  }
+                }),
+              ),
+              Effect.forkScoped,
+            );
+          }
         }),
       );
       // The answering side of `t3_link_files` (L7a), on the server's shared git process limiter.
@@ -182,7 +179,7 @@ export const layerInvites = Layer.effect(
   RemoteLinkInvites,
   Effect.gen(function* () {
     const e2e = yield* Effect.serviceOption(E2eDeviceStore.E2eDeviceStore);
-    const host = yield* Effect.serviceOption(RemoteLinkHost);
+    const host = yield* Effect.serviceOption(LinkHost);
     const status: Effect.Effect<RemoteLinkInvitesStatus> = Effect.gen(function* () {
       if (Option.isSome(e2e) && (yield* e2e.value.requireState) !== "off") {
         return "encryption-required" as const;

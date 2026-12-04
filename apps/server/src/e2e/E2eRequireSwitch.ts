@@ -9,9 +9,8 @@
  *   missing or older than `requireOnAt`, revoke again, then record
  *   `revokedAt`. Enforcement never waits for this (A-E7a.2); it only cleans.
  *
- * Revocation: every session whose subject is not `desktop-bootstrap` (guest
- * sessions included), every pairing link (guest links included), the asset
- * URL signing key, and Outside agents turned off.
+ * The switch revokes all sessions except `desktop-bootstrap`, revokes every pairing link
+ * and the asset URL signing key, and turns off Outside agents.
  */
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import * as Context from "effect/Context";
@@ -29,7 +28,7 @@ import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Devices from "./E2eDeviceStore.ts";
 import { E2eSwitch } from "./E2eSocket.ts";
-import { DESKTOP_BOOTSTRAP_SUBJECT } from "./E2eRequire.ts";
+import { DESKTOP_BOOTSTRAP_SUBJECT, e2eRequireStrict } from "./E2eRequire.ts";
 
 const ASSET_SIGNING_SECRET = "asset-access-signing-key";
 
@@ -40,7 +39,10 @@ export class E2eRequireSwitch extends Context.Service<
     readonly maybeRun: (deviceId: string) => Effect.Effect<void>;
     /** Owner action (OwnerSession or control channel). */
     readonly setRequire: (on: boolean) => Effect.Effect<void, Devices.DeviceStoreError>;
-    /** Owner action. Keeps `requireOnAt`; a locked reset turns require on and revokes. */
+    /**
+     * Owner action. Keeps `requireOnAt`. A reset of unreadable keys turns require on and
+     * revokes where require mode was on, or under `e2eSocket: true`; otherwise it stays off.
+     */
     readonly reset: Effect.Effect<void, Devices.DeviceStoreError>;
     /** Revoke again when the last revocation is missing or older than `requireOnAt`. */
     readonly finish: Effect.Effect<void, Devices.DeviceStoreError>;
@@ -55,6 +57,9 @@ export const make = Effect.gen(function* () {
   const links = yield* PairingGrantStore.PairingGrantStore;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const strict = yield* e2eRequireStrict.pipe(
+    Effect.provideService(ServerSettings.ServerSettingsService, settings),
+  );
   const mutex = yield* Semaphore.make(1);
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const persistError = () => new Devices.DeviceStoreError({ reason: "persist" });
@@ -118,7 +123,9 @@ export const make = Effect.gen(function* () {
           if (requireOnAt !== null || !devices.some((device) => device.id === deviceId)) return;
           yield* turnOn;
         }),
-      ).pipe(Effect.catch(() => Effect.logWarning("The end-to-end require switch did not finish."))),
+      ).pipe(
+        Effect.catch(() => Effect.logWarning("The end-to-end require switch did not finish.")),
+      ),
     setRequire: (on) =>
       locked(
         Effect.gen(function* () {
@@ -133,7 +140,15 @@ export const make = Effect.gen(function* () {
           yield* state.document.require ? finishUnlocked : turnOn;
         }),
       ),
-    reset: locked(store.reset.pipe(Effect.andThen(finishUnlocked))),
+    reset: locked(
+      Effect.gen(function* () {
+        const before = yield* store.state;
+        yield* store.reset;
+        // Under `e2eSocket: true` unreadable keys count as require mode on, so does their reset.
+        const unknown = before.status === "locked" && !before.requireWasOn;
+        yield* unknown && strict ? turnOn : finishUnlocked;
+      }),
+    ),
     finish,
   });
 

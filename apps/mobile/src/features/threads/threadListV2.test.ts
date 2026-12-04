@@ -34,7 +34,6 @@ import {
   buildThreadListV2ListItems,
   getThreadListV2OrderedSection,
   resolveThreadListV2SnoozeMenuSelection,
-  resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2Status,
   resolveThreadListV2DisplayStatus,
   resolveThreadListV2SwipeActions,
@@ -278,71 +277,25 @@ describe("queued messages keep a settled thread in place", () => {
 });
 
 describe("resolveThreadListV2SwipeActions", () => {
-  it("offers archive and snooze for a snoozable thread", () => {
-    expect(
-      resolveThreadListV2SwipeActions({
-        snoozeSupported: true,
-        snoozable: true,
-      }),
-    ).toEqual({ primary: "archive", secondary: "snooze" });
+  it("offers archive and snooze on any chat when the server supports snooze", () => {
+    expect(resolveThreadListV2SwipeActions({ snoozeSupported: true })).toEqual({
+      primary: "archive",
+      secondary: "snooze",
+    });
   });
 
-  it("omits snooze when the server or thread does not allow it", () => {
-    expect(
-      resolveThreadListV2SwipeActions({
-        snoozeSupported: false,
-        snoozable: true,
-      }),
-    ).toEqual({ primary: "archive", secondary: null });
-    expect(
-      resolveThreadListV2SwipeActions({
-        snoozeSupported: true,
-        snoozable: false,
-      }),
-    ).toEqual({ primary: "archive", secondary: null });
+  it("omits snooze when the server does not support it", () => {
+    expect(resolveThreadListV2SwipeActions({ snoozeSupported: false })).toEqual({
+      primary: "archive",
+      secondary: null,
+    });
   });
 
   it("offers wake and no snooze on a snoozed row", () => {
-    expect(
-      resolveThreadListV2SwipeActions({
-        snoozeSupported: true,
-        snoozable: true,
-        snoozed: true,
-      }),
-    ).toEqual({ primary: "unsnooze", secondary: null });
-  });
-});
-
-describe("resolveThreadListV2SnoozeGateExpiryMs", () => {
-  it("reports when an unadopted turn's grace window lapses", () => {
-    const thread = makeThread({
-      id: ThreadId.make("t"),
-      title: "t",
-      latestUserMessageAt: "2026-06-02T00:00:30.000Z",
+    expect(resolveThreadListV2SwipeActions({ snoozeSupported: true, snoozed: true })).toEqual({
+      primary: "unsnooze",
+      secondary: null,
     });
-    expect(resolveThreadListV2SnoozeGateExpiryMs(thread, { now: "2026-06-02T00:01:00.000Z" })).toBe(
-      Date.parse("2026-06-02T00:02:30.000Z"),
-    );
-  });
-
-  it("returns null once the thread is snoozable or when only data can unblock it", () => {
-    expect(
-      resolveThreadListV2SnoozeGateExpiryMs(
-        makeThread({ id: ThreadId.make("ready"), title: "Ready" }),
-        { now: NOW },
-      ),
-    ).toBe(null);
-    expect(
-      resolveThreadListV2SnoozeGateExpiryMs(
-        makeThread({
-          id: ThreadId.make("blocked"),
-          title: "Blocked",
-          hasPendingApprovals: true,
-          latestUserMessageAt: NOW,
-        }),
-        { now: NOW },
-      ),
-    ).toBe(null);
   });
 });
 
@@ -994,12 +947,7 @@ describe("buildThreadListV2Items", () => {
     const { items } = buildThreadListV2Items({
       threads: [thread],
       searchQuery: "relay reconnect",
-      matchedThreadKeys: new Set([
-        threadSearchMatchKey({
-          environmentId,
-          threadId: thread.id,
-        }),
-      ]),
+      matches: new Map([[threadSearchMatchKey(threadSearchHit(thread)), threadSearchHit(thread)]]),
       now: NOW,
     });
 
@@ -2273,7 +2221,7 @@ describe("restored settled history", () => {
   });
 
   it("uses settle and un-settle swipes with the legacy archive fallback", () => {
-    const input = { snoozeSupported: false, snoozable: true };
+    const input = { snoozeSupported: false };
     expect(resolveThreadListV2SwipeActions({ ...input, settlementSupported: true }).primary).toBe(
       "settle",
     );
@@ -2336,12 +2284,38 @@ describe("multi-day chats", () => {
     expect(workingRow).toMatchObject({ timeLabel: "" });
   });
 
+  it.each([
+    { runtime: RUNNING },
+    { runtime: { ...RUNNING, status: "failed" as const } },
+    { hasPendingUserInput: true },
+    { hasPendingApprovals: true },
+  ])("keeps a foreground or attention status ahead of monitor progress", (state) => {
+    const thread = makeThread({
+      id: ThreadId.make("build"),
+      title: "Build",
+      ...state,
+      pendingBackgroundTasks: [{ taskId: "m", kind: "monitor", description: "Build" }],
+    });
+    const { items } = buildThreadListV2Items({ threads: [thread], searchQuery: "", now: NOW });
+    const row = items.find((item) => item.thread === thread);
+    expect(row).toBeDefined();
+    expect(row?.longRunningStatus).toBeUndefined();
+  });
+
   it.each([false, true])("shows outstanding work on a row with pinned set to %s", (pinned) => {
     const placement = pinned ? { pinnedAt: NOW } : {};
     const watching = makeThread({
       id: ThreadId.make("watching"),
       title: "Watching",
-      pendingBackgroundTasks: [{ taskId: "watch", kind: "monitor" }],
+      pendingBackgroundTasks: [
+        {
+          taskId: "watch",
+          kind: "monitor",
+          description: "Build",
+          lastEventAt: "2026-06-01T23:48:00Z",
+          lastEventSummary: "Build: compiling",
+        },
+      ],
       ...placement,
       ...multiDayActivity,
     });
@@ -2360,7 +2334,7 @@ describe("multi-day chats", () => {
 
     expect(layout.items.find((item) => item.thread === watching)).toMatchObject({
       pinned,
-      longRunningStatus: "Waiting on 1 monitor",
+      longRunningStatus: "Watching Build · 12m: compiling",
     });
     expect(layout.items.find((item) => item.thread === delegating)).toMatchObject({
       pinned,
@@ -2455,7 +2429,7 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
     threads: [title, olderBody, newerTopic],
     searchQuery,
     now: NOW,
-    matchedThreadKeys: new Set(matches.map(threadSearchMatchKey)),
+    matches: new Map(matches.map((match) => [threadSearchMatchKey(match), match])),
   });
   const rows = mergeMobileThreadSearchResults({
     items: buildThreadListV2ListItems({ layout, pendingTasks: [] }),
@@ -2472,4 +2446,50 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
           : row.type,
     ),
   ).toEqual(["wanted", "chromium", "old-title", "nine-minutes", "fifteen-minutes", "one-day"]);
+});
+
+function threadSearchHit(thread: EnvironmentThreadShell) {
+  return {
+    environmentId: thread.environmentId,
+    threadId: thread.id,
+    projectId: thread.projectId,
+    source: "user" as const,
+    snippet: "Black hole",
+    messageCreatedAt: null,
+  };
+}
+
+it("ranks a title phrase and server title matches above newer workspace and message hits", () => {
+  const searchQuery = "black hole";
+  const threads = [
+    makeThread({
+      id: ThreadId.make("message"),
+      title: "Recent discussion",
+      latestUserMessageAt: "2026-12-02T19:00:00.000Z",
+    }),
+    makeThread({
+      id: ThreadId.make("workspace"),
+      title: "Latest updates",
+      worktreePath: "/work/black hole",
+      latestUserMessageAt: "2026-12-02T18:00:00.000Z",
+    }),
+    makeThread({
+      id: ThreadId.make("phrase"),
+      title: "Build a Black Hole Simulation",
+      latestUserMessageAt: "2026-12-01T18:00:00.000Z",
+    }),
+    makeThread({ id: ThreadId.make("corrected"), title: "Black Hloe" }),
+  ];
+  const hits = [
+    { ...threadSearchHit(threads[0]!), about: false, matchStrength: 2 },
+    { ...threadSearchHit(threads[3]!), about: true, matchStrength: 3 },
+  ];
+  const matches = new Map(hits.map((match) => [threadSearchMatchKey(match), match]));
+  const { items } = buildThreadListV2Items({ threads, searchQuery, now: NOW, matches });
+  expect(items.map(({ thread }) => thread.id)).toEqual([
+    "phrase",
+    "corrected",
+    "workspace",
+    "message",
+  ]);
 });

@@ -2,8 +2,10 @@ import { type BotsError, OrchestratorMcpFailure, ThreadId } from "@t3tools/contr
 import * as Effect from "effect/Effect";
 
 import { botTools } from "../../../bots/botsRuntime.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { assertFullAccess, loadCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import { BotToolkit } from "./tools.ts";
 
 const toFailure = (error: BotsError) =>
@@ -30,11 +32,20 @@ const context = Effect.gen(function* () {
 
 const handlers = {
   message_bot: McpToolAccess.actsAsCaller((input) =>
-    context.pipe(
-      Effect.flatMap(({ threadId, tools }) =>
-        tools.messageBot(threadId, input).pipe(Effect.mapError(toFailure)),
-      ),
-    ),
+    Effect.gen(function* () {
+      const caller = yield* loadCaller();
+      yield* assertFullAccess(caller, "Messaging a bot requires full-access/default mode.");
+      if (caller.caller !== undefined) {
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        yield* refuseRestrictedCaller(
+          threads,
+          caller.caller,
+          "Messaging a bot is not available in a linked chat.",
+        );
+      }
+      const { threadId, tools } = yield* context;
+      return yield* tools.messageBot(threadId, input).pipe(Effect.mapError(toFailure));
+    }),
   ),
   bot_memory: McpToolAccess.actsAsCaller((input) =>
     context.pipe(

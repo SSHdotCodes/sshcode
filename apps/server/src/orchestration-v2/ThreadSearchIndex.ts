@@ -1,4 +1,7 @@
-import { makeThreadSearchContextMatcher } from "@t3tools/shared/threadSearch";
+import {
+  makeThreadSearchContextMatcher,
+  makeThreadSearchTitleStrength,
+} from "@t3tools/shared/threadSearch";
 import { TEAM_BOARD_NOTE_PREFIX } from "@t3tools/shared/teamBoardNote";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as Effect from "effect/Effect";
@@ -40,6 +43,7 @@ export interface SearchThread {
 // must never hold the orchestration connection or occupy the server event loop.
 const source = String.raw`
 const makeThreadSearchContextMatcher = ${makeThreadSearchContextMatcher.toString()};
+const makeThreadSearchTitleStrength = ${makeThreadSearchTitleStrength.toString()};
 const boardNotePrefix = ${JSON.stringify(TEAM_BOARD_NOTE_PREFIX)};
 const { parentPort, workerData } = require('node:worker_threads');
 const { DatabaseSync } = require('node:sqlite');
@@ -158,13 +162,15 @@ function nameMatch(query, terms, title, metadata) {
   return null;
 }
 function compareCandidates(a, b) {
-  return b.score - a.score || b.updatedAt.localeCompare(a.updatedAt) ||
+  return b.score - a.score || (b.matchStrength ?? 0) - (a.matchStrength ?? 0) ||
+    b.updatedAt.localeCompare(a.updatedAt) ||
     a.threadId.localeCompare(b.threadId);
 }
-function namedCandidates(query, cancel) {
+function namedCandidates(query, cancel, weakTitleMatches) {
   const phrase = fold(query).trim().replace(/\s+/g, ' ');
   const terms = [...new Set(tokens(phrase))].slice(0, 20);
   const matchesContext = makeThreadSearchContextMatcher(query);
+  const titleStrength = makeThreadSearchTitleStrength(query);
   const candidates = new Map();
   const viaContext = [];
   let total = 0;
@@ -175,13 +181,18 @@ function namedCandidates(query, cancel) {
     const name = nameMatch(phrase, terms, thread.title, metadata);
     const titleAbout = matchesContext(thread.title);
     const about = titleAbout || metadata?.context?.some(matchesContext) === true;
-    if (!name && !about) continue;
+    const strength = titleStrength(thread.title);
+    // Two words can find a chat by title alone. One word can rank an existing hit.
+    if (strength === 1) weakTitleMatches?.add(thread.threadId);
+    const nameHit = name !== null || strength >= 2;
+    if (!nameHit && !about) continue;
     if (about && !titleAbout) viaContext.push(thread.threadId);
     const {matchedModel, matchedHarness, titleCorrection} = name ?? {};
     candidates.set(thread.threadId, {
       threadId: thread.threadId,
       updatedAt: metadata?.activityAt ?? '',
       score: Number(about),
+      matchStrength: 1 + strength,
       name: {
         ...thread, archived: !!thread.archived, source: 'user',
         snippet: thread.title.slice(0, 240), messageId: null, messageCreatedAt: null,
@@ -189,7 +200,7 @@ function namedCandidates(query, cancel) {
         ...(matchedHarness ? { matchedHarness } : {}),
         ...(titleCorrection ? { titleCorrection } : {}),
       },
-      contextOnly: !name,
+      contextOnly: !nameHit,
     });
   }
   // A workspace field most chats share ("No project", a scratch folder, one
@@ -204,7 +215,7 @@ function namedCandidates(query, cancel) {
   return candidates;
 }
 function quote(text) { return '"' + text.replaceAll('"', '""') + '"'; }
-function appendMessageHits(table, expression, candidates, priority, cancel) {
+function appendMessageHits(table, expression, candidates, priority, weakTitleMatches, cancel) {
   // Scan FTS postings before applying the chat limit. A chat can have recent
   // activity even if its only matching message is old or was indexed early.
   const rows = db.prepare('SELECT d.threadId, d.messageId, d.rowid, bm25(' + table + ') AS rank FROM ' + table +
@@ -216,7 +227,10 @@ function appendMessageHits(table, expression, candidates, priority, cancel) {
     let candidate = candidates.get(row.threadId);
     const opening = metadata?.firstUserMessageId === row.messageId;
     if (!candidate) {
-      candidate = {threadId: row.threadId, updatedAt: metadata?.activityAt ?? '', score: 0};
+      candidate = {
+        threadId: row.threadId, updatedAt: metadata?.activityAt ?? '', score: 0,
+        matchStrength: weakTitleMatches.has(row.threadId) ? 2 : 1,
+      };
       candidates.set(row.threadId, candidate);
     }
     if (opening) candidate.score = 1;
@@ -236,8 +250,8 @@ function resultPage(candidates, query, limit, cursor) {
     ' FROM documents d JOIN threads t ON t.threadId=d.threadId WHERE d.rowid=?');
   const page = limit > 0 ? ordered.slice(0, limit) : [];
   const matches = page.flatMap(candidate => {
-    const {threadId, updatedAt, score, name, hit} = candidate;
-    const order = {about: score === 1, ...(updatedAt ? {activityAt: updatedAt} : {})};
+    const {threadId, updatedAt, score, matchStrength, name, hit} = candidate;
+    const order = {about: score === 1, matchStrength, ...(updatedAt ? {activityAt: updatedAt} : {})};
     if (name && (!hit || (!candidate.contextOnly && !name.titleCorrection))) return [{...name, ...order}];
     const row = hit ? document.get(hit.rowid) : undefined;
     if (!row) return [];
@@ -248,30 +262,34 @@ function resultPage(candidates, query, limit, cursor) {
     }];
   });
   if (page.length === 0 || ordered.length <= page.length) return {matches};
-  // Keep the existing cursor wire shape for clients already able to page searches.
-  const {score, updatedAt, threadId} = page[page.length - 1];
-  return {matches, nextCursor: {names: {score, archived: 0, updatedAt, threadId}}};
+  const {score, matchStrength, updatedAt, threadId} = page[page.length - 1];
+  return {matches, nextCursor: {names: {score, matchStrength, archived: 0, updatedAt, threadId}}};
 }
 function keyword({query, limit, cursor}, cancel) {
   const cancelled = () => cancel && Atomics.load(cancel, 0);
-  const candidates = namedCandidates(query, cancel);
+  const weakTitleMatches = new Set();
+  const candidates = namedCandidates(query, cancel, weakTitleMatches);
   if (cancelled()) return {matches: []};
   const position = cursor?.names;
   const parts = [...new Set(query.trim().split(/\s+/))].slice(0, 20);
   const words = parts.filter(part => /[\p{L}\p{N}]/u.test(part));
   if (words.length) {
     const exact = quote(query.trim());
-    appendMessageHits('words', 'text : ' + exact, candidates, 0, cancel);
+    appendMessageHits('words', 'text : ' + exact, candidates, 0, weakTitleMatches, cancel);
     if (cancelled()) return {matches: []};
     const prefix = words.map(part => quote(part) + '*').join(' AND ');
-    appendMessageHits('words', 'text : ((' + prefix + ') NOT ' + exact + ')', candidates, 1, cancel);
+    appendMessageHits('words', 'text : ((' + prefix + ') NOT ' + exact + ')', candidates, 1, weakTitleMatches, cancel);
     if (cancelled()) return {matches: []};
   }
   if (parts.every(part => [...part].length >= 3)) {
-    appendMessageHits('fragments', 'text : (' + parts.map(quote).join(' AND ') + ')', candidates, 2, cancel);
+    appendMessageHits('fragments', 'text : (' + parts.map(quote).join(' AND ') + ')', candidates, 2, weakTitleMatches, cancel);
     if (cancelled()) return {matches: []};
   }
-  return resultPage(candidates, query, limit, position);
+  const pageAfter = position && {
+    ...position,
+    matchStrength: position.matchStrength ?? candidates.get(position.threadId)?.matchStrength ?? 1,
+  };
+  return resultPage(candidates, query, limit, pageAfter);
 }
 function semantic(vector, limit, cancel) {
   if (vectors === null) {
@@ -314,6 +332,7 @@ function semantic(vector, limit, cancel) {
     const row = get.get(id);
     if (!row) return [];
     return [{
+      matchStrength: 0,
       ...(updatedAt ? {activityAt: updatedAt} : {}),
       threadId:row.threadId,projectId:row.projectId,title:row.title,archived:!!row.archived,
       source:row.source,snippet:snippet(row.chunkText,''),messageId:row.messageId,messageCreatedAt:row.createdAt,

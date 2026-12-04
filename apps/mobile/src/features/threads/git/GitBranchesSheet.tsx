@@ -179,7 +179,7 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
             </Text>
             {branchesLoading ? (
               <Text className="text-foreground-secondary text-sm font-medium android:px-4">
-                Loading branches...
+                Loading branches…
               </Text>
             ) : null}
             {!branchesLoading && availableBranches.length === 0 ? (

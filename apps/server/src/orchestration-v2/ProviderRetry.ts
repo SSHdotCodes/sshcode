@@ -3,7 +3,10 @@ import {
   type OrchestrationV2AutomaticProviderRetry,
   type OrchestrationV2ProviderFailure,
 } from "@t3tools/contracts";
-import { isProviderBusyMessage } from "@t3tools/provider-core/server/failure";
+import {
+  isProviderBusyMessage,
+  isProviderConnectionFailure,
+} from "@t3tools/provider-core/server/failure";
 import * as DateTime from "effect/DateTime";
 
 const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
@@ -27,16 +30,37 @@ export function nextAutomaticProviderRetry(
   // An overloaded or briefly unavailable model passes in moments, and most harnesses
   // leave the retry flag unset for it. It is retried unless the provider ruled that out.
   const busy = failure.class === "provider_error" && isProviderBusyMessage(failure.message);
+  const network =
+    failure.class === "transport_error" &&
+    isProviderConnectionFailure(failure.message, failure.code);
   if (
     (failure.class !== "provider_error" && failure.class !== "transport_error") ||
     // A provider's retry flag must never override an explicit account failure or a limit.
-    ACCOUNT_CODE.test(code) ||
+    (ACCOUNT_CODE.test(code) && !(network && /^auth[_-]refresh/iu.test(code))) ||
     /^api_error_(?:404|501)$/u.test(code) ||
     limited ||
     (busy ? failure.retryable === false : failure.retryable !== true)
   )
     return undefined;
   const completedRetries = previous?.attempt ?? 0;
+  if (network) {
+    const networkDeadline =
+      previous?.networkDeadline ?? DateTime.formatIso(DateTime.add(now, { hours: 2 }));
+    const deadline = Date.parse(networkDeadline);
+    const delay =
+      RETRY_DELAYS_MS[completedRetries] ??
+      Math.min(600_000, 240_000 * 2 ** (completedRetries - RETRY_DELAYS_MS.length));
+    if (DateTime.toEpochMillis(now) >= deadline)
+      return { attempt: completedRetries, status: "exhausted", scheduledAt: null, networkDeadline };
+    return {
+      attempt: completedRetries + 1,
+      status: "scheduled",
+      scheduledAt: DateTime.formatIso(
+        DateTime.makeUnsafe(Math.min(deadline, DateTime.toEpochMillis(now) + delay)),
+      ),
+      networkDeadline,
+    };
+  }
   if (completedRetries >= MAX_AUTOMATIC_PROVIDER_RETRIES) {
     return { attempt: MAX_AUTOMATIC_PROVIDER_RETRIES, status: "exhausted", scheduledAt: null };
   }

@@ -1,3 +1,4 @@
+import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import {
   createEnvironmentShellAtoms,
   createEnvironmentShellSummaryAtom,
@@ -27,6 +28,26 @@ const EMPTY_ENVIRONMENT_SHELL_STATE_ATOM = Atom.make<EnvironmentShellState>(EMPT
 
 const shellStatus = (state: EnvironmentShellState) => state.status;
 const shellHasError = (state: EnvironmentShellState) => Option.isSome(state.error);
+// The empty placeholder stands until the environment has read its cached shell.
+const shellCacheRead = (state: EnvironmentShellState) => state !== EMPTY_SHELL_STATE;
+
+const shellCacheReadAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get) => shellCacheRead(get(environmentShell.stateValueAtom(environmentId)))),
+);
+
+/**
+ * True once the saved-environment catalog has loaded and every enabled environment
+ * has either hydrated its cached shell or begun syncing live state.
+ */
+export const shellCachesReadAtom = Atom.make((get) => {
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  if (!catalog.isReady) return false;
+  let allRead = true;
+  for (const environmentId of enabledEnvironmentIds(catalog)) {
+    if (!get(shellCacheReadAtom(environmentId))) allRead = false;
+  }
+  return allRead;
+}).pipe(Atom.withLabel("mobile-shell-caches-read"));
 
 export function hasHydratedEnvironmentShell(id: EnvironmentId): boolean {
   return Option.isSome(appAtomRegistry.get(environmentShell.stateValueAtom(id)).snapshot);

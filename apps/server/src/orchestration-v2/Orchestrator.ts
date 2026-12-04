@@ -13,6 +13,7 @@ import {
   LINK_PEER_WRITE_DENIED,
   quietLinkTarget,
   sharedLink,
+  threadLinkShell,
 } from "./ThreadLinks.ts";
 import {
   assertProviderInstanceEnabled,
@@ -36,6 +37,7 @@ import {
   initialConditionalQuestionChain,
 } from "./ConditionalUserQuestion.ts";
 import { isFirstCreatedChatFailure } from "./createdChatFailure.ts";
+import { SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX } from "./secretRequestAnswer.ts";
 import * as LocalSubagentResources from "../execution/LocalSubagentResources.ts";
 import * as ExecutionResources from "../execution/ExecutionResources.ts";
 import { providerSteeringExecution } from "@t3tools/contracts";
@@ -168,6 +170,7 @@ import {
   isUndeliveredMailboxSteer,
   threadSendFields,
 } from "./NotificationMailbox.ts";
+import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import { EventSinkV2, providerThreadStatusWrite } from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
@@ -497,6 +500,19 @@ export interface OrchestratorV2Shape {
   readonly getThreadShell: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadShell | null, OrchestratorV2Error>;
+  /**
+   * Reads a thread's lineage and link header even after soft-delete, or `null` if unknown.
+   * Used by sharing/link ancestor walks so deleting a fork source does not look broken.
+   */
+  readonly getThreadLineageNode?: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    Pick<
+      OrchestrationV2ThreadShell,
+      "id" | "deletedAt" | "lineage" | "threadLink" | "threadLinks"
+    > | null,
+    OrchestratorV2Error
+  >;
   /** In memory: whether the thread may be linked; without an id, whether any thread may be. */
   readonly mayHaveThreadLink: (threadId?: ThreadId) => Effect.Effect<boolean>;
   readonly getThreadEventSequence: (
@@ -1367,6 +1383,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? undefined
       : projection.messages.find((candidate) => candidate.id === delivery.messageId);
 
+  const delegatedCompletionScope = yield* Effect.scope;
+  const completionQuietMs = 15_000;
+  const completionMaxWaitMs = 45_000;
+  type CompletionWindow = {
+    readonly deliveries: Map<RunId, MessageId>;
+    readonly startedAt: number;
+    dueAt: number;
+  };
+  const completionWindows = new Map<ThreadId, CompletionWindow>();
+
   const offerDelegatedCompletionDelivery = (threadId: ThreadId, parentRunId: RunId) =>
     Effect.gen(function* () {
       const controls = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
@@ -1380,6 +1406,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cohort?.disposition !== "open" ||
         delivery == null ||
         delivery.taskIds.length === 0 ||
+        completionWindows.get(threadId)?.deliveries.get(parentRunId) === delivery.messageId ||
         controls.thread.archivedAt !== null ||
         controls.thread.deletedAt !== null
       )
@@ -1438,6 +1465,117 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     });
+
+  const flushCompletionWindows = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const window = completionWindows.get(threadId);
+    if (window === undefined) return;
+    completionWindows.delete(threadId);
+    const runIds = [...window.deliveries.keys()];
+    if (runIds.length > 1) {
+      const { runs, messages } = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "messages"],
+        { runIds, messageIds: [...window.deliveries.values()] },
+      );
+      const materialized = new Set(messages.map((message) => message.id));
+      const reserved = runIds.flatMap((runId) => {
+        const run = runs.find((run) => run.id === runId);
+        const cohort = run?.delegatedCompletion;
+        const delivery = cohort?.delivery;
+        return run !== undefined &&
+          cohort?.disposition === "open" &&
+          delivery != null &&
+          window.deliveries.get(runId) === delivery.messageId &&
+          !materialized.has(delivery.messageId)
+          ? [{ run, cohort, delivery }]
+          : [];
+      });
+      const owner = reserved.find(({ run }) => run.providerThreadId !== null);
+      if (owner !== undefined && reserved.length > 1) {
+        const now = yield* DateTime.now;
+        const taskIds = [...new Set(reserved.flatMap(({ delivery }) => delivery.taskIds))];
+        // The reports keep their spawning run. Only the unmaterialized mailbox
+        // delivery moves, in the same commit that retires the other reservations.
+        yield* writeSystemEvents(
+          reserved.map(({ run, cohort }) => ({
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              ...run,
+              delegatedCompletion: {
+                ...cohort,
+                delivery: run.id === owner.run.id ? { ...owner.delivery, taskIds } : null,
+              },
+            },
+          })),
+        );
+      }
+    }
+    for (const runId of runIds) yield* offerDelegatedCompletionDelivery(threadId, runId);
+  });
+
+  // The thread lock serializes new completions, urgent input and the timer. The
+  // timer only delays the offer: the cohorts and their reports are already durable.
+  const offerAfterSubagentCompletion = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    status: OrchestrationV2Subagent["status"],
+    parentRun?: OrchestrationV2Run,
+  ) {
+    const delivery = parentRun?.delegatedCompletion?.delivery;
+    const current = completionWindows.get(threadId);
+    if (delivery == null && current === undefined) return;
+    const activity =
+      status === "failed" || status === "interrupted"
+        ? undefined
+        : yield* projectionStore.getDelegatedCompletionActivity(threadId);
+    if (activity === undefined || !activity.hasWorkingSubagents || activity.leadIsLive) {
+      if (current !== undefined) {
+        if (parentRun !== undefined && delivery != null)
+          current.deliveries.set(parentRun.id, delivery.messageId);
+        yield* flushCompletionWindows(threadId);
+      } else if (parentRun !== undefined) {
+        yield* offerDelegatedCompletionDelivery(threadId, parentRun.id);
+      }
+      return;
+    }
+    if (parentRun === undefined || delivery == null) return;
+
+    const now = yield* Clock.currentTimeMillis;
+    if (current !== undefined) {
+      current.deliveries.set(parentRun.id, delivery.messageId);
+      current.dueAt = Math.min(now + completionQuietMs, current.startedAt + completionMaxWaitMs);
+      return;
+    }
+    const window: CompletionWindow = {
+      deliveries: new Map([[parentRun.id, delivery.messageId]]),
+      startedAt: now,
+      dueAt: now + completionQuietMs,
+    };
+    completionWindows.set(threadId, window);
+    yield* Effect.gen(function* () {
+      while (true) {
+        yield* Effect.sleep(Math.max(0, window.dueAt - (yield* Clock.currentTimeMillis)));
+        const done = yield* threadDispatch.withLock(
+          threadId,
+          Effect.gen(function* () {
+            if (completionWindows.get(threadId) !== window) return true;
+            if ((yield* Clock.currentTimeMillis) < window.dueAt) return false;
+            yield* flushCompletionWindows(threadId);
+            return true;
+          }),
+        );
+        if (done) return;
+      }
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Failed to offer batched subagent completions", { threadId, cause }),
+      ),
+      Effect.forkIn(delegatedCompletionScope, { startImmediately: true }),
+    );
+  });
 
   const emitQueuedRunCancellation = (input: {
     readonly command: OrchestrationV2ServerCommand;
@@ -1519,7 +1657,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         linkedPeer.quiet === true ||
         link === undefined ||
         now === undefined ||
-        quietLinkTarget(thread, now, link.id)
+        quietLinkTarget(thread, link.id)
       )
         continue;
       if (linkedPeer.remote === true && senderThreadId === undefined) {
@@ -2450,23 +2588,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         const parentRun = projection.runs.find((run) => run.id === task.runId);
         if (parentRun !== undefined && hasLiveRun({ runs: [parentRun] })) return;
-        // The plan finds its delivery message by ID.
-        const records = yield* projectionStore
-          .getThreadRecords(command.parentThreadId, ["messages"], {
-            messageRoles: ["user"],
-            unorderedMessages: true,
-          })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new OrchestratorProjectionError({
-                  threadId: command.parentThreadId,
-                  cause,
-                }),
-            ),
-          );
         const plan = yield* planDelegatedCompletionDelivery({
-          parentProjection: { ...projection, ...records },
+          parentThread: projection.thread,
           parentRun,
           task,
           updatedTask: task,
@@ -2551,10 +2674,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: updatedTask,
       });
 
-      const parentRun =
-        task.runId === null
-          ? undefined
-          : projection.runs.find((candidate) => candidate.id === task.runId);
+      const parentRun = projection.runs.find((run) =>
+        run.delegatedCompletion?.delivery?.taskIds.includes(task.id),
+      );
       const cohort = parentRun?.delegatedCompletion;
       const delivery = cohort?.delivery;
       if (
@@ -2565,10 +2687,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         return;
       }
-      if (!delivery.taskIds.includes(task.id)) {
-        return;
-      }
-
       const { messages } = yield* projectionStore
         .getThreadRecords(command.parentThreadId, ["messages"], {
           messageRoles: ["user"],
@@ -2696,7 +2814,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       const cohort = parentRun.delegatedCompletion;
       const tasks = input.projection.subagents.filter(
-        (candidate) => candidate.origin === "app_owned" && candidate.runId === input.parentRunId,
+        (candidate) =>
+          candidate.origin === "app_owned" &&
+          (candidate.runId === input.parentRunId ||
+            cohort?.delivery?.taskIds.includes(candidate.id)),
       );
       if (cohort === undefined && tasks.length === 0) {
         return;
@@ -3486,9 +3607,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     let snoozedUntil: DateTime.Utc | null = null;
     if (command.type === "thread.snooze") {
-      const projection = yield* loadProjectionForCommand(command, ["runs", "runtimeRequests"], {
-        pendingRuntimeRequestsOnly: true,
-      });
+      // Snooze only moves a chat down and mutes it: a running turn, a queued
+      // message or a question waiting on the user does not block it.
       const parsedSnoozedUntil = DateTime.make(command.snoozedUntil);
       if (
         Option.isNone(parsedSnoozedUntil) ||
@@ -3498,38 +3618,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: `Thread ${command.threadId} snooze wake time ${command.snoozedUntil} is not in the future.`,
-        });
-      }
-      if (projection.runtimeRequests.some((request) => request.status === "pending")) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `Thread ${command.threadId} has a pending approval or user-input request and cannot be snoozed.`,
-        });
-      }
-      const queuedRuns = projection.runs.filter((run) => run.status === "queued");
-      const queuedMessages =
-        queuedRuns.length === 0
-          ? []
-          : (yield* loadProjectionForCommand(command, ["messages"], {
-              messageIds: queuedRuns.map((run) => run.userMessageId),
-              unorderedMessages: true,
-            })).messages;
-      // Automatic wakes are hidden from the user queue and must not block snooze.
-      // Snooze only changes visibility, so keep those deliveries intact.
-      const automaticMessageIds = new Set(
-        queuedMessages
-          .filter(
-            (message) =>
-              message.notification !== undefined || message.delegatedCompletion !== undefined,
-          )
-          .map((message) => message.id),
-      );
-      if (queuedRuns.some((run) => !automaticMessageIds.has(run.userMessageId))) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `Thread ${command.threadId} has a queued run and cannot be snoozed.`,
         });
       }
       snoozedUntil = parsedSnoozedUntil.value;
@@ -3747,6 +3835,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   };
           return {
             ...thread,
+            ...(command.accountTipDismissed === true ? { accountTipDismissed: true } : {}),
             ...(command.title === undefined ? {} : { title: command.title }),
             ...(command.limitRecovery === undefined ? {} : { limitRecovery }),
             ...(command.limitRecovery !== undefined &&
@@ -3810,7 +3899,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : command.regenerateTitle === false || command.title !== undefined
                 ? { titleRegeneration: null }
                 : {}),
-            updatedAt: now,
+            // Closing a composer suggestion alone does not make a chat active or unread.
+            updatedAt:
+              command.accountTipDismissed === true &&
+              command.title === undefined &&
+              command.branch === undefined &&
+              command.worktreePath === undefined &&
+              command.messagePin === undefined &&
+              command.linkedPullRequest === undefined &&
+              command.limitRecovery === undefined &&
+              command.regenerateTitle === undefined
+                ? thread.updatedAt
+                : now,
           };
         }
         case "thread.pull-request.link":
@@ -5532,7 +5632,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: OrchestrationV2ServerCommand,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     run: OrchestrationV2Run,
-    status: "started" | "cancelled",
+    status: "started" | "cancelled" | "exhausted",
   ) {
     if (run.automaticProviderRetry?.status !== "scheduled") return;
     const now = yield* DateTime.now;
@@ -5581,7 +5681,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         linkedPeer !== undefined &&
         (linkedPeer.held === true ||
           linkedPeer.quiet === true ||
-          quietLinkTarget(projection.thread, yield* DateTime.now, linkedPeer.linkId) ||
+          quietLinkTarget(projection.thread, linkedPeer.linkId) ||
           (yield* projectionStore
             .getThreadRecords(command.threadId, ["runtimeRequests"], {
               pendingRuntimeRequestsOnly: true,
@@ -5655,12 +5755,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           retry?.status !== "scheduled" ||
           retry.scheduledAt === null ||
           Date.parse(retry.scheduledAt) > DateTime.toEpochMillis(now) ||
+          (retry.networkDeadline !== undefined &&
+            Date.parse(retry.networkDeadline) <= DateTime.toEpochMillis(now)) ||
           !ownsRetry ||
           projection.thread.archivedAt !== null ||
           projection.thread.deletedAt !== null ||
           projection.thread.settledOverride === "settled" ||
-          (projection.thread.snoozedUntil != null &&
-            DateTime.isGreaterThan(projection.thread.snoozedUntil, now)) ||
           !modelSelectionsEqual(projection.thread.modelSelection, retrySource.modelSelection) ||
           !modelSelectionsEqual(
             command.modelSelection ?? projection.thread.modelSelection,
@@ -5746,9 +5846,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.deletedAt !== null ||
           projection.thread.settledOverride === "settled" ||
           projection.thread.providerInstanceId !== run.providerInstanceId ||
-          projection.runtimeRequests.some((request) => request.status === "pending") ||
-          (projection.thread.snoozedUntil != null &&
-            DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
+          projection.runtimeRequests.some((request) => request.status === "pending")
         ) {
           yield* emit(
             events,
@@ -5757,16 +5855,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             type: "thread.metadata-updated",
             threadId: command.threadId,
             occurredAt: now,
-            payload: {
-              ...projection.thread,
-              ...(recovery?.autoResume &&
-              recovery.requestId === command.usageLimitRecoveryRequestId &&
-              recovery.runId === command.usageLimitContinuationOfRunId &&
-              projection.thread.snoozedUntil != null &&
-              DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now)
-                ? { limitRecovery: { ...recovery, requestId: command.commandId } }
-                : {}),
-            },
+            payload: projection.thread,
           });
           return;
         }
@@ -5792,9 +5881,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.deletedAt !== null ||
           (accountMove === undefined &&
             (projection.thread.providerInstanceId !== source.providerInstanceId ||
-              projection.thread.settledOverride === "settled" ||
-              (projection.thread.snoozedUntil != null &&
-                DateTime.isGreaterThan(projection.thread.snoozedUntil, now)))) ||
+              projection.thread.settledOverride === "settled")) ||
           (latest !== null && latest.id !== source.id && runRanAfter(latest, source)) ||
           (yield* stopReachedRun(command, command.threadId, source.id))
         ) {
@@ -5856,7 +5943,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         projection = applyToProjection(projection, event);
       }
+      // Only the user's own message brings a snoozed chat back. Automatic wakes
+      // (monitors, subagents, links, restarts, limit resumes written by the
+      // server for the user) run while it stays snoozed and muted.
       if (
+        command.createdBy === "user" &&
+        command.creationSource !== "server" &&
         linkedPeer === undefined &&
         projection.thread.snoozedUntil != null &&
         command.scheduledTaskId === undefined
@@ -6156,6 +6248,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // run, so the question must reach it mid-turn, not after the turn ends.
         (command.notification?.source.kind === "delegated_task" &&
           command.creationSource === "server") ||
+        // A secret the user just saved or declined: the asking agent is
+        // usually mid-turn waiting on it, so the answer steers like a monitor
+        // update rather than queueing behind the rest of the turn. Only the
+        // secret answer keys here, never another `system` notice.
+        (command.notification?.source.kind === "system" &&
+          command.creationSource === "server" &&
+          command.messageId.startsWith(SECRET_REQUEST_ANSWER_MESSAGE_ID_PREFIX)) ||
         (delegatedCompletion !== undefined &&
           delegatedCompletion.taskIds.every(
             (id) =>
@@ -8567,10 +8666,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const parentProjection = yield* projectionStore
-      .getThreadRecords(command.parentThreadId, ["subagents", "runs", "messages"], {
-        // A completion plan looks up its delivery message, a user message, by ID.
-        messageRoles: ["user"],
-        unorderedMessages: true,
+      .getThreadRecords(command.parentThreadId, ["subagents"], {
+        subagentIds: [command.taskId],
       })
       .pipe(
         Effect.mapError(
@@ -8609,15 +8706,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
     // The durable mailbox deduplicates a prior offer; an unread terminal result
     // still needs one when a wait was lost at restart or its parent just settled.
-    const parentRun =
-      task.runId === null
-        ? undefined
-        : parentProjection.runs.find((candidate) => candidate.id === task.runId);
     const completionPlan =
       command.completionWake === "always" && isTerminalDelegatedTaskStatus(task.status)
         ? yield* planDelegatedCompletionDelivery({
-            parentProjection,
-            parentRun,
+            parentThread: parentProjection.thread,
+            parentRun:
+              task.runId === null
+                ? undefined
+                : (yield* projectionStore
+                    .getThreadRecords(command.parentThreadId, ["runs"], {
+                      runIds: [task.runId],
+                    })
+                    .pipe(mapDispatchError(command))).runs[0],
             task: updatedTask,
             updatedTask,
             now,
@@ -10035,6 +10135,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: {
           ...state.preparationItem,
+          ...(command.workspaceLaunch === undefined ||
+          state.preparationItem.workspaceLaunch !== undefined
+            ? {}
+            : { workspaceLaunch: command.workspaceLaunch }),
           title: command.phase === "worktree" ? "Preparing worktree" : "Starting setup script",
           updatedAt: now,
         },
@@ -12167,11 +12271,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const planDelegatedCompletionDelivery = Effect.fn(
     "orchestrationV2.planDelegatedCompletionDelivery",
   )(function* (input: {
-    /** Messages are found by ID, so callers may read them unordered. */
-    readonly parentProjection: Pick<
-      OrchestrationV2ThreadProjection,
-      "thread" | "messages" | "runs" | "subagents"
-    >;
+    readonly parentThread: OrchestrationV2AppThread;
     readonly parentRun: OrchestrationV2Run | undefined;
     readonly task: OrchestrationV2Subagent;
     readonly updatedTask: OrchestrationV2Subagent;
@@ -12196,8 +12296,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const cohort = input.parentRun?.delegatedCompletion;
     if (
       input.parentRun === undefined ||
-      input.parentProjection.thread.archivedAt !== null ||
-      input.parentProjection.thread.deletedAt !== null ||
+      input.parentThread.archivedAt !== null ||
+      input.parentThread.deletedAt !== null ||
       (cohort !== undefined && cohort.disposition !== "open")
     ) {
       return {
@@ -12229,11 +12329,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
 
     const delivery = cohort?.delivery ?? null;
-    const deliveryRun = completionDeliveryRun(input.parentProjection, delivery);
     if (delivery !== null) {
-      if (deliveryRun?.status === "queued" && deliveryRun.userMessageId === delivery?.messageId) {
+      const threadId = input.parentThread.id;
+      const message = (yield* mapDelegatedCompletionError(
+        projectionStore.getThreadRecords(threadId, ["messages"], {
+          messageIds: [delivery.messageId],
+        }),
+      )).messages[0];
+      const deliveryRun =
+        message?.runId == null
+          ? undefined
+          : (yield* mapDelegatedCompletionError(
+              projectionStore.getThreadRecords(threadId, ["runs"], { runIds: [message.runId] }),
+            )).runs[0];
+      if (deliveryRun?.status === "queued" && deliveryRun.userMessageId === delivery.messageId) {
         const taskIds = Array.from(new Set([...delivery.taskIds, input.task.id]));
-        const message = completionDeliveryMessage(input.parentProjection, delivery);
+        const { subagents } = yield* mapDelegatedCompletionError(
+          projectionStore.getThreadRecords(threadId, ["subagents"], {
+            subagentIds: delivery.taskIds.filter((id) => id !== input.task.id),
+          }),
+        );
         const nextCohort = {
           ...cohort!,
           delivery: {
@@ -12260,12 +12375,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   ...message,
                   text: delegatedCompletionWakeDetail(
                     taskIds,
-                    [
-                      input.updatedTask,
-                      ...input.parentProjection.subagents.filter(
-                        (task) => task.id !== input.task.id,
-                      ),
-                    ],
+                    [input.updatedTask, ...subagents],
                     teamBoard?.completion,
                   ),
                   delegatedCompletion: {
@@ -12380,13 +12490,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // among that run's items, and its delivery message is found by ID.
       const parentProjection = yield* projectionStore.getThreadRecords(
         command.threadId,
-        ["runs", "messages", "subagents", "providerTurns", "nodes", "turnItems", "attempts"],
+        ["runs", "subagents", "providerTurns", "nodes", "turnItems", "attempts"],
         {
+          runIds: command.task.runId === null ? [] : [command.task.runId],
+          subagentIds: [command.task.id],
           nodeIds: [command.task.id],
-          turnItemRunIds: [command.task.runId],
+          turnItemNodeIds: [command.task.id],
           turnItemTypes: ["subagent"],
-          messageRoles: ["user"],
-          unorderedMessages: true,
         },
       );
       const previous = parentProjection.subagents.find((task) => task.id === command.task.id);
@@ -12423,7 +12533,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentRun = parentProjection.runs.find((run) => run.id === task.runId);
       const completion = isTerminalDelegatedTaskStatus(task.status)
         ? yield* planDelegatedCompletionDelivery({
-            parentProjection,
+            parentThread: parentProjection.thread,
             parentRun,
             task: previous ?? task,
             updatedTask: task,
@@ -12610,7 +12720,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     >,
     options: {
       readonly settledContinuationOf?: RunId;
-      readonly task: Pick<OrchestrationV2Subagent, "id" | "runId">;
+      readonly task: OrchestrationV2Subagent;
       readonly progress: ReturnType<typeof delegatedTaskProgressForTask>;
     },
   ) =>
@@ -12655,34 +12765,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentThreadId = childControls.thread.lineage.parentThreadId;
       const parentProjection = yield* projectionStore.getThreadRecords(
         parentThreadId,
-        [
-          "runs",
-          "messages",
-          "subagents",
-          "providerThreads",
-          "providerTurns",
-          "nodes",
-          "turnItems",
-          "contextTransfers",
-        ],
+        ["runs", "nodes", "turnItems", "contextTransfers"],
         {
+          runIds: options.task.runId === null ? [] : [options.task.runId],
           nodeIds: [options.task.id],
+          turnItemNodeIds: [options.task.id],
           turnItemTypes: ["subagent"],
-          turnItemRunIds: [options.task.runId],
-          messageRoles: ["user"],
-          unorderedMessages: true,
+          incomingContextTransferSourceThreadId: childThreadId,
         },
       );
-      const task = parentProjection.subagents.find(
-        (candidate) =>
-          candidate.id === options.task.id &&
-          candidate.origin === "app_owned" &&
-          candidate.remote === undefined &&
-          candidate.childThreadId === childThreadId,
-      );
-      if (task === undefined) {
-        return;
-      }
+      const task = options.task;
       const existingResultTransfer = parentProjection.contextTransfers.find(
         (transfer) =>
           transfer.type === "subagent_result" &&
@@ -12803,6 +12895,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           ...settledNodeEvents,
         ]);
+        yield* offerAfterSubagentCompletion(parentThreadId, terminalStatus);
         return true;
       }
       const updatedTask: OrchestrationV2Subagent = {
@@ -12815,7 +12908,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
       };
       const completionPlan = yield* planDelegatedCompletionDelivery({
-        parentProjection,
+        parentThread: parentProjection.thread,
         parentRun,
         task,
         updatedTask,
@@ -12835,9 +12928,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentProviderThread =
         parentRun?.providerThreadId === null || parentRun?.providerThreadId === undefined
           ? undefined
-          : parentProjection.providerThreads.find(
-              (candidate) => candidate.id === parentRun.providerThreadId,
-            );
+          : (yield* projectionStore.getThreadRecords(parentThreadId, ["providerThreads"], {
+              providerThreadIds: [parentRun.providerThreadId],
+            })).providerThreads[0];
       const resultHandoff: OrchestrationV2ContextHandoff | null =
         parentRun === undefined ||
         childProviderThread === undefined ||
@@ -12962,9 +13055,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       ]);
 
-      if (completionPlan.offer && completionPlan.parentRun !== undefined) {
-        yield* offerDelegatedCompletionDelivery(parentThreadId, completionPlan.parentRun.id);
-      }
+      yield* offerAfterSubagentCompletion(
+        parentThreadId,
+        terminalStatus,
+        completionPlan.offer ? completionPlan.parentRun : undefined,
+      );
       return true;
     });
 
@@ -12991,21 +13086,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...childControls,
         hasOpenMonitors: Option.isSome(monitors) && monitors.value.hasOpenWork(childThreadId),
       });
-      const parent = yield* projectionStore.getThreadRecords(parentThreadId, [
-        "subagents",
-        "contextTransfers",
-      ]);
+      const parent = yield* projectionStore.getThreadRecords(
+        parentThreadId,
+        ["subagents", "contextTransfers"],
+        {
+          subagentChildThreadId: childThreadId,
+          incomingContextTransferSourceThreadId: childThreadId,
+        },
+      );
+      const resultTransfers = parent.contextTransfers.filter(
+        (transfer) => transfer.type === "subagent_result",
+      );
       let settled = false;
       for (const task of parent.subagents) {
         if (
           task.origin !== "app_owned" ||
           task.remote !== undefined ||
-          task.childThreadId !== childThreadId ||
-          (task.result !== null &&
-            parent.contextTransfers.some(
-              (transfer) =>
-                transfer.type === "subagent_result" && transfer.sourceThreadId === childThreadId,
-            ))
+          (task.result !== null && resultTransfers.length !== 0)
         )
           continue;
         const taskProgress = delegatedTaskProgressForTask(
@@ -13224,7 +13321,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       for (const task of projection.subagents) {
         if (
           task.origin !== "app_owned" ||
-          task.runId !== parentRun.id ||
           !delivery.taskIds.includes(task.id) ||
           task.completionDelivery?.state !== "claimed"
         ) {
@@ -13240,7 +13336,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .filter(
           (task) =>
             task.origin === "app_owned" &&
-            task.runId === parentRun.id &&
+            (task.runId === parentRun.id || nextTaskStates.has(task.id)) &&
             isTerminalDelegatedTaskStatus(task.status) &&
             (nextTaskStates.get(task.id) ?? task.completionDelivery)?.state === "pending" &&
             !(nextTaskStates.get(task.id) ?? task.completionDelivery)?.withNextTurn,
@@ -13399,7 +13495,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* emitEvent({
         type: "subagent.updated",
         threadId,
-        runId: parentRun.id,
+        ...(task.runId === null ? {} : { runId: task.runId }),
         nodeId: task.id,
         driver: task.driver,
         providerInstanceId: task.providerInstanceId,
@@ -13541,7 +13637,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(mapDispatchError(command));
         const run = runs.find((run) => run.id === command.runId);
         if (run !== undefined)
-          yield* updateAutomaticProviderRetry(command, events, run, "cancelled");
+          yield* updateAutomaticProviderRetry(
+            command,
+            events,
+            run,
+            command.exhausted ? "exhausted" : "cancelled",
+          );
         yield* emit(
           events,
           command,
@@ -13712,7 +13813,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandType: command.type,
               cause: LINK_PEER_TEXT_ONLY,
             });
-          const quiet = inactiveLinkTarget(thread, yield* DateTime.now);
+          const quiet = inactiveLinkTarget(thread);
           const provenance = command.linkedPeer ?? {
             linkId: link.id,
             title: linkPeerTitle(sender.title),
@@ -13765,9 +13866,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               dispatchMode: { type: "start_immediately" },
               deliveryIntent: "auto",
               notifySenderOnCompletion: false,
-              linkedPeer: inactiveLinkTarget(thread, yield* DateTime.now)
-                ? { ...provenance, quiet: true }
-                : provenance,
+              linkedPeer: inactiveLinkTarget(thread) ? { ...provenance, quiet: true } : provenance,
             },
             events,
             effects,
@@ -14212,7 +14311,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               threadId: commandThreadId(command),
               commandType: command.type,
               rejectedAt,
-              error: cause instanceof Error ? cause.message : String(cause),
+              error:
+                userFacingDispatchErrorMessage(cause) ??
+                (cause instanceof Error ? cause.message : String(cause)),
             })
             .pipe(
               Effect.mapError(
@@ -14376,7 +14477,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
     }
     if (command.type === "delegated_task.remote.sync") {
-      yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
+      const changed = committed.storedEvents.map(({ event }) => event);
+      const task = changed.find((event) => event.type === "subagent.updated")?.payload;
+      if (task !== undefined && isTerminalDelegatedTaskStatus(task.status)) {
+        const reserved = changed.find(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.delegatedCompletion?.delivery?.taskIds.includes(task.id),
+        );
+        const parentRun =
+          reserved?.type === "run.updated" &&
+          !changed.some((event) => event.type === "message.updated")
+            ? reserved.payload
+            : undefined;
+        yield* mapDispatchError(command)(
+          offerAfterSubagentCompletion(command.threadId, task.status, parentRun),
+        );
+      } else {
+        yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.threadId));
+      }
+    }
+    if (
+      command.type === "message.dispatch" &&
+      command.delegatedCompletion === undefined &&
+      (command.createdBy === "user" ||
+        command.createdBy === "system" ||
+        command.notification?.source.kind === "delegated_task")
+    ) {
+      yield* mapDispatchError(command)(flushCompletionWindows(command.threadId));
     }
     if (command.type === "delegated_task.wake-policy" || isUnobservedAcknowledgement(command)) {
       yield* mapDispatchError(command)(offerDelegatedCompletionDeliveries(command.parentThreadId));
@@ -15561,6 +15689,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projectionStore
         .getThreadShell(threadId)
         .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+    getThreadLineageNode: (threadId) =>
+      projectionStore.getThread(threadId).pipe(
+        Effect.map((thread) => ({
+          id: thread.id,
+          deletedAt: thread.deletedAt,
+          lineage: thread.lineage,
+          ...threadLinkShell(thread),
+        })),
+        Effect.catchTags({
+          ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+        }),
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+      ),
     mayHaveThreadLink: (threadId) => eventSink.mayHaveThreadLink(threadId),
     getThreadEventSequence: (threadId) =>
       eventSink
@@ -15711,6 +15852,13 @@ const layerUnavailable: Layer.Layer<OrchestratorV2> = Layer.succeed(
         }),
       ),
     getThreadShell: (threadId) =>
+      Effect.fail(
+        new OrchestratorProjectionError({
+          threadId,
+          cause: "Orchestration V2 live runtime is not configured.",
+        }),
+      ),
+    getThreadLineageNode: (threadId) =>
       Effect.fail(
         new OrchestratorProjectionError({
           threadId,

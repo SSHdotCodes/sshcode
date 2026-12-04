@@ -37,6 +37,28 @@ describe("thread row accessibility actions", () => {
     ]);
   });
 
+  it("exposes the named peer actions from a linked chat’s long-press menu", () => {
+    const peers = ["First", "Second"].map((title) => ({
+      id: `linked-chat:${title}`,
+      title,
+      subactions: [
+        { id: `open-linked-chat:${title}`, title: `Open ${title}` },
+        { id: `unlink-chat:${title}`, title: `Unlink ${title}` },
+      ],
+    }));
+    const menu = [{ id: "linked-chats", title: "Linked chats", subactions: peers }];
+    expect(threadRowAccessibilityActions(menu, false)).toEqual([
+      { name: "open-linked-chat:First", label: "Open First" },
+      { name: "open-linked-chat:Second", label: "Open Second" },
+    ]);
+    expect(threadRowAccessibilityActions(menu, true)).toEqual([
+      { name: "open-linked-chat:First", label: "Open First" },
+      { name: "unlink-chat:First", label: "Unlink First" },
+      { name: "open-linked-chat:Second", label: "Open Second" },
+      { name: "unlink-chat:Second", label: "Unlink Second" },
+    ]);
+  });
+
   it("offers the reverse actions for a snoozed, settled, or pinned thread", () => {
     expect(
       threadRowAccessibilityActions(

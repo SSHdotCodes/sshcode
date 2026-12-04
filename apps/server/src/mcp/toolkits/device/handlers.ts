@@ -6,6 +6,7 @@ import {
   type DeviceSummary,
   DeviceToolUnavailableError,
   LOCAL_DEVICE_HOST_ID,
+  type OrchestratorMcpFailure,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
@@ -17,6 +18,7 @@ import { nodeRuntimeUnavailableMessage } from "@t3tools/shared/nodeRuntime";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import { loadCaller, refuseRestrictedCaller } from "../../threadAccess.ts";
 import { DeviceScreenshotToolkit, DeviceStandardToolkit, DeviceToolkit } from "./tools.ts";
 
 /** The flags that pin every agent-device command to one device. */
@@ -67,14 +69,23 @@ export function agentDeviceQuickStart(
   ].join("\n");
 }
 
-const requireDeviceAccess = McpInvocationContext.requireThreadMcpCapability("device").pipe(
-  Effect.mapError(
-    () =>
-      new DeviceToolUnavailableError({
-        reason: "Agent device access is turned off for this environment.",
-      }),
-  ),
-);
+const requireDeviceAccess = Effect.gen(function* () {
+  const scope = yield* McpInvocationContext.requireThreadMcpCapability("device").pipe(
+    Effect.mapError(
+      () =>
+        new DeviceToolUnavailableError({
+          reason: "Agent device access is turned off for this environment.",
+        }),
+    ),
+  );
+  const caller = yield* loadCaller();
+  yield* refuseRestrictedCaller(
+    caller.threads,
+    caller.caller,
+    "Device tools are not available in a linked chat.",
+  );
+  return scope;
+});
 
 const pickDevice = (
   devices: ReadonlyArray<DeviceSummary>,
@@ -117,7 +128,8 @@ const pickDevice = (
     return candidates.find((device) => device.booted) ?? candidates[0]!;
   });
 
-const toolError = (error: DeviceError | DeviceToolUnavailableError) => error;
+const toolError = (error: DeviceError | DeviceToolUnavailableError | OrchestratorMcpFailure) =>
+  error;
 
 const handlers = {
   device_list: McpToolAccess.readsAsCaller((input) =>

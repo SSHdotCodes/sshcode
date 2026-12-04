@@ -12,6 +12,11 @@ import {
   terminalSessionRelativeTime,
 } from "@t3tools/client-runtime/terminal-sessions";
 
+/** A signed-out CLI is the usual reason; any other failure keeps the server's own words. */
+export function terminalSessionsErrorText(error: string): string {
+  return /\bsign in\b/i.test(error) ? "Sign in to Claude Code to see sessions" : error;
+}
+
 export function TerminalSessionList(props: {
   readonly environmentId: EnvironmentId | null;
   readonly label: string;
@@ -56,7 +61,7 @@ function ReadyTerminalSessions(props: {
   const loading = sessionsQuery.data === null && sessionsQuery.error === null;
   return (
     <div className="flex min-h-0 flex-col gap-2">
-      <ul aria-label="Terminal sessions" className="flex flex-col gap-px">
+      <ul aria-label="Remote sessions" className="flex flex-col gap-px">
         {sessions.map((session) => (
           <li key={session.id}>
             <Link
@@ -96,11 +101,11 @@ function ReadyTerminalSessions(props: {
         </p>
       ) : null}
       {sessionsQuery.error ? (
-        <div>
-          <p role="alert" className="px-2.5 text-xs text-destructive">
-            {props.label}: {sessionsQuery.error}
+        <div className="flex flex-col items-start gap-2 px-2.5 py-2">
+          <p role="status" className="text-xs text-muted-foreground">
+            {terminalSessionsErrorText(sessionsQuery.error)}
           </p>
-          <Button variant="ghost" size="sm" onClick={() => sessionsQuery.refresh()}>
+          <Button variant="outline" size="sm" onClick={() => sessionsQuery.refresh()}>
             Try again
           </Button>
         </div>

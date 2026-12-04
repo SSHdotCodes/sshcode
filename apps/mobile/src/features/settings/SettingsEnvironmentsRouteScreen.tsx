@@ -164,6 +164,7 @@ export function SettingsEnvironmentsRouteScreen() {
       >
         <LocalEnvironmentList
           environments={localEnvironments}
+          showEmptyState={connectedCloudEnvironments.length === 0}
           expandedId={null}
           onToggle={openEnvironment}
           opensDetails

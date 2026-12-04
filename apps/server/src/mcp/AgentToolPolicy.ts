@@ -1,11 +1,14 @@
 import { botToolVisible, MANAGE_CHAT_TOOLS } from "../bots/botsRuntime.ts";
 import {
   agentBehaviorLevels,
+  type CommandId,
   type AgentToolsState,
   DEFAULT_AGENT_BEHAVIOR,
   DEFAULT_AGENT_TOOL_POLICY,
   isAgentToolEnabled,
   type ServerSettingsError,
+  type ProviderInstanceId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { isSubagentOrchestrationTool } from "@t3tools/shared/chatControls";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -24,8 +27,12 @@ import {
   unsupportedHostToolMessage,
 } from "./AgentToolCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
-import { ToolDiscoveryCatalog } from "./McpSessionRegistry.ts";
+import { McpSessionRegistry, ToolDiscoveryCatalog } from "./McpSessionRegistry.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
+import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
+import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
+import { callerSupportsLinkFiles } from "./EagerAgentToolCatalog.ts";
+import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
 
 /**
  * Settings read of the agent tool catalog. MCP enforcement does not require
@@ -100,11 +107,33 @@ export const currentAgentToolPolicy = currentAgentToolPolicyState.pipe(
   Effect.map((value) => value.policy),
 );
 
+/** Link awareness from a provider turn follows the same grant and tool policy as its catalog. */
+export const remoteLinkFileAccessForThread = Effect.fnUntraced(function* (
+  threadId: ThreadId,
+  instanceId: ProviderInstanceId,
+) {
+  const files = yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles);
+  if (Option.isNone(files) || !files.value.toolListed(threadId)) return undefined;
+  const { policy, providerInstances } = yield* currentAgentToolPolicyState;
+  if (
+    !callerSupportsLinkFiles(providerInstances, instanceId) ||
+    !isAgentToolEnabled(policy, LINK_FILES_TOOL, instanceId)
+  )
+    return undefined;
+  if (!refreshesLinkFilesCatalog(providerInstances, instanceId)) {
+    const registry = Option.getOrUndefined(yield* Effect.serviceOption(McpSessionRegistry));
+    const listed = registry?.linkFilesWereListed?.(threadId, instanceId);
+    if (listed === undefined || !(yield* listed)) return undefined;
+  }
+  return (linkId: CommandId) => files.value.remoteFolderAccess(threadId, linkId);
+});
+
 export const layerDiscovery = Layer.effect(
   ToolDiscoveryCatalog,
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
     const board = yield* Effect.serviceOption(TeamBoard.TeamBoard);
+    const files = yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles);
     const chatControls = Option.getOrElse(
       yield* Effect.serviceOption(ChatControls.ChatControls),
       () => ({ subagentsEnabled: () => true }),
@@ -124,6 +153,13 @@ export const layerDiscovery = Layer.effect(
                   scope,
                   chatControls,
                   Option.getOrUndefined(board)?.toolListed,
+                  (threadId) =>
+                    (refreshesLinkFilesCatalog(
+                      current.providerInstances,
+                      scope.thread.providerInstanceId,
+                    ) ||
+                      scope.linkFilesCatalog?.latest?.inLastList === true) &&
+                    Option.getOrUndefined(files)?.toolListed(threadId) === true,
                 ).visible,
               ),
         ),
@@ -153,7 +189,7 @@ export const disabledAgentToolResult = (name: string) =>
  */
 export const refuseDisabledAgentTool = (name: string) =>
   Effect.gen(function* () {
-    const { policy, available } = yield* currentAgentToolPolicyState;
+    const { policy, available, providerInstances } = yield* currentAgentToolPolicyState;
     if (!available)
       return new McpSchema.CallToolResult({
         isError: true,
@@ -169,6 +205,16 @@ export const refuseDisabledAgentTool = (name: string) =>
       onNone: () => undefined,
       onSome: (invocation) => invocation.thread?.providerInstanceId,
     });
+    if (
+      name === LINK_FILES_TOOL &&
+      provider !== undefined &&
+      !callerSupportsLinkFiles(providerInstances, provider)
+    ) {
+      return new McpSchema.CallToolResult({
+        isError: true,
+        content: [{ type: "text", text: "Linked folder tools are unavailable in Antigravity." }],
+      });
+    }
     if (isAgentToolEnabled(policy, name, provider)) return undefined;
     return disabledAgentToolResult(name);
   });

@@ -23,6 +23,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { deriveServerPaths } from "../config.ts";
 import { resolveServerConfig } from "./config.ts";
 
+const DIRECT_ENDPOINTS = '[{"kind":"tailnet","httpBaseUrl":"http://100.64.0.42:3774/"}]';
+
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
   deriveServerPaths(baseDir, devUrl, { baseDirIsExplicit: true });
 
@@ -343,6 +345,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
                   T3CODE_NO_BROWSER: "false",
                   T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "false",
                   T3CODE_LOG_WS_EVENTS: "false",
+                  T3CODE_DIRECT_ENDPOINTS: DIRECT_ENDPOINTS,
                 },
               }),
             ),
@@ -352,6 +355,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       );
 
       expect(resolved).toEqual({
+        directEndpoints: DIRECT_ENDPOINTS,
         logLevel: "Debug",
         ...defaultObservabilityConfig,
         mode: "web",

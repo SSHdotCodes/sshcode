@@ -164,6 +164,10 @@ const EnvServerConfig = Config.all({
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  directEndpoints: Config.String("T3CODE_DIRECT_ENDPOINTS").pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -479,6 +483,7 @@ export const resolveServerConfig = (
       logWebSocketEvents,
       tailscaleServeEnabled,
       tailscaleServePort,
+      ...(env.directEndpoints === undefined ? {} : { directEndpoints: env.directEndpoints }),
     };
 
     return config;

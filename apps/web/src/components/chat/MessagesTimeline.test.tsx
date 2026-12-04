@@ -2946,6 +2946,65 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain('data-v2-event-disclosure="true"');
   });
 
+  it.each([
+    {
+      summary: "The provider’s rate limit was reached, so wait before retrying.",
+      message: 'HTTP 429: {"message":"Too many requests"}',
+    },
+    {
+      summary: undefined,
+      message: "Retry after in-flight requests settle, or add credits.",
+    },
+  ])("keeps the provider response visible with summary $summary", async ({ summary, message }) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    activityTestState.expanded = true;
+    const item = {
+      id: "provider-failure",
+      type: "error",
+      status: "failed",
+      runId: null,
+      failure: { class: "usage_limit", summary, message, code: "429", retryable: false },
+    } as const;
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(() => {
+        renderer = create(
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={
+              [
+                {
+                  id: item.id,
+                  kind: "work",
+                  createdAt: MESSAGE_CREATED_AT,
+                  entry: {
+                    id: item.id,
+                    createdAt: MESSAGE_CREATED_AT,
+                    label: "Usage limit reached",
+                    tone: "info",
+                    itemType: "error",
+                    toolLifecycleStatus: "failed",
+                    projectedItem: { visibility: "local", item },
+                  },
+                },
+              ] as never
+            }
+          />,
+        );
+      });
+      if (summary) {
+        const disclosure = renderer!.root.findByType("details");
+        expect(disclosure.findByType("summary").children).toEqual(["Error details"]);
+        expect(disclosure.findByType("pre").children).toEqual([message]);
+        expect(renderer!.root.findAll((node) => node.children.includes(summary))).toHaveLength(1);
+      }
+      expect(renderer!.root.findAll((node) => node.children.includes(message))).toHaveLength(1);
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps inherited V2 work provenance on the rendered row", async () => {
     activityTestState.expanded = true;
     const { MessagesTimeline } = await import("./MessagesTimeline");

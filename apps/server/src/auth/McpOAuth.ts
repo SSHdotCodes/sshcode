@@ -27,6 +27,7 @@ import { HttpServerRequest } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { requestOriginUrl } from "../requestOriginUrl.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
@@ -75,7 +76,7 @@ export interface McpOAuthUrls {
  * to localhost, which no client will have asked for.
  */
 export const requestUrls = (request: HttpServerRequest.HttpServerRequest): McpOAuthUrls => {
-  const origin = Option.match(HttpServerRequest.toURL(request), {
+  const origin = Option.match(requestOriginUrl(request), {
     onNone: () => "http://localhost",
     onSome: (url) => url.origin,
   });

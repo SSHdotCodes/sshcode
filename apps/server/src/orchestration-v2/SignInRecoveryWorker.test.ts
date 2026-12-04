@@ -46,7 +46,7 @@ describe("sign-in recovery", () => {
     expect(first).toMatchObject({
       type: "message.dispatch",
       threadId,
-      text: "Continue where you left off.",
+      text: "You're signed in again. Continue the task from where it stopped; this is not a request for a status update.",
       dispatchMode: { type: "queue_after_active" },
       createdBy: "user",
       creationSource: "server",
@@ -354,7 +354,8 @@ describe("sign-in recovery revalidation", () => {
       yield* Deferred.succeed(checked, undefined);
       yield* Fiber.join(fiber);
       expect(dispatched).toHaveLength(
-        change === "unchanged" || change === "expired snooze" ? 1 : 0,
+        // Snooze only moves a chat down and mutes it, so a snoozed chat still resumes.
+        change === "unchanged" || change === "expired snooze" || change === "snooze" ? 1 : 0,
       );
     }),
   );

@@ -1,4 +1,4 @@
-import type { MouseEvent, ReactNode } from "react";
+import { useState, type MouseEvent, type ReactNode } from "react";
 import type {
   OrchestrationV2LiveProgress,
   OrchestrationV2TurnItem,
@@ -9,6 +9,7 @@ import type {
 import type { SubagentSpeed } from "@t3tools/client-runtime/state/subagent-display";
 import {
   BotIcon,
+  ChevronDownIcon,
   ChevronRightIcon,
   BinocularsIcon,
   GlobeIcon,
@@ -45,7 +46,7 @@ const STATUS_VISUALS: Record<
   completed: {
     dotClass: "bg-success",
     textClass: "text-success-foreground",
-    label: "Completed",
+    label: "Finished",
   },
   failed: { dotClass: "bg-destructive", textClass: "text-destructive", label: "Failed" },
   cancelled: {
@@ -134,6 +135,45 @@ export function SubagentAvatar({
   );
 }
 
+export interface SubagentInlineDetails {
+  readonly prompt: string | null;
+  readonly output: string | null;
+}
+
+/** What a harness's own subagent was asked and has said, under its card. Text stays selectable. */
+function SubagentInlinePanel(props: {
+  readonly details: SubagentInlineDetails;
+  readonly status: OrchestrationV2TurnItem["status"] | null;
+}) {
+  const settled =
+    props.status === "completed" || props.status === "failed" || props.status === "interrupted";
+  const outputLabel = props.status === "failed" ? "Error" : settled ? "Result" : "Latest output";
+  const block =
+    "mt-0.5 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground/90 select-text";
+  return (
+    <div className="mt-2.5 space-y-2.5 border-t border-border/45 pt-2.5 ps-10">
+      {props.details.prompt !== null ? (
+        <div>
+          <p className="text-2xs font-medium text-muted-foreground">Task</p>
+          <p className={cn(block, "max-h-40")}>{props.details.prompt}</p>
+        </div>
+      ) : null}
+      <div>
+        <p className="text-2xs font-medium text-muted-foreground">{outputLabel}</p>
+        {props.details.output !== null ? (
+          <p className={cn(block, "max-h-72", props.status === "failed" && "text-destructive")}>
+            {props.details.output}
+          </p>
+        ) : (
+          <p className="mt-0.5 text-xs text-muted-foreground/80">
+            {settled ? "It left no output." : "Nothing yet."}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** The same transcript card for delegated work and independent created chats. */
 export function SubagentCard(props: {
   readonly title: string;
@@ -151,12 +191,20 @@ export function SubagentCard(props: {
   readonly itemType: "subagent" | "thread_created";
   /** Token use High: the subagent's bar, time left and latest update. */
   readonly liveProgress?: OrchestrationV2LiveProgress | undefined;
+  /**
+   * A harness's own subagent has no chat to open, so the card opens in place instead and shows
+   * the task it was given and what it has said so far (or its result once done).
+   */
+  readonly inline?: SubagentInlineDetails | undefined;
   readonly children?: ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
   const failed = props.status === "failed";
   const statusTextClass = props.status
     ? subagentStatusVisual(props.status).textClass
     : "text-muted-foreground";
+  const inlineShown =
+    props.inline !== undefined && (props.inline.prompt !== null || props.inline.output !== null);
   const content = (
     <>
       <SubagentAvatar
@@ -177,7 +225,7 @@ export function SubagentCard(props: {
             {props.elapsed}
           </span>
         </span>
-        <span className="flex items-baseline gap-1 text-2xs text-muted-foreground">
+        <span className="flex items-baseline gap-1 text-xs text-muted-foreground">
           <StatusCrossfade
             scopeKey={props.threadId ?? props.title}
             statusKey={`${props.status ?? "none"}:${props.statusLabel}`}
@@ -201,7 +249,7 @@ export function SubagentCard(props: {
         {props.detail ? (
           <span
             className={cn(
-              "block truncate text-2xs leading-snug transition-colors duration-160 ease-motion motion-reduce:transition-none",
+              "block truncate text-xs leading-snug transition-colors duration-160 ease-motion motion-reduce:transition-none",
               failed ? "text-destructive" : "text-muted-foreground/90",
             )}
           >
@@ -213,7 +261,7 @@ export function SubagentCard(props: {
           </span>
         ) : null}
         {props.preview ? (
-          <span className="block truncate text-2xs leading-snug text-muted-foreground/85">
+          <span className="block truncate text-xs leading-snug text-muted-foreground/85">
             {plainDetail(props.preview)}
           </span>
         ) : null}
@@ -224,11 +272,51 @@ export function SubagentCard(props: {
           aria-hidden
           className="size-3.5 shrink-0 text-muted-foreground/55 transition-[color,transform] duration-150 ease-out motion-reduce:transition-none group-hover/subagent:translate-x-0.5 group-hover/subagent:text-foreground motion-reduce:group-hover/subagent:translate-x-0"
         />
+      ) : inlineShown ? (
+        <ChevronDownIcon
+          aria-hidden
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground/55 transition-[color,rotate] duration-150 ease-out motion-reduce:transition-none group-hover/subagent:text-foreground",
+            open && "rotate-180",
+          )}
+        />
       ) : null}
     </>
   );
   const className =
     "group/subagent my-1 flex w-full min-w-0 items-center gap-3 rounded-xl border border-border/55 bg-card/50 px-3 py-2.5 text-left shadow-2xs/10 dark:inset-shadow-card-highlight";
+  if (props.threadId === null && inlineShown) {
+    const header = (
+      <button
+        type="button"
+        data-v2-item-type={props.itemType}
+        aria-expanded={open}
+        aria-label={`${open ? "Hide" : "Show"} ${props.title}'s task and output`}
+        aria-description={props.statusLabel}
+        onClick={() => setOpen(!open)}
+        className="group/subagent flex w-full min-w-0 cursor-pointer items-center gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+      >
+        {content}
+      </button>
+    );
+    return (
+      <div
+        className={cn(
+          "my-1 w-full min-w-0 rounded-xl border border-border/55 bg-card/50 px-3 py-2.5 shadow-2xs/10 transition-[border-color] duration-120 ease-out motion-reduce:transition-none hover:border-border/90 dark:inset-shadow-card-highlight",
+        )}
+      >
+        {props.children ? (
+          <Tooltip>
+            <TooltipTrigger delay={200} render={header} />
+            <ThreadHoverCardPopup>{props.children}</ThreadHoverCardPopup>
+          </Tooltip>
+        ) : (
+          header
+        )}
+        {open ? <SubagentInlinePanel details={props.inline!} status={props.status} /> : null}
+      </div>
+    );
+  }
   const target =
     props.threadId === null ? (
       <div
@@ -324,7 +412,7 @@ export function ImageGenerationCard(props: {
             {props.elapsed}
           </span>
         </span>
-        <span className="flex items-baseline gap-1 text-2xs text-muted-foreground">
+        <span className="flex items-baseline gap-1 text-xs text-muted-foreground">
           <StatusCrossfade
             scopeKey={props.threadId ?? props.title}
             statusKey={statusLabel}
@@ -450,7 +538,7 @@ export function ResearchCard(props: {
             {props.elapsed}
           </span>
         </span>
-        <span className="flex items-baseline gap-1 text-2xs text-muted-foreground">
+        <span className="flex items-baseline gap-1 text-xs text-muted-foreground">
           <StatusCrossfade
             scopeKey={props.threadId ?? props.title}
             statusKey={`${props.status}:${props.statusLabel}`}

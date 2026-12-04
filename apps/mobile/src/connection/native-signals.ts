@@ -53,13 +53,22 @@ export const make = Effect.gen(function* () {
           };
           const network = Network.addNetworkStateListener(record);
           const appState = AppState.addEventListener("change", (state) => {
-            if (state === "background") backgroundedAtMs = Date.now();
+            if (state === "background") {
+              backgroundedAtMs ??= Date.now();
+              revision++;
+            }
             if (state !== "active") return;
             refresh();
             PubSub.publishUnsafe(
               wakeups,
               mobileApplicationActiveWakeup(backgroundedAtMs, Date.now()),
             );
+            // A cached offline sample from before suspension must not block
+            // reconnects while iOS starts its foreground path monitor.
+            if (backgroundedAtMs !== null && status === "offline") {
+              status = "unknown";
+              PubSub.publishUnsafe(paths, status);
+            }
             backgroundedAtMs = null;
           });
           if (previous === undefined) refresh();

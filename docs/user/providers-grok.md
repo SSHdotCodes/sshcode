@@ -12,10 +12,11 @@ chats you already have:
 
 1. Add a Grok instance in **Settings > Providers**, set **GROK_HOME path** (for
    example `~/.grok-second`) and turn on **Share chats with the main Grok folder**.
-   The directory is made with links to the main folder's chats, settings, skills,
-   plugins and CLI install. Existing files stay as they are. Its login and account
-   caches stay its own. Hooks, built-in bundles and memory also stay separate:
-   Grok's sandbox or memory store requires these to be real files and directories.
+   The accounts share chats, skills, plugins and the CLI install. Edit shared
+   settings, sandbox rules and folder trust in the main Grok folder. SSHCode
+   keeps local copies in the second folder so Grok can open sandboxed chats.
+   Existing account-specific files take precedence. Each login, its caches,
+   hooks, built-in bundles and memory stay in its own folder.
 2. Sign in once for that directory, with the second account:
    `GROK_HOME=~/.grok-second grok login`
 

@@ -29,6 +29,14 @@ environment. Over SSH, the CLI prints a browser link and a short code. Open the
 link on any device, confirm the code matches, and approve. The CLI continues on
 its own, so you do not need to forward an OAuth callback port.
 
+Traffic through T3 Connect is encrypted between your device and your machine, so
+the service that carries it cannot read your chats, files, or uploads. This turns
+on by itself the first time both sides support it. From then on that device
+connects encrypted or not at all: if something on the way blocks the encrypted
+connection, you see a connection error instead of a silent switch to an
+unencrypted one. The Device panel and the server's browser preview are not
+covered yet.
+
 T3 Connect renews access credentials when needed without disconnecting a healthy
 connection. Pull request diffs and provider settings keep working after the
 previous credential expires. A failed renewal affects that request; it does not
@@ -37,10 +45,11 @@ disconnect an otherwise healthy conversation.
 ## Link a chat to another computer
 
 On web and desktop, enable **Link chats with other computers** in **Settings →
-Connections**. On mobile, open the environment's settings to enable it. Open
-**Link chats** for the chat and paste the invitation from the other computer.
-The public server accepts invitations. The person who created the invitation
-must approve it before either chat can send messages or access the shared folder.
+Connections**. On mobile, open the environment's settings to enable it. To host an invitation, sign in to **T3 Connect** on that computer. Open
+**Link chats** in the chat, choose **Create invite**, and send the invitation
+to the other computer. Paste it into **Link chats** there. Compare the match
+codes and approve the connection on the host before the chats exchange messages
+or use the shared folder.
 
 New links share folder read and write access by default. You can choose **Read**
 or **Off** in the link's settings at any time. Edits made by the other chat

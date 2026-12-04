@@ -53,11 +53,15 @@ const decodeKeyResponse = Schema.decodeUnknownSync(
   Schema.Struct({ name: Schema.String, value: Schema.String }),
 );
 
+export const TICKET_USED =
+  "This ticket was already used; each works once. Call prepare_api_key again and run the new command it returns.";
+
 class SecretRunError extends Error {
   override readonly name = "SecretRunError";
-  constructor() {
+  constructor(message?: string) {
     super(
-      "Could not run with this API key. Call prepare_api_key again and use its command on the server host.",
+      message ??
+        "Could not run with this API key. Call prepare_api_key again and use its command on the server host.",
     );
   }
 }
@@ -92,6 +96,7 @@ export async function runSecretCommand(input: {
       headers: { authorization: `Bearer ${input.ticket}` },
       signal: AbortSignal.timeout(10_000),
     });
+    if (response.status === 410) throw new SecretRunError(TICKET_USED);
     if (!response.ok) throw new SecretRunError();
     const payload = decodeKeyResponse(await response.json());
     if (
@@ -146,8 +151,8 @@ export async function runSecretCommand(input: {
         resolve(code ?? (signal === "SIGINT" ? 130 : 143));
       });
     });
-  } catch {
-    throw new SecretRunError();
+  } catch (error) {
+    throw error instanceof SecretRunError ? error : new SecretRunError();
   }
 }
 
@@ -163,7 +168,7 @@ const run = Command.make("run", {
   Command.withHandler((input) =>
     Effect.tryPromise({
       try: () => runSecretCommand(input),
-      catch: () => new SecretRunError(),
+      catch: (error) => (error instanceof SecretRunError ? error : new SecretRunError()),
     }).pipe(
       Effect.tap((code) =>
         Effect.sync(() => {

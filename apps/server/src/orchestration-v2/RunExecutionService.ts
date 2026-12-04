@@ -617,6 +617,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly recoveryHistory?: ProviderAdapter.ProviderAdapterV2TurnInput["recoveryHistory"];
 }
 
 export interface RunExecutionServiceV2Shape {
@@ -1688,6 +1689,9 @@ export const layer: Layer.Layer<
             message: input.message,
             modelSelection: input.modelSelection,
             runtimePolicy: input.runtimePolicy,
+            ...(input.recoveryHistory === undefined
+              ? {}
+              : { recoveryHistory: input.recoveryHistory }),
             ...(appContext.length === 0 ? {} : { appContext }),
           };
           // Check after the context read: ingestion can settle the run while

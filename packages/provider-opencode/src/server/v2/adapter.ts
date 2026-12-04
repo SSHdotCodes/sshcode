@@ -90,7 +90,12 @@ import {
 } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  thinkingLevelCandidates,
+  thinkingFallbackNotice,
+  getModelSelectionStringOptionValue,
+  modelSelectionsEqual,
+} from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 
 import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
@@ -926,14 +931,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       contextWindows.get(directoryOf(cwd))?.get(model);
     // Each listed model's variants, read with its context window. OpenCode fails a
     // whole turn on a variant the model lacks ("Variant unavailable"), and a pick can
-    // carry one over from another model, so a variant the list doesn't name is dropped.
+    // carry one over from another model. Resolve against this directory before switching.
     const modelVariants = new Map<string, Map<string, ReadonlySet<string>>>();
+    const reportedVariantNotices = new WeakMap<ThreadState, Set<string>>();
     const withListedVariant = (model: ModelRef, cwd: string | null | undefined): ModelRef => {
       if (model.variant === undefined) return model;
       const listed = modelVariants.get(directoryOf(cwd))?.get(`${model.providerID}/${model.id}`);
-      return listed === undefined || listed.has(model.variant)
-        ? model
-        : Model.Ref.make({ providerID: model.providerID, id: model.id });
+      if (listed === undefined || listed.has(model.variant)) return model;
+      const variant = thinkingLevelCandidates(model.variant, [...listed])[0];
+      return Model.Ref.make({
+        providerID: model.providerID,
+        id: model.id,
+        ...(variant === undefined ? {} : { variant: Model.VariantID.make(variant) }),
+      });
     };
     const now = yield* DateTime.now;
     let session: OrchestrationV2ProviderSession = {
@@ -4205,6 +4215,26 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput);
               const turn = yield* begin;
+              if (requested?.variant && requested.variant !== model.variant) {
+                const notice = thinkingFallbackNotice(requested.variant, model.variant, "OpenCode");
+                const reported = reportedVariantNotices.get(state) ?? new Set<string>();
+                if (!reported.has(notice)) {
+                  const time = yield* DateTime.now;
+                  const id = `${turn.providerTurn.id}:thinking-fallback`;
+                  yield* emit({
+                    type: "turn_item.updated",
+                    driver,
+                    turnItem: {
+                      ...itemBase(state, turn, id, "completed", time, time, time),
+                      nodeId: turn.input.rootNodeId,
+                      type: "system_notice",
+                      message: notice,
+                    },
+                  });
+                  reported.add(notice);
+                  reportedVariantNotices.set(state, reported);
+                }
+              }
               turn.unsent = true;
               // An execution OpenCode is running on its own takes this prompt at
               // its next step, so this turn is that execution from here on.

@@ -15,7 +15,6 @@ const baseState: ThreadActionMenuState = {
   isSettled: false,
   autoSettleEnabled: true,
   isSnoozed: false,
-  canSnoozeNow: true,
   isRegeneratingTitle: false,
   isRunning: false,
   supports: {
@@ -162,7 +161,7 @@ describe("buildThreadActionMenuItems", () => {
     const find = (state: ThreadActionMenuState) =>
       buildThreadActionMenuItems(state).find((item) => item.id === "auto-settle");
     const on = find(baseState);
-    expect(on?.label).toBe("Auto-settle behavior");
+    expect(on?.label).toBe("Auto-settle");
     expect(on?.children?.map((child) => [child.id, child.checked])).toEqual([
       ["auto-settle:enabled", true],
       ["auto-settle:disabled", false],
@@ -177,11 +176,11 @@ describe("buildThreadActionMenuItems", () => {
     ).not.toContain("auto-settle");
   });
 
-  it("disables snooze when the thread cannot snooze, keeping presets visible", () => {
-    const snooze = buildThreadActionMenuItems({ ...baseState, canSnoozeNow: false }).find(
+  it("offers snooze with its presets on any chat, busy or waiting", () => {
+    const snooze = buildThreadActionMenuItems({ ...baseState, isRunning: true }).find(
       (item) => item.id === "snooze",
     );
-    expect(snooze?.disabled).toBe(true);
+    expect(snooze).not.toHaveProperty("disabled");
     expect(snooze?.children?.map((child) => child.id)).toEqual(["snooze:hour", "snooze:custom"]);
   });
 
@@ -194,7 +193,7 @@ describe("buildThreadActionMenuItems", () => {
 
   it("marks delete as destructive and keeps it last", () => {
     const items = buildThreadActionMenuItems({ ...baseState, branch: "main" });
-    expect(items.at(-1)).toMatchObject({ id: "delete", destructive: true });
+    expect(items.at(-1)).toMatchObject({ id: "delete", destructive: true, separatorBefore: true });
   });
   it("offers archive as a non-destructive action right before delete", () => {
     const items = buildThreadActionMenuItems(baseState);

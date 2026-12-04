@@ -1,12 +1,17 @@
 import {
   isHelperThreadId,
   THREAD_LINKS_LIMIT,
+  type CommandId,
+  type EnvironmentId,
   type ServerProvider,
   type ThreadId,
   type ThreadLinkError,
+  type ThreadLinkRemoteAudience,
   type ThreadLinkRemoteEndedReason,
   type ThreadLinkRemoteShell,
+  type ThreadRemoteLinkCommand,
 } from "@t3tools/contracts";
+import { parseRemoteLinkInviteDeepLink } from "@t3tools/shared/linkInviteDeepLink";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 
 import type { EnvironmentThreadShell } from "./state/models.ts";
@@ -236,7 +241,7 @@ export function remoteLinkEndedReasonText(reason: ThreadLinkRemoteEndedReason): 
 export function remoteLinkErrorText(error: Pick<ThreadLinkError, "message" | "reason">): string {
   switch (error.reason) {
     case "no-guest-address":
-      return "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.";
+      return "To create invites here, sign in to T3 Connect in Settings › Connections. Or paste their invite.";
     case "encryption-required":
       return "Links to other computers are off while this computer requires end-to-end encryption.";
     case "invite-invalid":
@@ -299,24 +304,7 @@ const linkedEntryLabel = (
     ? remoteLinkPeerName(entry.remote)
     : (localPeerLabel(entry.peerThreadId) ?? "Linked chat");
 
-const openAction = (entry: Extract<ThreadLinkEntry, { kind: "local" }>) => ({
-  id: `open-linked-chat:${entry.link.id}`,
-  label: "Open",
-});
-const settingsAction = (entry: Extract<ThreadLinkEntry, { kind: "remote" }>) => ({
-  id: `link-settings:${entry.link.id}`,
-  label: "Link settings…",
-});
-const unlinkAction = (entry: ThreadLinkEntry) => ({
-  id: `unlink-chat:${entry.link.id}`,
-  label: "Unlink",
-  destructive: true,
-});
-
-/**
- * The structured Link actions for the web's native/fallback context menus. Without the remote
- * capability this intentionally returns the pre-L8 flat model, so an old server changes nothing.
- */
+/** The same named peer actions feed the web, desktop and native phone menus. */
 export function threadLinkActionMenuItems(input: {
   readonly thread: Parameters<typeof canLinkChat>[0] & LinkShell;
   readonly supported: boolean;
@@ -324,41 +312,29 @@ export function threadLinkActionMenuItems(input: {
   readonly permitted: boolean;
   readonly localPeerLabel?: ((peerThreadId: ThreadId) => string | null) | undefined;
 }): ReadonlyArray<ThreadLinkActionMenuEntry> {
-  // Without links to other computers (the owner's switch is off, or an older server) a chat
-  // starts no link: chats on one computer already message each other. What shows or ends an
-  // existing link stays.
-  if (!input.remoteSupported) {
-    return threadLinkMenuItems(input)
-      .filter((item) => item.id !== "link-chat")
-      .map((item) => ({ id: item.id, label: item.label }));
-  }
   if (!input.supported || !canLinkChat(input.thread)) return [];
-  const entries = threadLinkEntries(input.thread);
+  const entries = threadLinkEntries(input.thread).filter(
+    (entry) => input.remoteSupported || entry.kind === "local",
+  );
   const localPeerLabel = input.localPeerLabel ?? (() => null);
-  const items: ThreadLinkActionMenuEntry[] = [];
-  if (entries.length === 1) {
-    const entry = entries[0]!;
-    items.push(
+  const peers = entries.map((entry) => {
+    const name = linkedEntryLabel(entry, localPeerLabel);
+    const linkId = entry.link.id;
+    const actions: ThreadLinkActionMenuEntry[] = [
       entry.kind === "local"
-        ? { ...openAction(entry), label: "Open linked chat" }
-        : settingsAction(entry),
-    );
-    if (input.permitted) items.push(unlinkAction(entry));
-  } else if (entries.length > 1) {
-    items.push({
-      id: "linked-chats",
-      label: "Linked chats",
-      children: entries.map((entry) => ({
-        id: `linked-chat:${entry.link.id}`,
-        label: linkedEntryLabel(entry, localPeerLabel),
-        children: [
-          ...(entry.kind === "local" ? [openAction(entry)] : [settingsAction(entry)]),
-          ...(input.permitted ? [unlinkAction(entry)] : []),
-        ],
-      })),
-    });
-  }
-  if (input.permitted && entries.length < THREAD_LINKS_LIMIT) {
+        ? { id: `open-linked-chat:${linkId}`, label: `Open ${name}` }
+        : { id: `link-settings:${linkId}`, label: `Link settings for ${name}…` },
+    ];
+    if (input.permitted) {
+      actions.push({ id: `unlink-chat:${linkId}`, label: `Unlink ${name}`, destructive: true });
+    }
+    return { id: `linked-chat:${linkId}`, label: name, children: actions };
+  });
+
+  const items: ThreadLinkActionMenuEntry[] = [];
+  if (peers.length === 1) items.push(...peers[0]!.children);
+  if (peers.length > 1) items.push({ id: "linked-chats", label: "Linked chats", children: peers });
+  if (input.remoteSupported && input.permitted && peers.length < THREAD_LINKS_LIMIT) {
     items.push({ id: "link-chat", label: "Link to another chat…" });
   }
   return items;
@@ -397,4 +373,200 @@ export function parseThreadLinkActionId(
 /** Count row shown in Overview when incoming remote messages wait for review. */
 export function remoteHeldNeedsYouText(count: number, peerName: string): string {
   return `${count} message${count === 1 ? "" : "s"} from “${peerName}” to review`;
+}
+
+/**
+ * Resolves the match code for a just-pasted remote link: prefers the live shell entry (which
+ * updates when `welcome` arrives from older hosts that omit `match_code` on `/oauth/token`),
+ * falling back to the initial paste response. Always returns a non-empty string or `null`,
+ * never a blank string.
+ */
+export function pendingRemoteLinkMatchCode(
+  thread: LinkShell | null | undefined,
+  linkId: string | null | undefined,
+  initialMatchCode?: string | null | undefined,
+): string | null {
+  const entry = linkId ? threadLinkEntryById(thread, linkId) : undefined;
+  const fromShell =
+    entry?.kind === "remote" && entry.remote.state === "pending"
+      ? entry.remote.matchCode?.trim()
+      : undefined;
+  if (fromShell) return fromShell;
+  const fromInitial = initialMatchCode?.trim();
+  return fromInitial ? fromInitial : null;
+}
+
+/** Default in-memory retention for an unconsumed deep-linked invite (~10 minutes). */
+export const PENDING_REMOTE_LINK_INVITE_TTL_MS = 10 * 60 * 1_000;
+
+/**
+ * In-memory pre-fill state for a remote link invite opened via a `t3code://link/<host>#v=1&s=…`
+ * deep link (or direct `https://<host>/link#v=1&s=…` handoff).
+ *
+ * Security invariants:
+ * - Lives strictly in memory (never persisted to localStorage, URL history, or logs) and expires
+ *   automatically after `PENDING_REMOTE_LINK_INVITE_TTL_MS` (~10 minutes) so unconsumed secrets
+ *   are not retained indefinitely.
+ * - Receiving a deep link NEVER auto-redeems or auto-accepts; the user still picks a chat,
+ *   confirms (and enables `remoteLinks` if off), presses Link, and the host still approves.
+ */
+export interface PendingRemoteLinkInvite {
+  /** Monotonic sequence number so repeated clicks on the same invite still signal a fresh arrival. */
+  readonly seq: number;
+  /** Canonical `https://<host>/link#v=1&s=<secret>` ready to pre-fill the paste input. */
+  readonly inviteUrl: string;
+  /** Canonical `https://<host>` origin, safe to show in UI without exposing the secret. */
+  readonly origin: string;
+  /** Hostname (`<host>`), safe to show in UI without exposing the secret. */
+  readonly host: string;
+  /** Epoch ms when this pending invite was received. */
+  readonly receivedAt: number;
+  /** Epoch ms after which this pending invite is automatically cleared. */
+  readonly expiresAt: number;
+}
+
+export interface PendingRemoteLinkInviteStoreOptions {
+  readonly ttlMs?: number;
+  readonly now?: () => number;
+}
+
+export interface PendingRemoteLinkInviteStore {
+  readonly get: () => PendingRemoteLinkInvite | null;
+  readonly receiveDeepLink: (rawUrl: string) => PendingRemoteLinkInvite | null;
+  readonly clear: () => void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly hasSubscribers: () => boolean;
+}
+
+export function createPendingRemoteLinkInviteStore(
+  options?: PendingRemoteLinkInviteStoreOptions,
+): PendingRemoteLinkInviteStore {
+  const ttlMs = options?.ttlMs ?? PENDING_REMOTE_LINK_INVITE_TTL_MS;
+  // @effect-diagnostics-next-line globalDate:off - synchronous React external store outside Effect runtime.
+  const now = options?.now ?? (() => Date.now());
+  let current: PendingRemoteLinkInvite | null = null;
+  let seq = 0;
+  let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
+  const cancelTimer = () => {
+    if (expiryTimer !== undefined) {
+      clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+    }
+  };
+  return {
+    get: () => {
+      if (current !== null && now() >= current.expiresAt) {
+        cancelTimer();
+        current = null;
+      }
+      return current;
+    },
+    receiveDeepLink: (rawUrl) => {
+      const parsed = parseRemoteLinkInviteDeepLink(rawUrl);
+      if (parsed === null) return null;
+      cancelTimer();
+      seq += 1;
+      const receivedAt = now();
+      const capturedSeq = seq;
+      current = {
+        seq: capturedSeq,
+        inviteUrl: parsed.inviteUrl,
+        origin: parsed.origin,
+        host: parsed.host,
+        receivedAt,
+        expiresAt: receivedAt + ttlMs,
+      };
+      if (ttlMs > 0) {
+        // @effect-diagnostics-next-line globalTimers:off - synchronous React external store outside Effect runtime.
+        expiryTimer = setTimeout(() => {
+          expiryTimer = undefined;
+          if (current !== null && current.seq === capturedSeq) {
+            current = null;
+            notify();
+          }
+        }, ttlMs);
+        if (typeof expiryTimer === "object" && expiryTimer !== null && "unref" in expiryTimer) {
+          (expiryTimer as { unref: () => void }).unref();
+        }
+      }
+      notify();
+      return current;
+    },
+    clear: () => {
+      cancelTimer();
+      if (current === null) return;
+      current = null;
+      notify();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    hasSubscribers: () => listeners.size > 0,
+  };
+}
+
+/** App-wide in-memory pre-fill store for deep-linked remote link invites. */
+export const pendingRemoteLinkInviteStore = createPendingRemoteLinkInviteStore();
+
+/** How many recent chats an opened invite offers. */
+export const INVITE_CHAT_CHOICES = 6;
+
+type InviteComputer = { readonly settings: { readonly remoteLinks?: boolean | undefined } };
+
+/**
+ * The chats an opened invite can link, newest first: top-level chats on computers that can link
+ * with other computers. `remoteLinks` is absent on computers that can't.
+ */
+export function remoteLinkInviteChats<T extends EnvironmentThreadShell>(
+  shells: ReadonlyArray<T>,
+  computers: ReadonlyMap<EnvironmentId, InviteComputer>,
+): ReadonlyArray<T> {
+  return shells
+    .filter(
+      (shell) =>
+        computers.get(shell.environmentId)?.settings.remoteLinks !== undefined &&
+        canLinkChat(shell),
+    )
+    .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    .slice(0, INVITE_CHAT_CHOICES);
+}
+
+/**
+ * The `paste-invite` request for the picked chat, sent to that chat's computer. A computer with
+ * linking off turns it on in the same step; the dialog says so first.
+ */
+export function remoteLinkInviteRequest(input: {
+  readonly commandId: CommandId;
+  readonly threadId: ThreadId;
+  readonly inviteUrl: string;
+  readonly audience: ThreadLinkRemoteAudience;
+  readonly writing: boolean;
+  readonly remoteLinks: boolean | undefined;
+}): Extract<ThreadRemoteLinkCommand, { readonly action: "paste-invite" }> {
+  return {
+    action: "paste-invite",
+    commandId: input.commandId,
+    threadId: input.threadId,
+    inviteUrl: input.inviteUrl,
+    audience: input.audience,
+    ...(input.writing ? { folderWrite: true } : {}),
+    ...(input.remoteLinks === false ? { enableRemoteLinks: true } : {}),
+  };
+}
+
+/**
+ * What linking the picked chat lets the inviter do, shown under "Invite from <host>." The inviter
+ * is also the one who approves, so the line says what approval opens instead of promising safety.
+ */
+export function remoteLinkInviteNote(writing: boolean): string {
+  return `Pick a chat here to link with theirs. Once they approve, their agent can message that chat and ${
+    writing ? "change" : "read"
+  } files in its folder. Only link with people you trust.`;
 }

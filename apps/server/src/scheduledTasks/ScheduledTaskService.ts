@@ -313,12 +313,17 @@ const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
   from: DateTime.DateTime,
+  intervalDueAt?: string | null,
 ): string | null {
   if (!task.enabled) return null;
   // A stored interval can decode yet overflow the representable DateTime
   // range; an unrepresentable occurrence means the task has no next run.
   try {
-    const next = nextScheduledRunAt(task.schedule, from);
+    const anchor =
+      task.schedule.type === "interval" && intervalDueAt != null
+        ? Option.getOrUndefined(DateTime.make(intervalDueAt))
+        : undefined;
+    const next = nextScheduledRunAt(task.schedule, from, anchor);
     return next !== null && Number.isFinite(DateTime.toEpochMillis(next)) ? iso(next) : null;
   } catch {
     return null;
@@ -351,6 +356,29 @@ function missingThreadReason(failure: unknown): string | null {
     return projectionError.cause.message;
   }
   return null;
+}
+
+const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
+const isRejectedDispatch = Schema.is(
+  Schema.Union([
+    Orchestrator.OrchestratorCommandRejectedError,
+    Orchestrator.OrchestratorCommandPreviouslyRejectedError,
+  ]),
+);
+const isSafeDispatchError = Schema.is(
+  Schema.Union([
+    ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
+    ThreadManagementService.ThreadManagementThreadArchivedError,
+    ScheduledTaskError,
+  ]),
+);
+
+function dispatchErrorMessage(failure: unknown): string {
+  if (isThreadLaunchError(failure)) return `Thread launch failed during ${failure.operation}.`;
+  if (isRejectedDispatch(failure)) return "The orchestration server rejected the message.";
+  if (isThreadProjectionLoadError(failure)) return "The target thread could not be loaded.";
+  if (isSafeDispatchError(failure)) return failure.message;
+  return "The message failed to dispatch.";
 }
 
 function webhookPath(taskId: string, token: string): string {
@@ -830,7 +858,7 @@ export const layer = Layer.effect(
           UPDATE scheduled_tasks
           SET last_run_status = 'failed',
               last_run_error = ${message},
-              next_run_at = ${nextRunAt(source, now)},
+              next_run_at = ${nextRunAt(source, now, source.nextRunAt)},
               updated_at = ${iso(now)},
               run_count = run_count + ${task.schedule.type === "once" ? 0 : 1}
           WHERE task_id = ${task.id} AND last_run_status = 'running'
@@ -1123,14 +1151,15 @@ export const layer = Layer.effect(
           result._tag === "Failure"
             ? Option.getOrUndefined(Cause.findErrorOption(result.cause))
             : undefined;
-        const missingTarget = webhook === undefined ? null : missingThreadReason(failure);
+        const missingTarget = missingThreadReason(failure);
+        const lastRunError = runSucceeded ? null : (missingTarget ?? dispatchErrorMessage(failure));
         const projection = dispatched?.projection;
         const run = projection?.runs.find((candidate) => candidate.userMessageId === messageId);
         yield* saveRun({
           ...occurrence,
           dispatchStatus: runSucceeded ? "dispatched" : "failed",
           dispatchedAt: runSucceeded ? iso(completedAt) : null,
-          error: runSucceeded ? null : (missingTarget ?? "The message failed to dispatch."),
+          error: lastRunError,
           threadId:
             dispatched !== null && "threadId" in dispatched
               ? dispatched.threadId
@@ -1143,7 +1172,6 @@ export const layer = Layer.effect(
               : iso(run.completedAt),
         });
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
-        const lastRunError = runSucceeded ? null : (missingTarget ?? errorMessage(result.cause));
         // Re-read the task so the next run is computed from the schedule as it
         // is *now* (the user may have edited or deleted it while we ran).
         const current = yield* findTask(task.id);
@@ -1156,7 +1184,11 @@ export const layer = Layer.effect(
             scheduleSource.schedule.type === "once" &&
             isSameSchedule(active.schedule, scheduleSource.schedule)
               ? null
-              : nextRunAt(scheduleSource, completedAt),
+              : nextRunAt(
+                  scheduleSource,
+                  completedAt,
+                  trigger === "scheduled" ? scheduleSource.nextRunAt : null,
+                ),
           lastRunStatus,
           lastRunError,
         };
@@ -1178,7 +1210,7 @@ export const layer = Layer.effect(
           runCount = stored?.run_count ?? runCount;
           yield* notifyChanged;
         }
-        if (missingTarget !== null)
+        if (webhook !== undefined && missingTarget !== null)
           return yield* new WebhookDeliverySkipped({ reason: missingTarget });
         return { ...completed, runCount };
       }).pipe(Effect.onError((cause) => releaseStuckRun(task, errorMessage(cause))));
@@ -1212,7 +1244,7 @@ export const layer = Layer.effect(
       now: DateTime.DateTime,
       reason = "The scheduled time was missed.",
     ) {
-      const next = nextRunAt(task, now);
+      const next = nextRunAt(task, now, task.nextRunAt);
       const updated = yield* sql<{ task_id: string }>`
         UPDATE scheduled_tasks
         SET next_run_at = ${next},
@@ -1301,7 +1333,7 @@ export const layer = Layer.effect(
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',
                     last_run_error = 'Run was interrupted by a server restart.',
-                    next_run_at = ${nextRunAt(decoded.success, now)},
+                    next_run_at = ${nextRunAt(decoded.success, now, decoded.success.nextRunAt)},
                     updated_at = ${iso(now)},
                     run_count = run_count + ${decoded.success.schedule.type === "once" ? 0 : 1}
                 WHERE task_id IS ${row.task_id} AND last_run_status = 'running'

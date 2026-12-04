@@ -3805,34 +3805,45 @@ it.effect("shared intake preserves durable attachment bytes after a lost launch 
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
 });
 
-it.effect("cancels tracked setup before provider work is released", () =>
-  Effect.gen(function* () {
-    const entered = yield* Deferred.make<void>();
-    const harness = makeHarness({
-      runSetup: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
-    });
-    yield* Effect.gen(function* () {
-      const launches = yield* ThreadLaunch.ThreadLaunchService;
-      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
-      const threads = yield* ThreadManagement.ThreadManagementService;
-      const outbox = yield* EffectOutbox.EffectOutboxV2;
-      const input = launchInput({
-        command: "launch:cancel-tracked",
-        thread: "thread:cancel-tracked",
-        message: "Start",
-        workspace: { type: "worktree", baseRef: "main" },
+it.effect.each([false, true])(
+  "cancels tracked setup before provider work is released (rebound=%s)",
+  (rebound) =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        runSetup: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
       });
-      const launched = yield* launches.launch(input);
-      yield* Deferred.await(entered);
-      assert.equal((yield* tracker.get(launched.threadId))?.phase, "running");
-      assert.isTrue(yield* tracker.cancel(launched.threadId));
-      assert.equal((yield* tracker.get(launched.threadId))?.phase, "cancelled");
-      const projection = yield* threads.getThreadProjection(launched.threadId);
-      assert.equal(projection.runs[0]?.status, "failed");
-      assert.isNull(projection.thread.worktreePath);
-      assert.isEmpty(yield* outbox.listByCommandId(CommandId.make(`${input.commandId}:release`)));
-    }).pipe(Effect.provide(harness.layer));
-  }),
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const input = launchInput({
+          command: "launch:cancel-tracked",
+          thread: "thread:cancel-tracked",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main" },
+        });
+        const launched = yield* launches.launch(input);
+        yield* Deferred.await(entered);
+        assert.equal((yield* tracker.get(launched.threadId))?.phase, "running");
+        if (rebound) {
+          yield* threads.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("command:rebind-before-cancel"),
+            threadId: launched.threadId,
+            worktreePath: "/other-checkout",
+            branch: "other",
+          });
+        }
+        assert.isTrue(yield* tracker.cancel(launched.threadId));
+        assert.equal((yield* tracker.get(launched.threadId))?.phase, "cancelled");
+        const projection = yield* threads.getThreadProjection(launched.threadId);
+        assert.equal(projection.runs[0]?.status, "failed");
+        assert.equal(projection.thread.worktreePath, rebound ? "/other-checkout" : null);
+        assert.isEmpty(yield* outbox.listByCommandId(CommandId.make(`${input.commandId}:release`)));
+      }).pipe(Effect.provide(harness.layer));
+    }),
 );
 
 it.effect.each([0, 1])("releases an async setup before its completion with exit %s", (exitCode) =>
@@ -4471,6 +4482,11 @@ it.effect("binds a warm worktree before a delegated run starts and skips termina
     assert.equal(child.thread.worktreePath, worktreePath);
     assert.equal(child.checkpointScopes[0]?.cwd, worktreePath);
     assert.equal(child.runs[0]?.status, "starting");
+    const prep = child.turnItems.find(
+      (item) => item.type === "command_execution" && item.input === "Preparing workspace",
+    );
+    assert.equal(prep?.type === "command_execution" && prep.workspaceLaunch?.spareClaim, "hit");
+    assert.isNumber(prep?.type === "command_execution" && prep.workspaceLaunch?.readyAtMs);
     assert.isTrue(published);
     assert.equal(harness.createWorktree.mock.calls.length, 0);
     assert.isFalse(
@@ -4846,4 +4862,155 @@ it.effect("admits an implicit-model send against the account used by its run", (
       );
     }).pipe(Effect.provide(harness.layer));
   }),
+);
+
+it.effect(
+  "scheduled Google launch moves from Ultra under 5% to confirmed Pro, keeps comfortable Ultra, and never moves onto unconfirmed/signed-out/disabled Pro",
+  () => {
+    const ultra = ProviderInstanceId.make("antigravity");
+    const pro = ProviderInstanceId.make("antigravity_work");
+    const driver = ProviderDriverKind.make("antigravity");
+    const model = "gemini-4-neon";
+    const runCase = (input: {
+      readonly ultraUsedPercent: number;
+      readonly ultraSignedOut?: boolean;
+      readonly proOverrides?: Partial<ServerProvider>;
+    }) => {
+      const { usageLimits, ...ultraBase } = quotaAccount(ultra, input.ultraUsedPercent);
+      const ultraProvider: ServerProvider = {
+        ...ultraBase,
+        instanceId: ultra,
+        driver,
+        continuation: { groupKey: `antigravity:instance:${ultra}` },
+        models: [{ slug: model, name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
+        usageLimits,
+        ...(input.ultraSignedOut ? { auth: { status: "unauthenticated" } } : {}),
+      };
+      const { usageLimits: _omit, ...proBase } = quotaAccount(pro, 0);
+      const proProvider: ServerProvider = {
+        ...proBase,
+        instanceId: pro,
+        driver,
+        continuation: { groupKey: `antigravity:instance:${pro}` },
+        models: [{ slug: model, name: "Gemini 4 Neon", isCustom: false, capabilities: null }],
+        ...input.proOverrides,
+      };
+      const harness = makeHarness({
+        providers: [ultraProvider, proProvider],
+        adapters: [
+          { ...adapter, instanceId: ultra, driver },
+          { ...adapter, instanceId: pro, driver },
+        ],
+        serverSettings: {
+          balanceAccounts: true,
+          providerInstances: {
+            [ultra]: { driver, enabled: true, config: {} },
+            [pro]: { driver, enabled: input.proOverrides?.enabled ?? true, config: {} },
+          },
+        },
+      });
+      const layerTasks = ScheduledTasks.layer.pipe(
+        Layer.provide(ScheduledTaskStateTest.layer),
+        Layer.provide(
+          Layer.mergeAll(
+            harness.layer,
+            NodeCrypto.layer,
+            Scheduler.layer,
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+          ),
+        ),
+      );
+      return Effect.gen(function* () {
+        const tasks = yield* ScheduledTasks.ScheduledTaskService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const saved = yield* tasks.upsert({
+          title: "Google plan choice",
+          prompt: "Check progress.",
+          enabled: false,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId,
+          threadId: null,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ultra, model },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          creationSource: "web",
+        });
+        const result = yield* tasks.runNow({ id: saved.task.id });
+        const occurrence = (yield* tasks.listRuns({ id: saved.task.id })).runs[0]!;
+        if (input.ultraSignedOut && result.task.lastRunStatus !== "succeeded") return undefined;
+        assert.equal(result.task.lastRunStatus, "succeeded", occurrence.error ?? undefined);
+        const projection = yield* threads.getThreadProjection(occurrence.threadId!);
+        return projection.runs[0]!.modelSelection.instanceId;
+      }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerTasks)));
+    };
+
+    return Effect.gen(function* () {
+      assert.equal(yield* runCase({ ultraUsedPercent: 96 }), pro);
+      assert.equal(yield* runCase({ ultraUsedPercent: 50 }), ultra);
+      assert.equal(yield* runCase({ ultraUsedPercent: 95 }), ultra);
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: { auth: { status: "unknown" } },
+        }),
+        ultra,
+      );
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: { auth: { status: "unauthenticated" } },
+        }),
+        ultra,
+      );
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: { enabled: false },
+        }),
+        ultra,
+      );
+      // Even with cached 80% weekly quota, unconfirmed auth or availability must stay on Ultra.
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: {
+            auth: { status: "unknown" },
+            usageLimits: quotaAccount(pro, 20).usageLimits,
+          },
+        }),
+        ultra,
+      );
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: {
+            status: "warning",
+            usageLimits: quotaAccount(pro, 20).usageLimits,
+          },
+        }),
+        ultra,
+      );
+      assert.equal(
+        yield* runCase({
+          ultraUsedPercent: 96,
+          proOverrides: {
+            availability: "unavailable",
+            usageLimits: quotaAccount(pro, 20).usageLimits,
+          },
+        }),
+        ultra,
+      );
+      // Even when Ultra is signed out, never move onto an unconfirmed-sign-in Pro.
+      assert.notEqual(
+        yield* runCase({
+          ultraUsedPercent: 50,
+          ultraSignedOut: true,
+          proOverrides: { auth: { status: "unknown" } },
+        }),
+        pro,
+      );
+    });
+  },
 );

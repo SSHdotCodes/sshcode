@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
-import type { PreparedConnection } from "../connection/model.ts";
+import { plainConnection, type PreparedConnection } from "../connection/model.ts";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import {
@@ -34,9 +34,12 @@ export const resolveDeviceHubAccess = Effect.fn("clientRuntime.state.resolveDevi
     readonly prepared: PreparedConnection;
     readonly hubBasePath: string;
   }): Effect.fn.Return<DeviceHubAccess, RemoteEnvironmentRequestError, HttpClient.HttpClient> {
-    const httpBase = environmentEndpointUrl(input.prepared.httpBaseUrl, input.hubBasePath);
+    // These are live streams an encrypted session cannot carry yet; in session mode they keep
+    // the route's own login, outside the session, exactly as before.
+    const prepared = plainConnection(input.prepared);
+    const httpBase = environmentEndpointUrl(prepared.httpBaseUrl, input.hubBasePath);
     const wsBase = httpBase.replace(/^http/, "ws");
-    if (input.prepared.httpAuthorization === null) {
+    if (prepared.httpAuthorization === null) {
       return { httpBase, wsBase, query: {}, credentials: true };
     }
     const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
@@ -45,7 +48,7 @@ export const resolveDeviceHubAccess = Effect.fn("clientRuntime.state.resolveDevi
     );
     const mint = (scoped: boolean) =>
       executeAuthenticatedEnvironmentHttpRequest({
-        prepared: input.prepared,
+        prepared,
         signer,
         remoteAuthorization,
         group: "auth",

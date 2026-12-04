@@ -4,6 +4,8 @@ import { acpRegistryPromptFailure } from "./adapter.ts";
 
 describe("ACP account failures", () => {
   it.each([
+    ["devin", -32010, "Request rejected", "usage_limit"],
+    ["devin", -32010, "Connection error, send a message to continue retrying", "transport_error"],
     ["mistral-vibe", -32603, "HTTP 402: Vibe budget exhausted", "usage_limit"],
     ["mistral-vibe", -32603, "Error response 402: Payment Required", "billing_error"],
     [
@@ -39,7 +41,36 @@ describe("ACP account failures", () => {
     expect(failure.class).toBe(kind);
     expect(failure.message).toBe(errorMessage);
     expect(failure.code).toBe(String(code));
-    if (kind !== "usage_limit" && kind !== "provider_error") expect(failure.retryable).toBe(false);
+    if (kind === "transport_error") expect(failure.retryable).toBe(true);
+    else if (kind !== "provider_error") expect(failure.retryable).toBe(false);
+  });
+
+  it.each([
+    ["Your limit will reset in 6 seconds (at 22:21 UTC).", "2026-12-01T22:20:44.918Z"],
+    ["Your limit will reset in 0 seconds (at 22:21 UTC).", undefined],
+    ["Please switch to a different model.", undefined],
+  ])("records a future reset from the provider's countdown: %s", (detail, resetAt) => {
+    const failure = acpRegistryPromptFailure(
+      "devin",
+      new AcpErrors.AcpRequestError({
+        code: -32010,
+        errorMessage: `Reached request rate limit. ${detail}`,
+      }),
+      false,
+      Date.parse("2026-12-01T22:20:38.918Z"),
+    );
+    expect(failure.resetAt).toBe(resetAt);
+  });
+
+  it("marks an explicitly model-specific limit", () => {
+    const failure = acpRegistryPromptFailure(
+      "devin",
+      new AcpErrors.AcpRequestError({
+        code: -32010,
+        errorMessage: "Rate limit exceeded for model claude-sonnet-4-6.",
+      }),
+    );
+    expect(failure).toMatchObject({ class: "usage_limit", usageLimitScope: "model" });
   });
 
   it("keeps the plan reset time Qwen Code reports for account balancing", () => {
@@ -70,5 +101,19 @@ describe("ACP account failures", () => {
     );
     expect(failure.message).toBe("409 Token quota is exhausted");
     expect(failure.class).toBe("usage_limit");
+  });
+});
+
+it("matches the Vibe image cap by its provider code alone", () => {
+  const failure = acpRegistryPromptFailure(
+    "mistral-vibe",
+    new AcpErrors.AcpRequestError({ code: 3051, errorMessage: "Request rejected" }),
+  );
+  expect(failure).toMatchObject({
+    code: "3051",
+    message: "Request rejected",
+    summary:
+      "This chat exceeds Mistral’s 8-image limit, so remove images or start a new chat before retrying.",
+    retryable: false,
   });
 });

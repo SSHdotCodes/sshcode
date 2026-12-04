@@ -20,13 +20,13 @@ it.effect(
       yield* sql`CREATE TABLE orchestration_v2_projection_messages (thread_id TEXT, message_id TEXT, payload_json TEXT)`;
       yield* sql`CREATE TABLE orchestration_v2_projection_provider_sessions (provider_session_id TEXT, thread_id TEXT, status TEXT)`;
       yield* sql`CREATE TABLE orchestration_v2_projection_provider_threads (provider_session_id TEXT, thread_id TEXT)`;
-      for (const id of ["held", "stale-ready", "live", "shared", "monitor", "archived"]) {
+      for (const id of ["held", "stale-ready", "live", "shared", "codex", "monitor", "archived"]) {
         yield* sql`INSERT INTO orchestration_v2_projection_threads VALUES (${id}, ${id === "archived" ? "2026-01-01" : null}, NULL)`;
         yield* sql`INSERT INTO orchestration_v2_projection_runs VALUES (${id}, 'queued', ${id}, '2026-11-01T00:00:00.000Z', ${JSON.stringify({ userMessageId: id })}, 1)`;
         yield* sql`INSERT INTO orchestration_v2_projection_messages VALUES (${id}, ${id}, '{}')`;
       }
       yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions VALUES ('stale', 'stale-ready', 'running'), ('live-session', 'live', 'ready')`;
-      yield* sql`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('live-session', 'shared')`;
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_threads VALUES ('live-session', 'shared'), ('provider-session:provider-instance:codex:shared', 'codex')`;
       yield* ownership.register("monitor", {
         query: () =>
           Effect.succeed([
@@ -46,6 +46,8 @@ it.effect(
         { threadId: "stale-ready", active: false, removed: false },
         { threadId: "live", active: true, removed: false },
         { threadId: "shared", active: true, removed: false },
+        // An instance-wide session is up for every chat on it; the adapter's lease protects this one.
+        { threadId: "codex", active: false, removed: false },
         { threadId: "monitor", active: true, removed: false },
         { threadId: "archived", active: false, removed: true },
       ]);
@@ -61,6 +63,7 @@ it.effect(
       }
       expect((yield* readStaleQueuedRuns).map((run) => run.runId).sort()).toEqual([
         "archived",
+        "codex",
         "held",
         "nullable",
         "stale-ready",
@@ -70,7 +73,10 @@ it.effect(
         Layer.mergeAll(NodeSqliteClient.layer({ filename: ":memory:" }), ExecutionResources.layer),
       ),
       Effect.provideService(ProviderSessionManager.ProviderSessionManagerV2, {
-        isLive: (id: ProviderSessionId) => Effect.succeed(id === "live-session"),
+        isLive: (id: ProviderSessionId) =>
+          Effect.succeed(
+            id === "live-session" || id === "provider-session:provider-instance:codex:shared",
+          ),
       } as unknown as ProviderSessionManager.ProviderSessionManagerV2["Service"]),
       Effect.scoped,
     ),

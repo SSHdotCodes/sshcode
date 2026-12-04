@@ -286,7 +286,7 @@ export function PullRequestThreadDialog({
           {isResolving ? (
             <div className="flex items-center gap-2 text-muted-foreground text-xs">
               <Spinner size="sm" />
-              Resolving {terminology.singular}...
+              Resolving {terminology.singular}…
             </div>
           ) : null}
 
@@ -315,7 +315,7 @@ export function PullRequestThreadDialog({
               preparePullRequestThreadAction.isPending
             }
           >
-            {preparingMode === "local" ? "Preparing local..." : "Local"}
+            {preparingMode === "local" ? "Preparing local…" : "Local"}
           </Button>
           <Button
             type="button"
@@ -330,7 +330,7 @@ export function PullRequestThreadDialog({
               preparePullRequestThreadAction.isPending
             }
           >
-            {preparingMode === "worktree" ? "Preparing worktree..." : "Worktree"}
+            {preparingMode === "worktree" ? "Preparing worktree…" : "Worktree"}
           </Button>
         </DialogFooter>
       </DialogPopup>

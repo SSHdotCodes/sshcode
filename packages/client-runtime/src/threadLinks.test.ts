@@ -1,11 +1,13 @@
 import { CommandId, EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { presentThreadShell, type EnvironmentThreadShell } from "./state/models.ts";
 import { v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 import {
   linkedChatsSummary,
   canLinkChat,
+  createPendingRemoteLinkInviteStore,
+  PENDING_REMOTE_LINK_INVITE_TTL_MS,
   linkCandidates,
   linkDirectionNote,
   linkedPeerIds,
@@ -15,6 +17,7 @@ import {
   linkWorkspaceThreadId,
   matchesLinkSearch,
   parseThreadLinkActionId,
+  pendingRemoteLinkMatchCode,
   remoteLinkEndedReasonText,
   remoteLinkErrorText,
   remoteLinkRowLabel,
@@ -259,7 +262,7 @@ describe("remote thread link helpers", () => {
   it.each([
     [
       "no-guest-address",
-      "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.",
+      "To create invites here, sign in to T3 Connect in Settings › Connections. Or paste their invite.",
     ],
     [
       "encryption-required",
@@ -322,11 +325,11 @@ describe("threadLinkActionMenuItems", () => {
     localPeerLabel: () => "B",
   };
 
-  it("hides every new menu shape when the remote capability is absent", () => {
-    // Bug covered: version skew must leave the old flat one-link menu untouched.
+  it("names and targets the remaining local peer when a remote link ends", () => {
+    // Remote entries can still be in the shell while the capability change propagates.
     expect(threadLinkActionMenuItems({ ...input, remoteSupported: false })).toEqual([
-      { id: "open-linked-chat", label: "Open linked chat" },
-      { id: "unlink-chat", label: "Unlink" },
+      { id: `open-linked-chat:${local.id}`, label: "Open B" },
+      { id: `unlink-chat:${local.id}`, label: "Unlink B", destructive: true },
     ]);
   });
 
@@ -341,8 +344,41 @@ describe("threadLinkActionMenuItems", () => {
     ).toEqual([{ id: "link-chat", label: "Link to another chat…" }]);
     // A chat that already has a link can still see and end it.
     const items = threadLinkActionMenuItems({ ...input, remoteSupported: false });
-    expect(items.some((item) => item.id === "unlink-chat")).toBe(true);
+    expect(items.some((item) => item.id === `unlink-chat:${local.id}`)).toBe(true);
     expect(items.some((item) => item.id === "link-chat")).toBe(false);
+  });
+
+  it("keeps each local link reachable with the remote capability off when a chat has two", () => {
+    // Bug covered: the flat menu sent Open and Unlink to the first peer only, so the second
+    // linked chat could not be opened or unlinked from this chat.
+    const second = link("a", "c");
+    const twoLocal = shell("a", { threadLink: local, threadLinks: [local, second, remote] });
+    const labels: Record<string, string> = { b: "B", c: "C" };
+    expect(
+      threadLinkActionMenuItems({
+        ...input,
+        thread: twoLocal,
+        remoteSupported: false,
+        localPeerLabel: (peer) => labels[peer] ?? null,
+      }),
+    ).toEqual([
+      {
+        id: "linked-chats",
+        label: "Linked chats",
+        children: [local, second].map((entry, index) => ({
+          id: `linked-chat:${entry.id}`,
+          label: index === 0 ? "B" : "C",
+          children: [
+            { id: `open-linked-chat:${entry.id}`, label: index === 0 ? "Open B" : "Open C" },
+            {
+              id: `unlink-chat:${entry.id}`,
+              label: index === 0 ? "Unlink B" : "Unlink C",
+              destructive: true,
+            },
+          ],
+        })),
+      },
+    ]);
   });
 
   it("nests Open, Link settings and Unlink per link when a chat has several links", () => {
@@ -355,16 +391,16 @@ describe("threadLinkActionMenuItems", () => {
             id: `linked-chat:${local.id}`,
             label: "B",
             children: [
-              { id: `open-linked-chat:${local.id}`, label: "Open" },
-              { id: `unlink-chat:${local.id}`, label: "Unlink", destructive: true },
+              { id: `open-linked-chat:${local.id}`, label: "Open B" },
+              { id: `unlink-chat:${local.id}`, label: "Unlink B", destructive: true },
             ],
           },
           {
             id: `linked-chat:${remote.id}`,
             label: "Workstation",
             children: [
-              { id: `link-settings:${remote.id}`, label: "Link settings…" },
-              { id: `unlink-chat:${remote.id}`, label: "Unlink", destructive: true },
+              { id: `link-settings:${remote.id}`, label: "Link settings for Workstation…" },
+              { id: `unlink-chat:${remote.id}`, label: "Unlink Workstation", destructive: true },
             ],
           },
         ],
@@ -429,5 +465,119 @@ describe("linkWriteWarning", () => {
     expect(linkWriteWarning("Ana")).toContain(
       "code that runs when you or your agent install, build, test, or commit",
     );
+  });
+});
+
+describe("pendingRemoteLinkMatchCode", () => {
+  it("returns the live shell matchCode, falls back to initialMatchCode, and never returns blank", () => {
+    const pendingWithCode = {
+      id: CommandId.make("link-pending"),
+      anchorThreadId: ThreadId.make("a"),
+      memberIds: [ThreadId.make("a")],
+      remote: {
+        role: "dialer" as const,
+        audience: "own" as const,
+        peerName: "",
+        peerWorking: false,
+        policy: { incoming: "deliver" as const, folder: "read" as const, showModel: true },
+        state: "pending" as const,
+        matchCode: "4821",
+      },
+    };
+    const pendingWithoutCode = {
+      ...pendingWithCode,
+      id: CommandId.make("link-no-code"),
+      remote: { ...pendingWithCode.remote, matchCode: undefined },
+    };
+    const thread = shell("a", {
+      threadLink: pendingWithCode,
+      threadLinks: [pendingWithCode, pendingWithoutCode],
+    });
+    expect(pendingRemoteLinkMatchCode(thread, "link-pending", undefined)).toBe("4821");
+    expect(pendingRemoteLinkMatchCode(thread, "link-pending", "9999")).toBe("4821");
+    expect(pendingRemoteLinkMatchCode(thread, "link-no-code", "7391")).toBe("7391");
+    expect(pendingRemoteLinkMatchCode(thread, "link-no-code", "")).toBeNull();
+    expect(pendingRemoteLinkMatchCode(thread, "link-no-code", "   ")).toBeNull();
+    expect(pendingRemoteLinkMatchCode(thread, "link-no-code", undefined)).toBeNull();
+  });
+});
+
+describe("createPendingRemoteLinkInviteStore", () => {
+  it("pre-fills in memory from t3code:// and https:// invite links, rejects query secrets, tracks subscribers, and clears cleanly", () => {
+    let clock = 1_000_000;
+    const store = createPendingRemoteLinkInviteStore({ now: () => clock });
+    let notifications = 0;
+    expect(store.hasSubscribers()).toBe(false);
+    const unsubscribe = store.subscribe(() => {
+      notifications += 1;
+    });
+    expect(store.hasSubscribers()).toBe(true);
+
+    expect(store.get()).toBeNull();
+
+    // Query-string secret is rejected without modifying state or notifying listeners.
+    expect(store.receiveDeepLink("sshcode://link/box.example.dev?v=1&s=LEAKED")).toBeNull();
+    expect(store.get()).toBeNull();
+    expect(notifications).toBe(0);
+
+    // Valid custom-scheme deep link pre-fills canonical HTTPS inviteUrl without auto-accepting.
+    const fromScheme = store.receiveDeepLink("sshcode://link/Box.Example.Dev#v=1&s=ABCDEFGHJKLM");
+    expect(fromScheme).toEqual({
+      seq: 1,
+      inviteUrl: "https://box.example.dev/link#v=1&s=ABCDEFGHJKLM",
+      origin: "https://box.example.dev",
+      host: "box.example.dev",
+      receivedAt: clock,
+      expiresAt: clock + PENDING_REMOTE_LINK_INVITE_TTL_MS,
+    });
+    expect(store.get()).toEqual(fromScheme);
+    expect(notifications).toBe(1);
+
+    // Direct HTTPS invite (e.g. macOS default-browser handoff) also pre-fills with next seq.
+    clock += 5_000;
+    const fromHttps = store.receiveDeepLink("https://other.example.dev/link#v=1&s=NEXTSECRET");
+    expect(fromHttps?.seq).toBe(2);
+    expect(fromHttps?.inviteUrl).toBe("https://other.example.dev/link#v=1&s=NEXTSECRET");
+    expect(fromHttps?.host).toBe("other.example.dev");
+    expect(fromHttps?.receivedAt).toBe(clock);
+    expect(fromHttps?.expiresAt).toBe(clock + PENDING_REMOTE_LINK_INVITE_TTL_MS);
+    expect(notifications).toBe(2);
+
+    store.clear();
+    expect(store.get()).toBeNull();
+    expect(notifications).toBe(3);
+
+    // Clearing again is a no-op.
+    store.clear();
+    expect(notifications).toBe(3);
+    unsubscribe();
+    expect(store.hasSubscribers()).toBe(false);
+  });
+
+  it("expires an unconsumed pending invite automatically after ~10 minutes", () => {
+    vi.useFakeTimers();
+    try {
+      const store = createPendingRemoteLinkInviteStore();
+      let notifications = 0;
+      const unsubscribe = store.subscribe(() => {
+        notifications += 1;
+      });
+      store.receiveDeepLink("sshcode://link/box.example.dev#v=1&s=EXPIRINGSECRET");
+      expect(store.get()?.host).toBe("box.example.dev");
+      expect(notifications).toBe(1);
+
+      // Still valid 1 ms before TTL.
+      vi.advanceTimersByTime(PENDING_REMOTE_LINK_INVITE_TTL_MS - 1);
+      expect(store.get()?.host).toBe("box.example.dev");
+      expect(notifications).toBe(1);
+
+      // Automatically cleared and subscribers notified at TTL (10 minutes).
+      vi.advanceTimersByTime(1);
+      expect(store.get()).toBeNull();
+      expect(notifications).toBe(2);
+      unsubscribe();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

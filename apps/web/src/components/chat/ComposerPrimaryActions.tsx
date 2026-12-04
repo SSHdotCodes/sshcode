@@ -65,21 +65,17 @@ interface ComposerPrimaryActionsProps {
 }
 
 const formatPendingPrimaryActionLabel = (input: {
-  compact: boolean;
   isLastQuestion: boolean;
   isResponding: boolean;
   questionIndex: number;
 }) => {
   if (input.isResponding) {
-    return "Submitting...";
-  }
-  if (input.compact) {
-    return input.isLastQuestion ? "Submit" : "Next";
+    return "Sending…";
   }
   if (!input.isLastQuestion) {
-    return "Next question";
+    return "Next";
   }
-  return input.questionIndex > 0 ? "Submit answers" : "Submit answer";
+  return input.questionIndex > 0 ? "Send answers" : "Send answer";
 };
 
 // The composer's labeled primary actions (Submit, Refine, Implement) share the send button's
@@ -265,7 +261,6 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           }
         >
           {formatPendingPrimaryActionLabel({
-            compact,
             isLastQuestion: pendingAction.isLastQuestion,
             isResponding: pendingAction.isResponding,
             questionIndex: pendingAction.questionIndex,
@@ -284,7 +279,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           {...pointerFocusProps}
           disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
         >
-          {isConnecting || isSendBusy ? "Sending..." : "Refine"}
+          {isConnecting || isSendBusy ? "Sending…" : "Refine"}
         </button>
       );
     }
@@ -297,7 +292,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           {...pointerFocusProps}
           disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
         >
-          {isConnecting || isSendBusy ? "Sending..." : "Implement"}
+          {isConnecting || isSendBusy ? "Sending…" : "Implement"}
         </button>
         <Menu>
           <MenuTrigger

@@ -103,6 +103,7 @@ interface Scene {
   readonly columns: number;
   readonly rows: number;
   readonly ratio: number;
+  readonly background: Rgb;
   readonly cloudRamp: ReadonlyArray<Rgb>;
   readonly emberRamp: ReadonlyArray<Rgb>;
 }
@@ -111,6 +112,30 @@ function cloudTones(scene: Scene) {
   return cached(cloudCache, `${scene.columns}x${scene.rows}`, () =>
     smokeMosaic(scene.columns, scene.rows),
   );
+}
+
+const boundsCache = new WeakMap<EmberField, { x: number; y: number; w: number; h: number }>();
+/** The rectangle of cells the embers can light: the wave only ever repaints inside it. */
+function emberBounds(field: EmberField) {
+  let bounds = boundsCache.get(field);
+  if (bounds === undefined) {
+    let x0 = field.columns;
+    let y0 = field.rows;
+    let x1 = -1;
+    let y1 = -1;
+    for (let lit = 0; lit < field.cells.length; lit++) {
+      const index = field.cells[lit]!;
+      const x = index % field.columns;
+      const y = Math.floor(index / field.columns);
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+    bounds = x1 < 0 ? { x: 0, y: 0, w: 0, h: 0 } : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+    boundsCache.set(field, bounds);
+  }
+  return bounds;
 }
 
 function embersOf(scene: Scene): EmberField {
@@ -197,7 +222,9 @@ export function ChatDither(props: {
   coreLight: string;
   activity?: ChatDitherActivity;
 }) {
+  const frameRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const gapsRef = useRef<HTMLCanvasElement | null>(null);
   const propsRef = useRef(props);
   const changeRef = useRef<(from: ChatDitherMode) => void>(() => {});
   const redrawRef = useRef<() => void>(() => {});
@@ -206,28 +233,42 @@ export function ChatDither(props: {
   const activityShownRef = useRef<ChatDitherActivity>(props.activity ?? "idle");
 
   useLayoutEffect(() => {
+    const frame = frameRef.current;
     const canvas = canvasRef.current;
-    if (canvas === null || typeof CanvasRenderingContext2D === "undefined") return;
+    const gaps = gapsRef.current;
+    if (
+      frame === null ||
+      canvas === null ||
+      gaps === null ||
+      typeof CanvasRenderingContext2D === "undefined"
+    )
+      return;
     const context = canvas.getContext("2d");
-    const cells = document.createElement("canvas");
-    const cellContext = cells.getContext("2d");
-    if (context === null || cellContext === null) return;
+    const gapContext = gaps.getContext("2d");
+    if (context === null || gapContext === null) return;
     let painted = "";
+    let gapsPainted = "";
     let animation = 0;
-    // The working wave: its frame request, how far it swings now, when a flare began.
+    // The working wave: its timer and frame request, how far it swings, when a flare began.
     let pulse = 0;
+    let pulseTimer = 0;
     let pulseAt = 0;
     let swell = 0;
     let flareAt: number | null = null;
     let lastScene: Scene | null = null;
     let pulseTones: Uint8Array | null = null;
-    let pulsePixels: Uint8ClampedArray | null = null;
     let image: ImageData | null = null;
+    const stopPulse = () => {
+      if (pulseTimer !== 0) window.clearTimeout(pulseTimer);
+      if (pulse !== 0) cancelAnimationFrame(pulse);
+      pulseTimer = 0;
+      pulse = 0;
+    };
     const reduceMotion = () =>
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 
     const measure = (): Scene | null => {
-      const area = canvas.getBoundingClientRect();
+      const area = frame.getBoundingClientRect();
       if (area.width === 0 || area.height === 0) return null;
       const { tint, coreDark, coreLight } = propsRef.current;
       const background = rgbOf("var(--background)", canvas);
@@ -237,6 +278,7 @@ export function ChatDither(props: {
         columns: Math.ceil(area.width / CELL),
         rows: Math.ceil(area.height / CELL),
         ratio: window.devicePixelRatio || 1,
+        background,
         cloudRamp: mosaicRamp(
           background,
           smokeRamp(tintRgb, background, rgbOf(dark ? coreDark : coreLight, canvas)),
@@ -245,45 +287,70 @@ export function ChatDither(props: {
       };
     };
 
-    // Sizes only change on a resize; the wave repaints a dozen times a second.
-    const paint = (scene: Scene, pixels: Uint8ClampedArray) => {
-      if (image === null || cells.width !== scene.columns || cells.height !== scene.rows) {
-        cells.width = scene.columns;
-        cells.height = scene.rows;
-        image = cellContext.createImageData(scene.columns, scene.rows);
-      }
-      image.data.set(pixels);
-      cellContext.putImageData(image, 0, 0);
-      const width = Math.round(canvas.clientWidth * scene.ratio);
-      const height = Math.round(canvas.clientHeight * scene.ratio);
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      } else {
-        context.clearRect(0, 0, width, height);
-      }
-      context.imageSmoothingEnabled = false;
-      // Whole device pixels per tile and gap, so every tile is the same size and edge.
+    /**
+     * The tiles live on a canvas of one pixel per tile, which the GPU scales up by whole device
+     * pixels (`pixelated`), so every tile is the same size and edge. The lines between tiles sit
+     * on a second canvas, in the background colour, painted only when the size or theme changes.
+     * The wave then touches a small canvas ten times a second instead of redrawing the window.
+     */
+    const place = (scene: Scene) => {
       const pitch = Math.max(2, Math.round(CELL * scene.ratio));
-      context.drawImage(cells, 0, 0, scene.columns * pitch, scene.rows * pitch);
-      context.globalCompositeOperation = "destination-out";
-      context.fillStyle = gapPattern(
-        context,
-        pitch,
-        Math.max(1, Math.round(MOSAIC_GAP * scene.ratio)),
-      );
-      context.fillRect(0, 0, width, height);
-      context.globalCompositeOperation = "source-over";
+      const gap = Math.max(1, Math.round(MOSAIC_GAP * scene.ratio));
+      // Both canvases cover whole tiles at one canvas pixel per device pixel of lines.
+      const deviceWidth = scene.columns * pitch;
+      const deviceHeight = scene.rows * pitch;
+      const width = `${deviceWidth / scene.ratio}px`;
+      const height = `${deviceHeight / scene.ratio}px`;
+      for (const layer of [canvas, gaps]) {
+        if (layer.style.width !== width) layer.style.width = width;
+        if (layer.style.height !== height) layer.style.height = height;
+      }
+      const key = [deviceWidth, deviceHeight, pitch, gap, ...scene.background].join(",");
+      if (key === gapsPainted) return;
+      gapsPainted = key;
+      gaps.width = deviceWidth;
+      gaps.height = deviceHeight;
+      gapContext.clearRect(0, 0, deviceWidth, deviceHeight);
+      gapContext.fillStyle = gapPattern(gapContext, pitch, gap);
+      gapContext.fillRect(0, 0, deviceWidth, deviceHeight);
+      // The pattern's opaque lines take the background's colour.
+      gapContext.globalCompositeOperation = "source-in";
+      gapContext.fillStyle = `rgb(${scene.background.join(" ")})`;
+      gapContext.fillRect(0, 0, deviceWidth, deviceHeight);
+      gapContext.globalCompositeOperation = "source-over";
+    };
+
+    /** The whole grid; `region` (in cells) limits the upload to what changed. */
+    const paint = (
+      scene: Scene,
+      pixels: Uint8ClampedArray | null,
+      region?: { x: number; y: number; w: number; h: number },
+    ) => {
+      if (image === null || canvas.width !== scene.columns || canvas.height !== scene.rows) {
+        canvas.width = scene.columns;
+        canvas.height = scene.rows;
+        image = context.createImageData(scene.columns, scene.rows);
+        region = undefined;
+      }
+      if (pixels !== null) image.data.set(pixels);
+      if (region === undefined) context.putImageData(image, 0, 0);
+      else if (region.w > 0 && region.h > 0)
+        context.putImageData(image, 0, 0, region.x, region.y, region.w, region.h);
+      place(scene);
+    };
+
+    /** The next wave frame in a tenth of a second, drawn on the display's next frame. */
+    const nextPulse = (delay: number) => {
+      pulseTimer = window.setTimeout(() => {
+        pulseTimer = 0;
+        pulse = requestAnimationFrame(pulseTick);
+      }, delay);
     };
 
     const pulseTick = (now: number) => {
       pulse = 0;
       const scene = lastScene;
       if (animation !== 0 || shownRef.current !== "embers" || scene === null) return;
-      if (pulseAt !== 0 && now - pulseAt < 1000 / PULSE_FPS - 4) {
-        pulse = requestAnimationFrame(pulseTick);
-        return;
-      }
       const elapsed = pulseAt === 0 ? 1000 / PULSE_FPS : Math.min(250, now - pulseAt);
       pulseAt = now;
       const target = propsRef.current.activity === "working" ? PULSE_SWELL : 0;
@@ -298,15 +365,16 @@ export function ChatDither(props: {
       }
       const field = embersOf(scene);
       const size = scene.columns * scene.rows;
-      if (pulseTones === null || pulseTones.length !== size) {
-        pulseTones = new Uint8Array(size);
-        pulsePixels = new Uint8ClampedArray(size * 4);
-      }
+      if (pulseTones === null || pulseTones.length !== size) pulseTones = new Uint8Array(size);
       emberMosaicAt(field, now / 1000, swell, 1 + flare, pulseTones);
-      writePixels(pulseTones, scene.emberRamp, pulsePixels!, field.cells);
-      paint(scene, pulsePixels!);
+      if (image === null || image.width !== scene.columns || image.height !== scene.rows) {
+        // No grid yet at this size: draw it whole once, then only the embers move.
+        paint(scene, pixelsOf("embers", scene));
+      }
+      writePixels(pulseTones, scene.emberRamp, image!.data, field.cells);
+      paint(scene, null, emberBounds(field));
       if (swell > 0 || target > 0 || flareAt !== null) {
-        pulse = requestAnimationFrame(pulseTick);
+        nextPulse(1000 / PULSE_FPS);
         return;
       }
       // Still again: back to the plain embers.
@@ -317,7 +385,8 @@ export function ChatDither(props: {
 
     /** Starts the wave if the agent works or a flare is due, unless motion is reduced. */
     const kick = () => {
-      if (pulse !== 0 || animation !== 0 || shownRef.current !== "embers") return;
+      if (pulse !== 0 || pulseTimer !== 0 || animation !== 0 || shownRef.current !== "embers")
+        return;
       if (propsRef.current.activity !== "working" && swell === 0 && flareAt === null) return;
       if (reduceMotion()) {
         swell = 0;
@@ -334,7 +403,7 @@ export function ChatDither(props: {
       if (scene === null) return;
       lastScene = scene;
       // A running wave paints this scene on its next frame.
-      if (pulse !== 0) return;
+      if (pulse !== 0 || pulseTimer !== 0) return;
       const mode = shownRef.current;
       const key = JSON.stringify([mode, scene]);
       if (key !== painted) {
@@ -367,7 +436,7 @@ export function ChatDither(props: {
       // The full tint, the fourth of the smoke's five colours.
       const spark = scene.cloudRamp[4 * MOSAIC_STEPS - 1]!;
       const out = to === "embers";
-      const frame = new Uint8ClampedArray(before.length);
+      const pixels = new Uint8ClampedArray(before.length);
       const step = (now: number) => {
         state.elapsed += Math.min(MAX_FRAME_MS, Math.max(0, now - state.at));
         state.at = now;
@@ -376,23 +445,23 @@ export function ChatDither(props: {
           const at = out ? order[index]! : 1 - order[index]!;
           const offset = index * 4;
           if (progress >= at) {
-            frame[offset] = after[offset]!;
-            frame[offset + 1] = after[offset + 1]!;
-            frame[offset + 2] = after[offset + 2]!;
-            frame[offset + 3] = after[offset + 3]!;
+            pixels[offset] = after[offset]!;
+            pixels[offset + 1] = after[offset + 1]!;
+            pixels[offset + 2] = after[offset + 2]!;
+            pixels[offset + 3] = after[offset + 3]!;
           } else if (out && progress > at - SPARK && dense[index]! >= 2 * MOSAIC_STEPS) {
-            frame[offset] = spark[0];
-            frame[offset + 1] = spark[1];
-            frame[offset + 2] = spark[2];
-            frame[offset + 3] = 255;
+            pixels[offset] = spark[0];
+            pixels[offset + 1] = spark[1];
+            pixels[offset + 2] = spark[2];
+            pixels[offset + 3] = 255;
           } else {
-            frame[offset] = before[offset]!;
-            frame[offset + 1] = before[offset + 1]!;
-            frame[offset + 2] = before[offset + 2]!;
-            frame[offset + 3] = before[offset + 3]!;
+            pixels[offset] = before[offset]!;
+            pixels[offset + 1] = before[offset + 1]!;
+            pixels[offset + 2] = before[offset + 2]!;
+            pixels[offset + 3] = before[offset + 3]!;
           }
         }
-        paint(scene, frame);
+        paint(scene, pixels);
         if (progress < 1) {
           animation = requestAnimationFrame(step);
           return;
@@ -407,8 +476,7 @@ export function ChatDither(props: {
     };
 
     changeRef.current = (from) => {
-      if (pulse !== 0) cancelAnimationFrame(pulse);
-      pulse = 0;
+      stopPulse();
       dissolve(from, shownRef.current, 0);
     };
     redrawRef.current = settle;
@@ -438,7 +506,7 @@ export function ChatDither(props: {
           settle();
         });
     };
-    const stopResize = observeResize(canvas, schedule);
+    const stopResize = observeResize(frame, schedule);
     // A theme switch recolours the page without resizing anything.
     const themeObserver = new MutationObserver(schedule);
     themeObserver.observe(document.documentElement, {
@@ -450,7 +518,7 @@ export function ChatDither(props: {
       themeObserver.disconnect();
       if (queued !== 0) cancelAnimationFrame(queued);
       if (animation !== 0) cancelAnimationFrame(animation);
-      if (pulse !== 0) cancelAnimationFrame(pulse);
+      stopPulse();
     };
   }, []);
 
@@ -477,10 +545,21 @@ export function ChatDither(props: {
   }, [tint, coreDark, coreLight]);
 
   return (
-    <canvas
-      ref={canvasRef}
+    <div
+      ref={frameRef}
       aria-hidden
-      className="pointer-events-none absolute inset-0 z-0 h-full w-full bg-background"
-    />
+      className="pointer-events-none absolute inset-0 z-0 overflow-hidden bg-background"
+    >
+      <canvas
+        ref={canvasRef}
+        className="absolute top-0 left-0"
+        style={{ imageRendering: "pixelated" }}
+      />
+      <canvas
+        ref={gapsRef}
+        className="absolute top-0 left-0"
+        style={{ imageRendering: "pixelated" }}
+      />
+    </div>
   );
 }

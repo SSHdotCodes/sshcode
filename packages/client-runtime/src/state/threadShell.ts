@@ -570,6 +570,7 @@ export function threadDetailToShell(
     archivedAt: thread.archivedAt,
     movedFrom: thread.movedFrom,
     movedTo: thread.movedTo,
+    ...(thread.accountTipDismissed === true ? { accountTipDismissed: true } : {}),
     moveImport: thread.moveImport,
     settledOverride: thread.settledOverride,
     settledAt: thread.settledAt,

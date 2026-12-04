@@ -24,6 +24,7 @@ import type * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import {
+  thinkingLevelCandidates,
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
 } from "@t3tools/shared/model";
@@ -252,6 +253,7 @@ const GROK_REASONING_EFFORT_OPTION_ID = "reasoningEffort";
 const applyGrokSessionModelSelection: NonNullable<AcpAdapterV2Flavor["applyModelSelection"]> =
   Effect.fn("GrokAdapter.applyModelSelection")(function* ({
     runtime,
+    reportEffortFallback,
     startResult,
     modelSelection,
   }) {
@@ -288,14 +290,6 @@ const applyGrokSessionModelSelection: NonNullable<AcpAdapterV2Flavor["applyModel
         targetModel === undefined
           ? []
           : grokReasoningOptionsFromModel(targetModel).options.map((option) => option.value);
-      const effort =
-        requestedEffort !== undefined &&
-        (offeredEfforts.length === 0 || offeredEfforts.includes(requestedEffort))
-          ? requestedEffort
-          : undefined;
-      if (requestedEffort !== undefined && effort === undefined) {
-        yield* skipEffort(`${targetModelId} does not offer it`);
-      }
       const apply = (requestedReasoningEffort: string | undefined) =>
         applyGrokAcpModelSelection({
           runtime,
@@ -304,14 +298,27 @@ const applyGrokSessionModelSelection: NonNullable<AcpAdapterV2Flavor["applyModel
           requestedReasoningEffort,
           mapError: (cause) => cause,
         });
-      return yield* effort === undefined
-        ? apply(undefined)
-        : apply(effort).pipe(
-            Effect.catchTags({
-              AcpRequestError: (error) =>
-                skipEffort(error.message).pipe(Effect.andThen(apply(undefined))),
-            }),
+      if (requestedEffort !== undefined && targetModel?._meta?.supportsReasoningEffort === false) {
+        reportEffortFallback(requestedEffort, undefined);
+        return yield* apply(undefined);
+      }
+      if (requestedEffort !== undefined) {
+        const candidates = offeredEfforts.length
+          ? thinkingLevelCandidates(requestedEffort, offeredEfforts)
+          : [requestedEffort];
+        for (const value of candidates) {
+          const result = yield* apply(value).pipe(
+            Effect.map((model) => ({ model })),
+            Effect.catchTags({ AcpRequestError: () => Effect.succeed(null) }),
           );
+          if (result) {
+            if (value !== requestedEffort) reportEffortFallback(requestedEffort, value);
+            return result.model;
+          }
+        }
+        if (offeredEfforts.length) reportEffortFallback(requestedEffort, undefined);
+      }
+      return yield* apply(undefined);
     }
 
     const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
@@ -340,10 +347,24 @@ const applyGrokSessionModelSelection: NonNullable<AcpAdapterV2Flavor["applyModel
       yield* skipEffort("the session has no reasoning effort option");
       return appliedModelId;
     }
-    // setConfigOption rejects a value the option does not offer and skips the current one.
-    yield* runtime
-      .setConfigOption(effortOption.id, requestedEffort)
-      .pipe(Effect.catchTags({ AcpRequestError: (error) => skipEffort(error.message) }));
+    if (effortOption.type === "select") {
+      const offered = effortOption.options.flatMap((entry) =>
+        "options" in entry ? entry.options.map((choice) => choice.value) : [entry.value],
+      );
+      for (const value of thinkingLevelCandidates(requestedEffort, offered)) {
+        const accepted = yield* runtime
+          .setConfigOption(effortOption.id, value)
+          .pipe(
+            Effect.as(true),
+            Effect.catchTags({ AcpRequestError: () => Effect.succeed(false) }),
+          );
+        if (accepted) {
+          if (value !== requestedEffort) reportEffortFallback(requestedEffort, value);
+          return appliedModelId;
+        }
+      }
+      reportEffortFallback(requestedEffort, undefined);
+    }
     return appliedModelId;
   });
 

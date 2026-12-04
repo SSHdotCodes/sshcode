@@ -80,7 +80,7 @@ describe("SSHCode Link review 1", () => {
       directory: null,
       canSend: false,
     });
-    expect(line).toContain("Your mode blocks sends. Read or wait for this chat.");
+    expect(line).toContain("Mode blocks sends; read or wait.");
     expect(line).not.toContain("t3_thread_send");
   });
 

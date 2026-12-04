@@ -1,3 +1,4 @@
+import { testThreadLink } from "./McpToolAccess.testkit.ts";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -15,9 +16,11 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
+import { CommandId, type OrchestrationV2ThreadShell } from "@t3tools/contracts";
 
 const environmentId = EnvironmentId.make("environment-device-test");
 const threadId = ThreadId.make("thread-device-test");
@@ -271,3 +274,149 @@ it.effect("rejects unavailable agent access before booting or opening a device",
     ),
   );
 });
+
+it.effect("refuses all device_* tools (including shutdown and remote hosts) for linked chats", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const sharedId = ThreadId.make("thread:device-shared");
+      const sharedSubId = ThreadId.make("thread:device-shared-sub");
+      const linkedLeftId = ThreadId.make("thread:device-linked-left");
+      const linkedRightId = ThreadId.make("thread:device-linked-right");
+      const ownId = ThreadId.make("thread:device-own");
+
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+        [
+          sharedId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(sharedId),
+            threadLink: testThreadLink(sharedId),
+          },
+        ],
+        [
+          sharedSubId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(sharedSubId),
+            lineage: {
+              rootThreadId: sharedId,
+              parentThreadId: sharedId,
+              relationshipToParent: "subagent",
+            },
+          },
+        ],
+        [
+          linkedLeftId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(linkedLeftId),
+            threadLink: {
+              id: CommandId.make("link:device"),
+              memberIds: [linkedLeftId, linkedRightId],
+              anchorThreadId: linkedLeftId,
+            },
+          },
+        ],
+        [
+          linkedRightId,
+          {
+            ...McpToolAccessTestkit.liveThreadShell(linkedRightId),
+            threadLink: {
+              id: CommandId.make("link:device"),
+              memberIds: [linkedLeftId, linkedRightId],
+              anchorThreadId: linkedLeftId,
+            },
+          },
+        ],
+        [ownId, McpToolAccessTestkit.liveThreadShell(ownId)],
+      ]);
+
+      const deviceCalls: Array<string> = [];
+      const threadsLayer = Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+        mayHaveThreadLink: () => Effect.succeed(true),
+      });
+      const spyDevices = Layer.mock(DeviceService.DeviceService)({
+        state: Effect.succeed(state),
+        list: Effect.sync(() => {
+          deviceCalls.push("list");
+          return state;
+        }),
+        open: (input) =>
+          Effect.sync(() => {
+            const hostId = input.hostId ?? "local";
+            deviceCalls.push(`open:${hostId}:${input.deviceId}`);
+            return {
+              threadId: input.threadId,
+              hostId,
+              deviceId: input.deviceId,
+              platform: input.platform,
+              openedAt: "2026-09-08T00:00:00.000Z",
+            };
+          }),
+        sessionsForThread: () =>
+          Effect.sync(() => {
+            deviceCalls.push("sessionsForThread");
+            return [];
+          }),
+        screenshot: () =>
+          Effect.sync(() => {
+            deviceCalls.push("screenshot");
+            return { device, png };
+          }),
+        close: (input) =>
+          Effect.sync(() => {
+            deviceCalls.push(`close:${input.hostId ?? "any"}:${input.shutdown === true}`);
+          }),
+        agentCli: Effect.succeed("/cli"),
+        agentTarget: () => Effect.succeed(["--config", "/host.json", "--session", "s"]),
+      });
+
+      const layer = McpHttpServer.layerDeviceToolkit.pipe(
+        Layer.provideMerge(McpServer.McpServer.layer),
+        Layer.provideMerge(threadsLayer),
+        Layer.provideMerge(spyDevices),
+        Layer.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-device-sec14-test-" }),
+        ),
+        Layer.provide(NodeServices.layer),
+      );
+
+      const callFor = (callerId: ThreadId, name: string, args: Record<string, unknown>) =>
+        Effect.gen(function* () {
+          const server = yield* McpServer.McpServer;
+          return yield* server.callTool({ name, arguments: args });
+        }).pipe(
+          Effect.provide(layer),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.provideService(McpInvocationContext.McpInvocationContext, {
+            ...invocation(["device"]),
+            thread: {
+              threadId: callerId,
+              providerSessionId: `ps:${callerId}`,
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+          }),
+        );
+
+      for (const caller of [sharedId, sharedSubId, linkedLeftId]) {
+        for (const [tool, args] of [
+          ["device_list", { hostId: "ssh:mac-mini" }],
+          ["device_open", { hostId: "ssh:mac-mini", deviceId: "UDID-1", platform: "ios" }],
+          ["device_screenshot", { hostId: "ssh:mac-mini", deviceId: "UDID-1" }],
+          ["device_close", { hostId: "ssh:mac-mini", deviceId: "UDID-1", shutdown: true }],
+        ] as const) {
+          const res = yield* callFor(caller, tool, args);
+          expect(res.isError, `${caller} -> ${tool}`).toBe(true);
+          expect(JSON.stringify(res), `${caller} -> ${tool}`).toContain(
+            "Device tools are not available in a linked chat.",
+          );
+        }
+      }
+      expect(deviceCalls).toEqual([]);
+
+      // Unshared chat still works normally.
+      const ownList = yield* callFor(ownId, "device_list", {});
+      expect(ownList.isError).toBe(false);
+      expect(deviceCalls).toEqual(["list"]);
+    }),
+  ),
+);

@@ -81,7 +81,11 @@ export function ComposerEditor({
   const preferredEnterBehavior = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.composerEnterBehavior
     : undefined;
-  const contextHistory = useMemo(() => createComposerDraftContextHistory(), [draftKey]);
+  const sourceEnvironmentId = environmentId ?? draft.project?.environmentId;
+  const contextHistory = useMemo(
+    () => createComposerDraftContextHistory(sourceEnvironmentId),
+    [draftKey, sourceEnvironmentId],
+  );
   useEffect(() => () => contextHistory.dispose(), [contextHistory]);
   const changeText = (text: string) => {
     if (props.readOnly || props.editable === false) return;

@@ -15,6 +15,7 @@ import { NeedsYouList } from "../components/overview/NeedsYouList";
 import { Button } from "../components/ui/button";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
+import { cn } from "../lib/utils";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { useOverview, useOverviewEnabled } from "../hooks/useOverview";
 import { useServerConfigs } from "../state/entities";
@@ -139,17 +140,21 @@ function OverviewConversation({
           {failure && !error ? <p className="text-sm text-muted-foreground">{failure}</p> : null}
         </div>
       </div>
-      <div className="mx-auto w-full max-w-2xl px-6 pb-6">
-        {unavailable === null ? (
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-2 px-6 pb-6">
+        {/* When asking cannot run, the reason sits on the ask box it explains, which stays in view but inert. */}
+        {unavailable === null ? null : (
+          <p role="status" className="text-xs text-muted-foreground">
+            {unavailable}
+          </p>
+        )}
+        <div inert={unavailable !== null} className={cn(unavailable !== null && "opacity-64")}>
           <OverviewComposer
             key={environmentId}
             environmentId={environmentId}
             onSend={(text, context) => void send(text, context)}
-            autoFocus={entries.length > 0}
+            autoFocus={unavailable === null && entries.length > 0}
           />
-        ) : (
-          <p className="text-center text-sm text-muted-foreground">{unavailable}</p>
-        )}
+        </div>
       </div>
     </>
   );

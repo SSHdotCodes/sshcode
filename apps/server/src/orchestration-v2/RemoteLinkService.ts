@@ -26,12 +26,14 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { INVALID_LINK_INVITE_MESSAGE, parseLinkInviteUrl } from "../link/inviteUrl.ts";
 import { peerModelLooksPrivate as guestModelLooksPrivate } from "../link/peerModelName.ts";
 import { RemoteLinksSwitch } from "../link/RemoteLinksSwitch.ts";
 import { resolveFolderRealPath } from "../link/LinkFiles.ts";
@@ -55,7 +57,8 @@ import {
   type RemoteThreadLink,
   withPeerFacts,
 } from "./RemoteLinks.ts";
-import { linkById, linksOf, withThreadLinks } from "./ThreadLinks.ts";
+import { linkById, linksOf, remoteLinkFolderAccess, withThreadLinks } from "./ThreadLinks.ts";
+import * as ThreadLinkFiles from "./ThreadLinkFiles.ts";
 
 /**
  * A chat linked to a chat on another computer, in orchestration (design §6.3, §6.4, §11).
@@ -148,10 +151,18 @@ export class RemoteLinkTransport extends Context.Service<
 >()("t3/orchestration-v2/RemoteLinkService/RemoteLinkTransport") {}
 
 export interface RemoteLinkServiceShape {
-  /** `caller`: the client session making the call; a retried reply answers only that session. */
+  /**
+   * `caller`: the client session making the call; a retried reply answers only that session.
+   * `allowEnableRemoteLinks` may be set ONLY by the server's authenticated owner RPC transport
+   * after checking owner admin scopes (`access:write` + `settings:write`), never by a guest,
+   * peer, or relay request.
+   */
   readonly command: (
     input: ThreadRemoteLinkCommand,
-    caller?: { readonly sessionId: string },
+    caller?: {
+      readonly sessionId: string;
+      readonly allowEnableRemoteLinks?: boolean;
+    },
   ) => Effect.Effect<ThreadRemoteLinkResult, ThreadLinkError>;
   /** `t3_thread_send link:<uuid>`: text only, from the chat that holds the link. */
   readonly send: (input: {
@@ -237,6 +248,10 @@ export interface RemoteLinkServiceOptions {
    * that off.
    */
   readonly enabled?: Effect.Effect<boolean>;
+  /** Owner-only callback to persist `remoteLinks: true` when pasting an invite while off. */
+  readonly enableRemoteLinks?: Effect.Effect<void, ThreadLinkError>;
+  /** Owner-only rollback to persist `remoteLinks: false` if one-step paste fails to redeem. */
+  readonly disableRemoteLinks?: Effect.Effect<void, ThreadLinkError>;
 }
 
 export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
@@ -251,6 +266,14 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
     const switchedOn =
       options.enabled ??
       (Option.isSome(contextSwitch) ? contextSwitch.value.enabled : Effect.succeed(false));
+    const linkFiles = Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles),
+    );
+    const requireBlocks = Effect.map(transport.requireState, (state) => state !== "off");
+    const refreshFileAvailability = Effect.gen(function* () {
+      if (linkFiles === undefined || transport.sendFileRequest === undefined) return;
+      yield* linkFiles.setRemoteAvailable((yield* switchedOn) && !(yield* requireBlocks));
+    });
     const projectStore = Option.getOrUndefined(projects);
     const projectService = Option.getOrUndefined(
       yield* Effect.serviceOption(ProjectService.ProjectService),
@@ -515,8 +538,6 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
       factsPace.delete(linkId);
       dropCachedReplies(CommandId.make(linkId));
     };
-
-    const requireBlocks = Effect.map(transport.requireState, (state) => state !== "off");
 
     const enforceRequire = Effect.gen(function* () {
       if (!(yield* requireBlocks)) return false;
@@ -823,28 +844,58 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
     const command: RemoteLinkServiceShape["command"] = (input, caller) =>
       serial(
         Effect.gen(function* () {
-          if (!(yield* switchedOn)) return yield* unavailable;
-          if (yield* enforceRequire) return yield* encryptionRequired;
-          const earlier = yield* cachedReply(input, caller?.sessionId);
-          if (earlier !== undefined) return earlier;
-          const result = yield* commandOnce(input);
-          if (input.action === "create-invite" || input.action === "paste-invite") {
-            const now = yield* Clock.currentTimeMillis;
-            madeBy.delete(input.commandId);
-            madeBy.set(input.commandId, {
-              action: input.action,
-              threadId: input.threadId,
-              caller: caller?.sessionId,
-              at: now,
-              result,
-            });
-            // Oldest first: a Map iterates in insertion order.
-            for (const key of madeBy.keys()) {
-              if (madeBy.size <= REPLY_CACHE_ENTRIES) break;
-              madeBy.delete(key);
-            }
+          let turnedOnForPaste = false;
+          if (!(yield* switchedOn)) {
+            const canTurnOn =
+              input.action === "paste-invite" &&
+              input.enableRemoteLinks === true &&
+              caller?.allowEnableRemoteLinks === true &&
+              options.enableRemoteLinks !== undefined;
+            if (!canTurnOn) return yield* unavailable;
+            if (yield* enforceRequire) return yield* encryptionRequired;
+            // Validate invite syntax and target chat BEFORE flipping the server switch on.
+            if (parseLinkInviteUrl(input.inviteUrl) === undefined)
+              return yield* new ThreadLinkError({
+                message: INVALID_LINK_INVITE_MESSAGE,
+                reason: "invite-invalid",
+              });
+            yield* linkableThread(input.threadId);
+            yield* options.enableRemoteLinks;
+            turnedOnForPaste = true;
           }
-          return result;
+          const rollbackIfTurnedOn =
+            turnedOnForPaste && options.disableRemoteLinks !== undefined
+              ? options.disableRemoteLinks.pipe(Effect.ignore)
+              : Effect.void;
+          return yield* Effect.gen(function* () {
+            if (turnedOnForPaste) {
+              yield* refreshFileAvailability;
+              if (!(yield* switchedOn)) return yield* unavailable;
+            }
+            if (yield* enforceRequire) return yield* encryptionRequired;
+            const earlier = yield* cachedReply(input, caller?.sessionId);
+            if (earlier !== undefined) return earlier;
+            const result = yield* commandOnce(input);
+            if (input.action === "create-invite" || input.action === "paste-invite") {
+              const now = yield* Clock.currentTimeMillis;
+              madeBy.delete(input.commandId);
+              madeBy.set(input.commandId, {
+                action: input.action,
+                threadId: input.threadId,
+                caller: caller?.sessionId,
+                at: now,
+                result,
+              });
+              // Oldest first: a Map iterates in insertion order.
+              for (const key of madeBy.keys()) {
+                if (madeBy.size <= REPLY_CACHE_ENTRIES) break;
+                madeBy.delete(key);
+              }
+            }
+            return result;
+          }).pipe(
+            Effect.onExit((exit) => (Exit.isSuccess(exit) ? Effect.void : rollbackIfTurnedOn)),
+          );
         }),
       );
     const commandOnce = (input: ThreadRemoteLinkCommand) =>
@@ -1090,6 +1141,13 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
     /** The runtime's callbacks change nothing while links are not on; ending stays allowed. */
     const whileOn = (effect: Effect.Effect<void>) =>
       Effect.flatMap(switchedOn, (on) => (on ? effect : Effect.void));
+    yield* refreshFileAvailability;
+    if (linkFiles !== undefined && Option.isSome(contextSwitch)) {
+      yield* contextSwitch.value.changes.pipe(
+        Stream.runForEach(() => refreshFileAvailability),
+        Effect.forkScoped,
+      );
+    }
     return RemoteLinkService.of({
       command,
       send,
@@ -1174,7 +1232,7 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
             })).pipe(Effect.ignore),
           ),
         ),
-      enforceRequire: serial(enforceRequire),
+      enforceRequire: serial(refreshFileAvailability.pipe(Effect.andThen(enforceRequire))),
       readFiles: (input) =>
         Effect.gen(function* () {
           const checked = yield* serial(
@@ -1186,11 +1244,8 @@ export const makeRemoteLinkService = (options: RemoteLinkServiceOptions) =>
                 return yield* new ThreadLinkError({
                   message: REMOTE_LINK_PENDING_APPROVAL_MESSAGE,
                 });
-              if (
-                link.remote.state !== "active" ||
-                link.remote.peerFolder?.access !== "read" ||
-                (input.request.op === "write" && link.remote.peerFolder.write !== true)
-              ) {
+              const access = remoteLinkFolderAccess(link);
+              if (access === undefined || (input.request.op === "write" && access !== "write")) {
                 return {
                   peerName: link.remote.peerName,
                   denied: true as const,

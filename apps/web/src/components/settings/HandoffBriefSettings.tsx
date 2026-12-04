@@ -89,110 +89,110 @@ export function HandoffBriefSettingsRows() {
           />
         }
       />
-      {settings.handoffBriefEnabled || mixedEnabled ? (
-        <SettingsRow
-          serverScoped
-          settingKeys={["handoffBriefModelSelection"]}
-          {...searchableSetting("handoff-brief-writer")}
-          description="Off: the model being left writes it, since it knows the work best (your text generation model steps in when that account is out of usage). On: this model always writes it, from the chat's transcript."
-          control={
-            !hasServerTargets ? (
-              <span className="text-xs text-muted-foreground">
-                Connect an environment to choose who writes handoff briefs.
-              </span>
-            ) : (
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                {usesChosenWriter && canChooseWriter ? (
-                  <ProviderModelPicker
-                    environmentId={environmentId}
-                    activeInstanceId={writerSelection.instanceId}
-                    model={writerSelection.model}
-                    lockedProvider={null}
-                    instanceEntries={instanceEntries}
-                    modelOptionsByInstance={modelOptionsByInstance}
-                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                    triggerAriaLabel="Handoff brief writer"
-                    {...(mixedWriter ? { triggerLabel: "Mixed" } : {})}
-                    {...(environmentId
-                      ? {
-                          onOpenProviderSetup: (instanceId: ProviderInstanceId) => {
-                            void navigate({
-                              to: "/settings/providers",
-                              search: { environmentId, instanceId },
-                            });
-                          },
-                        }
-                      : {})}
-                    getModelDisabledReason={disabledReason}
-                    onInstanceModelChange={(instanceId, model) => {
-                      const reason = disabledReason(instanceId, model);
-                      if (reason) {
-                        toastManager.add({
-                          type: "error",
-                          title: "Handoff brief writer not saved",
-                          description: reason,
-                        });
-                        return;
+      <SettingsRow
+        serverScoped
+        settingKeys={["handoffBriefModelSelection"]}
+        {...searchableSetting("handoff-brief-writer")}
+        description="Who writes the brief. Normally the model you are leaving writes it. Turn this on to always use one model you pick."
+        control={
+          !settings.handoffBriefEnabled && !mixedEnabled ? (
+            <span className="text-xs text-muted-foreground">Model being left</span>
+          ) : !hasServerTargets ? (
+            <span className="text-xs text-muted-foreground">
+              Connect an environment to choose who writes handoff briefs.
+            </span>
+          ) : (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {usesChosenWriter && canChooseWriter ? (
+                <ProviderModelPicker
+                  environmentId={environmentId}
+                  activeInstanceId={writerSelection.instanceId}
+                  model={writerSelection.model}
+                  lockedProvider={null}
+                  instanceEntries={instanceEntries}
+                  modelOptionsByInstance={modelOptionsByInstance}
+                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                  triggerAriaLabel="Handoff brief writer"
+                  {...(mixedWriter ? { triggerLabel: "Mixed" } : {})}
+                  {...(environmentId
+                    ? {
+                        onOpenProviderSetup: (instanceId: ProviderInstanceId) => {
+                          void navigate({
+                            to: "/settings/providers",
+                            search: { environmentId, instanceId },
+                          });
+                        },
                       }
-                      updateSettings({
-                        handoffBriefModelSelection: pickModelSelection(
-                          mixedWriter ? null : writerSelection,
-                          instanceId,
-                          model,
-                        ),
+                    : {})}
+                  getModelDisabledReason={disabledReason}
+                  onInstanceModelChange={(instanceId, model) => {
+                    const reason = disabledReason(instanceId, model);
+                    if (reason) {
+                      toastManager.add({
+                        type: "error",
+                        title: "Handoff brief writer not saved",
+                        description: reason,
                       });
-                    }}
-                  />
-                ) : null}
-                {usesChosenWriter && canChooseWriter && !mixedWriter && writerEntry ? (
-                  <TraitsPicker
-                    provider={writerEntry.driverKind}
-                    models={writerEntry.models}
-                    model={writerSelection.model}
-                    prompt=""
-                    onPromptChange={() => {}}
-                    modelOptions={writerSelection.options ?? []}
-                    allowPromptInjectedEffort={false}
-                    planModeEnabled={
-                      settings.planModeEnabled || selectsPlanAgent(writerSelection.options)
+                      return;
                     }
-                    triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                    onModelOptionsChange={(options) =>
-                      updateSettings({
-                        handoffBriefModelSelection: createModelSelection(
-                          writerSelection.instanceId,
-                          writerSelection.model,
-                          options,
-                        ),
-                      })
-                    }
-                  />
-                ) : null}
-                {!usesChosenWriter && !mixedWriter ? (
-                  <span className="text-xs text-muted-foreground">Model being left</span>
-                ) : null}
-                <Switch
-                  mixed={mixedWriter}
-                  checked={mixedWriter ? false : usesChosenWriter}
-                  disabled={!usesChosenWriter && !canChooseWriter}
-                  onCheckedChange={(checked) =>
                     updateSettings({
-                      handoffBriefModelSelection: checked
-                        ? createModelSelection(
-                            defaultSelection.instanceId,
-                            defaultSelection.model,
-                            defaultSelection.options,
-                          )
-                        : null,
+                      handoffBriefModelSelection: pickModelSelection(
+                        mixedWriter ? null : writerSelection,
+                        instanceId,
+                        model,
+                      ),
+                    });
+                  }}
+                />
+              ) : null}
+              {usesChosenWriter && canChooseWriter && !mixedWriter && writerEntry ? (
+                <TraitsPicker
+                  provider={writerEntry.driverKind}
+                  models={writerEntry.models}
+                  model={writerSelection.model}
+                  prompt=""
+                  onPromptChange={() => {}}
+                  modelOptions={writerSelection.options ?? []}
+                  allowPromptInjectedEffort={false}
+                  planModeEnabled={
+                    settings.planModeEnabled || selectsPlanAgent(writerSelection.options)
+                  }
+                  triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+                  onModelOptionsChange={(options) =>
+                    updateSettings({
+                      handoffBriefModelSelection: createModelSelection(
+                        writerSelection.instanceId,
+                        writerSelection.model,
+                        options,
+                      ),
                     })
                   }
-                  aria-label="Choose the handoff brief writer"
                 />
-              </div>
-            )
-          }
-        />
-      ) : null}
+              ) : null}
+              {!usesChosenWriter && !mixedWriter ? (
+                <span className="text-xs text-muted-foreground">Model being left</span>
+              ) : null}
+              <Switch
+                mixed={mixedWriter}
+                checked={mixedWriter ? false : usesChosenWriter}
+                disabled={!usesChosenWriter && !canChooseWriter}
+                onCheckedChange={(checked) =>
+                  updateSettings({
+                    handoffBriefModelSelection: checked
+                      ? createModelSelection(
+                          defaultSelection.instanceId,
+                          defaultSelection.model,
+                          defaultSelection.options,
+                        )
+                      : null,
+                  })
+                }
+                aria-label="Choose the handoff brief writer"
+              />
+            </div>
+          )
+        }
+      />
     </>
   );
 }

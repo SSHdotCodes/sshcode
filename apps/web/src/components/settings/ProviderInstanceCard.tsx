@@ -1052,26 +1052,33 @@ export function ProviderInstanceCard({
         ? "Unsupported"
         : "Limited support"
     : summary.detail;
+  // The editor names the state in a header badge. Under the display name stay
+  // only the signed-in account and any detail worth reading.
+  const showsAccount = isAuthenticated && Boolean(authEmail) && !needsAttention;
+  const statusBadge = (
+    <ProviderStatusDiagnostic detail={statusDiagnostic}>
+      <Badge
+        variant={statusStyle.badge}
+        size="sm"
+        tabIndex={statusDiagnostic ? 0 : undefined}
+        className="shrink-0"
+      >
+        {showsAccount ? "Authenticated" : summary.headline}
+      </Badge>
+    </ProviderStatusDiagnostic>
+  );
   const editorStatusNode =
     isAuthenticated && authEmail ? (
       <>
-        {needsAttention ? statusDotNode : null}
-        <span>Authenticated as</span>
         <ProviderAuthEmail email={authEmail} />
         {authLabel ? <span>· {authLabel}</span> : null}
         {inlineStatusDetail ? (
           <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
         ) : null}
       </>
-    ) : (
-      <>
-        {statusDotNode}
-        <span>{summary.headline}</span>
-        {inlineStatusDetail ? (
-          <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
-        ) : null}
-      </>
-    );
+    ) : inlineStatusDetail ? (
+      <span className="min-w-0 [overflow-wrap:anywhere]">{inlineStatusDetail}</span>
+    ) : null;
   const versionAdvisoryNode = versionAdvisory ? (
     <Popover>
       <Tooltip>
@@ -1190,7 +1197,8 @@ export function ProviderInstanceCard({
         data-slot="settings-row"
         className={cn(
           "group flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-          selected ? "bg-muted/45" : "hover:bg-muted/25",
+          // The Settings nav's selected row, on the sidebar surface the list column uses.
+          selected ? "bg-sidebar-row-selected" : "hover:bg-sidebar-row-hover",
         )}
       >
         <div
@@ -1266,6 +1274,7 @@ export function ProviderInstanceCard({
 
   const editorHeaderAction = (
     <div className="flex shrink-0 items-center gap-1.5">
+      {statusBadge}
       {driverOption?.badgeLabel ? (
         <Badge variant="warning" size="sm" className="shrink-0">
           {driverOption.badgeLabel}
@@ -1326,39 +1335,38 @@ export function ProviderInstanceCard({
         <SettingsRow
           title="Display name"
           status={
-            <>
-              <ProviderStatusDiagnostic detail={statusDiagnostic}>
-                <div
-                  tabIndex={statusDiagnostic ? 0 : undefined}
-                  className="flex min-w-0 flex-wrap items-baseline gap-x-1.5"
-                >
-                  {editorStatusNode}
-                </div>
-              </ProviderStatusDiagnostic>
-              {urlAuthAction && onAcceptUrlAuth ? (
-                <div className="grid max-w-xl gap-1.5 pt-1 text-xs">
-                  <p>{urlAuthAction.message}</p>
-                  <code className="break-all text-2xs">{urlAuthAction.url}</code>
-                  <Button
-                    render={
-                      <a
-                        href={urlAuthAction.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={() => onAcceptUrlAuth(urlAuthAction)}
-                      />
-                    }
-                    size="xs"
-                    variant="outline"
-                    className="w-fit"
-                    disabled={readOnly}
-                  >
-                    <ExternalLinkIcon />
-                    Continue authentication
-                  </Button>
-                </div>
-              ) : null}
-            </>
+            editorStatusNode || (urlAuthAction && onAcceptUrlAuth) ? (
+              <>
+                {editorStatusNode ? (
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                    {editorStatusNode}
+                  </div>
+                ) : null}
+                {urlAuthAction && onAcceptUrlAuth ? (
+                  <div className="grid max-w-xl gap-1.5 pt-1 text-xs">
+                    <p>{urlAuthAction.message}</p>
+                    <code className="break-all text-2xs">{urlAuthAction.url}</code>
+                    <Button
+                      render={
+                        <a
+                          href={urlAuthAction.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() => onAcceptUrlAuth(urlAuthAction)}
+                        />
+                      }
+                      size="xs"
+                      variant="outline"
+                      className="w-fit"
+                      disabled={readOnly}
+                    >
+                      <ExternalLinkIcon />
+                      Continue authentication
+                    </Button>
+                  </div>
+                ) : null}
+              </>
+            ) : undefined
           }
           control={
             <div
@@ -1390,14 +1398,14 @@ export function ProviderInstanceCard({
         />
         <SettingsRow
           compactControl
-          title="Trains on what it's sent"
+          title="Uses my chats for training"
           description="For a plan that uses your chats to improve its models and has no switch against it. Agents are told before they give it a subagent's work."
           control={
             <Switch
               checked={instance.trainsOnContent === true}
               onCheckedChange={(value) => updateTrainsOnContent(Boolean(value))}
               disabled={readOnly}
-              aria-label={`${displayName} trains on what it's sent`}
+              aria-label={`${displayName} uses my chats for training`}
             />
           }
         />

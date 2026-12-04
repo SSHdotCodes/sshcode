@@ -24,6 +24,7 @@ import {
   providerSubagentRelayText,
   recentRelayedSubagentMessages,
   presentPendingBackgroundWork,
+  waitingChatProgress,
   formatPendingBackgroundWorkItem,
   presentProviderGoal,
   deriveReportedModelSelection,
@@ -36,6 +37,7 @@ import {
   deriveThreadActivityRun,
   deriveThreadRuntime,
   threadRuntimeHasInterruptibleRun,
+  optionsKeptOnAccountSwitch,
 } from "./threadExecution.ts";
 import { threadRuntimeCanArchive, type ThreadRuntimeSummary } from "./models.ts";
 
@@ -1076,4 +1078,105 @@ it("resolves a follow-up notification by task id before child thread identity", 
   expect(notificationSubagent(agents, { kind: "subagent", childThreadId })?.result).toBe(
     "old result",
   );
+});
+
+describe("waiting chat progress", () => {
+  const nowMs = Date.parse("2026-07-28T12:22:00Z");
+  const monitor = { kind: "monitor" as const, taskId: "m", description: "Train" };
+  const agent = { kind: "subagent" as const, taskId: "a", startedAt: "2026-07-28T12:00:00Z" };
+
+  it("shows a monitor immediately and selects its latest notification ahead of subagents", () => {
+    expect(waitingChatProgress([monitor], nowMs)?.line).toBe("Watching Train");
+    const latest = {
+      ...monitor,
+      taskId: "latest",
+      lastEventSummary: "Train: epoch 9",
+      lastEventAt: "2026-07-28T12:10:00Z",
+    };
+    expect(waitingChatProgress([agent, monitor, latest], nowMs)).toEqual({
+      taskId: "latest",
+      detail: "12m: epoch 9",
+      line: "Watching Train · 12m: epoch 9",
+    });
+    expect(waitingChatProgress([{ ...latest, lastEventSummary: "epoch 9" }], nowMs)?.detail).toBe(
+      "12m: epoch 9",
+    );
+  });
+
+  it("counts finished siblings and times the longest running subagent", () => {
+    expect(
+      waitingChatProgress(
+        [
+          agent,
+          { ...agent, taskId: "b", finishedSiblingCount: 3, startedAt: "2026-07-28T12:15:00Z" },
+        ],
+        nowMs,
+      )?.line,
+    ).toBe("Subagents: 3 of 5 done · longest 22m");
+    expect(waitingChatProgress([], nowMs)).toBeNull();
+  });
+
+  it.each([
+    [-1, "0m"],
+    [59, "59m"],
+    [60, "1h"],
+    [1440, "1d"],
+  ])("formats %s elapsed minutes", (minutes, label) => {
+    const lastEventAt = DateTime.formatIso(DateTime.makeUnsafe(nowMs - Number(minutes) * 60_000));
+    expect(
+      waitingChatProgress([{ ...monitor, lastEventAt, lastEventSummary: "ready" }], nowMs)?.detail,
+    ).toBe(`${label}: ready`);
+  });
+});
+
+describe("optionsKeptOnAccountSwitch", () => {
+  const workSelection = {
+    instanceId: "claudeAgent_work",
+    model: "claude-opus-5-5",
+    options: [
+      { id: "effort", value: "xhigh" },
+      { id: "fastMode", value: false },
+    ],
+  } as const;
+
+  it("keeps effort and speed when only the account changes", () => {
+    expect(
+      optionsKeptOnAccountSwitch({
+        current: workSelection as never,
+        currentDriver: "claudeAgent",
+        nextInstanceId: "claudeAgent",
+        nextDriver: "claudeAgent",
+        nextModel: "claude-opus-5-5",
+      }),
+    ).toEqual(workSelection.options);
+  });
+
+  it("does not carry options to another model, harness or the same account", () => {
+    const base = {
+      current: workSelection as never,
+      currentDriver: "claudeAgent",
+      nextInstanceId: "claudeAgent",
+      nextDriver: "claudeAgent",
+      nextModel: "claude-opus-5-5",
+    };
+    expect(optionsKeptOnAccountSwitch({ ...base, nextModel: "claude-sonnet-5-5" })).toBeUndefined();
+    expect(optionsKeptOnAccountSwitch({ ...base, nextDriver: "codex" })).toBeUndefined();
+    expect(optionsKeptOnAccountSwitch({ ...base, currentDriver: null })).toBeUndefined();
+    expect(
+      optionsKeptOnAccountSwitch({ ...base, nextInstanceId: "claudeAgent_work" }),
+    ).toBeUndefined();
+    expect(optionsKeptOnAccountSwitch({ ...base, current: null })).toBeUndefined();
+  });
+
+  it("keeps an empty option list rather than falling back to the account's memory", () => {
+    expect(
+      optionsKeptOnAccountSwitch({
+        current: { instanceId: "claudeAgent_work", model: "claude-opus-5-5" } as never,
+        currentDriver: "claudeAgent",
+        nextInstanceId: "claudeAgent",
+        nextDriver: "claudeAgent",
+        nextModel: "claude-opus-5-5",
+      }),
+    ).toEqual([]);
+  });
 });

@@ -11,10 +11,10 @@ vi.mock("~/hooks/usePrivacyMode", () => ({
 }));
 vi.mock("~/state/entities", () => ({
   useLinkedThreadShell: () => null,
-  useServerConfigs: () =>
-    new Map([
-      ["mac", { environment: { capabilities: { threadLinks: true, threadLinksRemote: true } } }],
-    ]),
+  useServerConfig: (environmentId: EnvironmentId | null) =>
+    environmentId === "mac"
+      ? { environment: { capabilities: { threadLinks: true, threadLinksRemote: true } } }
+      : null,
 }));
 
 import { LinkedChatGlyph } from "./LinkedChatGlyph";

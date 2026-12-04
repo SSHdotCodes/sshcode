@@ -24,6 +24,9 @@ function textFromBlocks(value: unknown, depth: number): string | null {
   }
   if (!isRecord(value)) return null;
   if (value.type === "text" && typeof value.text === "string") return value.text;
+  if (value.type === "content" && isRecord(value.content)) {
+    return textFromBlocks(value.content, depth + 1);
+  }
   // Images clients can show render on their own (see turnItemOutputImages).
   if (value.type === "image") {
     const image = readToolOutputImage(value);

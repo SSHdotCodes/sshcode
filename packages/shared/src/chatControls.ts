@@ -105,8 +105,10 @@ function nextRunLabel(input: LongRunningStatusInput): string | null {
 export function longRunningStatusLine(input: LongRunningStatusInput): string | null {
   if (input.needsYou) return "Needs you";
   if (input.working) {
-    const elapsed = input.workingStartedAtMs === null ? 0 : input.nowMs - input.workingStartedAtMs;
-    return `Working ${formatElapsedLabel(elapsed)}`;
+    if (input.workingStartedAtMs === null || !Number.isFinite(input.workingStartedAtMs)) {
+      return "Working";
+    }
+    return `Working ${formatElapsedLabel(input.nowMs - input.workingStartedAtMs)}`;
   }
   if (input.runningSubagentCount > 0) {
     return `${input.runningSubagentCount} ${input.runningSubagentCount === 1 ? "subagent" : "subagents"} running`;

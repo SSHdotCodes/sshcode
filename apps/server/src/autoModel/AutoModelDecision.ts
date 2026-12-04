@@ -55,7 +55,7 @@ export function makeAutoModelDecider() {
     ApiKeyStore.ApiKeyStore
   > =>
     Effect.gen(function* () {
-      // The same owners whose choices train Auto: a guest link never spends the key.
+      // Only the sessions that can train Auto may spend the decision model key.
       if (!canRecordAutoModelFeedback(session)) {
         return yield* new EnvironmentAuthorizationError({
           message: "Only an owner session may ask the Auto decision model.",

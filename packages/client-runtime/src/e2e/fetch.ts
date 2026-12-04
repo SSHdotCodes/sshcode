@@ -127,6 +127,86 @@ async function writeBody(
   }
 }
 
+interface StreamResponseInit {
+  readonly status: number;
+  readonly headers: Headers;
+}
+
+const alreadyRead = () => new TypeError("The response body was already read.");
+
+/**
+ * A response whose body is `source`, for a platform whose own `Response` cannot hold a stream.
+ * Its body is read once: from `body`, or by one of the reading methods.
+ */
+function responseOverStream(source: ReadableStream<Uint8Array>, init: StreamResponseInit) {
+  let stream = source;
+  let used = false;
+  const bytes = async () => {
+    if (used || stream.locked) throw alreadyRead();
+    used = true;
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      size += value.byteLength;
+    }
+    const out = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  };
+  const text = async () => new TextDecoder().decode(await bytes());
+  const { status, headers } = init;
+  return {
+    status,
+    statusText: "",
+    ok: status >= 200 && status < 300,
+    headers,
+    url: "",
+    redirected: false,
+    type: "default",
+    get body() {
+      return stream;
+    },
+    get bodyUsed() {
+      return used || stream.locked;
+    },
+    bytes,
+    arrayBuffer: async () => (await bytes()).buffer,
+    text,
+    // The caller validates what it parsed, as with any `Response`.
+    json: async () => JSON.parse(await text()) as unknown,
+    blob: async () => new Blob([await bytes()], { type: headers.get("content-type") ?? "" }),
+    formData: () => Promise.reject(new TypeError("This response cannot be read as form data.")),
+    clone(): Response {
+      if (used || stream.locked) throw alreadyRead();
+      const [kept, copy] = stream.tee();
+      stream = kept;
+      return responseOverStream(copy, { status, headers: new Headers(headers) });
+    },
+  } as Response;
+}
+
+/**
+ * The `Response` for what a session carried back. `new Response` checks the status and header
+ * values on every platform. React Native's cannot hold a stream: it keeps the text
+ * "[object ReadableStream]" and has no `body`, so no answer could be read on a phone (12-03:
+ * every scope lookup failed there and Send stayed disabled). There the stream gets its own.
+ */
+function streamResponse(
+  body: ReadableStream<Uint8Array> | null,
+  init: StreamResponseInit,
+): Response {
+  const platform = new Response(body, init);
+  return body === null || platform.body ? platform : responseOverStream(body, init);
+}
+
 /**
  * `fetch` for environment URLs (§8.3). URLs on `https://<label>.e2e.invalid` go through that
  * environment's encrypted session; the `http:` form, a port, or a malformed label is refused;
@@ -340,7 +420,7 @@ export function makeEnvironmentFetch(options: {
       for (const [name, value] of res.h ?? []) {
         if (RESPONSE_HEADERS.has(name.toLowerCase())) headers.append(name, value);
       }
-      built = new Response(responseBody, { status: res.s, headers });
+      built = streamResponse(responseBody, { status: res.s, headers });
     } catch {
       stream.reset(3);
       cleanup();

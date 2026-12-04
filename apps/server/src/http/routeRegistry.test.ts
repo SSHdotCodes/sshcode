@@ -145,9 +145,9 @@ const FORBIDDEN_CALLS: ReadonlyArray<{ readonly rule: string; readonly pattern: 
 ];
 
 /**
- * Listeners other than the main router's, by the call site that opens each one,
- * and why the route guard does not run there. A new listener, even in a file
- * listed here, fails the scan until its own line is listed with its boundary.
+ * Listener call sites and the routing or credential boundary for each one.
+ * A new listener, even in a file listed here, fails the scan until its own
+ * line is listed with its boundary.
  * Each `site` is a fragment of exactly one line in the file.
  */
 const SEPARATE_LISTENERS: Readonly<
@@ -749,7 +749,12 @@ describe("route guard on the router's own dispatch", () => {
     try {
       const wrong: Array<string> = [];
       for (const entry of MAIN_ENTRIES) {
-        if (entry.id === "outsideAgents.off" || entry.id === "router.notFound") continue;
+        if (
+          entry.id === "outsideAgents.off" ||
+          entry.id === "link.token" ||
+          entry.id === "router.notFound"
+        )
+          continue;
         const target =
           entry.id === "web.reservedFallback" ? "/api/unknown-route" : samplePath(entry);
         for (const method of entry.methods) {
@@ -1353,9 +1358,12 @@ describe("wildcard handler dispatch is the dispatch it replaced", () => {
         for (const method of METHODS) {
           for (const upgrade of [false, true]) {
             const before = legacyDeviceHub(method, url, upgrade);
-            // The one deliberate change: a second `device` is refused where it was forwarded.
-            const legacy =
-              before.branch === "forward" && url.searchParams.getAll("device").length > 1
+            // Deliberate changes from legacy:
+            // - a second `device` is refused where it was forwarded
+            // - percent-encoded / unsafe udid path segments (e.g. `U%2F1`) are refused as not-found
+            const legacy = hubPath.includes("%")
+              ? { branch: "not-found" }
+              : before.branch === "forward" && url.searchParams.getAll("device").length > 1
                 ? { branch: "bad-request" }
                 : before;
             const {

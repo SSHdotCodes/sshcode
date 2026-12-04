@@ -1954,6 +1954,91 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("sends the closest lower thinking level and reports the mismatch once", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      fake.queueState({ model: { provider: "test", id: "model", reasoning: true } });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      for (const [index, value] of ["low", "ultra", "ultra"].entries()) {
+        yield* startTurn(
+          runtime,
+          providerThread,
+          "default",
+          [],
+          "Hello",
+          { instanceId: PI_INSTANCE_ID, model: "default", options: [{ id: "thinking", value }] },
+          index + 1,
+        );
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "agent_settled" });
+        const notices: string[] = [];
+        yield* takeEvent((event) => {
+          if (event.type === "turn_item.updated" && event.turnItem.type === "system_notice")
+            notices.push(event.turnItem.message);
+          return event.type === "turn.terminal";
+        });
+        assert.lengthOf(notices, index === 1 ? 1 : 0);
+      }
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .filter((r) => r.type === "set_thinking_level")
+          .map((r) => r.level),
+        ["low", "high"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("sends the same thinking level again when switching models", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      for (const [ordinal, model] of ["anthropic/model-a", "openai/model-b"].entries()) {
+        fake.queueState({
+          model: { provider: "anthropic", id: "model-a" },
+          thinkingLevel: "high",
+        });
+        yield* startTurn(
+          runtime,
+          providerThread,
+          model,
+          [],
+          "Hello",
+          {
+            instanceId: PI_INSTANCE_ID,
+            model,
+            options: [{ id: "thinking", value: "high" }],
+          },
+          ordinal + 1,
+        );
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "agent_start" });
+        yield* fake.emit({ type: "agent_settled" });
+        yield* takeEvent((event) => event.type === "turn.terminal");
+      }
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .filter(
+            (request) => request.type === "set_model" || request.type === "set_thinking_level",
+          )
+          .map((request) => request.modelId ?? request.level),
+        ["model-a", "high", "model-b", "high"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("resets applied thinking when returning to Pi default", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
@@ -1986,6 +2071,25 @@ describe("PiAdapterV2", () => {
       yield* fake.emit({ type: "agent_settled" });
       yield* takeEvent((event) => event.type === "turn.terminal");
 
+      // A model without a saved thinking value still leaves the native
+      // level to Pi. Returning to the default has to restore its baseline.
+      yield* startTurn(
+        runtime,
+        providerThread,
+        "openai/model-b",
+        [],
+        "Hello",
+        {
+          instanceId: PI_INSTANCE_ID,
+          model: "openai/model-b",
+        },
+        2,
+      );
+      yield* fake.takeRequest("set_model");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({ type: "agent_settled" });
+      yield* takeEvent((event) => event.type === "turn.terminal");
+
       // Back to Pi default with no explicit thinking choice of its own.
       yield* startTurn(
         runtime,
@@ -1997,13 +2101,19 @@ describe("PiAdapterV2", () => {
           instanceId: PI_INSTANCE_ID,
           model: "default",
         },
-        2,
+        3,
       );
       const replayModel = yield* fake.takeRequest("set_model");
       assert.equal(replayModel["provider"], "xai");
       assert.equal(replayModel["modelId"], "grok-4.6");
-      const resetLevel = yield* fake.takeRequest("set_thinking_level");
-      assert.equal(resetLevel["level"], "medium");
+      yield* fake.takeRequest("prompt");
+      assert.deepEqual(
+        fake
+          .allRequests()
+          .filter((request) => request.type === "set_thinking_level")
+          .map((request) => request.level),
+        ["high", "medium"],
+      );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -2617,6 +2727,63 @@ describe("PiAdapterV2", () => {
         subagentItem.type === "turn_item.updated" &&
           subagentItem.turnItem.type === "subagent" &&
           subagentItem.turnItem.childThreadId === null,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("shows a running Step Code subagent's own words, not its startup note", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      // Step Code's extension: `exitCode: -1` while the task runs; Pi's session note on stderr.
+      const notice =
+        "Warning: No project session found with id 'subagent-79db0eef-c734-467a-aa0e-456d6873e803'; creating a new session with that id.\n";
+      const task = (overrides: Record<string, unknown>) => ({
+        agent: "general",
+        task: "research preprints",
+        exitCode: -1,
+        stderr: notice,
+        messages: [],
+        ...overrides,
+      });
+      yield* fake.emit({
+        type: "tool_execution_update",
+        toolCallId: "call_step",
+        toolName: "subagent",
+        partialResult: { content: [], details: { mode: "parallel", results: [task({})] } },
+      });
+      const running = yield* takeEvent(
+        (event) => event.type === "subagent.updated" && event.subagent.status === "running",
+      );
+      assert.isTrue(running.type === "subagent.updated" && running.subagent.progress === undefined);
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolCallId: "call_step",
+        toolName: "subagent",
+        isError: true,
+        result: {
+          content: [],
+          details: {
+            mode: "parallel",
+            results: [
+              task({ exitCode: 1, stopReason: "error", stderr: `${notice}model overloaded\n` }),
+            ],
+          },
+        },
+      });
+      const failed = yield* takeEvent(
+        (event) => event.type === "subagent.updated" && event.subagent.status === "failed",
+      );
+      assert.isTrue(
+        failed.type === "subagent.updated" && failed.subagent.result === "model overloaded",
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );

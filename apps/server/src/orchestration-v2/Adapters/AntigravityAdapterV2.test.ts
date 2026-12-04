@@ -1468,7 +1468,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     runtimePolicy,
   });
   const now = yield* DateTime.now;
-  const startTurn = (ordinal: number, continuation: boolean) =>
+  const startTurn = (ordinal: number, continuation: boolean, wakeText?: string) =>
     session.startTurn({
       appThread: {
         createdBy: "user",
@@ -1501,11 +1501,13 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
       rootNodeId: NodeId.make(`node-antigravity-wake-${ordinal}`),
       providerThread,
       message: {
-        ...(continuation
-          ? { createdBy: "agent" as const, creationSource: "provider" as const }
-          : { createdBy: "user" as const, creationSource: "web" as const }),
+        ...(wakeText !== undefined
+          ? { createdBy: "agent" as const, creationSource: "server" as const }
+          : continuation
+            ? { createdBy: "agent" as const, creationSource: "provider" as const }
+            : { createdBy: "user" as const, creationSource: "web" as const }),
         messageId: MessageId.make(`message-antigravity-wake-${ordinal}`),
-        text: "chart the throughput",
+        text: wakeText ?? "chart the throughput",
         attachments: [],
       },
       modelSelection,
@@ -1525,6 +1527,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         : wire.request(method, payload),
     drainEvents: Queue.clear(events),
     send,
+    finishFirstPrompt: Deferred.succeed(steered, undefined),
     awaitFirstPrompt: Deferred.await(firstPromptReady),
     startTurn,
     until,
@@ -3335,7 +3338,7 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       const providerTurnId = started.flatMap((event) =>
         event.type === "provider_turn.updated" ? [event.providerTurn.id] : [],
       )[0]!;
-      const steerFiber = yield* session
+      const result = yield* session
         .steerTurn({
           threadId: ThreadId.make("thread-antigravity-wake"),
           runId: RunId.make("run-antigravity-wake-1"),
@@ -3349,13 +3352,8 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
             creationSource: "web",
           },
         })
-        .pipe(Effect.exit, Effect.forkScoped);
-      yield* Effect.repeat(Effect.yieldNow, { times: 40 });
-      const settled = steerFiber.pollUnsafe();
-      assert.isDefined(settled, "steerTurn must not hang when prompt dispatch fails");
-      if (settled !== undefined) {
-        assert.isTrue(Exit.isSuccess(settled) && Exit.isFailure(settled.value));
-      }
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(result));
     }).pipe(Effect.provide(layerSession)),
   );
 
@@ -4264,6 +4262,8 @@ describe("AntigravityAdapterV2 quota stops", () => {
         assert.deepEqual(terminal.failure, {
           class: "usage_limit",
           message: text.trim(),
+          summary:
+            "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
           code: "antigravity_quota",
           retryable: false,
           resetAt: DateTime.formatIso(DateTime.add(now, wait)),
@@ -5614,6 +5614,93 @@ describe("AntigravityAdapterV2 per-turn usage and read-repair across steer", () 
 });
 
 describe("AntigravityAdapterV2 agy >= 1.5.15 open-prompt background waiting", () => {
+  it.effect.each(["failed command", "model reacted", "command and timer", "long output"] as const)(
+    "delivers unseen held-prompt results once: %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const opened = yield* openSessionWithRunningCommand(
+          { WaitMsBeforeAsync: 1, toolSummary: "Run benchmark" },
+          undefined,
+          { agentVersion: "1.5.16", holdsFirstPrompt: true },
+        );
+        yield* opened.startTurn(1, false);
+        yield* opened.awaitFirstPrompt;
+        if (scenario === "command and timer") {
+          yield* opened.send({
+            sessionUpdate: "tool_call",
+            toolCallId: "timer",
+            kind: "other",
+            title: "Run schedule",
+            status: "in_progress",
+            rawInput: { DurationSeconds: 10, Prompt: "Check progress" },
+          });
+        }
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_fetch",
+          status: "failed",
+          rawOutput: {
+            combinedOutput:
+              scenario === "long output"
+                ? [
+                    "old line",
+                    ...Array<string>(20).fill("界".repeat(100)),
+                    "benchmark stopped",
+                  ].join("\n")
+                : "benchmark stopped",
+            exitCode: -9,
+          },
+        });
+        if (scenario === "command and timer") {
+          yield* opened.send({
+            sessionUpdate: "tool_call_update",
+            toolCallId: "timer",
+            status: "completed",
+          });
+        }
+        if (scenario === "model reacted") {
+          yield* opened.send({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "It failed." },
+          });
+        }
+        yield* opened.finishFirstPrompt;
+        yield* opened.throughTerminal;
+        const wakeText = opened.offers[0]?.detail ?? undefined;
+        yield* opened.startTurn(2, false, wakeText);
+        // Re-reporting the same native tool in a later turn cannot re-arm its wake.
+        yield* opened.send({
+          sessionUpdate: "tool_call",
+          ...opened.command,
+          status: "in_progress",
+        });
+        yield* opened.send({
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "failed",
+        });
+        yield* opened.releaseSteer;
+        yield* opened.throughTerminal;
+        if (scenario === "model reacted") {
+          assert.lengthOf(opened.offers, 0);
+        } else {
+          assert.lengthOf(opened.offers, 1);
+          assert.equal(opened.offers[0]?.delivery, "message_text");
+          assert.include(JSON.stringify(opened.prompts[1]?.prompt), JSON.stringify(wakeText));
+          const detail = opened.offers[0]?.detail ?? "";
+          assert.match(detail, /^Background command failed \(exit -9\): Run benchmark\n/);
+          assert.include(detail, "benchmark stopped");
+          if (scenario === "long output") {
+            assert.isAtMost(Buffer.byteLength(detail), 2048);
+            assert.notInclude(detail, "old line");
+            assert.notInclude(detail, "\uFFFD");
+          }
+          if (scenario === "command and timer")
+            assert.include(detail, "Background timer completed:");
+        }
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
+  );
+
   it.effect("shows the command and timer cancelled by Stop as interrupted", () =>
     Effect.gen(function* () {
       const opened = yield* openSessionWithRunningCommand({ WaitMsBeforeAsync: 1 }, undefined, {

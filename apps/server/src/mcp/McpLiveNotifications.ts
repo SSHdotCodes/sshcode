@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import type { ThreadId } from "@t3tools/contracts";
+import type { LinkFilesCatalogSnapshot } from "./LinkFilesCatalog.ts";
 
 /** Matches Effect's own MCP SSE comment interval. */
 export const MCP_SSE_KEEPALIVE = "15 seconds";
@@ -86,6 +87,7 @@ interface LiveSession {
   readonly requestNamespace: string;
   readonly environmentId: string;
   readonly threadId: ThreadId | undefined;
+  readonly linkFilesCatalog: LinkFilesCatalogSnapshot;
   listener: Queue.Queue<Uint8Array> | undefined;
   /** Clock millis of the last bind, resume, or disconnect. */
   seenAt: number;
@@ -129,6 +131,11 @@ export class McpLiveNotifications extends Context.Service<
       readonly sessionId: string;
       readonly scope: McpInvocationContext.McpInvocationScope;
     }) => Effect.Effect<SessionAccess>;
+
+    readonly linkFilesCatalog: (
+      sessionId: string,
+      scope: McpInvocationContext.McpInvocationScope,
+    ) => LinkFilesCatalogSnapshot | undefined;
 
     /**
      * Open the idle GET stream. A missing protocol header is accepted, matching
@@ -289,6 +296,7 @@ const make = (options: LiveNotificationsOptions) =>
             requestNamespace: input.scope.requestNamespace,
             environmentId: input.scope.environmentId,
             threadId: input.scope.thread?.threadId,
+            linkFilesCatalog: {},
             listener: undefined,
             seenAt,
             order: ++nextOrder,
@@ -398,6 +406,12 @@ const make = (options: LiveNotificationsOptions) =>
       bindInitializedSession,
       endSession,
       authorizeExistingSession,
+      linkFilesCatalog: (sessionId, scope) => {
+        const session = sessions.get(sessionId);
+        return session !== undefined && sameScope(session, scope)
+          ? session.linkFilesCatalog
+          : undefined;
+      },
       listen,
       publishToolsListChanged: publishList(),
       publishToolsListChangedFor: (threadIds) => publishList(new Set(threadIds)),

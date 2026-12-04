@@ -217,11 +217,13 @@ it.effect.each([
           snoozedAt: now,
         }),
       );
-      const woke = yield* createThread("woke", {
-        snoozedUntil: DateTime.add(now, { days: 1 }),
-        snoozedAt: DateTime.subtract(old, { days: 1 }),
-      });
-      yield* createRun(woke);
+      // Work that finished during a snooze does not bring the chat back early.
+      yield* createRun(
+        yield* createThread("finished-while-snoozed", {
+          snoozedUntil: DateTime.add(now, { days: 1 }),
+          snoozedAt: DateTime.subtract(old, { days: 1 }),
+        }),
+      );
       const background = yield* createThread("idle-background");
       yield* createItem(background, yield* createRun(background), "idle");
       const persistent = yield* createThread("persistent-monitor");
@@ -262,7 +264,7 @@ it.effect.each([
       );
       assert.deepEqual(
         new Set(eligible.map((thread) => thread.id)),
-        new Set([idle, completed, woke, background, persistent, rolledBack]),
+        new Set([idle, completed, background, persistent, rolledBack]),
       );
       // The candidate query also rejects the queue the settle command would
       // refuse, which the shell's pure filter cannot see on its own.

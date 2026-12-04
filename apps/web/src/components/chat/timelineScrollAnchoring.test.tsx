@@ -2,12 +2,33 @@ import { MessageId, RunId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   observeTimelineRun,
+  shouldFollowTimelineInsetGrowth,
   getAnchoredTurnMetrics,
   getRowBottom,
   readTimelinePosition,
   rememberTimelinePosition,
   timelineContentOverflowsViewport,
 } from "./timelineScrollAnchoring";
+
+describe("timeline inset growth", () => {
+  it("keeps the latest reply above a newly docked question during follow or new-turn framing", () => {
+    const growth = { previousInset: 80, nextInset: 268, atEnd: true };
+    expect(shouldFollowTimelineInsetGrowth({ ...growth, mode: "following-end" })).toBe(true);
+    expect(shouldFollowTimelineInsetGrowth({ ...growth, mode: "anchoring-new-turn" })).toBe(true);
+    expect(shouldFollowTimelineInsetGrowth({ ...growth, mode: "free-scrolling" })).toBe(false);
+    expect(
+      shouldFollowTimelineInsetGrowth({ ...growth, mode: "following-end", atEnd: false }),
+    ).toBe(false);
+    expect(
+      shouldFollowTimelineInsetGrowth({
+        ...growth,
+        previousInset: 268,
+        nextInset: 80,
+        mode: "following-end",
+      }),
+    ).toBe(false);
+  });
+});
 
 function buildState({
   positions,

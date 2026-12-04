@@ -124,8 +124,8 @@ export function PullRequestCommentForm({
             )}
             {submitting === followUpAction
               ? followUpAction === "close"
-                ? "Closing..."
-                : "Reopening..."
+                ? "Closing…"
+                : "Reopening…"
               : followUpAction === "close"
                 ? "Close with comment"
                 : "Reopen with comment"}
@@ -138,7 +138,7 @@ export function PullRequestCommentForm({
           onClick={() => void submit("comment")}
         >
           <SendIcon className="size-3.5" />
-          {submitting === "comment" ? "Posting..." : "Comment"}
+          {submitting === "comment" ? "Posting…" : "Comment"}
         </Button>
       </div>
     </div>

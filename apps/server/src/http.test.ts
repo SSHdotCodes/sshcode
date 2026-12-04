@@ -213,6 +213,38 @@ describe("browser API CORS", () => {
       await dispose();
     }
   });
+
+  it("does not answer CORS preflight for non-canonical MCP paths", async () => {
+    const layerRoute = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const router = yield* HttpRouter.HttpRouter;
+        yield* router.add("OPTIONS", "/mcp", HttpServerResponse.empty({ status: 403 }));
+      }),
+    );
+    const layerApp = Layer.merge(layerRoute, ServerHttp.layerBrowserApiCors).pipe(
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "http-cors-mcp-test-" })),
+      Layer.provide(NodeServices.layer),
+    );
+    const { handler, dispose } = HttpRouter.toWebHandler(layerApp, { disableLogger: true });
+
+    try {
+      for (const path of ["/MCP", "/mcp/", "//mcp", "/mcp;x=1"]) {
+        const response = await handler(
+          new Request(`https://backend.example${path}`, {
+            method: "OPTIONS",
+            headers: {
+              origin: "https://evil.example",
+              "access-control-request-method": "POST",
+            },
+          }),
+        );
+        expect(response.status).toBe(403);
+        expect(response.headers.get("access-control-allow-origin")).toBeNull();
+      }
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 const layerFileResponse = Layer.mergeAll(NodeHttpPlatform.layer, NodeServices.layer);

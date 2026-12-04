@@ -194,6 +194,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly receivedAt?: Effect.Effect<bigint>;
   readonly rpcReceivedAt?: Effect.Effect<bigint>;
+  readonly inboundFrames?: Effect.Effect<number>;
   readonly configSnapshots?: Stream.Stream<ServerConfig>;
   readonly initialConfig?: (attempt: number) => Effect.Effect<ServerConfig, ConnectionAttemptError>;
   readonly checkRoute?: (route: ConnectionRoute) => Effect.Effect<ConnectionDriver.RouteCheck>;
@@ -592,7 +593,9 @@ describe("mobile connection latency", () => {
         yield* harness.wake("application-active-reconnect");
         yield* advance(0);
         yield* advance(rtt);
-        expect(marks.get("thread.live")?.[1]).toBe(wokeAt + rtt);
+        yield* advance(rtt);
+        // Probe verifies the live lease in 1 RTT (`leaseVerified`), then shell/thread resync in 1 RTT.
+        expect(marks.get("thread.live")?.[1]).toBe(wokeAt + 2 * rtt);
         // Regaining focus without ever entering background needs only a liveness probe.
         yield* advance(4_000);
         const beforeFocus = requests.length;
@@ -642,11 +645,13 @@ describe("mobile connection latency", () => {
           Effect.provideService(Console.Console, Console.Console.defaultValue()),
         );
         expect(sample.cachedMs).toBe(cached ? 8 : null);
-        expect(sample.freshMs).toBe(5 * rtt);
+        // Pipelined subscribeShell/subscribeThread on `openingSession` overlaps with initialConfig,
+        // saving 1 RTT on cached resume (4*rtt vs 5*rtt) and overlapping HTTP bootstrap when uncached.
+        expect(sample.freshMs).toBe((cached ? 4 : 3) * rtt);
         expect(sample.snapshotBytes > 0).toBe(!cached);
         expect(live).toHaveLength(3);
-        expect(live[0]).toBe((cached ? 5 : 6) * rtt);
-        expect(recoverMs, JSON.stringify(sample)).toBe(2_000 + 5 * rtt);
+        expect(live[0]).toBe(4 * rtt);
+        expect(recoverMs, JSON.stringify(sample)).toBe(2_000 + 4 * rtt);
       }).pipe(Effect.scoped),
   );
 });
@@ -744,6 +749,34 @@ describe("EnvironmentSupervisor", () => {
 
       expect(yield* Ref.get(harness.sessionCount)).toBe(1);
       expect(yield* Ref.get(harness.releaseCount)).toBe(0);
+    }),
+  );
+
+  it.effect("says whether the live connection is encrypted end to end", () =>
+    Effect.gen(function* () {
+      // Bug covered: a T3 Connect connection gave no sign of being encrypted or not, so one
+      // that had been moved to plaintext looked the same as one that had not.
+      const relay = preparedFor(RELAY_TARGET);
+      const cases: ReadonlyArray<
+        readonly [PreparedConnection, SupervisorConnectionState["encryption"]]
+      > = [
+        [{ ...relay, e2e: true }, "end-to-end"],
+        [relay, "none"],
+        [{ ...relay, plaintextChosen: true }, "none-chosen"],
+        // A route nobody else carries: the question does not come up.
+        [PREPARED_CONNECTION, undefined],
+      ];
+      for (const [prepared, encryption] of cases) {
+        const harness = yield* makeHarness({ prepare: () => Effect.succeed(prepared) });
+        const supervisor = yield* EnvironmentSupervisor.make(RELAY_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(Effect.provide(harness.dependencies));
+        const ready = yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        expect(ready.encryption).toBe(encryption);
+        yield* supervisor.disconnect;
+        const idle = yield* awaitState(supervisor.state, (state) => state.phase === "available");
+        expect(idle.encryption).toBeUndefined();
+      }
     }),
   );
 
@@ -2152,6 +2185,13 @@ describe("EnvironmentSupervisor", () => {
       const answered = yield* Deferred.make<void>();
       const harness = yield* makeHarness({
         openDurationMs: (attempt) => (changedTiming && attempt > 1 ? 600 : 10),
+        // Simulate a congested link where speculative dials do not outrace the probe timeout:
+        // when changedTiming is false, attempt 2's speculative dial takes longer than the 1s
+        // probe timeout so the probe genuinely times out and widens the budget.
+        prepare: (attempt) =>
+          (!changedTiming && (attempt === 2 || attempt >= 4)) || (changedTiming && attempt >= 3)
+            ? Effect.sleep("5 seconds").pipe(Effect.as(PREPARED_CONNECTION))
+            : Effect.succeed(PREPARED_CONNECTION),
         probe: (attempt) =>
           attempt === 1
             ? Effect.never
@@ -2290,25 +2330,29 @@ describe("EnvironmentSupervisor", () => {
     expect(EnvironmentSupervisor.networkChangeProbeBudgetMs(50, 3_000)).toBe(3_000);
   });
 
-  it.effect("authorizes the live route ahead only while probing after a long time away", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness({ pingRoundTripMs: 50 });
-      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
-        initiallyDesired: true,
-      }).pipe(
-        Effect.provide(harness.dependencies),
-        Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
-      );
-      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
-      yield* harness.wake("application-active-probe");
-      yield* TestClock.adjust("100 millis");
-      expect(yield* Ref.get(harness.preparedAhead)).toEqual([]);
-      yield* harness.wake("application-active-reconnect");
-      yield* TestClock.adjust("100 millis");
-      expect(yield* Ref.get(harness.preparedAhead)).toEqual([
-        connectionRouteId(TARGET_ENTRY.target),
-      ]);
-    }).pipe(Effect.provide(TestClock.layer())),
+  it.effect(
+    "authorizes the relay fallback ahead while probing a direct route after network change",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          pingRoundTripMs: 50,
+          checkRoute: () => Effect.succeed("answered"),
+          prepare: (_attempt, target) => Effect.succeed(preparedFor(target)),
+        });
+        const supervisor = yield* EnvironmentSupervisor.make(LAN_THEN_RELAY_ENTRY, {
+          initiallyDesired: true,
+        }).pipe(
+          Effect.provide(harness.dependencies),
+          Effect.provideService(ConnectionTimings, MOBILE_CONNECTION_TIMINGS),
+        );
+        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+        yield* harness.wake("application-active-probe");
+        yield* TestClock.adjust("100 millis");
+        expect(yield* Ref.get(harness.preparedAhead)).toEqual([]);
+        yield* harness.wake("network-changed");
+        yield* TestClock.adjust("100 millis");
+        expect(yield* Ref.get(harness.preparedAhead)).toEqual([connectionRouteId(RELAY_TARGET)]);
+      }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("keeps a receiving session when a resume probe waits behind a large transfer", () =>
@@ -2318,6 +2362,12 @@ describe("EnvironmentSupervisor", () => {
       const harness = yield* makeHarness({
         openDurationMs: 10,
         receivedAt: Ref.get(received),
+        // The speculative dial takes longer than the active transfer's next chunk, so arriving
+        // bytes prove the socket is alive and cancel the speculative dial.
+        prepare: (attempt) =>
+          attempt >= 2
+            ? Effect.sleep("600 millis").pipe(Effect.as(PREPARED_CONNECTION))
+            : Effect.succeed(PREPARED_CONNECTION),
         probe: () => Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never)),
       });
       const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
@@ -2658,14 +2708,16 @@ describe("EnvironmentSupervisor", () => {
           environment: TARGET.environmentId.slice(0, 8),
           budgetMs: 1_000,
           reason: "application-active-probe",
+          routeKind: "public",
         },
       });
       expect(marks).toContainEqual({
         name: "connect.probe.finished",
         detail: {
           environment: TARGET.environmentId.slice(0, 8),
-          ms: 1_000,
+          ms: 120,
           outcome: "interrupted",
+          routeKind: "public",
         },
       });
     }).pipe(Effect.provide(TestClock.layer())),
@@ -2997,9 +3049,13 @@ describe("EnvironmentSupervisor", () => {
       );
       const harness = yield* makeHarness({
         prepare: () =>
-          remoteAuthorization
-            .authorizeDpop({ expectedEnvironmentId: TARGET.environmentId })
-            .pipe(Effect.map((prepared) => ({ ...prepared, target: RELAY_TARGET }))),
+          remoteAuthorization.authorizeDpop({ expectedEnvironmentId: TARGET.environmentId }).pipe(
+            Effect.map((prepared) => ({
+              ...prepared,
+              label: prepared.label ?? RELAY_TARGET.label,
+              target: RELAY_TARGET,
+            })),
+          ),
       });
       const supervisor = yield* EnvironmentSupervisor.make(RELAY_ENTRY, {
         initiallyDesired: true,

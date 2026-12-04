@@ -91,3 +91,51 @@ it.effect("rejects repeated cursors instead of looping or reverting incomplete h
     Effect.scoped,
   ),
 );
+
+it.effect.each(["missing anchor", "gap before removed"] as const)(
+  "uses the retained turn to delimit a rollback (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const client = yield* CodexClient.CodexAppServerClient;
+      const error = yield* revertCodexThread(client, "thread", 100, {
+        firstRemoved: "removed",
+        removedIds: new Set(["removed"]),
+        lastRetained: "keep",
+      }).pipe(Effect.flip);
+      assert.equal(
+        error.message,
+        scenario === "missing anchor"
+          ? "Retained turn keep is missing from Codex thread thread."
+          : "gap boundary reached",
+      );
+    }).pipe(
+      Effect.provide(
+        CodexReplay.layerReplay({
+          provider: "codex",
+          protocol: "codex.app-server",
+          version: "test",
+          scenario,
+          entries:
+            scenario === "missing anchor"
+              ? page(1, null, 100, ["untracked"], null)
+              : [
+                  ...page(1, null, 100, ["removed"], "older"),
+                  ...page(2, "older", 100, ["between", "keep", "imported"], null),
+                  {
+                    type: "expect_outbound",
+                    frame: {
+                      id: 3,
+                      method: "thread/revert",
+                      params: { threadId: "thread", beforeTurnId: "between" },
+                    },
+                  },
+                  {
+                    type: "emit_inbound",
+                    frame: { id: 3, error: { code: -32603, message: "gap boundary reached" } },
+                  },
+                ],
+        }),
+      ),
+      Effect.scoped,
+    ),
+);

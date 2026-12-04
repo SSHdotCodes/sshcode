@@ -104,7 +104,7 @@ describe("workspace connection status", () => {
     const state = workspaceState({ hasPendingShellSnapshot: true });
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
-      label: "Syncing chats...",
+      label: "Syncing chats…",
       hasDetails: false,
       showsProgress: true,
     });
@@ -128,7 +128,7 @@ describe("workspace connection status", () => {
     });
 
     expect(workspaceConnectionStatusPresentation(state)).toEqual({
-      label: "Loading chats...",
+      label: "Loading chats…",
       hasDetails: false,
       showsProgress: true,
     });

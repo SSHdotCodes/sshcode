@@ -492,10 +492,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     ),
   ).pipe(Effect.forkScoped);
 
-  yield* applySnapshot(initialSettings, { forceRefresh: true }).pipe(
-    Effect.ignoreCause({ log: true }),
-    Effect.forkScoped,
-  );
+  const initialCheck = host.initialProbeReady
+    ? host.initialProbeReady.pipe(Effect.andThen(refreshSnapshot()))
+    : applySnapshot(initialSettings, { forceRefresh: true });
+  yield* initialCheck.pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
 
   return {
     resolveMaintenance: input.resolveMaintenance,

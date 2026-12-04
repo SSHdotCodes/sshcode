@@ -25,6 +25,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { useEnvironmentServerConfig, useThreadShells } from "../../state/entities";
 import { serverEnvironment } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
+import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { useAtomCommand } from "../../state/use-atom-command";
 
 export type ThreadLinkMenuItem = {
@@ -80,22 +81,26 @@ export function useThreadLinkMenu(
     reportDefect: false,
   });
   const shells = useThreadShells();
+  const privateLabel = usePrivacyLabel();
   const items = useMemo<ReadonlyArray<ThreadLinkMenuItem>>(() => {
     if (thread === null) return [];
-    const titles = new Map(
+    const peers = new Map(
       shells
         .filter((shell) => shell.environmentId === thread.environmentId)
-        .map((shell) => [shell.id, shell.title] as const),
+        .map((shell) => [shell.id, shell] as const),
     );
     const entries = threadLinkActionMenuItems({
       thread,
       supported,
       remoteSupported,
       permitted,
-      localPeerLabel: (peerThreadId) => titles.get(peerThreadId) ?? null,
+      localPeerLabel: (peerThreadId) => {
+        const peer = peers.get(peerThreadId);
+        return peer ? privateLabel("Chat", peer.id, peer.title) : null;
+      },
     });
     return phoneLinkMenuEntries(entries, remoteSupported).map(phoneMenuItem);
-  }, [permitted, remoteSupported, shells, supported, thread]);
+  }, [permitted, privateLabel, remoteSupported, shells, supported, thread]);
 
   const unlink = useCallback(
     (linkId: CommandId) => {

@@ -357,7 +357,16 @@ export function mergeRestartCancelledBackgroundWork(
 
 /** The prompt of a restart continuation that only resumes the cut turn. */
 export const QUIET_ACCOUNT_MOVE_PROMPT = "Continue.";
-export const RESTART_CONTINUE_PROMPT = "Continue where you left off.";
+// Explicit on purpose: a bare "Continue where you left off." made Codex subagents answer with a
+// status summary and end their turn, which their lead then took as the finished result.
+export const RESTART_CONTINUE_PROMPT =
+  "SSHCode restarted and cut your last turn short. Continue the task from where it stopped; this is not a request for a status update.";
+const LEGACY_RESTART_CONTINUE_PROMPT = "Continue where you left off.";
+
+/** A continuation that carries nothing but the resume prompt (current or from older builds). */
+export function isBareRestartContinuePrompt(text: string) {
+  return text === RESTART_CONTINUE_PROMPT || text === LEGACY_RESTART_CONTINUE_PROMPT;
+}
 
 /** Told to a continued turn whose question or approval card the restart closed. */
 export const RESTART_LOST_REQUEST_NOTE =

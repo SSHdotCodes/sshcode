@@ -353,10 +353,10 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   ),
   /** How the request was adjusted to run (for example, no worktree), or that a repeat check found no change. */
   notice: Schema.optional(Schema.String),
-  /** Present (true) only on the mode=wait call whose timeoutMs elapsed. */
+  /** Present (true) only on the call whose wait elapsed. */
   waitTimedOut: Schema.optionalKey(Schema.Literal(true)).annotate({
     description:
-      "The timeout does not cancel the child. Later task_status reads omit it and use status for liveness.",
+      "The timeout does not cancel the child. Snapshot task_status reads omit it and use status for liveness.",
   }),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
@@ -384,6 +384,9 @@ export const OrchestratorMcpTaskStatusInput = Schema.Struct({
   ),
   /** UTF-16 offset into the published summary, as supplied in a clipped wake. */
   summaryOffset: Schema.optionalKey(NonNegativeInt),
+  waitForChangeMs: Schema.optionalKey(
+    describeInput(NonNegativeInt, "Wait for a status change for up to 25 seconds."),
+  ),
   grades: Schema.optionalKey(OrchestratorMcpTaskGrades),
 });
 export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInput.Type;

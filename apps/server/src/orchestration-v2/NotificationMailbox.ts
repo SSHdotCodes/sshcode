@@ -54,14 +54,68 @@ export function threadSendFields(
 }
 
 const USER_TASK_PREVIEW_CHARS = 180;
-const MAX_WAKE_BYTES = 6144;
+/** Matches task_status's page size so typical single reports arrive whole without an extra round trip. */
+export const MAX_WAKE_BYTES = 16_384;
+/** Caps the combined size of a multi-subagent completion wake so N reports cannot multiply unboundedly. */
+export const MAX_COMBINED_WAKE_BYTES = 24 * 1024;
 
-/** Clips the entire provider-facing wake at a UTF-8 code point boundary, including its read hint. */
-export function clipCompletionWake(text: string, suffix: (end: number) => string): string {
-  if (text.length <= MAX_WAKE_BYTES && Buffer.byteLength(text) <= MAX_WAKE_BYTES) return text;
-  const room = Math.max(0, MAX_WAKE_BYTES - Buffer.byteLength(suffix(MAX_WAKE_BYTES)));
-  const { read } = new TextEncoder().encodeInto(text, new Uint8Array(room));
-  return text.slice(0, read) + suffix(read);
+function continuationHintLine(omitted: number, continuationCall: string): string {
+  return `… ${omitted} report bytes omitted. Continue with ${continuationCall}.\n`;
+}
+
+/** Clips the wake at a UTF-8 code point boundary and keeps its continuation above the excerpt. */
+export function clipCompletionWake(
+  header: string,
+  report: string,
+  continuation: (offset: number) => string,
+  maxBytes: number = MAX_WAKE_BYTES,
+): string {
+  const text = header + report;
+  const reportBytes = Buffer.byteLength(report);
+  if (reportBytes === 0 || (text.length <= maxBytes && Buffer.byteLength(text) <= maxBytes)) {
+    return text;
+  }
+  const headerBytes = Buffer.byteLength(header);
+  const maxOffset = Math.min(report.length, Math.max(0, maxBytes - headerBytes));
+  const reportRoom = Math.max(
+    0,
+    maxBytes -
+      headerBytes -
+      Buffer.byteLength(continuationHintLine(reportBytes, continuation(maxOffset))),
+  );
+  const { read } =
+    reportRoom > 0 ? new TextEncoder().encodeInto(report, new Uint8Array(reportRoom)) : { read: 0 };
+  // task_status pages in UTF-16 code units while the wake cap is in UTF-8 bytes.
+  const offset = read;
+  const omitted = reportBytes - Buffer.byteLength(report.slice(0, offset));
+  return continuationHintLine(omitted, continuation(offset)) + header + report.slice(0, offset);
+}
+
+/** Fairly allocates a byte surplus across desired extra budgets (progressive water-filling). */
+function distributeWaterFill(desired: ReadonlyArray<number>, total: number): Array<number> {
+  const count = desired.length;
+  const allocated = Array<number>(count).fill(0);
+  if (count === 0 || total <= 0) return allocated;
+  const order = desired
+    .map((bytes, index) => ({ bytes, index }))
+    .toSorted((a, b) => a.bytes - b.bytes);
+  let remaining = total;
+  for (let i = 0; i < count; i++) {
+    const left = count - i;
+    const share = Math.floor(remaining / left);
+    const entry = order[i]!;
+    if (entry.bytes <= share) {
+      allocated[entry.index] = entry.bytes;
+      remaining -= entry.bytes;
+    } else {
+      const extra = remaining - share * left;
+      for (let j = i; j < count; j++) {
+        allocated[order[j]!.index] = share + (j - i < extra ? 1 : 0);
+      }
+      break;
+    }
+  }
+  return allocated;
 }
 
 /**
@@ -78,33 +132,199 @@ function startedByUserNote(task: Pick<OrchestrationV2Subagent, "createdBy" | "pr
   return ` (started by the user, who asked: ${preview})`;
 }
 
+type WakeEntry =
+  | {
+      readonly kind: "fixed";
+      readonly reference: string;
+      readonly usesTaskOffsetZero: false;
+      readonly fullText: string;
+      readonly fullBytes: number;
+      readonly minText: string;
+      readonly minBytes: number;
+      readonly compactText: string;
+      readonly compactBytes: number;
+      readonly minimalText: string;
+      readonly minimalBytes: number;
+    }
+  | {
+      readonly kind: "task";
+      readonly reference: string;
+      readonly usesTaskOffsetZero: boolean;
+      readonly header: string;
+      readonly report: string;
+      readonly continuation: (offset: number) => string;
+      readonly fullText: string;
+      readonly fullBytes: number;
+      readonly minText: string;
+      readonly minBytes: number;
+      readonly compactText: string;
+      readonly compactBytes: number;
+      readonly minimalText: string;
+      readonly minimalBytes: number;
+    };
+
 /** What a lead reads when delegated tasks finish: per task, a header, the app's facts, the report. */
 export function delegatedCompletionWakeDetail(
   taskIds: ReadonlyArray<string>,
   tasks: ReadonlyArray<OrchestrationV2Subagent>,
   boardNote?: (leadId: ThreadId, taskId: NodeId) => string,
 ): string {
-  return taskIds
-    .map((id) => {
-      const task = tasks.find((candidate) => candidate.id === id);
-      const reference = taskReference(id);
-      // A chat can have subagents off, and task_status with them, while the user starts one
-      // there: its own chat is readable either way.
-      const childChat = task?.createdBy === "user" ? task.childThreadId : null;
-      const taskRead = (offset?: number) =>
-        `task_status({taskId:"${reference}"${offset === undefined ? "" : `,summaryOffset:${offset}`}})`;
-      const read = childChat == null ? taskRead() : `t3_thread_read({threadId:"${childChat}"})`;
-      if (task === undefined) return `Subagent ${reference}: finished. Read ${read}.`;
-      const board = boardNote?.(task.threadId, task.id) ?? "";
-      const header = `Subagent ${reference}${startedByUserNote(task)}: ${task.status} (${task.providerInstanceId}/${task.model ?? "default"})${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
-      const text = header + (task.result ?? `No result text. Read ${read}.`);
-      return clipCompletionWake(
-        text,
-        (end) =>
-          `\n… rest: ${childChat == null && task.result != null ? taskRead(Math.max(0, end - header.length)) : read}`,
+  if (taskIds.length === 0) return "";
+  const entries: ReadonlyArray<WakeEntry> = taskIds.map((id) => {
+    const task = tasks.find((candidate) => candidate.id === id);
+    const reference = taskReference(id);
+    // A chat can have subagents off, and task_status with them, while the user starts one
+    // there: its own chat is readable either way.
+    const childChat = task?.createdBy === "user" ? task.childThreadId : null;
+    const taskRead = (offset?: number) =>
+      `task_status({taskId:${JSON.stringify(reference)}${offset === undefined ? "" : `,summaryOffset:${offset}`}})`;
+    const read =
+      childChat == null ? taskRead() : `t3_thread_read({threadId:${JSON.stringify(childChat)}})`;
+    if (task === undefined) {
+      const fullText = `Subagent ${reference}: finished. Read ${read}.`;
+      const fullBytes = Buffer.byteLength(fullText);
+      const minimalCandidate = `${reference}: ${read}`;
+      const minimalText =
+        Buffer.byteLength(minimalCandidate) < fullBytes ? minimalCandidate : fullText;
+      return {
+        kind: "fixed",
+        reference,
+        usesTaskOffsetZero: false,
+        fullText,
+        fullBytes,
+        minText: fullText,
+        minBytes: fullBytes,
+        compactText: fullText,
+        compactBytes: fullBytes,
+        minimalText,
+        minimalBytes: Buffer.byteLength(minimalText),
+      };
+    }
+    const board = boardNote?.(task.threadId, task.id) ?? "";
+    const header = `Subagent ${reference}${startedByUserNote(task)}: ${task.status} (${task.providerInstanceId}/${task.model ?? "default"})${task.seen === undefined ? "" : `\n${seenLineForLead(task.seen)}`}${board === "" ? "" : `\n${board}`}\n`;
+    const report = task.result ?? `No result text. Read ${read}.`;
+    const continuation = (offset: number) =>
+      childChat == null && task.result != null ? taskRead(offset) : read;
+    const fullText = header + report;
+    const fullBytes = Buffer.byteLength(fullText);
+    const reportBytes = Buffer.byteLength(report);
+    const clippedZero =
+      reportBytes === 0 ? header : continuationHintLine(reportBytes, continuation(0)) + header;
+    const minText = fullBytes <= Buffer.byteLength(clippedZero) ? fullText : clippedZero;
+    const minBytes = Buffer.byteLength(minText);
+    const compactCandidate =
+      task.result != null && reportBytes > 0
+        ? `Subagent ${reference}: ${task.status} (${reportBytes} B omitted). Continue with ${continuation(0)}.`
+        : `Subagent ${reference}: ${task.status}. Read ${read}.`;
+    const compactText = Buffer.byteLength(compactCandidate) < minBytes ? compactCandidate : minText;
+    const compactBytes = Buffer.byteLength(compactText);
+    const minimalCandidate = `${reference}: ${continuation(0)}`;
+    const minimalText =
+      Buffer.byteLength(minimalCandidate) < compactBytes ? minimalCandidate : compactText;
+    const minimalBytes = Buffer.byteLength(minimalText);
+    return {
+      kind: "task",
+      reference,
+      usesTaskOffsetZero: childChat == null && task.result != null && reportBytes > 0,
+      header,
+      report,
+      continuation,
+      fullText,
+      fullBytes,
+      minText,
+      minBytes,
+      compactText,
+      compactBytes,
+      minimalText,
+      minimalBytes,
+    };
+  });
+
+  const maxTotalBytes = entries.length === 1 ? MAX_WAKE_BYTES : MAX_COMBINED_WAKE_BYTES;
+  const doubleSep = 2 * (entries.length - 1);
+  const sumMinBytes = entries.reduce((sum, entry) => sum + entry.minBytes, 0);
+
+  // Tier 0: reserve every child's mandatory header + continuation first, then water-fill reports.
+  if (sumMinBytes + doubleSep <= maxTotalBytes) {
+    const surplus = maxTotalBytes - doubleSep - sumMinBytes;
+    const extraDesired = entries.map((entry) =>
+      Math.max(0, Math.min(entry.fullBytes, MAX_WAKE_BYTES) - entry.minBytes),
+    );
+    const extraAllocated = distributeWaterFill(extraDesired, surplus);
+    return entries
+      .map((entry, index) => {
+        if (entry.kind === "fixed") return entry.fullText;
+        const budget = entry.minBytes + extraAllocated[index]!;
+        return budget >= entry.fullBytes
+          ? entry.fullText
+          : clipCompletionWake(entry.header, entry.report, entry.continuation, budget);
+      })
+      .join("\n\n");
+  }
+
+  // Tier 1: full headers exceed the combined cap even at zero excerpt; compact overflow children
+  // while keeping every child's task ID and continuation offset inside MAX_COMBINED_WAKE_BYTES.
+  const sumCompactBytes = entries.reduce((sum, entry) => sum + entry.compactBytes, 0);
+  if (sumCompactBytes + doubleSep <= maxTotalBytes) {
+    const rendered = entries.map((entry) => entry.compactText);
+    let used = sumCompactBytes + doubleSep;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const delta = entry.minBytes - entry.compactBytes;
+      if (used + delta <= maxTotalBytes) {
+        rendered[i] = entry.minText;
+        used += delta;
+      }
+    }
+    return rendered.join("\n\n");
+  }
+
+  // Tier 2: very high fan-out; one compact continuation line per child.
+  const singleSep = entries.length - 1;
+  const sumMinimalBytes = entries.reduce((sum, entry) => sum + entry.minimalBytes, 0);
+  if (sumMinimalBytes + singleSep <= maxTotalBytes) {
+    const rendered = entries.map((entry) => entry.minimalText);
+    let used = sumMinimalBytes + singleSep;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      const delta = entry.compactBytes - entry.minimalBytes;
+      if (used + delta <= maxTotalBytes) {
+        rendered[i] = entry.compactText;
+        used += delta;
+      }
+    }
+    return rendered.join("\n");
+  }
+
+  // Tier 3: extreme fan-out; group agent-started summaryOffset:0 continuations onto one line.
+  const kept: string[] = [];
+  const grouped: WakeEntry[] = [];
+  const build = () => {
+    const lines = [...kept];
+    if (grouped.length > 0) {
+      lines.push(
+        `Additional subagents (continue with task_status({taskId:<id>,summaryOffset:0})): ${grouped.map((entry) => entry.reference).join(", ")}.`,
       );
-    })
-    .join("\n\n");
+    }
+    return lines.join("\n");
+  };
+  for (const entry of entries) {
+    if (entry.usesTaskOffsetZero) grouped.push(entry);
+    else kept.push(entry.minimalText);
+  }
+  // Upgrade grouped children back to individual lines from the front while room remains.
+  let promoted = 0;
+  while (grouped.length > 0) {
+    const entry = grouped.shift()!;
+    kept.splice(promoted, 0, entry.minimalText);
+    if (Buffer.byteLength(build()) > maxTotalBytes) {
+      kept.splice(promoted, 1);
+      grouped.unshift(entry);
+      break;
+    }
+    promoted++;
+  }
+  return build();
 }
 
 /** A wake attaches to output held in provider memory, which Stop or process loss discards. */

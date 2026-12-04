@@ -51,18 +51,11 @@ export function FirstSubagentAsk(props: {
   };
 
   return (
-    <span className="ml-1 flex shrink-0 items-center gap-1" data-first-subagent-ask="true">
-      <span className="text-2xs text-muted-foreground">Use subagents in this chat?</span>
+    <div className="mb-1 flex flex-wrap items-center gap-2" data-first-subagent-ask="true">
+      <span className="text-xs text-muted-foreground">Use subagents in this chat?</span>
       <Tooltip>
         <TooltipTrigger
-          render={
-            <Button
-              size="micro"
-              variant="outline"
-              disabled={busy}
-              onClick={() => void choose("fine")}
-            />
-          }
+          render={<Button size="sm" disabled={busy} onClick={() => void choose("fine")} />}
         >
           Yes
         </TooltipTrigger>
@@ -74,8 +67,8 @@ export function FirstSubagentAsk(props: {
         <TooltipTrigger
           render={
             <Button
-              size="micro"
-              variant="ghost-muted"
+              size="sm"
+              variant="outline"
               disabled={busy}
               onClick={() => void choose("solo")}
             />
@@ -85,6 +78,6 @@ export function FirstSubagentAsk(props: {
         </TooltipTrigger>
         <TooltipPopup>Turn off subagents for this chat and stop this one</TooltipPopup>
       </Tooltip>
-    </span>
+    </div>
   );
 }

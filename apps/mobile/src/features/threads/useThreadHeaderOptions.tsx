@@ -173,7 +173,7 @@ export function useThreadHeaderOptions(props: {
                   : [
                       {
                         type: "action" as const,
-                        label: "Archive chat",
+                        label: "Archive",
                         icon: { name: "archivebox", type: "sfSymbol" as const },
                         onPress: archiveChat,
                       },

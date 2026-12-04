@@ -15,6 +15,19 @@ import * as Schema from "effect/Schema";
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 export const MARKER = "T3CODE_QA_SANDBOX";
 export const sandboxDirectory = (id: string) => NodePath.join(NodeOS.tmpdir(), `t3-qa-${id}`);
+/** The seed CLI only accepts the sandbox directory and port assigned by its host. */
+export function isSandboxSeedTarget(directory: string, port: string, env: NodeJS.ProcessEnv) {
+  return (
+    !!env[MARKER] &&
+    // The QA host's own temp folder, or one inside the temp folder it was given (the release
+    // smoke passes /private/tmp/t3-qa-<id> with TMPDIR=/private/tmp).
+    (directory === env.TMPDIR ||
+      (env.TMPDIR !== undefined && NodePath.dirname(directory) === NodePath.resolve(env.TMPDIR))) &&
+    directory === NodePath.resolve(directory) &&
+    NodePath.basename(directory) === `t3-qa-${env[MARKER]}` &&
+    port === env.T3CODE_PORT
+  );
+}
 const decodePairing = Schema.decodeUnknownSync(Schema.Struct({ credential: Schema.String }));
 
 export interface SandboxFiles {

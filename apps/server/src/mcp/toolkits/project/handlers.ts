@@ -17,10 +17,14 @@ import * as Repositories from "../../../sourceControl/SourceControlRepositorySer
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  callerThreadAccess,
   linkOwner,
   newCommandId,
   readCaller,
+  refuseRestrictedCaller,
   resolveProjectId,
+  LINKED_CREATE_THREAD_DENIED,
+  LINKED_THREAD_DENIED,
   unavailable,
   UNKNOWN_PROJECT_MESSAGE,
 } from "../../threadAccess.ts";
@@ -65,17 +69,20 @@ const assertProjectWorktree = Effect.fn("mcp.assertProjectWorktree")(function* (
     });
 });
 
-const access = Effect.gen(function* () {
-  yield* readCaller();
-  return yield* Project.ProjectService;
-});
+const PROJECT_MUTATION_REFUSAL = "A linked chat cannot change registered projects." as const;
 
 const projectListHandler = McpToolAccess.reads(
   (input: { readonly cursor?: number | undefined; readonly limit?: number | undefined }) =>
     Effect.gen(function* () {
-      const projects = yield* access;
+      const context = yield* readCaller();
+      const projects = yield* Project.ProjectService;
+      const access = yield* callerThreadAccess(context.threads, context.caller);
       const snapshot = yield* projects.snapshot.pipe(Effect.mapError(unavailable));
-      const rows = snapshot.projects.filter((project) => project.deletedAt === null);
+      const rows = snapshot.projects.filter(
+        (project) =>
+          project.deletedAt === null &&
+          (!access.restricted || project.id === context.caller?.projectId),
+      );
       const start = input.cursor ?? 0,
         end = start + (input.limit ?? 20);
       return {
@@ -100,6 +107,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       Effect.gen(function* () {
         const context = yield* readCaller();
         const { caller } = context;
+        yield* refuseRestrictedCaller(context.threads, caller, LINKED_CREATE_THREAD_DENIED);
         const commandId = yield* newCommandId();
         const threadId = ThreadId.make(commandId);
         const messageId = MessageId.make(commandId);
@@ -252,7 +260,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_project_list: projectListHandler,
   t3_project_read: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
-      const projects = yield* access;
+      const context = yield* readCaller();
+      const access = yield* callerThreadAccess(context.threads, context.caller);
+      if (access.restricted && input.projectId !== context.caller?.projectId) {
+        return yield* new OrchestratorMcpFailure({
+          code: "capability_denied",
+          message: LINKED_THREAD_DENIED,
+        });
+      }
+      const projects = yield* Project.ProjectService;
       const result = yield* projects.getById(input.projectId).pipe(Effect.mapError(unavailable));
       if (Option.isNone(result))
         return yield* new OrchestratorMcpFailure({
@@ -262,8 +278,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       return result.value;
     }),
   ),
-  t3_project_create: McpToolAccess.writesEnvironment(({ workspaceRoot, ...input }) =>
+  t3_project_create: McpToolAccess.writesEnvironment(({ workspaceRoot, ...input }, check) =>
     Effect.gen(function* () {
+      const { caller, threads } = yield* check;
+      yield* refuseRestrictedCaller(threads, caller, PROJECT_MUTATION_REFUSAL);
       const projects = yield* Project.ProjectService;
       if (workspaceRoot === undefined) {
         // Project creation records no model default (only an update does), so
@@ -306,8 +324,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         .pipe(Effect.mapError(projectFailure));
     }),
   ),
-  t3_project_update: McpToolAccess.writesEnvironment((input) =>
+  t3_project_update: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
+      const { caller, threads } = yield* check;
+      yield* refuseRestrictedCaller(threads, caller, PROJECT_MUTATION_REFUSAL);
       const projects = yield* Project.ProjectService;
       return yield* projects
         .update({ ...input, commandId: yield* newCommandId() })
@@ -316,6 +336,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   ),
   t3_project_delete: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
+      const { caller, threads } = yield* check;
+      yield* refuseRestrictedCaller(threads, caller, PROJECT_MUTATION_REFUSAL);
       const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
       if (yield* folders.isScratchProject(input.projectId))
         return yield* new OrchestratorMcpFailure({
@@ -324,7 +346,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             '"No project" is the built-in scratch project and cannot be deleted through MCP.',
         });
       const projects = yield* Project.ProjectService;
-      const { caller, threads } = yield* check;
       // A linked chat's subagent deletes as that chat for the link's limits.
       const actor = (yield* linkOwner(threads, caller)) ?? caller;
       return yield* projects
@@ -336,8 +357,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         .pipe(Effect.mapError(projectFailure));
     }),
   ),
-  t3_project_clone: McpToolAccess.writesEnvironment((input) =>
+  t3_project_clone: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
+      const { caller, threads } = yield* check;
+      yield* refuseRestrictedCaller(threads, caller, PROJECT_MUTATION_REFUSAL);
       const repositories = yield* Repositories.SourceControlRepositoryService;
       return yield* repositories.cloneRepository(input).pipe(
         Effect.mapError(

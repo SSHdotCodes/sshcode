@@ -7,7 +7,7 @@ import * as Queue from "effect/Queue";
 
 import { InvalidLinkInviteError } from "../link/inviteUrl.ts";
 import { alwaysOffLinkRequireGate, type LinkRuntimeService } from "../link/LinkRuntime.ts";
-import type { LinkInbox } from "../link/LinkRemoteStore.ts";
+import { LinkRemoteStoreError, type LinkInbox } from "../link/LinkRemoteStore.ts";
 import { makeRemoteLinkMessageSeam, makeRuntimeTransport } from "./RemoteLinkRuntime.ts";
 import type { RemoteLinkServiceShape } from "./RemoteLinkService.ts";
 
@@ -120,5 +120,25 @@ it.effect("keeps held messages in L4's store and tells paste errors apart", () =
     );
     assert.equal(invite.reason, "no-guest-address");
     assert.equal(invite.message, "This computer can accept a link invite but not create one.");
+  }),
+);
+
+it.effect("a failed inbox write leaves a held message eligible for retry", () =>
+  Effect.gen(function* () {
+    const runtime = {
+      getInbox: () => Effect.succeed(undefined),
+      setInbox: () => Effect.fail(new LinkRemoteStoreError({ reason: "io", message: "Disk full" })),
+    } as Partial<LinkRuntimeService> as LinkRuntimeService;
+    const transport = makeRuntimeTransport({ runtime, requireGate: alwaysOffLinkRequireGate });
+    yield* Effect.flip(
+      transport.saveState(linkId, {
+        held: [{ heldId: "h1", text: "Hello", receivedAt: "2026-11-29T20:00:00.000Z" }],
+        seen: [{ id: "m1", status: "held" }],
+        received: [1],
+        nextMessage: 0,
+        factsRev: 0,
+      }),
+    );
+    assert.isUndefined(yield* transport.loadState(linkId));
   }),
 );

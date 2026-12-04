@@ -267,7 +267,16 @@ export const layer = HttpApiBuilder.group(
  */
 export const routedPath = (url: string) => {
   // Not `new URL(url, base)`: that reads a leading `//oauth/...` as a host name.
-  let path = /^https?:\/\//i.test(url) ? new URL(url).pathname : url.replace(/[?#].*$/s, "");
+  let path: string;
+  if (/^https?:\/\//i.test(url)) {
+    try {
+      path = new URL(url).pathname;
+    } catch {
+      path = url.replace(/^https?:\/\/[^/?#]*/i, "").replace(/[?#].*$/s, "");
+    }
+  } else {
+    path = url.replace(/[?#].*$/s, "");
+  }
   try {
     path = decodeURIComponent(path);
   } catch {

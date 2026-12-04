@@ -50,6 +50,17 @@ export interface ManagedRelayDpopProofInput {
   readonly method: HttpMethod.HttpMethod;
   readonly url: string;
   readonly accessToken?: string;
+  /**
+   * Makes the proof for one end-to-end handshake: its hash, base64url, goes in as the
+   * `DPOP_HANDSHAKE_CLAIM` claim. A signer that leaves it out makes a proof the server
+   * refuses for an encrypted-session login, so a missing implementation fails closed.
+   */
+  readonly handshake?: string;
+  /**
+   * The user chose to connect this environment without encryption (`DPOP_PLAINTEXT_CLAIM`).
+   * It goes on the socket's own proof, where only this device's key can put it.
+   */
+  readonly plaintextChosen?: true;
 }
 
 export class ManagedRelayDpopKeyLoadError extends Schema.TaggedError<ManagedRelayDpopKeyLoadError>()(

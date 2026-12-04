@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import {
   MessageId,
+  NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -30,6 +33,7 @@ import {
   threadFeedSummary,
 } from "../../lib/threadFeedProjection";
 import type { PendingThreadFeedEntry } from "../../state/pending-thread-feed";
+import { subagentInlineExpansionKey } from "./subagent-card-presentation";
 import { createTimelineDecorationsProjector } from "../discord/timelinePresentation";
 import {
   createThreadFeedRowStore,
@@ -472,5 +476,46 @@ describe("ThreadFeed row memoization and volatile store isolation", () => {
     expect(renderCounts.get("m-a-1") ?? 0).toBe(0);
     expect(renderCounts.get("m-u-2") ?? 0).toBe(0);
     expect(renderCounts.get("m-a-2") ?? 0).toBe(0);
+
+    const nativeSubagents = ["first", "second"].map((name, index) => {
+      const item: OrchestrationV2TurnItem = {
+        ...toolItem,
+        id: TurnItemId.make(`provider-subagent-${name}`),
+        ordinal: 10 + index,
+        type: "subagent",
+        subagentId: NodeId.make(`provider-subagent-${name}`),
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        prompt: `Task ${name}`,
+        result: null,
+      };
+      return {
+        position: 10 + index,
+        visibility: "local" as const,
+        sourceThreadId: v2ThreadId,
+        sourceItemId: item.id,
+        item,
+      };
+    });
+    projection = {
+      ...projection,
+      visibleTurnItems: [...projection.visibleTurnItems, ...nativeSubagents],
+    };
+    const group = buildThreadFeed(projection.visibleTurnItems).find(
+      (row) =>
+        row.type === "activity-group" &&
+        row.activities.length === 2 &&
+        row.activities[0]?.projectedItem.item.type === "subagent",
+    );
+    if (group?.type !== "activity-group") throw new Error("Expected grouped subagent cards");
+    const first = group.activities[0]!;
+    renderHarness({ expandedWorkRows: { [group.id]: true } });
+    renderCounts.clear();
+    renderHarness({
+      expandedWorkRows: { [group.id]: true, [subagentInlineExpansionKey(first.id)]: true },
+    });
+    expect(Array.from(renderCounts)).toEqual([[group.id, 1]]);
   });
 });

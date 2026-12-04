@@ -7,6 +7,7 @@ import type {
   ProviderSelectionTransitionPlan,
 } from "@t3tools/provider-core/server/selectionTransition";
 import {
+  thinkingLevelCandidates,
   createModelCapabilities,
   getModelSelectionBooleanOptionValue,
   getProviderOptionDescriptors,
@@ -27,9 +28,6 @@ const REASONING_EFFORT_LABELS = {
   max: "Max",
   ultra: "Ultra",
 } satisfies Record<MuseReasoningEffort, string>;
-
-/** Muse's tiers, weakest first. */
-const TIERS = Object.keys(REASONING_EFFORT_LABELS) as ReadonlyArray<MuseReasoningEffort>;
 
 const isMuseReasoningEffort = (tier: string): tier is MuseReasoningEffort =>
   Object.hasOwn(REASONING_EFFORT_LABELS, tier);
@@ -155,19 +153,11 @@ export function resolveMuseReasoningEffort(
     selections: effort ? [{ id: "reasoningEffort", value: effort }] : undefined,
   }).find((descriptor) => descriptor.id === "reasoningEffort");
   if (descriptor?.type !== "select") return undefined;
-  // A tier this model does not offer (saved on another model) takes the nearest one it
-  // does, the stronger on a tie, rather than the default, which may be far weaker.
-  if (known && !descriptor.options.some((option) => option.id === known)) {
-    const rank = (tier: string) => TIERS.indexOf(tier as MuseReasoningEffort);
-    let nearest: string | undefined;
-    for (const { id } of descriptor.options) {
-      if (rank(id) < 0) continue;
-      const distance = Math.abs(rank(id) - rank(known));
-      const best = nearest === undefined ? Infinity : Math.abs(rank(nearest) - rank(known));
-      if (distance < best || (distance === best && rank(id) > rank(nearest!))) nearest = id;
-    }
-    if (nearest) return nearest;
-  }
+  if (known)
+    return thinkingLevelCandidates(
+      known,
+      descriptor.options.map((option) => option.id),
+    )[0];
   return descriptor.options.find((option) => option.id === descriptor.currentValue)?.id;
 }
 

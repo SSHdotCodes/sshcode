@@ -15,6 +15,7 @@ import {
   CheckpointScopeId,
   MessageId,
   type ModelSelection,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
@@ -1889,6 +1890,84 @@ it.effect.each([
 );
 
 it.layer(layerTest)("ProjectionStoreV2", (it) => {
+  it.effect("omits an inherited move receipt from saved subagent detail and shell", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const parentId = ThreadId.make("moved-parent");
+      const childId = ThreadId.make("new-subagent");
+      const arrivedAt = DateTime.makeUnsafe("2026-12-01T19:20:00Z");
+      const childCreatedAt = DateTime.makeUnsafe("2026-12-01T19:42:33Z");
+      const movedFrom = {
+        threadId: ThreadId.make("parent-on-mac"),
+        environmentId: EnvironmentId.make("mac"),
+        label: "Mac",
+        movedAt: DateTime.formatIso(arrivedAt),
+        estimatedContextTokens: 40_000,
+      };
+      const parent: OrchestrationV2AppThread = {
+        id: parentId,
+        projectId: ProjectId.make("moved-project"),
+        title: "Moved parent",
+        createdBy: "system",
+        creationSource: "server",
+        providerInstanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: parentId },
+        forkedFrom: null,
+        createdAt: DateTime.makeUnsafe("2026-12-01T19:00:00Z"),
+        updatedAt: arrivedAt,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+        historyOrigin: "v1_import",
+        movedFrom,
+      };
+      const child: OrchestrationV2AppThread = {
+        ...parent,
+        id: childId,
+        title: "New subagent",
+        createdBy: "agent",
+        creationSource: "mcp",
+        lineage: {
+          parentThreadId: parentId,
+          relationshipToParent: "subagent",
+          rootThreadId: parentId,
+        },
+        createdAt: childCreatedAt,
+        updatedAt: childCreatedAt,
+        historyOrigin: undefined,
+        movedFrom: undefined,
+      };
+      for (const payload of [parent, child]) {
+        yield* store.apply({
+          id: EventId.make(`created:${payload.id}`),
+          type: "thread.created",
+          threadId: payload.id,
+          occurredAt: payload.createdAt,
+          payload,
+        });
+      }
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.movedFrom', json(${JSON.stringify(movedFrom)}))
+        WHERE thread_id = ${childId}
+      `;
+
+      const detail = yield* store.getThreadSnapshotWindow(childId, { rowLimit: 10, forWire: true });
+      assert.isUndefined(detail.projection.thread.movedFrom);
+      assert.isUndefined((yield* store.getThreadShell(childId))?.movedFrom);
+      assert.deepEqual((yield* store.getThreadShell(parentId))?.movedFrom, movedFrom);
+    }),
+  );
+
   it.effect("trims bounded SQL tool payloads without changing wire snapshots or detail reads", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -4580,6 +4659,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         );
         return [sqlShell, memoryShell, (yield* projectionStore.getThreadShell(threadId))!] as const;
       });
+      yield* projectionStore.apply({
+        id: EventId.make("event:session-box:withdrawn"),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...item,
+          id: TurnItemId.make("item:session-box:withdrawn"),
+          ordinal: 103,
+          type: "assistant_message",
+          status: "cancelled",
+          messageId: MessageId.make("message:session-box:withdrawn"),
+          text: "",
+          streaming: false,
+        },
+      });
       for (const shell of yield* shells) {
         assert.equal(shell.currentStep?.itemType, "command_execution");
         assert.equal(shell.currentStep?.detail, "pnpm vitest run");
@@ -6045,7 +6140,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.snoozedUntil', ${DateTime.formatIso(DateTime.add(reset, { minutes: 1 }))})
         WHERE thread_id = ${threadId}`;
-      assert.isUndefined(
+      // Snooze only moves a chat down and mutes it, so a due resume still runs.
+      assert.isDefined(
         (yield* store.getLimitRecoveryCandidates({ ...recoveryOptions, now: reset })).find(
           (row) => row.id === threadId,
         ),
@@ -6150,7 +6246,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     ["memory", ProjectionStore.layerMemory],
     ["SQL", layerTest],
   ] as const)(
-    "%s finds unsnoozed chats whose latest run stopped signed out until something picks them up",
+    "%s finds chats whose latest run stopped signed out until something picks them up",
     ([, layer]) =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -6227,7 +6323,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           occurredAt: now,
           payload: { ...thread, snoozedUntil: DateTime.add(now, { hours: 1 }) },
         });
-        assert.deepEqual(yield* store.getSignedOutStops(options), []);
+        // Snooze only moves a chat down and mutes it, so a snoozed chat still recovers.
+        assert.deepEqual(yield* store.getSignedOutStops(options), expected);
         yield* store.apply({
           id: EventId.make("event:signed-out:expired-snooze"),
           type: "thread.snoozed",
@@ -9297,12 +9394,20 @@ it.effect(
         });
       yield* check(1);
       // The app's own monitors are counted by the monitor service, on every path.
-      publishAppMonitors([threadId, threadId]);
+      publishAppMonitors(
+        ["one", "two"].map((monitorId) => ({
+          threadId,
+          monitorId,
+          description: "Build",
+          lastEventSummary: "Build: compiling",
+        })),
+      );
       for (const shell of [
         yield* store.getThreadShell(threadId),
         (yield* store.getShellSnapshot()).threads.find((thread) => thread.id === threadId),
         ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
       ]) {
+        assert.deepEqual(shell?.pendingBackgroundTasks, []);
         assert.equal(shell?.longRunningWork?.monitorCount, 3);
         assert.equal(shell?.longRunningWork?.runningSubagentCount, 1);
       }
@@ -9462,6 +9567,33 @@ it.effect(
         assert.equal(shell?.longRunningWork?.runningSubagentCount, 2);
       }
 
+      const finished = child("finished", nowRun, 4, now);
+      yield* finished.setRow("done", "completed");
+      publishAppMonitors([
+        {
+          threadId,
+          monitorId: "training",
+          description: "Train",
+          lastEventAt: DateTime.formatIso(now),
+          lastEventSummary: "Train: epoch 10",
+        },
+      ]);
+      try {
+        for (const shell of yield* shells) {
+          assert.include(
+            shell?.pendingBackgroundTasks?.find(
+              (task) => task.kind === "subagent" && task.childThreadId === b.childThreadId,
+            ),
+            { finishedSiblingCount: 1 },
+          );
+          assert.include(
+            shell?.pendingBackgroundTasks?.find((task) => task.kind === "monitor"),
+            { lastEventAt: DateTime.formatIso(now), lastEventSummary: "Train: epoch 10" },
+          );
+        }
+      } finally {
+        publishAppMonitors([]);
+      }
       // Once child A's chat finishes it drops out.
       yield* a.setRow("done", "completed");
       for (const shell of yield* shells) {
@@ -10031,4 +10163,15 @@ it.effect(
         [[0, visibleId]],
       );
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("shell count excludes orphaned run items also excluded from chat history", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addOrphanedRecoveryCandidate("review-shell-count");
+    const shell = yield* store.getThreadShell(threadId);
+    const snapshot = yield* store.getShellSnapshot();
+    assert.equal(shell?.visibleItemCount, 0);
+    assert.equal(snapshot.threads.find(({ id }) => id === threadId)?.visibleItemCount, 0);
+  }).pipe(Effect.provide(layerTest)),
 );

@@ -662,6 +662,16 @@ export function resolveXAiAcpToolTitle(toolCall: AcpToolCallState): string | und
   return nonEmptyString(toolCall.title);
 }
 
+/** The CLI can carry an MCP application error in a successful tool invocation. */
+export function readXAiMcpOutput(value: unknown) {
+  const raw = unknownRecord(value);
+  if (raw?.type !== "MCP") return undefined;
+  const output = unknownRecord(raw.output);
+  const failed = typeof output?.Error === "string";
+  const text = failed ? output.Error : output?.OkayOutput;
+  return typeof text === "string" ? { text, failed } : undefined;
+}
+
 // Grok calls MCP tools through its `use_tool` built-in as "<server>__<tool>" and wraps results as
 // { type: "MCP", output: { OkayOutput } | { Error } }; rewrite both into the generic ACP MCP shapes.
 function normalizeXAiMcpToolCall(toolCall: AcpToolCallState): AcpToolCallState {
@@ -673,15 +683,8 @@ function normalizeXAiMcpToolCall(toolCall: AcpToolCallState): AcpToolCallState {
     unknownRecord(meta?.["x.ai/tool"])?.name === "use_tool" &&
     separator > 0 &&
     separator + 2 < toolName.length;
-  const rawOutput = unknownRecord(toolCall.data.rawOutput);
-  const result = rawOutput?.type === "MCP" ? unknownRecord(rawOutput.output) : undefined;
-  const text =
-    typeof result?.Error === "string"
-      ? result.Error
-      : typeof result?.OkayOutput === "string"
-        ? result.OkayOutput
-        : undefined;
-  if (!isUseTool && text === undefined) return toolCall;
+  const output = readXAiMcpOutput(toolCall.data.rawOutput);
+  if (!isUseTool && output === undefined) return toolCall;
   return {
     ...toolCall,
     data: {
@@ -696,12 +699,12 @@ function normalizeXAiMcpToolCall(toolCall: AcpToolCallState): AcpToolCallState {
             },
           }
         : {}),
-      ...(text === undefined
+      ...(output === undefined
         ? {}
         : {
             rawOutput: {
-              ...(typeof result?.Error === "string" ? { isError: true } : {}),
-              content: [{ type: "text", text }],
+              ...(output.failed ? { isError: true } : {}),
+              content: [{ type: "text", text: output.text }],
             },
           }),
     },

@@ -38,6 +38,7 @@ import {
   acpProviderOptionDescriptors,
 } from "@t3tools/provider-acp/server/sessionConfig";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
+import { miniMaxKeySignIn } from "./minimaxAcp.ts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 
 const MAX_AUTH_METHODS = 32;
@@ -585,6 +586,7 @@ export const probeAcpRegistryConfiguration = Effect.fn("AcpRegistryProbe.probeCo
               }),
             ),
           ...(input.settings.authMethodId ? { authMethodId: input.settings.authMethodId } : {}),
+          ...miniMaxKeySignIn(input.settings, input.environment),
         }).pipe(
           Layer.provide(
             Layer.mergeAll(

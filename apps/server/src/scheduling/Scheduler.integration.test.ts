@@ -152,7 +152,7 @@ it.effect.each(["on time", "after restart"])(
           type: "message.dispatch",
           usageLimitContinuationOfRunId: thread.latestRunId,
           usageLimitRecoveryRequestId: thread.limitRecovery!.requestId,
-          text: "Continue where you left off.",
+          text: "Your usage limit has reset. Continue the task from where it stopped; this is not a request for a status update.",
         });
       }).pipe(Effect.provide(layerWorkers));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

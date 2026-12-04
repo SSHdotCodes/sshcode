@@ -270,7 +270,7 @@ it.effect(
       for (const id of ["due-healthy", "due-huge", "due-second"]) {
         const row = byId.get(id);
         assert.equal(row?.last_run_status, "failed");
-        assert.isTrue(row?.last_run_error?.includes("test launch failure") === true);
+        assert.equal(row?.last_run_error, "The message failed to dispatch.");
         assert.equal(row?.run_count, 1);
       }
       assert.isNull(byId.get("due-huge")?.next_run_at);

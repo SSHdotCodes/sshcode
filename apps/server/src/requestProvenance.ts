@@ -1,5 +1,5 @@
 import * as Option from "effect/Option";
-import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 const FORWARDING_HEADERS = [
   "cf-connecting-ip",
@@ -38,13 +38,36 @@ export function requestProvenance(input: {
   };
 }
 
+function parseHostHeaderHostname(host: string | undefined): string | undefined {
+  if (host === undefined) return undefined;
+  const trimmed = host.trim();
+  if (trimmed.length === 0 || /[/\\?#@\s]/.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    return parsed.username || parsed.password || parsed.pathname !== "/"
+      ? undefined
+      : parsed.hostname;
+  } catch {
+    return undefined;
+  }
+}
+
+function requestProtocol(request: HttpServerRequest.HttpServerRequest): string {
+  if (
+    request.headers["x-forwarded-proto"]?.toLowerCase() === "https" ||
+    request.originalUrl.toLowerCase().startsWith("https://")
+  ) {
+    return "https:";
+  }
+  return "http:";
+}
+
 export function httpRequestProvenance(request: HttpServerRequest.HttpServerRequest) {
-  const url = Option.getOrUndefined(HttpServerRequest.toURL(request));
   return requestProvenance({
     headers: request.headers,
-    hostname: request.headers.host === undefined ? undefined : url?.hostname,
+    hostname: parseHostHeaderHostname(request.headers.host),
     remoteAddress: Option.getOrUndefined(request.remoteAddress),
-    protocol: url?.protocol,
+    protocol: requestProtocol(request),
   });
 }
 

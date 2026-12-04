@@ -11,6 +11,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -64,12 +65,6 @@ export interface ScopeState {
   readonly populated: boolean | undefined;
 }
 
-/**
- * Reads one scope as the server sees it right after the agent process exits.
- * Our pipe can close before systemd handles the kill, so a scope that is
- * still stopping, is empty, or already counted an OOM kill is "stopping":
- * systemd records `Result=oom-kill` for it in a moment.
- */
 export function classifyScope(state: ScopeState): "oom-killed" | "gone" | "running" | "stopping" {
   if (state.result === "oom-kill") return "oom-killed";
   if (
@@ -79,11 +74,7 @@ export function classifyScope(state: ScopeState): "oom-killed" | "gone" | "runni
   ) {
     return "gone";
   }
-  if (
-    state.activeState === "deactivating" ||
-    (state.oomKills ?? 0) > 0 ||
-    state.populated === false
-  ) {
+  if (state.activeState === "deactivating" || state.populated === false) {
     return "stopping";
   }
   return "running";
@@ -367,11 +358,9 @@ export const make = Effect.gen(function* () {
           "--",
           "true",
         ]).pipe(Effect.map((result) => result._tag === "Some" && result.value.code === 0));
-      // Stop the whole scope when the kernel kills one of its processes, and
-      // record the result as oom-kill. Scopes take OOMPolicy from systemd 253;
-      // older user managers still get scopes, without the OOM label.
+      // Older managers reject OOMPolicy on scopes. Keep their supported options.
       const stopOptions = [STOP_TIMEOUT_OPTION];
-      const oomOptions = [...stopOptions, "--property=OOMPolicy=stop"];
+      const oomOptions = [...stopOptions, "--property=OOMPolicy=continue"];
       const scopeOptions = (yield* probe(oomOptions))
         ? oomOptions
         : (yield* probe(stopOptions))
@@ -403,21 +392,23 @@ export const make = Effect.gen(function* () {
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
         ...limits,
-        oomPolicy: scopeOptions.includes("--property=OOMPolicy=stop"),
+        oomPolicy: scopeOptions.includes("--property=OOMPolicy=continue"),
       });
       return {
         systemdRun,
         systemctl,
         runtimeDir,
         scopeOptions,
-        supportsOomPolicy: scopeOptions.includes("--property=OOMPolicy=stop"),
       };
     }),
   );
 
   // The newest scope per thread, oldest thread first. A thread runs one agent
   // at a time, so only its latest scope can explain a failure.
-  const scopeByThread = new Map<string, { unit: string; oomKilled: boolean }>();
+  const scopeByThread = new Map<
+    string,
+    { unit: string; oomKilled: boolean; diagnosis?: Effect.Effect<boolean> }
+  >();
 
   const readScope = (systemctl: string, unit: string) =>
     Effect.gen(function* () {
@@ -425,7 +416,7 @@ export const make = Effect.gen(function* () {
         "--user",
         "show",
         unit,
-        "--property=LoadState,ActiveState,Result,ControlGroup",
+        "--property=LoadState,ActiveState,Result,ControlGroup,OOMKills",
       ]);
       // A failed query says nothing about the scope; the caller keeps the unit.
       if (shown._tag === "None" || shown.value.code !== 0) return undefined;
@@ -438,7 +429,8 @@ export const make = Effect.gen(function* () {
         loadState: values.get("LoadState") ?? "",
         activeState: values.get("ActiveState") ?? "",
         result: values.get("Result") ?? "",
-        oomKills: parseCgroupCounter(memoryEvents, "oom_kill"),
+        oomKills:
+          parseCgroupCounter(memoryEvents, "oom_kill") ?? Number(values.get("OOMKills") ?? 0),
         populated: populated === undefined ? undefined : populated === 1,
       } satisfies ScopeState;
     });
@@ -501,6 +493,7 @@ export const make = Effect.gen(function* () {
       if (scope === undefined) return false;
       for (let attempt = 0; attempt < STOPPING_POLL_ATTEMPTS; attempt++) {
         const state = yield* readScope(scope.systemctl, tracked.unit);
+        if (tracked.diagnosis) return yield* tracked.diagnosis;
         if (state === undefined) return false;
         const status = classifyScope(state);
         if (status === "running") return false;
@@ -520,23 +513,50 @@ export const make = Effect.gen(function* () {
       return false;
     });
 
-  const stop = Effect.fn("AgentScope.stop")(function* (unit: string) {
+  // The counter is cumulative and vanishes with the last process. The user
+  // manager journals counter increments even when it immediately unloads the unit.
+  const diagnoseKilledAgent = (unit: string, exitedAt: number, state: ScopeState | undefined) =>
+    Effect.gen(function* () {
+      const journal = yield* resolve("journalctl", hostEnvironment);
+      if (journal) {
+        const record = yield* run(journal, [
+          "--user",
+          "--boot",
+          "--quiet",
+          "--no-pager",
+          "--output=short-unix",
+          "--lines=1",
+          `USER_UNIT=${unit}`,
+          "MESSAGE_ID=fe6faa94e7774663a0da52717891d8ef",
+        ]);
+        if (record._tag === "Some" && record.value.code === 0) {
+          const timestamp = /^(\d+\.\d+) /.exec(record.value.stdout);
+          if (timestamp) return Math.abs(Number(timestamp[1]) * 1000 - exitedAt) <= 2000;
+        }
+      }
+      return (state?.oomKills ?? 0) > 0;
+    });
+
+  const stop = Effect.fn("AgentScope.stop")(function* (unit: string, exitedBySigkill = false) {
     if (!unit.startsWith("t3code-") || !unit.endsWith(".scope")) return;
     const scope = yield* systemd;
     if (scope === undefined) return;
-    const state = yield* readScope(scope.systemctl, unit);
+    const exitedAt = exitedBySigkill ? yield* Clock.currentTimeMillis : undefined;
+    const snapshot = yield* Effect.cached(readScope(scope.systemctl, unit));
+    if (exitedAt !== undefined) {
+      const tracked = Array.from(scopeByThread.values()).find((entry) => entry.unit === unit);
+      if (tracked) {
+        tracked.diagnosis = yield* Effect.cached(
+          snapshot.pipe(Effect.flatMap((state) => diagnoseKilledAgent(unit, exitedAt, state))),
+        );
+      }
+    }
+    const state = yield* snapshot;
     if (
-      state === undefined ||
-      state.loadState !== "loaded" ||
-      state.activeState !== "active" ||
-      state.result === "oom-kill" ||
-      state.populated === false
+      state !== undefined &&
+      (state.loadState !== "loaded" || state.activeState !== "active" || state.populated === false)
     )
       return;
-    // The kernel counts OOM kills before signaling the victim. Let OOMPolicy
-    // record the result before a manual stop can overwrite it; an unreadable
-    // counter cannot rule out that race. Older managers need us to stop it.
-    if (scope.supportsOomPolicy && (state.oomKills === undefined || state.oomKills > 0)) return;
     const stopped = yield* run(scope.systemctl, ["--user", "stop", "--no-block", unit]);
     if (stopped._tag === "None" || stopped.value.code !== 0) {
       yield* Effect.logWarning("Could not stop an exited agent's scope", {

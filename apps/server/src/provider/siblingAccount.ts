@@ -3,6 +3,7 @@ import {
   type AccountSelection,
   type AccountStanding,
   accountPickReason,
+  isConfirmedReadyProvider,
   pickAccountForNewSession,
 } from "@t3tools/shared/accountBalance";
 
@@ -49,6 +50,10 @@ export function preferSiblingAccount(input: {
     let best: AccountStanding | undefined;
     for (const candidate of pick.standings) {
       if (candidate.instanceId === current.instanceId || candidate.state === "out") continue;
+      const candidateProvider = input.candidates.find(
+        (entry) => entry.instanceId === candidate.instanceId,
+      );
+      if (!candidateProvider || !isConfirmedReadyProvider(candidateProvider)) continue;
       const room = best === undefined ? 1 : ROOM[candidate.state] - ROOM[best.state];
       if (room > 0 || (room === 0 && candidate.spare > best!.spare)) best = candidate;
     }

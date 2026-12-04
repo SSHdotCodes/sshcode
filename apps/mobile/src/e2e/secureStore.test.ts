@@ -252,8 +252,11 @@ describe("phone E2E storage", () => {
 
   it("stores, escapes, and atomically deletes t3code.e2e.plain.<id> on pin commit with AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY (E17)", async () => {
     const items = new Map<string, string>();
-    const accesses: Array<{ readonly op: string; readonly key: string; readonly accessible: unknown }> =
-      [];
+    const accesses: Array<{
+      readonly op: string;
+      readonly key: string;
+      readonly accessible: unknown;
+    }> = [];
     const fakeStore = {
       AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 4,
       getItemAsync: async (key: string, options?: { keychainAccessible?: unknown }) => {
@@ -285,7 +288,9 @@ describe("phone E2E storage", () => {
     expect((await store.readPlaintextChoice(oddEnv))?.hostPort).toBe("192.168.1.10:3773");
 
     // Committing a pin atomically deletes the stored plaintext choice.
-    const staged = await store.prepareEnrollment(oddEnv, () => generateKeyPair(nodeNoisePrimitives));
+    const staged = await store.prepareEnrollment(oddEnv, () =>
+      generateKeyPair(nodeNoisePrimitives),
+    );
     try {
       await staged.commit({
         v: 1,
@@ -298,5 +303,35 @@ describe("phone E2E storage", () => {
     }
     expect(await store.readPlaintextChoice(oddEnv)).toBeUndefined();
     expect([...items.keys()].some((k) => k.startsWith("t3code.e2e.plain."))).toBe(false);
+  });
+
+  // Bug: SecureStore rejects a key name holding ":"; an unescaped id would fail every write.
+  it("remembers a session-mode server key under an escaped, device-only item", async () => {
+    const items = new Map<string, string>();
+    const accessible: unknown[] = [];
+    const store = createPhoneTrustStore({
+      AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY: 4,
+      getItemAsync: async (key, options) => {
+        accessible.push(options?.keychainAccessible);
+        return items.get(key) ?? null;
+      },
+      setItemAsync: async (key, value, options) => {
+        accessible.push(options?.keychainAccessible);
+        items.set(key, value);
+      },
+      deleteItemAsync: async (key, options) => {
+        accessible.push(options?.keychainAccessible);
+        items.delete(key);
+      },
+    });
+    const key = generateKeyPair(nodeNoisePrimitives).publicKey;
+    await store.rememberServerKey("mac:lan.1", key, "2026-12-03T00:00:00.000Z");
+    expect([...items.keys()]).toEqual(["t3code.e2e.seen.mac.003alan.002e1"]);
+    expect(await store.readServerKey("mac:lan.1")).toEqual(key);
+    // The escaping has no aliases: a different id is a different item.
+    expect(await store.readServerKey("mac.003alan.002e1")).toBeUndefined();
+    await store.forgetServerKey("mac:lan.1");
+    expect(items.size).toBe(0);
+    expect(accessible.every((value) => value === 4)).toBe(true);
   });
 });

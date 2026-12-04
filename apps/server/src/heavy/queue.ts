@@ -8,7 +8,8 @@ import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-export const DEFAULT_HEAVY_SLOTS = 2;
+import { defaultHeavySlots } from "./slots.ts";
+
 export const MIN_HEAVY_SLOTS = 1;
 export const MAX_HEAVY_SLOTS = 8;
 
@@ -104,14 +105,14 @@ export function readHeavySettings(baseDir?: string): HeavySettings {
         NodeFS.readFileSync(NodePath.join(root, stateSubdirectory, "settings.json"), "utf8"),
       ) as { heavySlots?: unknown; heavyRemote?: unknown };
       return {
-        heavySlots: validSlotCount(parsed.heavySlots) ? parsed.heavySlots : DEFAULT_HEAVY_SLOTS,
+        heavySlots: validSlotCount(parsed.heavySlots) ? parsed.heavySlots : defaultHeavySlots,
         heavyRemote: typeof parsed.heavyRemote === "string" ? parsed.heavyRemote.trim() : "",
       };
     } catch {
       // Try the other state directory, then defaults.
     }
   }
-  return { heavySlots: DEFAULT_HEAVY_SLOTS, heavyRemote: "" };
+  return { heavySlots: defaultHeavySlots, heavyRemote: "" };
 }
 
 function findWorktree(cwd: string): string {

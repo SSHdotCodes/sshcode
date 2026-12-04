@@ -2,7 +2,7 @@ import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { Link2Icon, Unlink2Icon } from "lucide-react";
 import type { ThreadLinkPeer } from "@t3tools/contracts";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
-import { useServerConfigs } from "../../state/entities";
+import { useServerConfig } from "../../state/entities";
 import { createThreadProjectionCache } from "../../lib/threadProjectionCache";
 import { teamBoardNote } from "@t3tools/client-runtime/work-log/team-board-note";
 import { openTeamBoard } from "../../state/teamBoard";
@@ -77,6 +77,7 @@ import {
 import { parseScopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useAtomValue } from "@effect/atom-react";
 import { environmentThreadDetails } from "../../state/threads";
+import { findProjectedSubagent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import {
   agentMessagePreview,
   resolveUserMessagePresentation,
@@ -1155,10 +1156,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
     [activeFindAttemptId, paintedExpandedAttemptIds],
   );
 
-  const workingMascotSlot = useRef<{
-    threadKey: string;
-    nextRowId: string | null;
-    index: number;
+  const [workingMascotSlot, setWorkingMascotSlot] = useState<{
+    readonly threadKey: string;
+    readonly nextRowId: string | null;
+    readonly index: number;
   } | null>(null);
   // The "Done" / "Stopped" row closes over 200 ms before it is removed, so the reply
   // below it slides up instead of jumping. Derived during render: an effect would let
@@ -1177,48 +1178,78 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const timer = window.setTimeout(() => setLeavingMascotReaction(null), 220);
     return () => window.clearTimeout(timer);
   }, [leavingMascotReaction]);
-  const rawRows = useMemo(() => {
-    const projection = projectThreadTimelineRows(
+  const projectedRows = useMemo(
+    () =>
+      projectThreadTimelineRows(
+        listIdentityKey,
+        {
+          timelineEntries,
+          latestRun,
+          runs,
+          runningRunId,
+          expandedRunIds: visibleExpandedRunIds,
+          expandedAttemptIds: visibleExpandedAttemptIds,
+          expandedWorkGroupIds,
+          isWorking,
+          runlessWorkActive,
+          activeTurnStartedAt,
+          turnDiffSummaries,
+          supportsConversationRollback,
+          worktreeSetup,
+          botChat,
+        },
+        workspaceRoot,
+      ).rows,
+    [
       listIdentityKey,
-      {
-        timelineEntries,
-        latestRun,
-        runs,
-        runningRunId,
-        expandedRunIds: visibleExpandedRunIds,
-        expandedAttemptIds: visibleExpandedAttemptIds,
-        expandedWorkGroupIds,
-        isWorking,
-        runlessWorkActive,
-        activeTurnStartedAt,
-        turnDiffSummaries,
-        supportsConversationRollback,
-        worktreeSetup,
-        botChat,
-      },
       workspaceRoot,
-    );
+      timelineEntries,
+      latestRun,
+      runs,
+      runningRunId,
+      visibleExpandedRunIds,
+      visibleExpandedAttemptIds,
+      expandedWorkGroupIds,
+      isWorking,
+      runlessWorkActive,
+      activeTurnStartedAt,
+      turnDiffSummaries,
+      supportsConversationRollback,
+      worktreeSetup,
+      botChat,
+    ],
+  );
+  const workingIndex = useMemo(
+    () => projectedRows.findIndex((row) => row.kind === "working"),
+    [projectedRows],
+  );
+  const nextRowAfterWorkingId =
+    workingIndex >= 0 ? (projectedRows[workingIndex + 1]?.id ?? null) : null;
+  if (
+    workingIndex >= 0 &&
+    (workingMascotSlot?.threadKey !== listIdentityKey ||
+      workingMascotSlot.index !== workingIndex ||
+      workingMascotSlot.nextRowId !== nextRowAfterWorkingId)
+  ) {
+    setWorkingMascotSlot({
+      threadKey: listIdentityKey,
+      nextRowId: nextRowAfterWorkingId,
+      index: workingIndex,
+    });
+  }
+  const rawRows = useMemo(() => {
     // A steer can sit below the working header. Keep the live tail visible
     // there even while the provider hasn't emitted its next item.
-    const rows = projection.rows;
-    const workingIndex = rows.findIndex((row) => row.kind === "working");
-    if (workingIndex >= 0) {
-      workingMascotSlot.current = {
-        threadKey: listIdentityKey,
-        nextRowId: rows[workingIndex + 1]?.id ?? null,
-        index: workingIndex,
-      };
-    }
-    const slot = workingMascotSlot.current;
     if (
       !isWorking &&
       workingIndex < 0 &&
       (mascotReaction !== null || leavingMascotReaction !== null) &&
-      slot?.threadKey === listIdentityKey
+      workingMascotSlot?.threadKey === listIdentityKey
     ) {
-      const anchorIndex = rows.findIndex((row) => row.id === slot.nextRowId);
-      const index = anchorIndex >= 0 ? anchorIndex : Math.min(slot.index, rows.length);
-      return rows.toSpliced(index, 0, {
+      const anchorIndex = projectedRows.findIndex((row) => row.id === workingMascotSlot.nextRowId);
+      const index =
+        anchorIndex >= 0 ? anchorIndex : Math.min(workingMascotSlot.index, projectedRows.length);
+      return projectedRows.toSpliced(index, 0, {
         kind: "working",
         id: "working-indicator-row",
         createdAt: null,
@@ -1227,26 +1258,15 @@ const ConversationTimeline = memo(function ConversationTimeline({
           : {}),
       });
     }
-    return rows;
+    return projectedRows;
   }, [
-    mascotReaction,
+    isWorking,
     leavingMascotReaction,
     listIdentityKey,
-    workspaceRoot,
-    timelineEntries,
-    latestRun,
-    runs,
-    runningRunId,
-    visibleExpandedRunIds,
-    visibleExpandedAttemptIds,
-    expandedWorkGroupIds,
-    isWorking,
-    runlessWorkActive,
-    activeTurnStartedAt,
-    turnDiffSummaries,
-    supportsConversationRollback,
-    worktreeSetup,
-    botChat,
+    mascotReaction,
+    projectedRows,
+    workingIndex,
+    workingMascotSlot,
   ]);
   const providerByRunId = useMemo(
     () => new Map(runs.map((run) => [run.id, run.providerInstanceId])),
@@ -1394,7 +1414,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
       let stableFrames = 0;
       const reconcile = () => {
         if (cancelled) return;
-        if (++frames > 120) return cancel();
+        frames = frames + 1;
+        if (frames > 120) return cancel();
         const state = list.getState();
         const index = state.indexByKey(rowKey);
         const element = index === undefined ? undefined : state.elementAtIndex(index);
@@ -1420,7 +1441,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
           });
           return;
         }
-        if (++stableFrames >= 2) cancel();
+        stableFrames = stableFrames + 1;
+        if (stableFrames >= 2) cancel();
         else frame = requestAnimationFrame(reconcile);
       };
       if (!cancelled) frame = requestAnimationFrame(reconcile);
@@ -1541,7 +1563,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
           });
           return;
         }
-        if (++stableFrames >= 2) {
+        stableFrames = stableFrames + 1;
+        if (stableFrames >= 2) {
           setPositionedThreadKey(listIdentityKey);
         } else {
           settleFrame = requestAnimationFrame(reconcile);
@@ -2150,8 +2173,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
         style={{ paddingBottom: contentInsetEndAdjustment }}
       >
         <HarnessMascot state="idle" size={72} />
-        <p data-empty-chat-hint className="text-sm text-muted-foreground/30">
-          Send a message to start the conversation.
+        <p data-empty-chat-hint className="text-sm text-muted-foreground/60">
+          Send a message to start this chat.
         </p>
       </div>
     );
@@ -4027,8 +4050,7 @@ function AgentMessageRow({
 
 function LinkedPeerMascot({ peer }: { readonly peer: ThreadLinkPeer }) {
   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
-  const configs = useServerConfigs();
-  const config = configs.get(activeThreadEnvironmentId);
+  const config = useServerConfig(activeThreadEnvironmentId);
   const provider = config?.providers.find(
     (candidate) => candidate.instanceId === peer.providerInstanceId,
   );
@@ -4721,7 +4743,11 @@ function v2EventPresentation(item: OrchestrationV2TurnItem): {
 } {
   switch (item.type) {
     case "error": {
-      const presentation = providerErrorPresentation(item);
+      const presentation = providerErrorPresentation(
+        item.failure.summary
+          ? { ...item, failure: { ...item.failure, message: item.failure.summary } }
+          : item,
+      );
       return {
         ...presentation,
         tone:
@@ -5047,7 +5073,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
     (thread) => thread?.projection.subagents,
   );
   const agents = members.map((item) => {
-    const live = liveAgents?.find((agent) => agent.id === item.subagentId);
+    const live = findProjectedSubagent(liveAgents, item.subagentId);
     return {
       item,
       status: live?.status ?? item.status,
@@ -5474,7 +5500,7 @@ function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "workin
     </>
   ) : (
     <>
-      Working...
+      Working…
       {showsRate ? <WorkingHeaderTail generation={generation} liveProgress={liveProgress} /> : null}
     </>
   );
@@ -7480,6 +7506,7 @@ const SimpleWorkEntryRow = memo(function SimpleWorkEntryRow(props: WorkEntryRowP
       timestampFormat={ctx.timestampFormat}
       providerStatuses={ctx.providerStatuses}
       onOpenThread={ctx.onOpenThread}
+      repeatsCard={props.workEntry.repeatsSubagentCard === true}
       fallback={<WorkEntryLogRow {...props} />}
     />
   );
@@ -7530,7 +7557,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     const resetAt = failureItem.failure.resetAt;
     const resetTime = resetAt ? formatUpcomingTimestamp(resetAt, timestampFormat) : null;
     const label = warning
-      ? `Usage limit reached.${resetTime ? ` Retry after ${resetTime}.` : ""}`
+      ? `${failureItem.failure.summary ?? failureItem.failure.message}${resetTime ? ` Retry after ${resetTime}.` : ""}`
       : workEntry.label;
     const retryRunId =
       failureItem.runId !== null &&
@@ -7565,8 +7592,14 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       >
         {!warning ? (
           <p className="ms-7 whitespace-pre-wrap break-words py-1 text-sm leading-relaxed text-foreground/80">
-            {failureItem.failure.message}
+            {failureItem.failure.summary ?? failureItem.failure.message}
           </p>
+        ) : null}
+        {failureItem.failure.summary ? (
+          <details className="ms-7 py-1 text-xs text-muted-foreground">
+            <summary className="cursor-pointer">Error details</summary>
+            <pre className="whitespace-pre-wrap break-words">{failureItem.failure.message}</pre>
+          </details>
         ) : null}
         <div className="ms-7 flex flex-wrap items-center gap-2 pb-1 empty:hidden">
           {failureItem.failure.verificationUrl ? (

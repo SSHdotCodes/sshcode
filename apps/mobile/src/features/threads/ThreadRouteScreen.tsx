@@ -1,5 +1,7 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { describeThreadHelpers } from "@t3tools/client-runtime/stop-helpers";
 import { useThreadMonitors } from "./ThreadMonitors";
+import { resolveThreadUsageContext } from "./thread-usage-context";
 import { ThreadFindBar } from "./ThreadFindBar";
 import { threadFindEntryId, threadFindMode, type ThreadFindAnchorReader } from "./thread-find";
 import {
@@ -234,7 +236,7 @@ function ThreadUnavailableScreen(props: {
       >
         <EmptyState
           title="Chat unavailable"
-          detail="This chat is not available in the current mobile snapshot."
+          detail="This chat isn't on this phone yet. Pull down on Home to refresh."
           actionLabel={props.actionLabel}
           onAction={props.onAction}
         />
@@ -499,7 +501,7 @@ function ThreadRouteContent(
     [selectedThread],
   );
 
-  const composer = useThreadComposerState();
+  const composer = useThreadComposerState({ subscribeToDraft: false });
   const switchPendingAccount = useAtomCommand(threadEnvironment.updateMetadata);
   const pendingAccountMove = selectedThreadDetail?.thread.pendingAccountMove;
   const selectedThreadGitTarget = useMemo(
@@ -1341,22 +1343,14 @@ function ThreadRouteContent(
   const providerTurns = selectedThreadDetail?.providerTurns;
   const providerThreads = selectedThreadDetail?.providerThreads;
   const activeProviderThreadId = selectedThreadDetail?.thread.activeProviderThreadId;
-  const usageContext = useMemo(() => {
-    let latest: import("@t3tools/contracts").OrchestrationV2ProviderTurnTokenUsage | null = null;
-    let latestUpdatedAt = -Infinity;
-    if (providerTurns) {
-      for (const turn of providerTurns) {
-        if (!turn.tokenUsage) continue;
-        const updatedAt = Date.parse(turn.tokenUsage.updatedAt);
-        if (!latest || updatedAt >= latestUpdatedAt) {
-          latest = turn.tokenUsage;
-          latestUpdatedAt = updatedAt;
-        }
-      }
-    }
-    if (latest) return latest;
-    return providerThreads?.find((p) => p.id === activeProviderThreadId)?.contextUsage ?? null;
-  }, [providerTurns, providerThreads, activeProviderThreadId]);
+  const usageContext = useMemo(
+    () =>
+      resolveThreadUsageContext(
+        { providerTurns: providerTurns ?? [], providerThreads: providerThreads ?? [] },
+        activeProviderThreadId ?? null,
+      ),
+    [providerTurns, providerThreads, activeProviderThreadId],
+  );
   const attempts = selectedThreadDetail?.attempts;
   const runningGeneration = useMemo(() => {
     if (!providerTurns || !attempts) return undefined;
@@ -1510,8 +1504,6 @@ function ThreadRouteContent(
           activePendingUserInputAnswers={requests.activePendingUserInputAnswers}
           respondingUserInputId={requests.respondingUserInputId}
           userInputDeliveryStatus={requests.userInputDeliveryStatus}
-          draftMessage={composer.draftMessage}
-          draftAttachments={composer.draftAttachments}
           connectionStateLabel={routeConnectionState}
           threadSyncStatus={selectedThreadDetailState.status}
           historyControls={historyControls}
@@ -1568,7 +1560,7 @@ function ThreadRouteContent(
     <HarnessThemeScope driver={harnessDriver}>
       {activeInspectorRenderer ? <InspectorPaneRoleActivation /> : null}
       <ThreadHeader
-        title={selectedThread.title}
+        title={displayThreadTitle(selectedThread.title)}
         subtitle={headerSubtitle}
         usesNativeHeaderGlass={usesNativeHeaderGlass}
         onArchiveChat={

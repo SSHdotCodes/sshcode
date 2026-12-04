@@ -2,9 +2,9 @@ import * as Crypto from "effect/Crypto";
 import {
   TeamBoardError,
   TeamBoardFile,
-  TeamBoardMessage,
   TeamBoardPost,
   TeamBoardSnapshot,
+  TrimmedNonEmptyString,
   type NodeId,
   type RunId,
   type TeamBoardPostInput,
@@ -64,9 +64,20 @@ import {
   type OpenPush,
 } from "./model.ts";
 
+const MAX_TOOL_POST_LENGTH = 480;
 const ToolPost = Schema.Struct({
   kind: Schema.Literals(["claim", "finding", "question", "done", "release", "decision"]),
-  text: TeamBoardMessage,
+  text: TrimmedNonEmptyString.check(
+    Schema.makeFilter(
+      (text: string) =>
+        text.length <= MAX_TOOL_POST_LENGTH ||
+        `Post text is ${text.length} characters. Limit is ${MAX_TOOL_POST_LENGTH}.`,
+      {
+        toJsonSchema: () => [{ maxLength: MAX_TOOL_POST_LENGTH }, true],
+        arbitraryConstraint: { maxLength: MAX_TOOL_POST_LENGTH },
+      },
+    ),
+  ),
   files: Schema.optionalKey(Schema.Array(Schema.String).check(Schema.isMaxLength(10))),
   to: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(48))),
   commit: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[a-f\d]{7,64}$/i))),
@@ -300,7 +311,7 @@ const make = Effect.gen(function* () {
   const ledgers = yield* Ref.make(new Map<ThreadId, Ledger>());
   const teams = new Map<string, Team>();
   const activeByLead = new Map<ThreadId, Set<Team>>();
-  const leadRuns = new Map<ThreadId, RunId>();
+  const leadRuns = new Map<ThreadId, { id: RunId; guided: boolean }>();
   const activeByMember = new Map<ThreadId, Team>();
   const terminalNoticeRuns = new Map<ThreadId, RunId>();
   const completionNotes = new Map<string, string>();
@@ -528,7 +539,6 @@ const make = Effect.gen(function* () {
       activeByLead.set(team.leadId, leadTeams);
     } else if (leadTeams.delete(team) && leadTeams.size === 0) {
       activeByLead.delete(team.leadId);
-      leadRuns.delete(team.leadId);
     }
     if (leadWasActive !== leadTeams.size > 0) changes.push(team.leadId);
     const live = new Set(activeMembers(team).map(({ threadId }) => threadId));
@@ -813,9 +823,7 @@ const make = Effect.gen(function* () {
       });
     if (holder.threadId === waiter.threadId)
       return yield* new TeamBoardError({ message: "Choose another sibling." });
-    const files = normalizePaths(request.files ?? []);
-    if (files === undefined)
-      return yield* new TeamBoardError({ message: "Use repository-relative paths." });
+    const files = yield* normalizePaths(request.files ?? []);
     const old = team.waits.filter(
       ({ waiter: id, on }) => id !== waiter.taskId || on !== holder.taskId,
     );
@@ -1292,11 +1300,7 @@ const make = Effect.gen(function* () {
     let write: TeamBoardPost | undefined;
     let claimFiles: ReadonlyArray<string> | undefined;
     if (requested !== undefined || user !== undefined) {
-      const files = normalizePaths(requested?.files ?? []);
-      if (files === undefined)
-        return yield* new TeamBoardError({
-          message: "Use up to ten short repository-relative paths or path#symbol values.",
-        });
+      const files = yield* normalizePaths(requested?.files ?? []);
       const kind = user === undefined ? requested!.kind : user.decision ? "decision" : "message";
       const parent =
         input.replyTo === undefined
@@ -1329,10 +1333,19 @@ const make = Effect.gen(function* () {
               claim.file === pathOf(claim.file) ? pathOf(file) === claim.file : claim.file === file,
             ),
           ))
-      )
+      ) {
+        const paths: string[] = [];
+        for (const { file } of own) {
+          if (jsonBytes([...paths, file]) > 420) break;
+          paths.push(file);
+        }
+        const remaining = own.length - paths.length;
+        const claims =
+          (paths.join(", ") || "none") + (remaining > 0 ? ` (+${remaining} more)` : "");
         return yield* new TeamBoardError({
-          message: "A subagent can pin a decision about files or symbols it currently claims.",
+          message: `Your claims: ${claims}. Use a claimed path in post.files or send post.kind="claim" with the desired post.files, then retry.`,
         });
+      }
       const blocked =
         kind === "claim"
           ? ledger.claims.flatMap((claim) => {
@@ -2237,6 +2250,14 @@ const make = Effect.gen(function* () {
           ...delivery,
           finish: (accepted) =>
             Effect.gen(function* () {
+              if (accepted) {
+                for (const { threadId, runId, leadGuidance } of delivery.notices) {
+                  const leadRun = leadRuns.get(threadId);
+                  if (!leadGuidance || leadRun?.id !== runId) continue;
+                  leadRun.guided = true;
+                  for (const team of activeByLead.get(threadId) ?? []) team.leadGuided = true;
+                }
+              }
               yield* delivery.finish(accepted);
               const destination = delivery.notices[0]?.threadId;
               if (destination !== undefined) {
@@ -2249,11 +2270,7 @@ const make = Effect.gen(function* () {
               }
               if (!accepted) return;
               yield* markDeliveredPosts(delivery.notices);
-              for (const { late, threadId, pushId, leadGuidance } of delivery.notices) {
-                if (leadGuidance) {
-                  for (const live of activeByLead.get(threadId) ?? [])
-                    if (live.cohort === pushId) live.leadGuided = true;
-                }
+              for (const { late, threadId, pushId } of delivery.notices) {
                 const team = teamFor(threadId);
                 if (
                   late !== undefined &&
@@ -2270,12 +2287,15 @@ const make = Effect.gen(function* () {
         };
   const noticeIsLive = (notice: TeamBoardNotice) => {
     if (terminalNoticeRuns.get(notice.threadId) === notice.runId) return false;
-    if (notice.leadGuidance)
+    if (notice.leadGuidance) {
+      const leadRun = leadRuns.get(notice.threadId);
       return (
         enabled(notice.threadId) &&
-        leadRuns.get(notice.threadId) === notice.runId &&
-        [...(activeByLead.get(notice.threadId) ?? [])].some((team) => team.cohort === notice.pushId)
+        leadRun?.id === notice.runId &&
+        !leadRun.guided &&
+        activeByLead.has(notice.threadId)
       );
+    }
     const team = activeByMember.get(notice.threadId);
     return (
       team !== undefined &&
@@ -2305,23 +2325,24 @@ const make = Effect.gen(function* () {
     needsLeadGuidance,
     queueLeadGuidance: (threadId, runId) =>
       Effect.suspend(() => {
-        if (!needsLeadGuidance(threadId)) return Effect.void;
-        leadRuns.set(threadId, runId);
-        return Effect.forEach(
-          activeByLead.get(threadId) ?? [],
-          (team) =>
-            team.leadGuided || mailbox.pendingLeadGuidance(threadId, runId, team.cohort)
-              ? Effect.void
-              : send(
-                  { threadId, runId },
-                  "The team board is open. Use team_board to read or post when needed.",
-                  { leadTeam: team },
-                ),
-          { discard: true },
-        );
+        const leadRun = leadRuns.get(threadId);
+        if (
+          !enabled(threadId) ||
+          (leadRun?.id === runId && leadRun.guided) ||
+          mailbox.pendingLeadGuidance(threadId, runId)
+        )
+          return Effect.void;
+        const team = [...(activeByLead.get(threadId) ?? [])].find((team) => !team.leadGuided);
+        if (team === undefined) return Effect.void;
+        leadRuns.set(threadId, { id: runId, guided: false });
+        return send(
+          { threadId, runId },
+          "The team board is open. Use team_board to read or post when needed.",
+          { leadTeam: team },
+        ).pipe(Effect.asVoid);
       }),
     endRunNotices: (threadId, runId) => {
-      if (leadRuns.get(threadId) === runId) leadRuns.delete(threadId);
+      if (leadRuns.get(threadId)?.id === runId) leadRuns.delete(threadId);
       if (
         activeByMember
           .get(threadId)

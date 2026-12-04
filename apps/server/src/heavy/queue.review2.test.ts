@@ -39,15 +39,6 @@ const cliEnv = (
   };
 };
 
-const isAlive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 describe("t3 heavy CLI review 2: no worse off than running the command directly", () => {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- process-boundary test is host-specific.
   it.skipIf(process.platform === "win32")(
@@ -77,8 +68,13 @@ describe("t3 heavy CLI review 2: no worse off than running the command directly"
         }),
       ]);
       clearTimeout(guard);
-      // Cleanup: this pid is the command this test started.
-      if (isAlive(commandPid)) process.kill(-commandPid, "SIGKILL");
+      if (outcome === "command still running") {
+        try {
+          process.kill(commandPid, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
       expect(outcome).toBe("command stopped");
     },
     60_000,

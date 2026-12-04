@@ -71,7 +71,7 @@ describe("monitors across a server restart", () => {
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-restart-" });
         const mark = path.join(baseDir, "ran-once");
         // Prints the same two lines every launch, and one more after the first.
-        const command = `printf 'line-a\\nline-b\\nnoise\\n'; if [ -f '${mark}' ]; then echo after-restart; fi; touch '${mark}'; sleep 600`;
+        const command = `printf 'line-a\\nline-b\\nnoise\\n'; printf 'line-stderr\\n' >&2; if [ -f '${mark}' ]; then printf 'after-restart\\nline-a\\n'; fi; touch '${mark}'; sleep 600`;
 
         const first = yield* serverRun(baseDir)((service) =>
           Effect.gen(function* () {
@@ -81,12 +81,19 @@ describe("monitors across a server restart", () => {
               ...(wakeOn === undefined ? {} : { wakeOn }),
             });
             const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
-            expect(event?.notification.detail).toBe(
-              wakeOn === undefined ? "line-a\nline-b\nnoise" : "line-a\nline-b",
+            expect(event?.notification.detail?.split("\n").sort()).toEqual(
+              wakeOn === undefined
+                ? ["line-a", "line-b", "noise"]
+                : ["line-a", "line-b", "line-stderr"],
             );
             const info = (yield* service.list(threadId))[0];
-            expect(info).toMatchObject({ monitorId, restartable: true });
-            return { monitorId, sequence: event!.sequence };
+            expect(info).toMatchObject({
+              monitorId,
+              restartable: true,
+              lastEventAt: expect.any(String),
+              lastEventSummary: `${info!.description}: ${event!.notification.detail!.split("\n").at(-1)}`,
+            });
+            return { monitorId, sequence: event!.sequence, summary: info!.lastEventSummary };
           }),
         );
         // The shutdown kept it in the private journal.
@@ -101,12 +108,12 @@ describe("monitors across a server restart", () => {
             // Until recovery runs, a waiting delegated task still counts it as open.
             expect(service.hasOpenWork(threadId)).toBe(true);
             expect(yield* service.list(threadId)).toMatchObject([
-              { monitorId: first.monitorId, state: "recovering", restartable: true },
+              { monitorId: first.monitorId, state: "recovering", lastEventSummary: first.summary },
             ]);
             yield* service.recover(() => Effect.succeed("ok"));
             const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
             expect(event?.monitorId).toBe(first.monitorId);
-            expect(event?.notification.detail).toBe("after-restart");
+            expect(event?.notification.detail).toBe("after-restart\nline-a");
             // New ids, so delivery never mistakes it for an event already handled.
             expect(event!.sequence).toBeGreaterThan(first.sequence);
             const [monitor] = yield* service.list(threadId);
@@ -147,7 +154,7 @@ describe("monitors across a server restart", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
-  it.live("tells the thread about a monitor the restart ended", () =>
+  it.live("replays a restart failure until delivery acknowledges it", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;
       const fs = yield* FileSystem.FileSystem;
@@ -157,7 +164,7 @@ describe("monitors across a server restart", () => {
       );
 
       const tracker = makeNeedsYouTracker();
-      yield* serverRun(baseDir)((service) =>
+      const failure = yield* serverRun(baseDir)((service) =>
         Effect.gen(function* () {
           yield* service
             .recover(() => Effect.succeed("ok"))
@@ -176,6 +183,17 @@ describe("monitors across a server restart", () => {
           ).toEqual([{ monitorId, description: "Wait for training" }]);
           expect(event?.notification.detail).toContain("restartable:true");
           expect(yield* service.list(threadId)).toEqual([]);
+          return event!;
+        }),
+      );
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          expect(service.hasOpenWork(threadId)).toBe(true);
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(event).toEqual(failure);
+          yield* service.acknowledge(failure);
+          expect(service.hasOpenWork(threadId)).toBe(false);
         }),
       );
       expect(yield* readJournal(baseDir)).toEqual([]);
@@ -292,6 +310,35 @@ describe("monitors across a server restart", () => {
         }),
       );
       expect(yield* readJournal(baseDir)).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("keeps a quiet monitor from waking twice across a restart", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-silence-" });
+      const marker = path.join(baseDir, "started");
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* start(service, {
+            command: `if [ -f '${marker}' ]; then sleep 0.2; else touch '${marker}'; sleep 600; fi`,
+            restartable: true,
+            silenceMs: 100,
+          });
+          const [quiet] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(quiet?.notification.summary).toContain("no output");
+          yield* service.acknowledge(quiet!);
+        }),
+      );
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [next] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(next?.notification.outcome).toBe("completed");
+        }),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 

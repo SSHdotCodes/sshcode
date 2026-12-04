@@ -78,6 +78,18 @@ export function sessionDeniesScope(
   return result._tag === "Failure" && isSessionRejection(result.cause);
 }
 
+/**
+ * True when the lookup failed and the host did not say no: the request did not get through,
+ * or the host could not answer it (an older host, asked inside an encrypted connection). The
+ * lookup retries by itself. Until it answers, nothing that needs a scope is enabled, so a
+ * client says so instead of looking read-only.
+ */
+export function sessionLookupFailed(
+  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
+): boolean {
+  return result._tag === "Failure" && !isSessionRejection(result.cause);
+}
+
 function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
   const error = Option.getOrNull(Cause.findErrorOption(cause));
   if (error instanceof RemoteEnvironmentAuthUndeclaredStatusError) {

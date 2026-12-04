@@ -33,6 +33,8 @@ import {
   loadCaller,
   peerSideOf,
   readCaller,
+  refuseOutsideLinkedTree,
+  refuseRestrictedCaller,
   resolveTaskThreadReference,
   unavailable,
 } from "./threadAccess.ts";
@@ -200,13 +202,15 @@ export const readsLinkedFolder = <P, A, E, R>(
 /**
  * Acts as the calling SSHCode thread (its subagents, preview tabs, devices,
  * worktree) while that thread's run is live. Only an agent running inside a
- * SSHCode thread has one.
+ * SSHCode thread has one. Passes the loaded caller so handlers need not re-read it.
  */
-export const actsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
+export const actsAsCaller = <P, A, E, R>(
+  handle: (params: P, caller: Caller) => Effect.Effect<A, E, R>,
+) =>
   declare((params: P) =>
     requireThreadCaller.pipe(
       Effect.flatMap(() => writingCaller),
-      Effect.flatMap(() => handle(params)),
+      Effect.flatMap((caller) => handle(params, caller)),
     ),
   );
 
@@ -218,6 +222,13 @@ export const controlsComputer = <P, A, E, R>(
     Effect.andThen(writingCaller),
     Effect.tap((caller) =>
       assertFullAccess(caller, "Native computer control requires full-access/default mode."),
+    ),
+    Effect.tap((caller) =>
+      refuseRestrictedCaller(
+        caller.threads,
+        caller.caller,
+        "Native computer control is not available in a linked chat.",
+      ),
     ),
     Effect.asVoid,
   );
@@ -297,6 +308,7 @@ export const writesThreads = <P, A, E, R>(
         const target = yield* caller.threads
           .getThreadShell(threadId)
           .pipe(Effect.mapError(unavailable));
+        yield* refuseOutsideLinkedTree(caller.threads, caller.caller, threadId, target);
         if (target !== null && target.deletedAt === null) {
           yield* assertTargetWithinLimits(caller.limits, target);
         }

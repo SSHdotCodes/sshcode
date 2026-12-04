@@ -184,12 +184,12 @@ export const ComposerCommandMenu = memo(function ComposerCommandMenu(props: {
             <p className="text-secondary-label text-xs">
               {props.isLoading
                 ? props.triggerKind === "skill"
-                  ? "Searching workspace skills..."
+                  ? "Searching workspace skills…"
                   : props.triggerKind === "pull-request"
-                    ? "Finding pull request..."
+                    ? "Finding pull request…"
                     : props.triggerKind === "chat"
-                      ? "Finding the chat you mean..."
-                      : "Searching workspace files..."
+                      ? "Finding the chat you mean…"
+                      : "Searching workspace files…"
                 : (props.emptyStateText ??
                   (props.triggerKind === "skill"
                     ? "No skills found. Try / to browse provider commands."

@@ -371,7 +371,7 @@ export const awaitClaudeAiConnectors = Effect.fnUntraced(function* (
  */
 export function spawnClaudeProcessGroup(
   options: ClaudeSpawnOptions,
-  onExit?: () => void,
+  onExit?: (signal: NodeJS.Signals | null) => void,
   throughEnv = false,
 ): ClaudeSpawnedProcess & Pick<NodeChildProcess.ChildProcess, "spawnargs"> {
   // A native cwd makes libuv wait for chdir and the PATH search, which a hung mount stalls
@@ -386,13 +386,13 @@ export function spawnClaudeProcessGroup(
     stdio: ["pipe", "pipe", "ignore"],
     detached: true,
   });
-  child.once("exit", () => {
+  child.once("exit", (_code, signal) => {
     try {
       signalProcessGroup(child.pid ?? 0, "SIGKILL");
     } catch {
       // The group is already empty.
     }
-    onExit?.();
+    onExit?.(signal);
   });
   return child;
 }
@@ -1046,7 +1046,10 @@ export const layerQueryRunner: Layer.Layer<
                 };
           const unit = launch?.unit;
           const stopScope =
-            unit === undefined ? undefined : () => void runFork(agentScope.stop(unit));
+            unit === undefined
+              ? undefined
+              : (signal: NodeJS.Signals | null) =>
+                  void runFork(agentScope.stop(unit, signal === "SIGKILL"));
           const spawnProcess =
             options.spawnClaudeCodeProcess ??
             ((spawnOptions: ClaudeSpawnOptions) => {
@@ -1894,7 +1897,13 @@ function normalizeClaudeResultText(text: string): string {
 function assistantTextFromSdkMessage(
   message: SDKMessage,
 ): { readonly nativeItemId: string; readonly text: string } | null {
-  if (message.type !== "assistant") {
+  // The root result reports CLI-generated API failures through the terminal error item.
+  if (
+    message.type !== "assistant" ||
+    (message.parent_tool_use_id === null &&
+      message.message.model === "<synthetic>" &&
+      message.error !== undefined)
+  ) {
     return null;
   }
   return {
@@ -3898,6 +3907,8 @@ interface ActiveClaudeProviderRetry {
   readonly retry: OrchestrationV2ProviderRetry;
   readonly failure: OrchestrationV2ProviderFailure;
   readonly startedAt: DateTime.Utc;
+  readonly lastAttemptAt: DateTime.Utc;
+  readonly expiryWatch: Fiber.Fiber<unknown>;
   readonly itemOrdinal: number;
 }
 
@@ -4906,9 +4917,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             updated.delete(context.providerTurnId);
             return [retry, updated] as const;
           });
-          if (providerRetry === undefined) {
-            return;
-          }
+          if (providerRetry === undefined) return;
+          yield* Fiber.interrupt(providerRetry.expiryWatch);
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CLAUDE_PROVIDER,
@@ -4951,12 +4961,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           );
         });
 
-        // A hung request can take many minutes per attempt, so the budget spans the
-        // whole retry window rather than counting attempts.
+        // The CLI bounds the number of attempts. Each retry restarts the silence timeout.
         const failExpiredProviderRetry = Effect.fn("ClaudeAdapterV2.failExpiredProviderRetry")(
-          function* (context: ActiveClaudeTurnContext, startedAt: DateTime.Utc) {
+          function* (context: ActiveClaudeTurnContext, attemptAt: DateTime.Utc) {
             const retry = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
-            if (retry?.startedAt !== startedAt) return;
+            if (retry?.lastAttemptAt !== attemptAt) return;
             yield* failStalledTurn(context, { ...retry.failure, retryable: false });
           },
         );
@@ -7230,6 +7239,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             updated.delete(input.context.providerTurnId);
             return [retry, updated] as const;
           });
+          if (providerRetry !== undefined) yield* Fiber.interrupt(providerRetry.expiryWatch);
           if (providerRetry !== undefined && input.status !== "failed") {
             yield* emitProviderEvent({
               type: "turn_item.updated",
@@ -8580,12 +8590,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (message.type === "system" && message.subtype === "api_retry") {
             const updatedAt = yield* DateTime.now;
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
-            if (previous === undefined) {
-              yield* failExpiredProviderRetry(context, updatedAt).pipe(
-                Effect.delay(PROVIDER_RETRY_BUDGET_MS),
-                Effect.forkIn(sessionScope),
-              );
-            }
             const retry: OrchestrationV2ProviderRetry = {
               attempt: Math.max(1, Math.trunc(message.attempt)),
               maxAttempts: Math.max(1, Math.trunc(message.max_retries)),
@@ -8595,10 +8599,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const itemOrdinal =
               previous?.itemOrdinal ??
               (yield* resolveItemOrdinal(context, `terminal-failure:${context.providerTurnId}`));
+            // Settling the turn can interrupt the timer after its failure handler has started.
+            const expiryWatch = yield* Effect.sleep(PROVIDER_RETRY_BUDGET_MS).pipe(
+              Effect.andThen(
+                failExpiredProviderRetry(context, updatedAt).pipe(Effect.forkIn(sessionScope)),
+              ),
+              Effect.forkIn(sessionScope),
+            );
+            if (previous !== undefined) yield* Fiber.interrupt(previous.expiryWatch);
             const state: ActiveClaudeProviderRetry = {
               retry,
               failure,
               startedAt: previous?.startedAt ?? updatedAt,
+              lastAttemptAt: updatedAt,
+              expiryWatch,
               itemOrdinal,
             };
             yield* Ref.update(providerRetries, (current) => {
@@ -11557,7 +11571,7 @@ const makeDefaultClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2.layer")(function* 
   return yield* makeClaudeAdapterV2({
     instanceId: CLAUDE_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CLAUDE_SETTINGS,
-    environment: hostEnvironment,
+    environment: yield* mergeProviderInstanceEnvironment(undefined, hostEnvironment),
     attachmentsDir: serverConfig.attachmentsDir,
     fileSystem,
     path,

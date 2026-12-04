@@ -2323,6 +2323,12 @@ export const WsSubscribeServerConfigRpc = Rpc.make(WS_METHODS.subscribeServerCon
         Schema.Struct({ instanceId: ProviderInstanceId, catalogDigest: TrimmedNonEmptyString }),
       ),
     ),
+    /**
+     * SHA-256 digest of the last `ServerConfig` snapshot this client holds. When it matches the
+     * server's current snapshot digest, the server sends a compact `snapshotUnchanged: true`
+     * snapshot frame instead of the full config payload.
+     */
+    knownConfigDigest: Schema.optional(TrimmedNonEmptyString),
   }),
   success: ServerConfigStreamWireEvent,
   error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),

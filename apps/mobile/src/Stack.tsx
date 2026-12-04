@@ -1,8 +1,3 @@
-import { NotesRouteScreen } from "./features/notes/NotesRouteScreen";
-import { OverviewSheet } from "./features/overview/OverviewSheet";
-import { PullRequestGuideStopScreen } from "./features/pull-requests/guide/PullRequestGuideScreen";
-import { PullRequestInlineCommentScreen } from "./features/pull-requests/PullRequestInlineCommentScreen";
-import { PullRequestDiscussionScreen } from "./features/pull-requests/PullRequestDiscussionScreen";
 import {
   createV5StackNavigator as createNativeStackNavigator,
   createV5SheetStackNavigator,
@@ -35,69 +30,21 @@ import { getCompactBrandHeaderOptions } from "./components/CompactBrandTitle";
 import { WorkspaceRootScreen } from "./features/workspace/WorkspaceRootScreen";
 import { AndroidWorkspaceTabsProvider } from "./features/workspace/AndroidWorkspaceTabsProvider";
 import {
-  PullRequestRouteScreen,
-  PullRequestFileRouteScreen,
-  PullRequestFilesRouteScreen,
-} from "./features/pull-requests/PullRequestRouteScreen";
-import { PullRequestReviewSheet } from "./features/pull-requests/PullRequestReviewSheet";
-import { PullRequestReviewersScreen } from "./features/pull-requests/PullRequestReviewersScreen";
-import {
   RenderErrorBoundary,
   RenderFailureView,
   type RenderFailureProps,
 } from "./components/RenderErrorBoundary";
-import { ArchivedThreadsRouteScreen } from "./features/archive/ArchivedThreadsRouteScreen";
 import { useAgentNotificationNavigation } from "./features/agent-awareness/notificationNavigation";
-import { ConnectOnboardingRouteScreen } from "./features/cloud/ConnectOnboardingRouteScreen";
 import { useConnectOnboardingNavigation } from "./features/cloud/connectOnboardingNavigation";
-import { AttachmentFileScreen } from "./features/files/AttachmentFileScreen";
-import { ThreadFilesTreeScreen, ThreadFileScreen } from "./features/files/ThreadFilesRouteScreen";
 import { AdaptiveWorkspaceLayout } from "./features/layout/AdaptiveWorkspaceLayout";
 import { selectedPullRequestKey } from "./features/pull-requests/pullRequestSelection";
 import {
   HardwareKeyboardCommandOverlay,
   HardwareKeyboardCommandProvider,
 } from "./features/keyboard/HardwareKeyboardCommandProvider";
-import { ReviewCommentComposerSheet } from "./features/review/ReviewCommentComposerSheet";
-import { ReviewSheet } from "./features/review/ReviewSheet";
-import { ThreadTerminalRouteScreen } from "./features/terminal/ThreadTerminalRouteScreen";
-
-import { GitBranchesSheet } from "./features/threads/git/GitBranchesSheet";
-import { GitCommitSheet } from "./features/threads/git/GitCommitSheet";
-import { GitConfirmSheet } from "./features/threads/git/GitConfirmSheet";
-import { GitOverviewSheet } from "./features/threads/git/GitOverviewSheet";
-import { ThreadAgentsSheet } from "./features/threads/ThreadAgentsSheet";
-import { ThreadProgressSheet } from "./features/threads/ThreadProgressSheet";
-import { ThreadTeamBoardSheet } from "./features/threads/ThreadTeamBoardSheet";
-import { TerminalSessionRouteScreen } from "./features/terminalSessions/TerminalSessionRouteScreen";
-import { ThreadSideChatSheet } from "./features/threads/ThreadSideChatSheet";
-import { ThreadQueueSheet } from "./features/threads/ThreadQueueControl";
-import { ThreadRouteScreen } from "./features/threads/ThreadRouteScreen";
-import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
-import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
-import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
-import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
-import { AddProjectLocalRoute } from "./features/projects/AddProjectLocalRoute";
-import { AddProjectNewRoute } from "./features/projects/AddProjectNewRoute";
-import { AddProjectRepositoryRoute } from "./features/projects/AddProjectRepositoryRoute";
-import { AddProjectSourceRoute } from "./features/projects/AddProjectSourceRoute";
-import { NewTaskDraftRouteScreen } from "./features/threads/NewTaskDraftRouteScreen";
-import {
-  NewTaskBranchPickerRouteScreen,
-  NewTaskEnvironmentPickerRouteScreen,
-} from "./features/threads/NewTaskContextPickerScreens";
-import {
-  ExistingThreadSettingsRouteProvider,
-  ExistingThreadSettingsRouteScreen,
-  NewTaskThreadSettingsRouteScreen,
-} from "./features/threads/ThreadSettingsSheet";
+import { ExistingThreadSettingsRouteProvider } from "./features/threads/existing-thread-settings-context";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
-import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
-
 import { ScheduledTaskEditorProvider } from "./features/settings/scheduled-task-editor";
-
-import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
-
 import { SettingsEnvironmentFilterProvider } from "./features/settings/settings-environment-filter";
 import { ShowcaseCaptureCoordinator } from "./features/showcase/ShowcaseCaptureCoordinator";
 import {
@@ -122,6 +69,269 @@ import { useComposerAttachmentUploadWorker } from "./state/composer-attachment-u
 import { deferredScreen } from "./lib/deferred-screen";
 
 // Keep secondary screens out of the first chat list's module evaluation path.
+const NotesRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/notes/NotesRouteScreen") as typeof import("./features/notes/NotesRouteScreen")
+    ).NotesRouteScreen,
+);
+const OverviewSheet = deferredScreen(
+  () =>
+    (
+      require("./features/overview/OverviewSheet") as typeof import("./features/overview/OverviewSheet")
+    ).OverviewSheet,
+);
+const PullRequestGuideStopScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/guide/PullRequestGuideScreen") as typeof import("./features/pull-requests/guide/PullRequestGuideScreen")
+    ).PullRequestGuideStopScreen,
+);
+const PullRequestInlineCommentScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestInlineCommentScreen") as typeof import("./features/pull-requests/PullRequestInlineCommentScreen")
+    ).PullRequestInlineCommentScreen,
+);
+const PullRequestDiscussionScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestDiscussionScreen") as typeof import("./features/pull-requests/PullRequestDiscussionScreen")
+    ).PullRequestDiscussionScreen,
+);
+const PullRequestRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestRouteScreen") as typeof import("./features/pull-requests/PullRequestRouteScreen")
+    ).PullRequestRouteScreen,
+);
+const PullRequestFileRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestRouteScreen") as typeof import("./features/pull-requests/PullRequestRouteScreen")
+    ).PullRequestFileRouteScreen,
+);
+const PullRequestFilesRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestRouteScreen") as typeof import("./features/pull-requests/PullRequestRouteScreen")
+    ).PullRequestFilesRouteScreen,
+);
+const PullRequestReviewSheet = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestReviewSheet") as typeof import("./features/pull-requests/PullRequestReviewSheet")
+    ).PullRequestReviewSheet,
+);
+const PullRequestReviewersScreen = deferredScreen(
+  () =>
+    (
+      require("./features/pull-requests/PullRequestReviewersScreen") as typeof import("./features/pull-requests/PullRequestReviewersScreen")
+    ).PullRequestReviewersScreen,
+);
+const ArchivedThreadsRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/archive/ArchivedThreadsRouteScreen") as typeof import("./features/archive/ArchivedThreadsRouteScreen")
+    ).ArchivedThreadsRouteScreen,
+);
+const ConnectOnboardingRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/cloud/ConnectOnboardingRouteScreen") as typeof import("./features/cloud/ConnectOnboardingRouteScreen")
+    ).ConnectOnboardingRouteScreen,
+);
+const AttachmentFileScreen = deferredScreen(
+  () =>
+    (
+      require("./features/files/AttachmentFileScreen") as typeof import("./features/files/AttachmentFileScreen")
+    ).AttachmentFileScreen,
+);
+const ThreadFilesTreeScreen = deferredScreen(
+  () =>
+    (
+      require("./features/files/ThreadFilesRouteScreen") as typeof import("./features/files/ThreadFilesRouteScreen")
+    ).ThreadFilesTreeScreen,
+);
+const ThreadFileScreen = deferredScreen(
+  () =>
+    (
+      require("./features/files/ThreadFilesRouteScreen") as typeof import("./features/files/ThreadFilesRouteScreen")
+    ).ThreadFileScreen,
+);
+const ReviewCommentComposerSheet = deferredScreen(
+  () =>
+    (
+      require("./features/review/ReviewCommentComposerSheet") as typeof import("./features/review/ReviewCommentComposerSheet")
+    ).ReviewCommentComposerSheet,
+);
+const ReviewSheet = deferredScreen(
+  () =>
+    (require("./features/review/ReviewSheet") as typeof import("./features/review/ReviewSheet"))
+      .ReviewSheet,
+);
+const ThreadTerminalRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/terminal/ThreadTerminalRouteScreen") as typeof import("./features/terminal/ThreadTerminalRouteScreen")
+    ).ThreadTerminalRouteScreen,
+);
+const GitBranchesSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/git/GitBranchesSheet") as typeof import("./features/threads/git/GitBranchesSheet")
+    ).GitBranchesSheet,
+);
+const GitCommitSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/git/GitCommitSheet") as typeof import("./features/threads/git/GitCommitSheet")
+    ).GitCommitSheet,
+);
+const GitConfirmSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/git/GitConfirmSheet") as typeof import("./features/threads/git/GitConfirmSheet")
+    ).GitConfirmSheet,
+);
+const GitOverviewSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/git/GitOverviewSheet") as typeof import("./features/threads/git/GitOverviewSheet")
+    ).GitOverviewSheet,
+);
+const ThreadAgentsSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadAgentsSheet") as typeof import("./features/threads/ThreadAgentsSheet")
+    ).ThreadAgentsSheet,
+);
+const ThreadProgressSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadProgressSheet") as typeof import("./features/threads/ThreadProgressSheet")
+    ).ThreadProgressSheet,
+);
+const ThreadTeamBoardSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadTeamBoardSheet") as typeof import("./features/threads/ThreadTeamBoardSheet")
+    ).ThreadTeamBoardSheet,
+);
+const TerminalSessionRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/terminalSessions/TerminalSessionRouteScreen") as typeof import("./features/terminalSessions/TerminalSessionRouteScreen")
+    ).TerminalSessionRouteScreen,
+);
+const ThreadSideChatSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadSideChatSheet") as typeof import("./features/threads/ThreadSideChatSheet")
+    ).ThreadSideChatSheet,
+);
+const ThreadQueueSheet = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadQueueControl") as typeof import("./features/threads/ThreadQueueControl")
+    ).ThreadQueueSheet,
+);
+const ThreadRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadRouteScreen") as typeof import("./features/threads/ThreadRouteScreen")
+    ).ThreadRouteScreen,
+);
+const McpAppFullscreenScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/McpAppFullscreenScreen") as typeof import("./features/threads/McpAppFullscreenScreen")
+    ).McpAppFullscreenScreen,
+);
+const ConnectionsRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/connection/ConnectionsRouteScreen") as typeof import("./features/connection/ConnectionsRouteScreen")
+    ).ConnectionsRouteScreen,
+);
+const ConnectionsNewRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/connection/ConnectionsNewRouteScreen") as typeof import("./features/connection/ConnectionsNewRouteScreen")
+    ).ConnectionsNewRouteScreen,
+);
+const AddProjectDestinationRoute = deferredScreen(
+  () =>
+    (
+      require("./features/projects/AddProjectDestinationRoute") as typeof import("./features/projects/AddProjectDestinationRoute")
+    ).AddProjectDestinationRoute,
+);
+const AddProjectLocalRoute = deferredScreen(
+  () =>
+    (
+      require("./features/projects/AddProjectLocalRoute") as typeof import("./features/projects/AddProjectLocalRoute")
+    ).AddProjectLocalRoute,
+);
+const AddProjectNewRoute = deferredScreen(
+  () =>
+    (
+      require("./features/projects/AddProjectNewRoute") as typeof import("./features/projects/AddProjectNewRoute")
+    ).AddProjectNewRoute,
+);
+const AddProjectRepositoryRoute = deferredScreen(
+  () =>
+    (
+      require("./features/projects/AddProjectRepositoryRoute") as typeof import("./features/projects/AddProjectRepositoryRoute")
+    ).AddProjectRepositoryRoute,
+);
+const AddProjectSourceRoute = deferredScreen(
+  () =>
+    (
+      require("./features/projects/AddProjectSourceRoute") as typeof import("./features/projects/AddProjectSourceRoute")
+    ).AddProjectSourceRoute,
+);
+const NewTaskDraftRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/NewTaskDraftRouteScreen") as typeof import("./features/threads/NewTaskDraftRouteScreen")
+    ).NewTaskDraftRouteScreen,
+);
+const NewTaskBranchPickerRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/NewTaskContextPickerScreens") as typeof import("./features/threads/NewTaskContextPickerScreens")
+    ).NewTaskBranchPickerRouteScreen,
+);
+const NewTaskEnvironmentPickerRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/NewTaskContextPickerScreens") as typeof import("./features/threads/NewTaskContextPickerScreens")
+    ).NewTaskEnvironmentPickerRouteScreen,
+);
+const ExistingThreadSettingsRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadSettingsSheet") as typeof import("./features/threads/ThreadSettingsSheet")
+    ).ExistingThreadSettingsRouteScreen,
+);
+const NewTaskThreadSettingsRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/ThreadSettingsSheet") as typeof import("./features/threads/ThreadSettingsSheet")
+    ).NewTaskThreadSettingsRouteScreen,
+);
+const NewTaskRouteScreen = deferredScreen(
+  () =>
+    (
+      require("./features/threads/NewTaskRouteScreen") as typeof import("./features/threads/NewTaskRouteScreen")
+    ).NewTaskRouteScreen,
+);
+const UsageLimitAccountScreen = deferredScreen(
+  () =>
+    (
+      require("./features/usage/UsageLimitsPooled") as typeof import("./features/usage/UsageLimitsPooled")
+    ).UsageLimitAccountScreen,
+);
 const DevicePreviewRouteScreen = deferredScreen(
   () =>
     (

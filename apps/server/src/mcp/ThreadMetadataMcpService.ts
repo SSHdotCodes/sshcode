@@ -18,7 +18,12 @@ import * as Layer from "effect/Layer";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
-import { dispatchFailure, resolveTaskThreadReference } from "./threadAccess.ts";
+import {
+  dispatchFailure,
+  refuseLinkedSubagentPeer,
+  refuseOutsideLinkedTree,
+  resolveTaskThreadReference,
+} from "./threadAccess.ts";
 
 export class ThreadMetadataMcpService extends Context.Service<
   ThreadMetadataMcpService,
@@ -199,6 +204,24 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
+    if (scope.thread !== undefined && threadId !== scope.thread.threadId) {
+      const callerThreadId = scope.thread.threadId;
+      const caller = yield* threadManagement
+        .getThreadShell(callerThreadId)
+        .pipe(
+          Effect.mapError((error) =>
+            failure(
+              "orchestration_error",
+              `Unable to locate calling thread ${callerThreadId}: ${errorMessage(error)}`,
+            ),
+          ),
+        );
+      if (caller === null || caller.deletedAt !== null) {
+        return yield* failure("thread_not_found", "The calling thread was not found.");
+      }
+      yield* refuseLinkedSubagentPeer(threadManagement, caller, threadId);
+      yield* refuseOutsideLinkedTree(threadManagement, caller, threadId, shell);
+    }
     if (shell === null || shell.deletedAt !== null) {
       return yield* failure("thread_not_found", `Thread ${threadId} was not found.`);
     }

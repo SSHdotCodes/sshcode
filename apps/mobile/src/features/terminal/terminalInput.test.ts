@@ -30,6 +30,12 @@ describe("applyCtrlModifier", () => {
 });
 
 describe("resolveModifiedTerminalInput", () => {
+  it("sends NUL for ctrl+space like a desktop terminal", () => {
+    expect(
+      resolveModifiedTerminalInput({ data: " ", modifier: "ctrl", hostPlatform: "linux" }),
+    ).toEqual({ kind: "write", data: byte(0x00) });
+  });
+
   it("pastes on ctrl+v for windows, linux, and unknown hosts", () => {
     for (const hostPlatform of ["windows", "linux", "unknown"] as const) {
       expect(resolveModifiedTerminalInput({ data: "v", modifier: "ctrl", hostPlatform })).toEqual({

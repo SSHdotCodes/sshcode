@@ -82,7 +82,9 @@ import { deferMcpCatalogFor, layerDeferredMcpDispatcher } from "./DeferredMcpCat
 import * as DeviceService from "../device/DeviceService.ts";
 import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
+import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpLiveNotifications from "./McpLiveNotifications.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -125,8 +127,10 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
+import { requestOriginUrl } from "../requestOriginUrl.ts";
 import { registerMcpHttp } from "../http/routeRegistry.ts";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
+import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
 import * as BotHandlers from "./toolkits/bots/handlers.ts";
 import { BotToolkit } from "./toolkits/bots/tools.ts";
@@ -134,8 +138,8 @@ import { guardBotToolCall, setShowCardAvailable } from "../bots/botsRuntime.ts";
 import { registerListedAgentTools } from "./listedAgentTools.ts";
 
 /** Where an MCP client discovers how to sign in (RFC 9728), at this request's own origin. */
-const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
-  HttpServerRequest.toURL(request).pipe(
+export const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
+  requestOriginUrl(request).pipe(
     Option.map((url) => `${url.origin}/.well-known/oauth-protected-resource/mcp`),
   );
 
@@ -240,6 +244,7 @@ export const agentToolsListRewrite = (
   scope: McpInvocationContext.McpInvocationScope,
   chatControls: Pick<ChatControls.ChatControls["Service"], "subagentsEnabled">,
   board?: Pick<TeamBoard.TeamBoard["Service"], "toolListed" | "isSubagent">,
+  linkFilesListed?: ThreadLinkFiles.ThreadLinkFiles["Service"]["toolListed"],
 ) => {
   const lowTokens = current.agentBehavior.tokens === "low";
   const instanceId = scope.thread?.providerInstanceId;
@@ -252,6 +257,7 @@ export const agentToolsListRewrite = (
     scope,
     chatControls,
     board?.toolListed,
+    linkFilesListed,
   );
   const child = scope.thread !== undefined && board?.isSubagent(scope.thread.threadId) === true;
   // Settings' grading switch: off removes the `grades` input, so it costs nothing.
@@ -289,6 +295,7 @@ export const agentToolsListRewrite = (
 const filterToolsListResponse = (
   response: HttpServerResponse.HttpServerResponse,
   scope: McpInvocationContext.McpInvocationScope,
+  live: McpLiveNotifications.McpLiveNotifications["Service"],
 ) =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
@@ -304,18 +311,49 @@ const filterToolsListResponse = (
       });
     }
     const board = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
+    const files = Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles),
+    );
     const chatControls = Option.getOrElse(
       yield* Effect.serviceOption(ChatControls.ChatControls),
       () => ChatControls.make().store,
     );
+    const refreshes = refreshesLinkFilesCatalog(
+      current.providerInstances,
+      scope.thread?.providerInstanceId,
+    );
+    const sessionId = request.headers["mcp-session-id"];
+    const snapshot = sessionId === undefined ? undefined : live.linkFilesCatalog(sessionId, scope);
+    const providerCatalog = scope.linkFilesCatalog;
     const { visible, transform, catalogTransform } = agentToolsListRewrite(
       current,
       scope,
       chatControls,
       board,
+      (threadId) =>
+        (refreshes || (snapshot !== undefined && snapshot.inFirstList !== false)) &&
+        files?.toolListed(threadId) === true,
     );
+    // Start with the usable links at the first successful list. A harness that
+    // caches that catalog cannot acquire the tool later in the same session.
+    const observeCatalog =
+      refreshes || snapshot === undefined || providerCatalog === undefined
+        ? catalogTransform
+        : (tools: ReadonlyArray<unknown>) => {
+            const listed = tools.some(
+              (tool) =>
+                typeof tool === "object" &&
+                tool !== null &&
+                "name" in tool &&
+                tool.name === LINK_FILES_TOOL,
+            );
+            snapshot.inFirstList ??= listed;
+            snapshot.inLastList = listed;
+            providerCatalog.latest = snapshot;
+            return catalogTransform?.(tools) ?? tools;
+          };
     const rewrite = (text: string) =>
-      rewriteToolsListBody(text, ids, visible, transform, catalogTransform);
+      rewriteToolsListBody(text, ids, visible, transform, observeCatalog);
     const body = response.body;
     if (body._tag === "Uint8Array") {
       const text = body.text ?? new TextDecoder().decode(body.body);
@@ -499,7 +537,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
           }
         }
         const board = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
-        return yield* filterToolsListResponse(response, invocation).pipe(
+        return yield* filterToolsListResponse(response, invocation, live).pipe(
           Effect.flatMap((filtered) =>
             attachBoardToolResults(filtered, invocation, board, boardReads),
           ),
@@ -1204,6 +1242,7 @@ const layerProgressToolkit = toolkitRegistration(ProgressToolkit, ProgressHandle
 );
 
 const layerOrchestratorMcpService = OrchestratorMcpService.layer.pipe(
+  Layer.provide(OrchestratorMcpService.layerThreadCompletionWatchStore),
   Layer.provide(LocalFiles.layer),
 );
 
@@ -1391,6 +1430,13 @@ const layerAgentToolListNotifications = Layer.effectDiscard(
     const board = yield* Effect.serviceOption(TeamBoard.TeamBoard);
     if (Option.isSome(board)) {
       yield* board.value.toolListChanges.pipe(
+        Stream.runForEach(live.publishToolsListChangedFor),
+        Effect.forkScoped,
+      );
+    }
+    const files = yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles);
+    if (Option.isSome(files)) {
+      yield* files.value.toolListChanges.pipe(
         Stream.runForEach(live.publishToolsListChangedFor),
         Effect.forkScoped,
       );

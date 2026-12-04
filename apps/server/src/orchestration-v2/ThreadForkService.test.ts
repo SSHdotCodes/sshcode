@@ -1,6 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import {
   ContextTransferId,
+  CommandId,
+  EnvironmentId,
   MessageId,
   type ModelSelection,
   type OrchestrationV2AppThread,
@@ -58,6 +60,7 @@ function makeSourceThread(): OrchestrationV2AppThread {
     lastVisitedAt: null,
     snoozedUntil,
     snoozedAt,
+    accountTipDismissed: true,
     deletedAt: null,
   };
 }
@@ -83,9 +86,12 @@ function makeSourceRun(status: OrchestrationV2Run["status"]): OrchestrationV2Run
   };
 }
 
-function makeSourceProjection(sourceRun: OrchestrationV2Run): OrchestrationV2ThreadProjection {
+function makeSourceProjection(
+  sourceRun: OrchestrationV2Run,
+  thread: OrchestrationV2AppThread,
+): OrchestrationV2ThreadProjection {
   return {
-    thread: makeSourceThread(),
+    thread,
     runs: [sourceRun],
     attempts: [],
     nodes: [],
@@ -106,11 +112,11 @@ function makeSourceProjection(sourceRun: OrchestrationV2Run): OrchestrationV2Thr
   };
 }
 
-const planFork = (sourceRun: OrchestrationV2Run) =>
+const planFork = (sourceRun: OrchestrationV2Run, sourceThread = makeSourceThread()) =>
   Effect.gen(function* () {
     const service = yield* ThreadForkService.ThreadForkServiceV2;
     return yield* service.plan({
-      sourceProjection: makeSourceProjection(sourceRun),
+      sourceProjection: makeSourceProjection(sourceRun, sourceThread),
       sourceRun,
       sourceProviderThread: undefined,
       canonicalSourcePoint: {
@@ -147,6 +153,7 @@ it.effect("keeps a fork awake when its source thread is snoozed", () =>
 
     assert.isNull(result.targetThread.snoozedUntil);
     assert.isNull(result.targetThread.snoozedAt);
+    assert.isUndefined(result.targetThread.accountTipDismissed);
     assert.equal(result.targetThread.projectId, sourceThread.projectId);
     assert.equal(result.targetThread.providerInstanceId, sourceThread.providerInstanceId);
     assert.deepEqual(result.targetThread.modelSelection, sourceThread.modelSelection);
@@ -176,6 +183,31 @@ it.effect("forks from a usage-limited failed run", () =>
       threadId: sourceThreadId,
       runId: sourceRunId,
     });
+  }),
+);
+
+it.effect("creates a fork without the source's move metadata", () =>
+  Effect.gen(function* () {
+    const environmentId = EnvironmentId.make("mac");
+    const movedAt = DateTime.formatIso(snoozedAt);
+    const { targetThread } = yield* planFork(makeSourceRun("completed"), {
+      ...makeSourceThread(),
+      historyOrigin: "v1_import",
+      movedFrom: {
+        environmentId,
+        threadId: ThreadId.make("original-chat"),
+        label: "Mac",
+        movedAt,
+        estimatedContextTokens: 40_000,
+      },
+      movedTo: { environmentId, threadId: ThreadId.make("returned-chat"), movedAt },
+      moveImport: { commandId: CommandId.make("import"), total: 1, received: 1 },
+    });
+
+    assert.isUndefined(targetThread.movedFrom);
+    assert.isUndefined(targetThread.movedTo);
+    assert.isUndefined(targetThread.moveImport);
+    assert.isUndefined(targetThread.historyOrigin);
   }),
 );
 

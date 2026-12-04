@@ -89,3 +89,24 @@ it.effect(
       }
     }),
 );
+
+it.effect("catalogs stay with their provider when Schema trims a legacy id", () =>
+  Effect.gen(function* () {
+    const config = cachedConfigFixture(2, 2);
+    const encoded = yield* encodeLegacy({ schemaVersion: 1, environmentId: "review", config });
+    const [first, second] = encoded.config.providers;
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      environmentId: "review",
+      config: {
+        ...encoded.config,
+        providers: [first, { ...second, instanceId: ` ${first!.instanceId} `, skills: [] }],
+      },
+    });
+    const canonical = yield* legacyDecode(raw);
+    expect(canonical.config.providers.map((provider) => provider.skills.length)).toEqual([30, 0]);
+    expect((yield* decodeStoredServerConfig(raw)).config.providers).toEqual(
+      canonical.config.providers,
+    );
+  }),
+);

@@ -32,7 +32,7 @@ import { useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
 import { usePullRequestChecksRefresh } from "~/hooks/usePullRequestChecksRefresh";
 import { cn } from "~/lib/utils";
-import { useServerConfigs } from "~/state/entities";
+import { useServerConfig } from "~/state/entities";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
 
@@ -108,9 +108,8 @@ export function ThreadDetailsPrRow({
   /** Set while the server watches this pull request for the thread; stops the watch. */
   onStopWatching?: (() => void) | undefined;
 }) {
-  const serverConfigs = useServerConfigs();
-  const supportsPullRequests =
-    serverConfigs.get(environmentId)?.environment.capabilities.pullRequests === true;
+  const serverConfig = useServerConfig(environmentId);
+  const supportsPullRequests = serverConfig?.environment.capabilities.pullRequests === true;
   const repository = sourceControlRepositorySelector(project?.repositoryIdentity);
   const reference: PullRequestRef | null =
     supportsPullRequests && project !== null
@@ -128,8 +127,7 @@ export function ThreadDetailsPrRow({
           input: { ...reference, allowStale: false },
         }),
   );
-  const supportsChecks =
-    serverConfigs.get(environmentId)?.environment.capabilities.pullRequestChecks === true;
+  const supportsChecks = serverConfig?.environment.capabilities.pullRequestChecks === true;
   const checksQuery = useEnvironmentQuery(
     supportsChecks && reference !== null && detailQuery.data !== null
       ? pullRequestEnvironment.checks({ environmentId, input: reference })
@@ -307,7 +305,7 @@ export function ThreadDetailsPrRow({
     rowAction === "resolve"
       ? {
           label: "Resolve",
-          pendingLabel: "Preparing...",
+          pendingLabel: "Preparing…",
           pending: handoff === "conflicts",
           destructive: true,
           suffix: <ArrowUpRightIcon aria-hidden className="size-3 shrink-0" />,
@@ -317,7 +315,7 @@ export function ThreadDetailsPrRow({
       : rowAction === "ready"
         ? {
             label: "Ready",
-            pendingLabel: "Marking...",
+            pendingLabel: "Marking…",
             pending: actionPending,
             destructive: false,
             suffix: null,
@@ -327,7 +325,7 @@ export function ThreadDetailsPrRow({
         : rowAction === "fix"
           ? {
               label: "Fix",
-              pendingLabel: "Preparing...",
+              pendingLabel: "Preparing…",
               pending: handoff === "findings",
               destructive: true,
               suffix: <ArrowUpRightIcon aria-hidden className="size-3 shrink-0" />,
@@ -337,7 +335,7 @@ export function ThreadDetailsPrRow({
           : rowAction === "merge"
             ? {
                 label: "Merge",
-                pendingLabel: "Merging...",
+                pendingLabel: "Merging…",
                 pending: actionPending,
                 destructive: false,
                 suffix: null,

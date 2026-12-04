@@ -1044,9 +1044,10 @@ export function createServerEnvironmentAtoms<R, E>(
           .filter((category) => category.entries.length > 0)
           .map((category) => category.id)
           .sort(),
+        // The version too: OpenCode and Pi send different tool lists across versions.
         providers
           .filter((provider) => provider.enabled)
-          .map((provider) => `${provider.driver}:${provider.instanceId}`)
+          .map((provider) => `${provider.driver}:${provider.instanceId}:${provider.version ?? ""}`)
           .sort(),
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:agent-token-cost-settings:${environmentId}`)),
@@ -1371,6 +1372,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:thread-usage",
       tag: WS_METHODS.serverGetThreadUsage,
       staleTimeMs: 60_000,
+      revalidateOnReconnect: "stale",
       // Matches how long the server keeps one corpus: asking sooner only repeats it.
       refreshIntervalMs: 180_000,
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
@@ -1380,6 +1382,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:agent-token-cost",
       tag: WS_METHODS.serverGetAgentTokenCost,
       staleTimeMs: 10 * 60_000,
+      revalidateOnReconnect: "stale",
       refreshTrigger: ({ environmentId }) => agentTokenCostSettingsAtom(environmentId),
     }),
     /** Overview's "Needs you" list; the view refreshes it when its chats' waiting state changes. */
@@ -1394,6 +1397,7 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:usage-summary",
       tag: WS_METHODS.serverGetUsageSummary,
       staleTimeMs: 60_000,
+      revalidateOnReconnect: "stale",
       refreshTrigger: ({ environmentId }) => usageScanSettingsAtom(environmentId),
       execute: (input, emit) =>
         request(WS_METHODS.serverGetUsageSummary, input).pipe(

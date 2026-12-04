@@ -1706,6 +1706,39 @@
       }
     },
     {
+      "id": "gpt-6-sol",
+      "label": "GPT-6 Sol",
+      "vendor": "OpenAI",
+      "outputTokensPerTask": {
+        "value": 53889.684733312584,
+        "variant": "GPT-6 Sol (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+        "asOf": "2026-12-03"
+      },
+      "outputTokensPerSecond": {
+        "value": 116.100251158897,
+        "variant": "GPT-6 Sol (Max); AA headline output speed; OpenAI",
+        "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+        "asOf": "2026-12-03"
+      },
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 53889.684733312584,
+            "variant": "GPT-6 Sol (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+            "asOf": "2026-12-03"
+          },
+          "outputTokensPerSecond": {
+            "value": 116.100251158897,
+            "variant": "GPT-6 Sol (Max); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+            "asOf": "2026-12-03"
+          }
+        }
+      }
+    },
+    {
       "id": "gpt-6-astra",
       "label": "GPT-6 Astra",
       "vendor": "OpenAI",
@@ -3087,8 +3120,20 @@
           "fastOutputTokensPerSecond": null,
           "fastTimeToFirstTokenSeconds": null,
           "ultrafastOutputTokensPerSecond": null,
-          "ultrafastTimeToFirstTokenSeconds": null
+          "ultrafastTimeToFirstTokenSeconds": null,
+          "outputTokensPerTask": {
+            "value": 147911.43028862902,
+            "variant": "Qwen3.8-Flash-Next; AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-flash-next",
+            "asOf": "2026-12-01"
+          }
         }
+      },
+      "outputTokensPerTask": {
+        "value": 147911.43028862902,
+        "variant": "Qwen3.8-Flash-Next; AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/qwen3-8-flash-next",
+        "asOf": "2026-12-01"
       }
     },
     {
@@ -4366,6 +4411,415 @@
         "url": "https://artificialanalysis.ai/models/gemini-4-neon-high",
         "asOf": "2026-11-20"
       }
+    },
+    {
+      "id": "claude-opus-5",
+      "label": "Claude Opus 5",
+      "vendor": "Anthropic",
+      "outputTokensPerTask": {
+        "value": 118068.18538214547,
+        "variant": "Claude Opus 5 (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/claude-opus-5",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 80.4228626570661,
+        "variant": "Claude Opus 5 (Max); AA headline output speed; Anthropic",
+        "url": "https://artificialanalysis.ai/models/claude-opus-5",
+        "asOf": "2026-12-01"
+      },
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 118068.18538214547,
+            "variant": "Claude Opus 5 (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 80.4228626570661,
+            "variant": "Claude Opus 5 (Max); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5",
+            "asOf": "2026-12-01"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerSecond": {
+            "value": 79.5250813240404,
+            "variant": "Claude Opus 5 (Xhigh); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5-xhigh",
+            "asOf": "2026-12-01"
+          }
+        },
+        "high": {
+          "outputTokensPerSecond": {
+            "value": 79.3517991795951,
+            "variant": "Claude Opus 5 (High); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5-high",
+            "asOf": "2026-12-01"
+          }
+        },
+        "medium": {
+          "outputTokensPerSecond": {
+            "value": 78.4976432569979,
+            "variant": "Claude Opus 5 (Medium); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5-medium",
+            "asOf": "2026-12-01"
+          }
+        },
+        "low": {
+          "outputTokensPerSecond": {
+            "value": 77.3081036221001,
+            "variant": "Claude Opus 5 (Low); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-opus-5-low",
+            "asOf": "2026-12-01"
+          }
+        }
+      }
+    },
+    {
+      "id": "claude-fable-5-1",
+      "label": "Claude Fable 5.1",
+      "vendor": "Anthropic",
+      "outputTokensPerTask": {
+        "value": 117940.93797164326,
+        "variant": "Claude Fable 5.1 (Max, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/claude-fable-5-1",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 87.9830893609983,
+        "variant": "Claude Fable 5.1 (Max, Default Fallback); AA headline output speed; Anthropic",
+        "url": "https://artificialanalysis.ai/models/claude-fable-5-1",
+        "asOf": "2026-12-01"
+      },
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 117940.93797164326,
+            "variant": "Claude Fable 5.1 (Max, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 87.9830893609983,
+            "variant": "Claude Fable 5.1 (Max, Default Fallback); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1",
+            "asOf": "2026-12-01"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerTask": {
+            "value": 97058.78804492486,
+            "variant": "Claude Fable 5.1 (Xhigh, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-xhigh",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 86.2814520603358,
+            "variant": "Claude Fable 5.1 (Xhigh, Default Fallback); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-xhigh",
+            "asOf": "2026-12-01"
+          }
+        },
+        "high": {
+          "outputTokensPerTask": {
+            "value": 66030.71346718578,
+            "variant": "Claude Fable 5.1 (High, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-high",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 85.0616916856784,
+            "variant": "Claude Fable 5.1 (High, Default Fallback); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-high",
+            "asOf": "2026-12-01"
+          }
+        },
+        "medium": {
+          "outputTokensPerTask": {
+            "value": 48545.49565241129,
+            "variant": "Claude Fable 5.1 (Medium, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-medium",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 83.8162272467979,
+            "variant": "Claude Fable 5.1 (Medium, Default Fallback); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-medium",
+            "asOf": "2026-12-01"
+          }
+        },
+        "low": {
+          "outputTokensPerTask": {
+            "value": 37836.512721168256,
+            "variant": "Claude Fable 5.1 (Low, Default Fallback); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-low",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 83.6026078827176,
+            "variant": "Claude Fable 5.1 (Low, Default Fallback); AA headline output speed; Anthropic",
+            "url": "https://artificialanalysis.ai/models/claude-fable-5-1-low",
+            "asOf": "2026-12-01"
+          }
+        }
+      }
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "label": "GPT-5.6 Terra",
+      "vendor": "OpenAI",
+      "outputTokensPerTask": {
+        "value": 66249.26982060223,
+        "variant": "GPT-5.6 Terra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 104.07213130858,
+        "variant": "GPT-5.6 Terra (Max); AA headline output speed; OpenAI",
+        "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+        "asOf": "2026-12-01"
+      },
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 66249.26982060223,
+            "variant": "GPT-5.6 Terra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 104.07213130858,
+            "variant": "GPT-5.6 Terra (Max); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+            "asOf": "2026-12-01"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerSecond": {
+            "value": 97.340593160416,
+            "variant": "GPT-5.6 Terra (Xhigh); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra-xhigh",
+            "asOf": "2026-12-01"
+          }
+        },
+        "high": {
+          "outputTokensPerSecond": {
+            "value": 94.7985024551783,
+            "variant": "GPT-5.6 Terra (High); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra-high",
+            "asOf": "2026-12-01"
+          }
+        },
+        "medium": {
+          "outputTokensPerSecond": {
+            "value": 93.1638287385358,
+            "variant": "GPT-5.6 Terra (Medium); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra-medium",
+            "asOf": "2026-12-01"
+          }
+        },
+        "low": {
+          "outputTokensPerSecond": {
+            "value": 95.6327062178594,
+            "variant": "GPT-5.6 Terra (Low); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra-low",
+            "asOf": "2026-12-01"
+          }
+        },
+        "none": {
+          "outputTokensPerSecond": {
+            "value": 81.868488874923,
+            "variant": "GPT-5.6 Terra (Non-reasoning); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-terra-non-reasoning",
+            "asOf": "2026-12-01"
+          }
+        }
+      }
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "label": "GPT-5.6 Luna",
+      "vendor": "OpenAI",
+      "outputTokensPerTask": {
+        "value": 59003.386565818815,
+        "variant": "GPT-5.6 Luna (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 102.883241982013,
+        "variant": "GPT-5.6 Luna (Max); AA headline output speed; OpenAI",
+        "url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+        "asOf": "2026-12-01"
+      },
+      "efforts": {
+        "max": {
+          "outputTokensPerTask": {
+            "value": 59003.386565818815,
+            "variant": "GPT-5.6 Luna (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 102.883241982013,
+            "variant": "GPT-5.6 Luna (Max); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna",
+            "asOf": "2026-12-01"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerSecond": {
+            "value": 107.968669035156,
+            "variant": "GPT-5.6 Luna (Xhigh); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna-xhigh",
+            "asOf": "2026-12-01"
+          }
+        },
+        "high": {
+          "outputTokensPerSecond": {
+            "value": 102.997891339308,
+            "variant": "GPT-5.6 Luna (High); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna-high",
+            "asOf": "2026-12-01"
+          }
+        },
+        "medium": {
+          "outputTokensPerSecond": {
+            "value": 94.9039939679527,
+            "variant": "GPT-5.6 Luna (Medium); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna-medium",
+            "asOf": "2026-12-01"
+          }
+        },
+        "low": {
+          "outputTokensPerSecond": {
+            "value": 93.2311676321957,
+            "variant": "GPT-5.6 Luna (Low); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna-low",
+            "asOf": "2026-12-01"
+          }
+        },
+        "none": {
+          "outputTokensPerSecond": {
+            "value": 99.1987198759645,
+            "variant": "GPT-5.6 Luna (Non-reasoning); AA headline output speed; OpenAI",
+            "url": "https://artificialanalysis.ai/models/gpt-5-6-luna-non-reasoning",
+            "asOf": "2026-12-01"
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen3.8-27b",
+      "label": "Qwen3.8 27B",
+      "vendor": "Alibaba",
+      "outputTokensPerTask": {
+        "value": 110016.22444836373,
+        "variant": "Qwen3.8 27B (Xhigh); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 67.8918807870651,
+        "variant": "Qwen3.8 27B (Xhigh); AA headline output speed; Alibaba",
+        "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+        "asOf": "2026-12-01"
+      },
+      "efforts": {
+        "xhigh": {
+          "outputTokensPerTask": {
+            "value": 110016.22444836373,
+            "variant": "Qwen3.8 27B (Xhigh); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 67.8918807870651,
+            "variant": "Qwen3.8 27B (Xhigh); AA headline output speed; Alibaba",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+            "asOf": "2026-12-01"
+          }
+        },
+        "medium": {
+          "outputTokensPerTask": {
+            "value": 88430.59940601705,
+            "variant": "Qwen3.8 27B (Medium); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-medium",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 64.9148484969415,
+            "variant": "Qwen3.8 27B (Medium); AA headline output speed; Alibaba",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-medium",
+            "asOf": "2026-12-01"
+          }
+        },
+        "low": {
+          "outputTokensPerTask": {
+            "value": 80175.51144907711,
+            "variant": "Qwen3.8 27B (Low); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-low",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 68.4461361038613,
+            "variant": "Qwen3.8 27B (Low); AA headline output speed; Alibaba",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-low",
+            "asOf": "2026-12-01"
+          }
+        },
+        "none": {
+          "outputTokensPerTask": {
+            "value": 44867.10163696973,
+            "variant": "Qwen3.8 27B (Non-reasoning); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-non-reasoning",
+            "asOf": "2026-12-01"
+          },
+          "outputTokensPerSecond": {
+            "value": 56.3091930268129,
+            "variant": "Qwen3.8 27B (Non-reasoning); AA headline output speed; Alibaba",
+            "url": "https://artificialanalysis.ai/models/qwen3-8-27b-non-reasoning",
+            "asOf": "2026-12-01"
+          }
+        }
+      }
+    },
+    {
+      "id": "step-5",
+      "label": "Step 5",
+      "vendor": "StepFun",
+      "outputTokensPerTask": {
+        "value": 53184.48774080174,
+        "variant": "Step 5; AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/step-5",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 109.131982266805,
+        "variant": "Step 5; AA headline output speed; StepFun",
+        "url": "https://artificialanalysis.ai/models/step-5",
+        "asOf": "2026-12-01"
+      }
+    },
+    {
+      "id": "step-5-preview",
+      "label": "Step 5 Preview",
+      "vendor": "StepFun",
+      "outputTokensPerTask": {
+        "value": 113472.87772177807,
+        "variant": "Step 5 Preview; AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/step-5-preview",
+        "asOf": "2026-12-01"
+      },
+      "outputTokensPerSecond": {
+        "value": 80.1363230188796,
+        "variant": "Step 5 Preview; AA headline output speed; StepFun",
+        "url": "https://artificialanalysis.ai/models/step-5-preview",
+        "asOf": "2026-12-01"
+      }
     }
   ],
   "notFound": [
@@ -4482,7 +4936,7 @@
       "label": "Weighted output tokens per Intelligence Index task",
       "publisher": "Artificial Analysis",
       "unit": "output tokens per task, reasoning included",
-      "notes": "Intelligence Index v5.0.1, not an earlier suite. Taken directly from the model page's embedded initialModels data. Counts use provider tokenization/usage where available; models therefore do not share a tokenizer. Source: intelligenceIndexOutputTokensPerTask.output. Publisher's index-weighted per-task count; output includes reasoning and answer, reasoning is its reasoning component, and answer excludes reasoning. Copied directly, not derived by dividing run totals.",
+      "notes": "Intelligence Index v5.0.1 unless the figure specifies a later suite. Taken directly from the model page's embedded initialModels data. Counts use provider tokenization/usage where available; models therefore do not share a tokenizer. Source: intelligenceIndexOutputTokensPerTask.output. Publisher's index-weighted per-task count; output includes reasoning and answer, reasoning is its reasoning component, and answer excludes reasoning. Copied directly, not derived by dividing run totals.",
       "url": "https://artificialanalysis.ai/models/comparisons/claude-sonnet-5-5-vs-gpt-6-1-sol",
       "asOf": "2026-11-10"
     }

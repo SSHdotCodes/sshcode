@@ -250,17 +250,14 @@ const listedBytes = (withBots: boolean) =>
       agentToolListVisible(DEFAULT_AGENT_TOOL_POLICY, name, chatScope(threadId), {
         subagentsEnabled: () => true,
       });
-    // Like McpHttpServer: a compact list holds show_card (unless cards are eager) and
-    // deferred-only tools (t3_link_files) back at default tokens.
+    // Like McpHttpServer: a compact list holds show_card back unless cards are eager.
     const withoutCards = (names: (name: string) => boolean) => (name: string) =>
-      name !== "show_card" && name !== "t3_link_files" && names(name);
-    const withoutDeferredOnly = (names: (name: string) => boolean) => (name: string) =>
-      name !== "t3_link_files" && names(name);
+      name !== "show_card" && names(name);
     const lists = () => ({
       chat: json(visibleIn(CHAT_THREAD)),
       chatEager: json(withoutCards(visibleIn(CHAT_THREAD)), withCompactAgentCatalog),
       bot: json(visibleIn(BOT_THREAD)),
-      botEager: json(withoutDeferredOnly(visibleIn(BOT_THREAD)), withCompactAgentCatalog),
+      botEager: json(visibleIn(BOT_THREAD), withCompactAgentCatalog),
       chatDeferred: deferred(visibleIn(CHAT_THREAD), false),
       botDeferred: deferred(visibleIn(BOT_THREAD), true),
     });
@@ -425,8 +422,7 @@ it.effect("the eager catalog round-trips and compiles with the MCP SDK", () =>
         "Up to 3 direct or person notes carry for 24h on open boards.",
       );
       expect(advertised.description).toContain("Don't poll.");
-      expect(advertised.description).toContain("Read for details.");
-      expect(advertised.description).toContain("Writes include unread posts");
+      expect(advertised.description).toContain("Writes show unread posts");
       expect(advertised.description).toContain("Done releases claims");
     }
     const expected = catalog.map(({ name }) => name);
@@ -621,11 +617,11 @@ it.effect("keeps forbidden guidance words out of every tool description", () => 
 it.effect("agent context matches the committed budget", () =>
   Effect.gen(function* () {
     const inventoryNames = new Set(agentToolCatalog.map(({ name }) => name));
-    const discoveryWithoutBoard = (name: string) =>
-      inventoryNames.has(name) && name !== TEAM_BOARD_TOOL;
-    const discovery = agentToolDiscoveryCatalog(discoveryWithoutBoard);
+    const ordinaryTool = (name: string) => name !== TEAM_BOARD_TOOL && name !== "t3_link_files";
+    const ordinaryDiscovery = (name: string) => inventoryNames.has(name) && ordinaryTool(name);
+    const discovery = agentToolDiscoveryCatalog(ordinaryDiscovery);
     const compactDiscovery = agentToolDiscoveryCatalog(
-      (name) => discoveryWithoutBoard(name) && name !== "show_card" && name !== "t3_link_files",
+      (name) => ordinaryDiscovery(name) && name !== "show_card",
     );
     const caller = {
       environmentId: EnvironmentId.make("board-budget"),
@@ -712,7 +708,8 @@ it.effect("agent context matches the committed budget", () =>
       Effect.gen(function* () {
         const server = yield* McpServer.McpServer;
         const visible = server.tools.filter(
-          ({ tool }) => includeBoard || tool.name !== TEAM_BOARD_TOOL,
+          ({ tool }) =>
+            tool.name !== "t3_link_files" && (includeBoard || tool.name !== TEAM_BOARD_TOOL),
         );
         return utf8Bytes(
           JSON.stringify(
@@ -809,15 +806,13 @@ it.effect("agent context matches the committed budget", () =>
       teamBoardWithoutSiblingsBytes:
         utf8Bytes(
           agentToolDiscoveryCatalog(
-            (name) =>
-              discoveryWithoutBoard(name) || (name === TEAM_BOARD_TOOL && boardVisible(false)),
+            (name) => ordinaryDiscovery(name) || (name === TEAM_BOARD_TOOL && boardVisible(false)),
           ),
         ) - utf8Bytes(discovery),
       teamBoardDiscoveryAddedBytes:
         utf8Bytes(
           agentToolDiscoveryCatalog(
-            (name) =>
-              discoveryWithoutBoard(name) || (name === TEAM_BOARD_TOOL && boardVisible(true)),
+            (name) => ordinaryDiscovery(name) || (name === TEAM_BOARD_TOOL && boardVisible(true)),
           ),
         ) - utf8Bytes(discovery),
       teamBoardDeferredCatalogAddedBytes: (yield* deferredBytes(true)) - ordinaryDeferredBytes,
@@ -937,11 +932,17 @@ it.effect("agent context matches the committed budget", () =>
       deferredMcpCatalogHighTokensJsonBytes: ordinaryHighDeferredBytes,
       openCodeSubagentSystemBytes: utf8Bytes(openCodeSystem(true)),
       mcpToolListJsonBytes: yield* toolListBytes(McpHttpServer.layerAllTools, "input"),
-      agentMcpToolListJsonBytes: yield* toolListBytes(McpHttpServer.layerAgentTools, "input"),
+      agentMcpToolListJsonBytes: yield* toolListBytes(
+        McpHttpServer.layerAgentTools,
+        "input",
+        undefined,
+        ordinaryTool,
+      ),
       agentGeminiMcpToolListJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
         "input",
         withGeminiSafeEnums,
+        ordinaryTool,
       ),
       eagerAgentMcpToolListJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
@@ -959,6 +960,7 @@ it.effect("agent context matches the committed budget", () =>
         McpHttpServer.layerAgentTools,
         "input",
         withCompactAgentCatalog,
+        ordinaryTool,
       ),
       antigravityMcpDiscoveryCatalogBytes: discoveryBytes(
         antigravityMcpDiscoveryInstructions(compactDiscovery),
@@ -970,6 +972,8 @@ it.effect("agent context matches the committed budget", () =>
       agentMcpToolOutputSchemaJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
         "output",
+        undefined,
+        ordinaryTool,
       ),
       strippedAgentMcpToolOutputSchemaJsonBytes: yield* toolListBytes(
         McpHttpServer.layerAgentTools,
@@ -1080,7 +1084,7 @@ it.effect("agent context matches the committed budget", () =>
     ).toBeLessThanOrEqual(600);
     const discoveryNames = discovery.split("\n").map((line) => line.split(" — ")[0]);
     expect(discoveryNames.toSorted()).toEqual(
-      inventory.tools.map((tool) => tool.name).filter((name) => name !== TEAM_BOARD_TOOL),
+      inventory.tools.map((tool) => tool.name).filter((name) => ordinaryDiscovery(name)),
     );
     yield* Effect.promise(() =>
       writeAgentQualityArtifact("context-budget", { measured, ...inventory }),

@@ -15,6 +15,7 @@ import {
   ProviderSessionId,
   WorkflowNodeId,
   WorkflowEdgeId,
+  OrchestratorMcpFailure,
   type OrchestrationV2Subagent,
   ThreadId,
   WorkflowId,
@@ -25,6 +26,8 @@ import {
 } from "@t3tools/contracts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as PubSub from "effect/PubSub";
+import * as MonitorService from "../monitors/MonitorService.ts";
+import * as Queue from "effect/Queue";
 import * as Rankings from "../subagentRankings/SubagentRankings.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -63,7 +66,9 @@ function harness(
   outputs: string[] = [],
   events: Threads.ThreadManagementService["Service"]["streamDomainEvents"] = Stream.never,
   settingsLayer = ServerSettings.layerTest({ workflowsBeta: true }),
-  extra: ReadonlyArray<Layer.Layer<Rankings.SubagentRankings>> = [],
+  extra: ReadonlyArray<
+    Layer.Layer<Rankings.SubagentRankings> | Layer.Layer<MonitorService.MonitorService>
+  > = [],
   store?: ProjectionStore.ProjectionStoreV2["Service"],
 ) {
   const recordReads: ThreadId[] = [];
@@ -738,6 +743,54 @@ describe("WorkflowsService", () => {
         yield* service.mutate({ type: "deleteRun", runId });
         expect((yield* snapshot(service)).runs).toEqual([]);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("keeps a workflow open for the lead's monitor wake and subsequent delegation", () =>
+    Effect.gen(function* () {
+      let openMonitor = true;
+      const settled = yield* Queue.unbounded<ThreadId>();
+      const h = harness([], Stream.never, ServerSettings.layerTest({ workflowsBeta: true }), [
+        Layer.mock(MonitorService.MonitorService)({
+          hasOpenWork: () => openMonitor,
+          ownsCwd: () => false,
+          canDeliver: () => true,
+          settled: Stream.fromQueue(settled),
+        }),
+      ]);
+      const service = yield* h.openScoped;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const { leadThreadId } = yield* service.start({ workflowId: workflow.id, task: "Build" });
+      const lead = idleThreadProjection(liveThreadShell(leadThreadId));
+      const first = runProjection(leadThreadId, "completed");
+      h.projections.set(leadThreadId, { ...lead, runs: [first] });
+      yield* service.refresh;
+      expect((yield* snapshot(service)).runs[0]!.agents[0]!.status).toBe("waiting");
+
+      const wake = {
+        ...runProjection(leadThreadId, "running"),
+        id: RunId.make("monitor-wake"),
+        ordinal: 2,
+      };
+      h.projections.set(leadThreadId, { ...lead, runs: [first, wake] });
+      openMonitor = false;
+      yield* Queue.offer(settled, leadThreadId);
+      yield* TestClock.adjust("100 millis");
+      yield* service.subscribe().pipe(
+        Stream.filter((state) => state.runs[0]?.agents[0]?.status === "running"),
+        Stream.runHead,
+      );
+      const child = ThreadId.make("after-monitor");
+      const result = yield* service.delegate(
+        leadThreadId,
+        "wake",
+        { task: "Continue" },
+        selection,
+        () => Effect.succeed(delegationResult(child)),
+      );
+      expect(result.childThreadId).toBe(child);
+      expect((yield* snapshot(service)).runs[0]!.agents.map((a) => a.threadId)).toContain(child);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("rejects concurrent count overflow and releases failed reservations", () =>

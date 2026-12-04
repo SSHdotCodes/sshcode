@@ -8,10 +8,15 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
   client: Pick<CodexClient.CodexAppServerClient["Service"], "request">,
   threadId: string,
   numTurns: number,
-  boundary?: { readonly firstRemoved: string; readonly lastRetained: string | null },
+  boundary?: {
+    readonly firstRemoved: string | null;
+    readonly removedIds: ReadonlySet<string>;
+    readonly lastRetained: string | null;
+  },
 ) {
   let remaining = numTurns;
-  let pageSize = Math.min(remaining, 100);
+  const scanToRetained = boundary?.lastRetained != null;
+  let pageSize = Math.min(remaining + (scanToRetained ? 1 : 0), 100);
   let beforeTurnId: string | undefined;
   let cursor: string | null = null;
   const visited = new Set<string | null>();
@@ -34,7 +39,9 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
     for (const turn of page.data) {
       if (boundary !== undefined) {
         if (turn.id === boundary.lastRetained) break history;
-        if (turn.id === boundary.firstRemoved) {
+        // Without a retained anchor only a recorded ID can delimit imported history.
+        if (scanToRetained || boundary.removedIds.has(turn.id)) beforeTurnId = turn.id;
+        if (!scanToRetained && turn.id === boundary.firstRemoved) {
           beforeTurnId = turn.id;
           break history;
         }
@@ -45,7 +52,16 @@ export const revertCodexThread = Effect.fn("revertCodexThread")(function* (
       if (remaining === 0 && boundary === undefined) break history;
     }
     cursor = page.nextCursor ?? null;
-    if (cursor === null) break;
+    if (cursor === null) {
+      if (scanToRetained) {
+        return yield* CodexErrors.CodexAppServerRequestError.internalError(
+          `Retained turn ${boundary.lastRetained} is missing from Codex thread ${threadId}.`,
+          undefined,
+          { method: "thread/turns/list", operation: "decode-payload" },
+        );
+      }
+      break;
+    }
     pageSize = boundary === undefined ? Math.min(remaining, 100) : 100;
   }
   return beforeTurnId === undefined

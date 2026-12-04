@@ -20,7 +20,7 @@ import type { ThreadMoveDestination } from "./threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
-import { canSnooze, resolveSnoozePresets } from "@t3tools/client-runtime/state/thread-settled";
+import { resolveSnoozePresets } from "@t3tools/client-runtime/state/thread-settled";
 import { threadRowPreview } from "@t3tools/client-runtime/state/thread-row-preview";
 import type { MenuAction } from "@react-native-menu/menu";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
@@ -56,7 +56,6 @@ import { useThreadLinkMenu } from "./useThreadLinkMenu";
 /** The chat's painting at the start of a list row: big enough to read, unlike in the boxes. */
 const ROW_PAINTING_SIZE = 36;
 import {
-  resolveThreadListV2SnoozeGateExpiryMs,
   resolveThreadListV2SnoozeMenuSelection,
   threadHasUnseenCompletion,
   resolveThreadListV2Status,
@@ -217,7 +216,7 @@ const STATUS_LABEL_BY_STATUS: Partial<
 // Settlement keeps history reachable; Archive remains a separate action.
 const ARCHIVE_MENU_ACTION: MenuAction = {
   id: "archive",
-  title: "Archive chat",
+  title: "Archive",
   image: "archivebox",
 };
 const DELETE_MENU_ACTION: MenuAction = {
@@ -637,11 +636,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const needsYou =
     !disconnected &&
     (status === "approval" || status === "input" || props.longRunningStatus === "Needs you");
+  const waitingLabel = privacy ? null : props.longRunningStatus;
   const rowStatusText = disconnected
     ? statusLabel?.label
     : needsYou
       ? "Needs you"
-      : (props.longRunningStatus ?? statusLabel?.label);
+      : (waitingLabel ?? statusLabel?.label);
   const snoozeWakeLabelText = snoozedRow ? props.snoozeWakeLabelText : undefined;
   // The timestamp is precomputed on the list item (the same stamp the list
   // sorts by) so a minute tick only re-renders rows that draw it.
@@ -695,21 +695,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const handleArchive = useCallback(() => onArchiveThread(thread), [onArchiveThread, thread]);
 
-  const [snoozeGateTick, bumpSnoozeGateTick] = useState(0);
-  const snoozeGateExpiryMs = props.snoozeSupported
-    ? resolveThreadListV2SnoozeGateExpiryMs(thread, { now: new Date().toISOString() })
-    : null;
-  useEffect(() => {
-    if (snoozeGateExpiryMs === null) return;
-    const delayMs = Math.min(Math.max(0, snoozeGateExpiryMs - Date.now()) + 50, 2_147_483_647);
-    const id = setTimeout(() => bumpSnoozeGateTick((tick) => tick + 1), delayMs);
-    return () => clearTimeout(id);
-  }, [snoozeGateExpiryMs, snoozeGateTick]);
   const swipeActions = resolveThreadListV2SwipeActions({
     settlementSupported: props.settlementSupported,
     settled: props.settled,
     snoozeSupported: props.snoozeSupported,
-    snoozable: canSnooze(thread, { now: new Date().toISOString() }),
     snoozed: snoozedRow,
   });
   // Snooze presets ("In 1 hour · 7:15 PM") refresh when a finger lands on the row or one of
@@ -1108,6 +1097,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         <Text className="text-xs text-foreground-muted">
           {STATUS_LABEL_BY_STATUS[status]?.label}
         </Text>
+      ) : waitingLabel && (status === "ready" || status === "waiting") ? (
+        <Text numberOfLines={1} className="max-w-[48%] truncate text-xs text-foreground-muted">
+          {waitingLabel}
+        </Text>
       ) : null}
       {needsCount > 0 ? (
         <View
@@ -1373,8 +1366,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         snoozed: snoozedRow,
         wakeLabel: snoozeWakeLabelText,
         waitingLabel:
-          statusOnDetailLine && !discord && snoozeWakeLabelText === undefined
-            ? props.longRunningStatus
+          (statusOnDetailLine || discord) && snoozeWakeLabelText === undefined
+            ? waitingLabel
             : undefined,
         pullRequestLabel: pr?.accessibilityLabel,
       })}

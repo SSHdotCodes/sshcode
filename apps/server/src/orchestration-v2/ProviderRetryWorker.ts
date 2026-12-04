@@ -1,3 +1,4 @@
+import * as NodeTls from "node:tls";
 import { CommandId, MessageId, type OrchestrationV2Run } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -38,11 +39,63 @@ export function providerRetryCommand(
   };
 }
 
-export const sweep = Effect.fn("ProviderRetryWorker.sweep")(function* () {
+// Instance ids carry an account suffix (claudeAgent_work, codex_work, antigravity_pro).
+function providerHost(instanceId: string) {
+  if (instanceId.startsWith("claude")) return "api.anthropic.com";
+  if (instanceId.startsWith("codex")) return "chatgpt.com";
+  if (instanceId.startsWith("antigravity")) return "cloudcode-pa.googleapis.com";
+  if (instanceId.startsWith("grok")) return "cli-chat-proxy.grok.com";
+  if (instanceId.includes("mistral")) return "api.mistral.ai";
+  return "one.one.one.one";
+}
+
+function reachable(host: string) {
+  return Effect.callback<boolean>((resume) => {
+    const socket = NodeTls.connect({ host, port: 443, servername: host, rejectUnauthorized: true });
+    socket.once("secureConnect", () => {
+      socket.destroy();
+      resume(Effect.succeed(true));
+    });
+    socket.once("error", () => resume(Effect.succeed(false)));
+    socket.once("close", () => resume(Effect.succeed(false)));
+    return Effect.sync(() => socket.destroy()).pipe(Effect.asVoid);
+  }).pipe(
+    Effect.timeoutOption("3 seconds"),
+    Effect.map((result) => result._tag === "Some" && result.value),
+  );
+}
+
+export const sweep = Effect.fn("ProviderRetryWorker.sweep")(function* (
+  probe: (host: string) => Effect.Effect<boolean> = reachable,
+) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const candidates = yield* projections.getProviderRetryCandidates(yield* DateTime.now);
+  const checks = new Map<string, boolean>();
   for (const run of candidates) {
+    const deadline = run.automaticProviderRetry?.networkDeadline;
+    if (deadline !== undefined) {
+      if (DateTime.toEpochMillis(yield* DateTime.now) >= Date.parse(deadline)) {
+        yield* threads
+          .dispatch({
+            type: "provider-retry.cancel",
+            commandId: CommandId.make(`provider-retry-exhausted:${run.id}`),
+            threadId: run.threadId,
+            runId: run.id,
+            exhausted: true,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not expire network retry", cause),
+            ),
+          );
+        continue;
+      }
+      const host = providerHost(run.modelSelection.instanceId);
+      const online = checks.get(host) ?? (yield* probe(host));
+      checks.set(host, online);
+      if (!online) continue;
+    }
     yield* unreadMidTurnMessages(threads, run.threadId, run).pipe(
       Effect.flatMap((unread) => threads.dispatch(providerRetryCommand(run, unread))),
       Effect.catchTags({

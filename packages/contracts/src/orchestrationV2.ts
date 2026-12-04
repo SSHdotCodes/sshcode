@@ -475,6 +475,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   movedFrom: Schema.optional(ThreadMovedFrom),
   movedTo: Schema.optional(ThreadMovedTo),
+  accountTipDismissed: Schema.optionalKey(Schema.Literal(true)),
   moveImport: Schema.optional(MovedChatImportState),
   lineage: OrchestrationV2AppThreadLineage,
   forkedFrom: Schema.NullOr(
@@ -672,6 +673,7 @@ export const ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE = "workspace_pr
 /** Bounded server-owned recovery of a terminal transient provider failure. */
 export const MAX_AUTOMATIC_PROVIDER_RETRIES = 5;
 export const OrchestrationV2AutomaticProviderRetry = Schema.Struct({
+  networkDeadline: Schema.optional(IsoDateTime),
   attempt: PositiveInt,
   status: Schema.Literals(["scheduled", "started", "cancelled", "exhausted"]),
   scheduledAt: Schema.NullOr(IsoDateTime),
@@ -1125,6 +1127,8 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The subagent's own thread, when it has one. */
       childThreadId: Schema.optional(ThreadId),
       startedAt: Schema.optional(IsoDateTime),
+      /** Finished siblings from the same launch run, carried once per waiting group. */
+      finishedSiblingCount: Schema.optional(NonNegativeInt),
       /** A held queued message, actionable from the parent chat. */
       held: Schema.optional(Schema.Struct({ runId: RunId, since: IsoDateTime })),
     }),
@@ -1134,7 +1138,12 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
       /** The provider resumes the agent when this command ends. */
       wakesAgent: Schema.optional(Schema.Literal(true)),
     }),
-    Schema.Struct({ ...PendingBackgroundTaskFields, kind: Schema.Literal("monitor") }),
+    Schema.Struct({
+      ...PendingBackgroundTaskFields,
+      kind: Schema.Literal("monitor"),
+      lastEventAt: Schema.optional(IsoDateTime),
+      lastEventSummary: Schema.optional(TrimmedNonEmptyString),
+    }),
     Schema.Struct({
       ...PendingBackgroundTaskFields,
       kind: Schema.Literal("background_task"),
@@ -1837,11 +1846,15 @@ export const GoogleAccountVerificationUrl = TrimmedNonEmptyString.check(
 export const OrchestrationV2ProviderFailure = Schema.Struct({
   class: OrchestrationV2ProviderFailureClass,
   message: OrchestrationV2ProviderFailureMessage,
+  /** Plain-language explanation to display before opening the provider output. */
+  summary: Schema.optionalKey(OrchestrationV2ProviderFailureMessage),
   code: Schema.NullOr(OrchestrationV2ProviderFailureCode),
   retryable: Schema.NullOr(Schema.Boolean),
   /** Reported reset time; absent when the provider cannot name one. */
   resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  /** The rejection applies to the model used in this turn. */
+  usageLimitScope: Schema.optionalKey(Schema.Literal("model")),
   /** The provider's rejected usage-window ids, when it names them. */
   usageLimitWindowIds: Schema.optionalKey(
     Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(128))),
@@ -1953,6 +1966,14 @@ const OrchestrationV2SecretRequestFields = {
 
 export const ASSISTANT_TURN_FRAMING_NOTICE_PREFIX = "assistant-turn-framing:";
 
+// Stored on the existing preparation item so a week's measurements survive trace rotation.
+const LaunchDecision = Schema.String.check(Schema.isMaxLength(32));
+const WorkspaceLaunch = Schema.Struct({
+  readyAtMs: NonNegativeInt,
+  spareClaim: Schema.optional(LaunchDecision),
+  lastRefill: Schema.optional(Schema.Struct({ reason: LaunchDecision, at: NonNegativeInt })),
+});
+
 export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -2041,6 +2062,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
+    workspaceLaunch: Schema.optional(WorkspaceLaunch),
     exitCode: Schema.optional(Schema.Int),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
     monitor: Schema.optional(Schema.Boolean),
@@ -2519,6 +2541,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   movedFrom: Schema.optional(ThreadMovedFrom),
   movedTo: Schema.optional(ThreadMovedTo),
+  accountTipDismissed: Schema.optionalKey(Schema.Literal(true)),
   moveImport: Schema.optional(MovedChatImportState),
   latestRunId: Schema.NullOr(RunId),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -2726,6 +2749,11 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
      * snapshots. Older clients ignore the field.
      */
     resolvedRepositoryIdentityRoots: Schema.optionalKey(Schema.Array(Schema.String)),
+    /**
+     * Stable digest of resolved project repository identities. Clients echo this as
+     * `knownProjectIdentities` so caught-up shell resumes skip redundant metadata frames.
+     */
+    projectIdentities: Schema.optionalKey(Schema.String),
   }),
   Schema.Struct({
     kind: Schema.Literal("project.updated"),
@@ -3006,6 +3034,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
+    workspaceLaunch: Schema.optional(WorkspaceLaunch),
     exitCode: Schema.optional(Schema.Int),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
     monitor: Schema.optional(Schema.Boolean),
@@ -3600,6 +3629,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.metadata.update"),
     commandId: CommandId,
     threadId: ThreadId,
+    accountTipDismissed: Schema.optionalKey(Schema.Literal(true)),
     title: Schema.optional(TrimmedNonEmptyString),
     /** Kick off (true) or abandon (false) an async title regeneration. */
     regenerateTitle: Schema.optional(Schema.Boolean),
@@ -3727,6 +3757,7 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     runId: RunId,
     phase: Schema.Literals(["worktree", "setup"]),
+    workspaceLaunch: Schema.optional(WorkspaceLaunch),
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.fail"),
@@ -3934,6 +3965,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
   /** Cancels a recovery that can no longer reach its selected provider. */
   Schema.Struct({
     type: Schema.Literal("provider-retry.cancel"),
+    exhausted: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4263,6 +4295,12 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
   omitIdleSubagents: Schema.optionalKey(Schema.Boolean),
   /** Requires both shellThreadFamilies and shellAppOwnedSubagentOmission. */
   omitIdleAppOwnedSubagents: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Digest of resolved project repository identities last received by this client.
+   * When it matches the server's current project identities on a caught-up resume,
+   * the server omits the redundant project metadata snapshot frame.
+   */
+  knownProjectIdentities: Schema.optionalKey(Schema.String),
 });
 export type OrchestrationV2SubscribeShellInput = typeof OrchestrationV2SubscribeShellInput.Type;
 

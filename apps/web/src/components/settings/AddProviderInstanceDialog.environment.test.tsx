@@ -165,24 +165,20 @@ describe("AddProviderInstanceDialog environment routing", () => {
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     settingsHooks.read.mockReturnValue({
       providerInstances: {
-        codex_2: { driver: "codex", enabled: false },
+        codex_work_2: { driver: "codex", enabled: false },
+        codex_work: { driver: "codex", enabled: false },
       },
     });
-    let tree = render();
-    // Codex offers ChatGPT sign-in first; manual setup keeps the existing CLI flow.
-    (findByChildren(tree, "Configure manually").props.onClick as () => void)();
-    tree = render();
-    (findByChildren(tree, "Next").props.onClick as () => void)();
-    tree = render();
-    (findByChildren(tree, "Add instance").props.onClick as () => void)();
+    const dialog = prepareInstance();
+    (button(dialog, "Add instance").props.onClick as () => void)();
     await Promise.resolve();
     expect(settingsHooks.mutate).toHaveBeenCalledWith({
       operation: "create",
-      instanceId: "codex_3",
+      instanceId: "codex_work_3",
       instance: {
         driver: "codex",
         enabled: true,
-        displayName: "Codex",
+        displayName: "Work",
         config: { setupMode: "existing" },
       },
     });

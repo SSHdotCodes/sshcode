@@ -23,6 +23,25 @@ describe("pickedScratchFolder", () => {
     ).toBe(null);
   });
 
+  it("hides the app's own worktree folders (subagents, chats moved from another computer)", () => {
+    const worktrees = ["/home/user/.local/share/rtx-pro-apps/sshcode/data/worktrees"];
+    expect(
+      pickedScratchFolder(
+        "/home/user/.local/share/rtx-pro-apps/sshcode/data/worktrees/acr-fable-fixes-20261201/t3-e66cb833",
+        "/home/user/.local/share/rtx-pro-apps/sshcode/work/scratch",
+        worktrees,
+      ),
+    ).toBeNull();
+    expect(
+      pickedScratchFolder("/Users/me/.t3/worktrees/from-tower/work-0123456789abcdef", root, [
+        "/Users/me/.t3/worktrees/",
+      ]),
+    ).toBeNull();
+    expect(pickedScratchFolder("/Users/me/.t3/worktrees-old/app", root, worktrees)).toBe(
+      "/Users/me/.t3/worktrees-old/app",
+    );
+  });
+
   it("returns null without a workspace path", () => {
     expect(pickedScratchFolder(null, root)).toBeNull();
   });

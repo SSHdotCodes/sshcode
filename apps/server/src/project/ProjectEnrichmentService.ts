@@ -116,7 +116,11 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
     },
   );
   const faviconCache = yield* Cache.makeWith(
-    (workspaceRoot: string) => Effect.exit(faviconResolver.resolvePath(workspaceRoot)),
+    (workspaceRoot: string) =>
+      faviconResolver.resolvePath(workspaceRoot).pipe(
+        Effect.catchIf(ProjectFaviconResolver.isMissingWorkspaceRoot, () => Effect.succeed(null)),
+        Effect.exit,
+      ),
     {
       capacity: cacheCapacity,
       timeToLive: Exit.match({
@@ -192,13 +196,6 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
     workspaceRoot: string,
   ) {
     const faviconPath = yield* Cache.get(faviconCache, workspaceRoot);
-    const isMissingWorkspaceRoot = Option.exists(
-      Exit.findErrorOption(faviconPath),
-      ProjectFaviconResolver.isMissingWorkspaceRoot,
-    );
-    if (isMissingWorkspaceRoot) {
-      return;
-    }
     yield* logFailure(workspaceRoot, "faviconPath", faviconPath);
   });
 

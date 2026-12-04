@@ -5,6 +5,8 @@ import * as DebugLogHttp from "./debug/DebugLogHttp.ts";
 import * as WorkflowsService from "./workflows/WorkflowsService.ts";
 import * as ComputerUseService from "./computer/ComputerUseService.ts";
 import * as CuaComputerDriver from "./computer/CuaComputerDriver.ts";
+import * as LinkHost from "./link/LinkHost.ts";
+import * as LinkHostHttp from "./link/LinkHostHttp.ts";
 import * as CasualVoice from "./textGeneration/CasualVoice.ts";
 import * as ModelManager from "./modelManager/ModelManager.ts";
 import * as ICloudFolders from "./workspace/ICloudFolders.ts";
@@ -227,6 +229,7 @@ import * as SubagentRankings from "./subagentRankings/SubagentRankings.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as ResourceCleanupService from "./orchestration-v2/ResourceCleanupService.ts";
+import * as ThreadLinkFiles from "./orchestration-v2/ThreadLinkFiles.ts";
 import * as ThreadSettlementService from "./orchestration-v2/ThreadSettlementService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
@@ -390,6 +393,7 @@ const layerRepositoryIdentityResolver = Layer.effect(
   Effect.gen(function* () {
     const registry = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
     return yield* RepositoryIdentityResolver.make({
+      verifyDirectoryExists: true,
       // Each host that can refine an identity gets a turn; the first one that changes it wins.
       refine: Effect.fn(function* (identity: RepositoryIdentity) {
         for (const kind of SourceControlBuiltInDrivers.BUILT_IN_SOURCE_CONTROL_DRIVERS.map(
@@ -873,6 +877,7 @@ export const layerMakeRoutes = Layer.mergeAll(
     ApiKeyHttp.layer,
     WorkingThreadsHttp.layer,
     ServerBrowserStream.routeLayer,
+    LinkHostHttp.layerRoutes,
     ServerHttp.layerStaticAndDevRoute,
     // The encrypted socket's RPC sessions share the plaintext socket's usage service.
     Layer.merge(Ws.layer, E2eSocketRoute.layer).pipe(
@@ -909,6 +914,7 @@ export const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewAutomationBroker.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(layerDesktopAppUpdate))),
   Layer.provide(layerCommandReadiness),
+  Layer.provide(LinkHostHttp.layerTokenMiddleware),
   Layer.provide(McpOAuthHttp.layerOutsideAgentsGate),
   Layer.provide(ServerHttp.layerBrowserApiCors),
   Layer.provide(ServerHttp.layerHttpCompression),
@@ -967,6 +973,7 @@ const layerMakeServer = Layer.unwrap(
             store: yield* E2eDeviceStore.E2eDeviceStore,
             enrollment: yield* E2eEnrollment.E2eEnrollment,
             requireSwitch: yield* E2eRequireSwitch.E2eRequireSwitch,
+            e2eAvailable: yield* E2eRequire.e2eSocketEnabled,
           },
           // Polled every few seconds by restart.sh and the desktop app; kept out of traces.
           localActivity: countWorkingThreads.pipe(
@@ -1291,9 +1298,10 @@ const layerMakeServer = Layer.unwrap(
     );
 
     return layerServerApplication.pipe(
-      // Links to other computers. Without a host (guest sharing) this server accepts invites
-      // and dials out, but cannot create invites.
+      // The host and dialer observe the same remote-links switch.
       Layer.provideMerge(LinkServices.layer),
+      Layer.provideMerge(LinkHost.layer),
+      Layer.provideMerge(LinkServices.layerSwitch),
       // One instance: the sign-in page registers requests the app's RPCs answer.
       Layer.provideMerge(OutsideAgents.layer.pipe(Layer.provideMerge(McpOAuth.layer))),
       // The connect routes and the startup/shutdown link work share one instance.
@@ -1325,7 +1333,10 @@ const layerMakeServer = Layer.unwrap(
       // Other services also build projection stores; all must capture the same recorder.
       Layer.provideMerge(SubagentRankings.layer),
       Layer.provideMerge(
-        TeamBoard.layer.pipe(Layer.provide(Layer.merge(ChatControls.layer, layerServerSettings))),
+        Layer.merge(
+          TeamBoard.layer.pipe(Layer.provide(Layer.merge(ChatControls.layer, layerServerSettings))),
+          ThreadLinkFiles.layer,
+        ),
       ),
       Layer.provideMerge(layerPlatformServices),
     );

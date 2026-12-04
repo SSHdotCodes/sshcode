@@ -536,3 +536,84 @@ it.effect("treats archived and deleted threads as gone during monitor restart re
     );
   }).pipe(Effect.scoped),
 );
+
+it.effect.each([false, true])(
+  "folds failed progress into the exit and retries only the exit (exit dispatch fails=%s)",
+  (failExit) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("exit-during-progress-backoff");
+      const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+      const attempts = yield* Queue.unbounded<number>();
+      const acknowledged = yield* Queue.unbounded<number>();
+      const progress: MonitorService.MonitorEvent = {
+        monitorId: "monitor:build",
+        threadId,
+        generation: 0,
+        sequence: 1,
+        text: "Build: output\nready",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Build: output",
+          detail: "ready",
+        },
+      };
+      let retry = false;
+      const delivered: Array<string | undefined> = [];
+      yield* Effect.gen(function* () {
+        yield* Queue.offer(events, progress);
+        yield* TestClock.adjust("2 seconds");
+        expect(yield* Queue.take(attempts)).toBe(1);
+        yield* Queue.offer(events, {
+          ...progress,
+          sequence: 2,
+          text: "Build: exited",
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "completed",
+            summary: "Build: exited",
+          },
+        });
+        expect(yield* Queue.take(attempts)).toBe(2);
+        if (failExit) expect(yield* Queue.size(acknowledged)).toBe(0);
+        retry = true;
+        yield* TestClock.adjust("2 seconds");
+        expect(yield* Queue.clear(attempts)).toEqual(failExit ? [2] : []);
+        expect(delivered).toEqual(["ready"]);
+        expect(yield* Queue.takeAll(acknowledged)).toEqual([1, 2]);
+      }).pipe(
+        Effect.provide(
+          MonitorDelivery.layer.pipe(
+            Layer.provide(
+              Layer.mock(MonitorService.MonitorService)({
+                events: Stream.fromQueue(events),
+                acknowledge: (event) =>
+                  Queue.offer(acknowledged, event.sequence).pipe(Effect.asVoid),
+                canDeliver: () => true,
+                hasOpenWork: () => true,
+                ownsCwd: () => false,
+                recover: () => Effect.void,
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadShell: () => Effect.succeed(null),
+                dispatch: (command) =>
+                  Effect.gen(function* () {
+                    if (command.type !== "message.dispatch")
+                      return { sequence: 0, storedEvents: [] };
+                    const updated = command.notification?.outcome === "updated";
+                    const shouldFail = (updated || failExit) && !retry;
+                    yield* Queue.offer(attempts, updated ? 1 : 2);
+                    if (shouldFail)
+                      return yield* new Orchestrator.OrchestratorProjectionError({ threadId });
+                    delivered.push(command.notification?.detail);
+                    return { sequence: 0, storedEvents: [] };
+                  }),
+              }),
+            ),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped),
+);

@@ -224,15 +224,20 @@ const LEGACY_SERVER_CONFIG = {
 const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
   options: RpcSession.RpcSessionOptions = {},
   cachedConfig?: ServerConfigType,
+  bootstrapFrames?: ReadonlyArray<string>,
+  loadConfig?: () => Effect.Effect<Option.Option<ServerConfigType>>,
 ) {
   const sockets: TestWebSocket[] = [];
   const layerConstructor = Layer.succeed(Socket.WebSocketConstructor, (url) => {
     const socket = new TestWebSocket(url);
+    if (bootstrapFrames !== undefined) {
+      Object.assign(socket, { sentBootstrapFramePayloads: bootstrapFrames });
+    }
     sockets.push(socket);
     return socket as unknown as globalThis.WebSocket;
   });
   const layerCache =
-    cachedConfig === undefined
+    cachedConfig === undefined && loadConfig === undefined
       ? Layer.empty
       : Layer.succeed(
           Persistence.EnvironmentCacheStore,
@@ -242,7 +247,8 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
             loadThread: () => Effect.succeedNone,
             saveThread: () => Effect.void,
             removeThread: () => Effect.void,
-            loadServerConfig: () => Effect.succeedSome(cachedConfig),
+            loadServerConfig:
+              loadConfig ?? (() => Effect.succeed(Option.fromNullishOr(cachedConfig))),
             saveServerConfig: () => Effect.void,
             loadVcsRefs: () => Effect.succeedNone,
             saveVcsRefs: () => Effect.void,
@@ -1945,4 +1951,413 @@ describe("RpcSessionFactory", () => {
       expect(sockets[0]?.readyState).toBe(TestWebSocket.CLOSED);
     }).pipe(Effect.provide(TestClock.layer())),
   );
+
+  it.effect(
+    "echoes knownConfigDigest on reconnect and hydrates snapshotUnchanged from RAM cache",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { factory, sockets } = yield* makeFactory({ compactProviders: true });
+
+          const firstScope = yield* Scope.make();
+          const first = yield* factory.connect(PREPARED).pipe(Scope.provide(firstScope));
+          const firstSocket = yield* awaitSocket(sockets, 0);
+          firstSocket.open();
+          const firstReq = yield* awaitRequest(firstSocket, 0);
+          expect(firstReq.payload).not.toHaveProperty("knownConfigDigest");
+          firstSocket.serverMessage(
+            encodeJson({
+              _tag: "Chunk",
+              requestId: firstReq.id,
+              values: [
+                encodeServerConfigStreamWireEvent({
+                  version: 1,
+                  type: "snapshot",
+                  config: SERVER_CONFIG,
+                  configDigest: "digest-abc",
+                }),
+              ],
+            }),
+          );
+          expect((yield* first.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+          yield* Scope.close(firstScope, Exit.void);
+
+          const second = yield* factory.connect(PREPARED);
+          const secondSocket = yield* awaitSocket(sockets, 1);
+          secondSocket.open();
+          const secondReq = yield* awaitRequest(secondSocket, 0);
+          expect(secondReq.payload).toMatchObject({ knownConfigDigest: "digest-abc" });
+          secondSocket.serverMessage(
+            encodeJson({
+              _tag: "Chunk",
+              requestId: secondReq.id,
+              values: [
+                encodeServerConfigStreamWireEvent({
+                  version: 1,
+                  type: "snapshot",
+                  snapshotUnchanged: true,
+                  configDigest: "digest-abc",
+                  environment: { ...SERVER_CONFIG.environment, serverVersion: "0.0.1-test" },
+                }),
+              ],
+            }),
+          );
+          const hydrated = yield* second.initialConfig;
+          expect(hydrated.cwd).toBe(SERVER_CONFIG.cwd);
+          expect(hydrated.environment.serverVersion).toBe("0.0.1-test");
+        }),
+      ),
+  );
+
+  it.effect(
+    "hydrates snapshotUnchanged from disk cache on cold boot and falls back to serverGetConfig if evicted",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const digestStore = new Map<string, string>([[TARGET.environmentId, "cold-digest"]]);
+          const digestLayer = Layer.succeed(RpcSession.ServerConfigDigestCache, {
+            getSync: (id) => digestStore.get(id),
+            set: (id, digest) => {
+              digestStore.set(id, digest);
+            },
+          });
+
+          // Case 1: disk cache has ServerConfig -> hydrates without serverGetConfig.
+          {
+            const { factory, sockets } = yield* makeFactory(
+              { compactProviders: true },
+              SERVER_CONFIG,
+            ).pipe(Effect.provide(digestLayer));
+            const session = yield* factory.connect(PREPARED);
+            const socket = yield* awaitSocket(sockets, 0);
+            socket.open();
+            const req = yield* awaitRequest(socket, 0);
+            expect(req.payload).toMatchObject({ knownConfigDigest: "cold-digest" });
+            socket.serverMessage(
+              encodeJson({
+                _tag: "Chunk",
+                requestId: req.id,
+                values: [
+                  encodeServerConfigStreamWireEvent({
+                    version: 1,
+                    type: "snapshot",
+                    snapshotUnchanged: true,
+                    configDigest: "cold-digest",
+                    environment: SERVER_CONFIG.environment,
+                  }),
+                ],
+              }),
+            );
+            expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+          }
+
+          // Case 2: disk cache evicted -> automatically falls back to serverGetConfig.
+          {
+            const { factory, sockets } = yield* makeFactory({ compactProviders: true }).pipe(
+              Effect.provide(digestLayer),
+            );
+            const session = yield* factory.connect(PREPARED);
+            const socket = yield* awaitSocket(sockets, 0);
+            socket.open();
+            const subReq = yield* awaitRequest(socket, 0);
+            expect(subReq.payload).toMatchObject({ knownConfigDigest: "cold-digest" });
+            socket.serverMessage(
+              encodeJson({
+                _tag: "Chunk",
+                requestId: subReq.id,
+                values: [
+                  encodeServerConfigStreamWireEvent({
+                    version: 1,
+                    type: "snapshot",
+                    snapshotUnchanged: true,
+                    configDigest: "cold-digest",
+                    environment: SERVER_CONFIG.environment,
+                  }),
+                ],
+              }),
+            );
+            const fallbackReq = yield* awaitRequest(socket, 1);
+            expect(fallbackReq.tag).toBe(WS_METHODS.serverGetConfig);
+            socket.serverMessage(
+              encodeJson({
+                _tag: "Exit",
+                requestId: fallbackReq.id,
+                exit: { _tag: "Success", value: ENCODED_SERVER_CONFIG },
+              }),
+            );
+            expect((yield* session.initialConfig).cwd).toBe(SERVER_CONFIG.cwd);
+          }
+        }),
+      ),
+  );
+
+  it.effect(
+    "skips unchanged serverConfigDigest writes and avoids double-writing shared boot cursor stores",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          // Shared backing store (matches mobile boot-snapshot setup).
+          let sharedDigest: string | undefined = "d1";
+          let digestWrites = 0;
+          let cursorWrites = 0;
+          const sharedLayer = Layer.merge(
+            Layer.succeed(RpcSession.ServerConfigDigestCache, {
+              getSync: () => sharedDigest,
+              set: (_id, digest) => {
+                digestWrites += 1;
+                sharedDigest = digest;
+              },
+            }),
+            Layer.succeed(Persistence.BootSyncCursorStore, {
+              readSync: () =>
+                sharedDigest === undefined ? undefined : { serverConfigDigest: sharedDigest },
+              save: (_id, patch) =>
+                Effect.sync(() => {
+                  cursorWrites += 1;
+                  if (patch.serverConfigDigest !== undefined) {
+                    sharedDigest = patch.serverConfigDigest;
+                  }
+                }),
+            }),
+          );
+          const { factory, sockets } = yield* makeFactory(
+            { compactProviders: true },
+            SERVER_CONFIG,
+          ).pipe(Effect.provide(sharedLayer));
+          const session = yield* factory.connect(PREPARED);
+          const socket = yield* awaitSocket(sockets, 0);
+          socket.open();
+          const req = yield* awaitRequest(socket, 0);
+          // Unchanged digest -> 0 writes.
+          socket.serverMessage(
+            encodeJson({
+              _tag: "Chunk",
+              requestId: req.id,
+              values: [
+                encodeServerConfigStreamWireEvent({
+                  version: 1,
+                  type: "snapshot",
+                  snapshotUnchanged: true,
+                  configDigest: "d1",
+                  environment: SERVER_CONFIG.environment,
+                }),
+              ],
+            }),
+          );
+          yield* session.initialConfig;
+          expect(digestWrites).toBe(0);
+          expect(cursorWrites).toBe(0);
+
+          // Changed digest -> written once via digestCache, no mirror cursor write.
+          socket.serverMessage(
+            encodeJson({
+              _tag: "Chunk",
+              requestId: req.id,
+              values: [
+                encodeServerConfigStreamWireEvent({
+                  version: 1,
+                  type: "providerStatuses",
+                  configDigest: "d2",
+                  payload: { providers: [] },
+                }),
+              ],
+            }),
+          );
+          yield* Effect.yieldNow;
+          expect(digestWrites).toBe(1);
+          expect(cursorWrites).toBe(0);
+          expect(sharedDigest).toBe("d2");
+
+          // Repeat of same digest -> still 1 write total.
+          socket.serverMessage(
+            encodeJson({
+              _tag: "Chunk",
+              requestId: req.id,
+              values: [
+                encodeServerConfigStreamWireEvent({
+                  version: 1,
+                  type: "providerStatuses",
+                  configDigest: "d2",
+                  payload: { providers: [] },
+                }),
+              ],
+            }),
+          );
+          yield* Effect.yieldNow;
+          expect(digestWrites).toBe(1);
+          expect(cursorWrites).toBe(0);
+        }),
+      ),
+  );
 });
+
+it.effect("review: adopts the native boot:config subscription on cold launch", () =>
+  Effect.gen(function* () {
+    const options = {
+      chatTabs: true,
+      usageLimitSources: true,
+      usageLimitsCommand: true,
+      compactProviders: true,
+    } as const;
+    const bootId = "boot:config";
+    const digest = "boot-digest";
+    const digestLayer = Layer.succeed(RpcSession.ServerConfigDigestCache, {
+      getSync: () => digest,
+      set: () => {},
+    });
+    const { factory, sockets } = yield* makeFactory(
+      { ...options, heldCatalogs: true },
+      SERVER_CONFIG,
+      [
+        encodeJson({
+          _tag: "Request",
+          id: bootId,
+          tag: WS_METHODS.subscribeServerConfig,
+          payload: {
+            ...options,
+            reuseProviderCatalogs: true,
+            reuseWorkspaceCatalogs: true,
+            knownConfigDigest: digest,
+          },
+          headers: [],
+        }),
+      ],
+    ).pipe(Effect.provide(digestLayer));
+    const session = yield* factory.connect(PREPARED);
+    const socket = yield* awaitSocket(sockets);
+    socket.open();
+    yield* Effect.yieldNow;
+    const duplicate = socket.sent.map((message) => decodeJson(message)).filter(isRpcRequest);
+    socket.serverMessage(
+      encodeJson({
+        _tag: "Chunk",
+        requestId: duplicate[0]?.id ?? bootId,
+        values: [
+          encodeServerConfigStreamWireEvent({
+            version: 1,
+            type: "snapshot",
+            snapshotUnchanged: true,
+            configDigest: digest,
+            environment: SERVER_CONFIG.environment,
+          }),
+        ],
+      }),
+    );
+    yield* session.initialConfig;
+    expect(socket.sent.map((message) => decodeJson(message)).filter(isRpcRequest)).toEqual([]);
+    expect(socket.sent.map((message) => JSON.parse(message))).toContainEqual({
+      _tag: "Ack",
+      requestId: bootId,
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review: sends the initial config request while cold config hydration is pending", () =>
+  Effect.gen(function* () {
+    const pending = yield* Deferred.make<Option.Option<ServerConfigType>>();
+    const { factory, sockets } = yield* makeFactory(
+      { compactProviders: true, heldCatalogs: true },
+      undefined,
+      undefined,
+      () => Deferred.await(pending),
+    ).pipe(
+      Effect.provideService(RpcSession.ServerConfigDigestCache, {
+        getSync: () => "old-digest",
+        set: () => {},
+      }),
+    );
+    yield* factory.connect(PREPARED).pipe(Effect.forkScoped);
+    const socket = yield* awaitSocket(sockets);
+    socket.open();
+    const request = yield* awaitRequest(socket);
+    expect(request.tag).toBe(WS_METHODS.subscribeServerConfig);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("review: hydrates an unchanged reply using a config saved during the handshake", () =>
+  Effect.gen(function* () {
+    let diskConfig = { ...SERVER_CONFIG, cwd: "/old" };
+    const cachedAtDigest = { ...SERVER_CONFIG, cwd: "/new" };
+    const { factory, sockets } = yield* makeFactory(
+      { compactProviders: true, heldCatalogs: true },
+      undefined,
+      undefined,
+      () => Effect.sync(() => Option.some(diskConfig)),
+    ).pipe(
+      Effect.provideService(RpcSession.ServerConfigDigestCache, {
+        getSync: () => "new-digest",
+        set: () => {},
+      }),
+    );
+    const session = yield* factory.connect(PREPARED);
+    const socket = yield* awaitSocket(sockets);
+    diskConfig = cachedAtDigest;
+    socket.open();
+    const request = yield* awaitRequest(socket);
+    socket.serverMessage(
+      encodeJson({
+        _tag: "Chunk",
+        requestId: request.id,
+        values: [
+          encodeServerConfigStreamWireEvent({
+            version: 1,
+            type: "snapshot",
+            snapshotUnchanged: true,
+            configDigest: "new-digest",
+            environment: SERVER_CONFIG.environment,
+          }),
+        ],
+      }),
+    );
+    expect((yield* session.initialConfig).cwd).toBe("/new");
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "review: restores the boot digest after a competing route writes a different digest",
+  () =>
+    Effect.gen(function* () {
+      let digest = "d1";
+      const { factory, sockets } = yield* makeFactory({ compactProviders: true }).pipe(
+        Effect.provideService(RpcSession.ServerConfigDigestCache, {
+          getSync: () => digest,
+          set: (_environmentId, next) => {
+            digest = next;
+          },
+        }),
+        Effect.provideService(Persistence.BootSyncCursorStore, {
+          readSync: () => ({ serverConfigDigest: digest }),
+          save: (_environmentId, patch) =>
+            Effect.sync(() => {
+              if (patch.serverConfigDigest !== undefined) digest = patch.serverConfigDigest;
+            }),
+        }),
+      );
+      const first = yield* factory.connect(PREPARED);
+      const second = yield* factory.connect(PREPARED);
+      for (const [index, cfg, configDigest, session] of [
+        [1, { ...SERVER_CONFIG, cwd: "/other" }, "d2", second],
+        [0, SERVER_CONFIG, "d1", first],
+      ] as const) {
+        const socket = yield* awaitSocket(sockets, index);
+        socket.open();
+        const request = yield* awaitRequest(socket);
+        socket.serverMessage(
+          encodeJson({
+            _tag: "Chunk",
+            requestId: request.id,
+            values: [
+              encodeServerConfigStreamWireEvent({
+                version: 1,
+                type: "snapshot",
+                config: cfg,
+                configDigest,
+              }),
+            ],
+          }),
+        );
+        yield* session.initialConfig;
+      }
+      expect(digest).toBe("d1");
+    }).pipe(Effect.scoped),
+);

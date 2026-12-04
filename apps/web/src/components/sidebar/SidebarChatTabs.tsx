@@ -1,6 +1,6 @@
 import { usePrivacyLabel, usePrivacyMode } from "~/hooks/usePrivacyMode";
 import { ALL_CHATS_TAB, type ChatTabView } from "@t3tools/client-runtime/state/chat-tabs";
-import { CHAT_TAB_NAME_MAX_LENGTH, CLAUDE_RC_TAB } from "@t3tools/contracts";
+import { CHAT_TAB_NAME_MAX_LENGTH } from "@t3tools/contracts";
 import { type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "~/lib/utils";
@@ -35,14 +35,13 @@ export function chatTabDropAt(
 }
 
 function chatTabStripKeys(tabs: ReadonlyArray<ChatTabView>): readonly string[] {
-  return [ALL_CHATS_TAB, ...tabs.map((tab) => tab.key), CLAUDE_RC_TAB];
+  return [ALL_CHATS_TAB, ...tabs.map((tab) => tab.key)];
 }
 
 /**
- * Browser-style tabs above the chat list: All, then each tab of related chats, then
- * Terminal. A dot on a tab you are not in says a chat there needs you (amber) or is
- * working (blue). All and Terminal stay even when there are no named tabs. Terminal
- * is not a place to drop a chat.
+ * Browser-style tabs above the chat list: All, then each tab of related chats. A dot on
+ * a tab you are not in says a chat there needs you (amber) or is working (blue). The
+ * sidebar shows the strip only while there are named tabs.
  */
 export function SidebarChatTabs({
   ref,
@@ -186,13 +185,6 @@ export function SidebarChatTabs({
               />
             ),
           )}
-          <ChatTabButton
-            tabKey={CLAUDE_RC_TAB}
-            label="Terminal"
-            selected={selected === CLAUDE_RC_TAB}
-            dropTarget={false}
-            onSelect={onSelect}
-          />
         </div>
       </div>
     </TooltipProvider>
@@ -217,7 +209,7 @@ function ChatTabButton(props: {
       aria-selected={props.selected}
       tabIndex={props.selected ? 0 : -1}
       data-chat-tab-key={props.tabKey}
-      {...(props.tabKey === CLAUDE_RC_TAB ? {} : { [DROP_ATTRIBUTE]: props.tabKey })}
+      {...{ [DROP_ATTRIBUTE]: props.tabKey }}
       onClick={() => props.onSelect(props.tabKey)}
       onContextMenu={
         onContextMenu

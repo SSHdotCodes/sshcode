@@ -204,10 +204,9 @@ it.effect("keeps one queued recurring occurrence, while manual and one-time runs
       for (let n = 0; n < 3; n++) {
         yield* TestClock.adjust("61 seconds");
         yield* tick;
+        expect((yield* service.list()).tasks[0]?.nextRunAt).toBe(`2026-07-01T09:0${n + 2}:00.000Z`);
       }
       expect(count(task.id)).toBe(1);
-      const listed = (yield* service.list()).tasks[0]!;
-      expect(Date.parse(listed.nextRunAt!)).toBeGreaterThan(Date.parse("2026-07-01T09:03:03.000Z"));
       expect(
         (yield* service.listRuns({ id: task.id })).runs.filter(
           (r) => r.dispatchStatus === "skipped",
@@ -228,6 +227,12 @@ it.effect("keeps one queued recurring occurrence, while manual and one-time runs
       yield* TestClock.adjust("61 seconds");
       yield* tick;
       expect(count(once.id)).toBe(2);
+      yield* TestClock.adjust("7 minutes");
+      yield* tick;
+      expect(count(task.id)).toBe(1);
+      expect((yield* service.list()).tasks.find((t) => t.id === task.id)?.nextRunAt).toBe(
+        "2026-07-01T09:13:03.000Z",
+      );
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(dependencies))));
   }).pipe(
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),

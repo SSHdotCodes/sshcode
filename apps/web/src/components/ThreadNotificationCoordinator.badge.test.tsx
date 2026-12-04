@@ -117,7 +117,7 @@ function toV2ThreadShell(input: typeof thread) {
     createdBy: "user",
     creationSource: "web",
     latestRunId: latestTurn.turnId,
-    activeRunId: null,
+    activeRunId: latestTurn.state === "running" ? latestTurn.turnId : null,
     status:
       latestTurn.state === "completed"
         ? "completed"
@@ -233,6 +233,34 @@ it("does not badge old completions on first load or reconnect", async () => {
   await render();
   expect(TestNotification.sent).toHaveLength(0);
   expect(state.badge.mock.calls.every(([count]) => count === 0)).toBe(true);
+});
+
+it("alerts once when a run observed on the other computer finishes during reconnect", async () => {
+  await render();
+  state.shells.set("two", { status: "connecting", snapshot: Option.none() });
+  await render();
+  complete("two");
+  await render();
+  expect(TestNotification.sent.map((notification) => notification.tag)).toEqual(["two:thread"]);
+  state.shells.set("two", { status: "connecting", snapshot: Option.none() });
+  await render();
+  complete("two");
+  await render();
+  expect(TestNotification.sent).toHaveLength(1);
+});
+
+it("keeps an unknown run silent when the other computer reconnects", async () => {
+  await render();
+  state.shells.set("two", { status: "connecting", snapshot: Option.none() });
+  await render();
+  state.shells.set(
+    "two",
+    shell({
+      latestTurn: { turnId: "later", state: "completed", completedAt: "2026-09-13T09:05:00Z" },
+    }),
+  );
+  await render();
+  expect(TestNotification.sent).toHaveLength(0);
 });
 
 it("removes alerts only from environments that leave the client", async () => {

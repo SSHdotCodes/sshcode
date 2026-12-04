@@ -2,7 +2,7 @@ import type { ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
-import type { ConnectionTarget, SupervisorConnectionState } from "./model.ts";
+import type { ConnectionEncryption, ConnectionTarget, SupervisorConnectionState } from "./model.ts";
 import { connectionRouteId, connectionRoutes, routeHttpBaseUrl } from "./routes.ts";
 
 export type EnvironmentConnectionPhase =
@@ -36,6 +36,16 @@ export interface EnvironmentConnectionPresentation {
   readonly phase: EnvironmentConnectionPhase;
   readonly error: string | null;
   readonly traceId: string | null;
+  /**
+   * Whether a live connection that a third party carries is encrypted end to end
+   * ({@link connectionEncryptionText}). Absent while not connected and on other routes.
+   */
+  readonly encryption?: ConnectionEncryption;
+  /**
+   * The encrypted connection could not be made and nothing connected in its place: the user
+   * may be offered `connectWithoutEncryption` (`state/connections.ts`).
+   */
+  readonly plaintextOffer?: true;
 }
 
 export interface EnvironmentPresentation {
@@ -47,6 +57,8 @@ export interface EnvironmentPresentation {
 export function presentConnectionState(
   state: SupervisorConnectionState,
 ): EnvironmentConnectionPresentation {
+  const plaintextOffer =
+    state.lastFailure?.plaintextOffer === true ? { plaintextOffer: true as const } : {};
   switch (state.phase) {
     case "available":
       return { phase: "available", error: null, traceId: null };
@@ -57,22 +69,38 @@ export function presentConnectionState(
         phase: state.attempt <= 1 && state.lastFailure === null ? "connecting" : "reconnecting",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...plaintextOffer,
       };
     case "connected":
-      return { phase: "connected", error: null, traceId: null };
+      return {
+        phase: "connected",
+        error: null,
+        traceId: null,
+        ...(state.encryption === undefined ? {} : { encryption: state.encryption }),
+      };
     case "backoff":
       return {
         phase: "reconnecting",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...plaintextOffer,
       };
     case "blocked":
       return {
         phase: state.lastFailure?.reason === "unsupported" ? "unsupported" : "error",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...plaintextOffer,
       };
   }
+}
+
+/** The words for a live connection's encryption; null where the question does not come up. */
+export function connectionEncryptionText(
+  connection: Pick<EnvironmentConnectionPresentation, "encryption">,
+): "Encrypted" | "Not encrypted" | null {
+  if (connection.encryption === undefined) return null;
+  return connection.encryption === "end-to-end" ? "Encrypted" : "Not encrypted";
 }
 
 export function connectionStatusText(connection: EnvironmentConnectionPresentation): string {

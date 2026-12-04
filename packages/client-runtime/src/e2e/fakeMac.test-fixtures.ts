@@ -77,6 +77,10 @@ interface Connection {
   /** Close the outer socket as a relay or network would. */
   readonly drop: () => void;
   readonly controls: ControlMessage[];
+  /** Message 3's payload as the Mac decrypted it; undefined until it arrives. */
+  readonly message3: () => { readonly session?: unknown } | undefined;
+  /** The handshake hash after message 2 as the Mac holds it, base64url. */
+  readonly transcript: () => string | undefined;
   readonly rpcSent: string[];
   readonly serverMessage: (message: string, deflate?: boolean) => Promise<void>;
   readonly opened: Promise<void>;
@@ -97,6 +101,8 @@ export function fakeMac(options: FakeMacOptions) {
     let stage: "m1" | "m3" | "open" = "m1";
     const controls: ControlMessage[] = [];
     const rpcSent: string[] = [];
+    let message3: { readonly session?: unknown } | undefined;
+    let transcript: string | undefined;
     let markOpened!: () => void;
     const opened = new Promise<void>((resolve) => {
       markOpened = resolve;
@@ -153,6 +159,10 @@ export function fakeMac(options: FakeMacOptions) {
         });
         await handshake.readMessage(bytes.subarray(6));
         const body = await handshake.writeMessage(encoder.encode('{"v":1,"vmax":1}'));
+        transcript = btoa(String.fromCharCode(...handshake.handshakeHash()))
+          .replaceAll("+", "-")
+          .replaceAll("/", "_")
+          .replaceAll("=", "");
         const packet = new Uint8Array(body.length + 1);
         packet[0] = 2;
         packet.set(body, 1);
@@ -160,7 +170,7 @@ export function fakeMac(options: FakeMacOptions) {
         return;
       }
       stage = "open";
-      await handshake!.readMessage(bytes.subarray(1));
+      message3 = JSON.parse(decoder.decode(await handshake!.readMessage(bytes.subarray(1))));
       const finished = await handshake!.finish();
       if (finished.state !== "ready") throw new Error("Expected a ready handshake");
       session = createStreamSession({
@@ -189,6 +199,8 @@ export function fakeMac(options: FakeMacOptions) {
       session: () => session,
       drop,
       controls,
+      message3: () => message3,
+      transcript: () => transcript,
       rpcSent,
       opened,
       serverMessage: async (message, deflate = false) => {

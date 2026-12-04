@@ -86,7 +86,14 @@ it.effect("enforces scope and gives metadata only; chat keys override shared key
       const ticket = yield* store.prepare("FAKE_API_KEY", thread);
       const value = yield* store.redeem(ticket);
       assert.equal(Redacted.value(value.value), fake);
-      assert.equal((yield* store.redeem(ticket).pipe(Effect.flip)).reason, "invalid_ticket");
+      const again = yield* store.redeem(ticket).pipe(Effect.flip);
+      assert.equal(again.reason, "invalid_ticket");
+      // A second use says plainly that the ticket was used, and how to get a new one.
+      assert.isTrue(again.used);
+      assert.include(again.message, "already used; each ticket works once");
+      assert.include(again.message, "prepare_api_key");
+      // A ticket never issued is not called used.
+      assert.isUndefined((yield* store.redeem("tnever-issued").pipe(Effect.flip)).used);
       const fs = yield* FileSystem.FileSystem;
       const metadata = yield* fs.readFileString(`${directory}/sshcode-api-keys.json`);
       assert.isFalse(metadata.includes(fake));

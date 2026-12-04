@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { useNavigation } from "@react-navigation/native";
 import { useMemo, useRef, useState } from "react";
@@ -154,7 +155,7 @@ export function OutboxRecovery({
                       }
                       className="min-h-12 justify-center rounded-xl bg-subtle px-3"
                     >
-                      <Text numberOfLines={1}>{thread.title}</Text>
+                      <Text numberOfLines={1}>{displayThreadTitle(thread.title)}</Text>
                     </Pressable>
                   ))}
                 <Text className="font-t3-medium">Or start a new chat</Text>

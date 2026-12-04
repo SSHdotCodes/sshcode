@@ -12,6 +12,7 @@ export {
 
 export {
   GROK_SHARED_ENTRIES,
+  GROK_LINKED_ENTRIES,
   linkGrokHomeToMain,
   makeGrokContinuationGroupKey,
   makeGrokEnvironment,

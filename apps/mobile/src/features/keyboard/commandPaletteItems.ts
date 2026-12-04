@@ -1,6 +1,7 @@
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
+  makeThreadSearchTitleStrength,
 } from "@t3tools/shared/threadSearch";
 
 export interface CommandPaletteItem {
@@ -14,7 +15,7 @@ export interface CommandPaletteItem {
   readonly run: () => void;
 }
 
-type SearchMatchOrder = { readonly about?: boolean; readonly activityAt?: string | null };
+type SearchMatchOrder = Parameters<typeof compareThreadSearchOrder>[0];
 
 /** `>` narrows to actions, matching the desktop palette. */
 export function filterCommandPaletteItems(
@@ -26,13 +27,14 @@ export function filterCommandPaletteItems(
   const normalized = (actionsOnly ? query.slice(1) : query).trim().toLocaleLowerCase();
   const tokens = normalized.split(/\s+/);
   const matchesContext = makeThreadSearchContextMatcher(normalized);
+  const titleStrength = makeThreadSearchTitleStrength(normalized);
   return items
     .flatMap((item, index) => {
       if (actionsOnly && item.kind !== "action") return [];
       if (!normalized)
         return item.kind === "project"
           ? []
-          : [{ item, rank: 0, index, about: false, activityAt: null }];
+          : [{ item, rank: 0, index, about: false, matchStrength: 0, activityAt: null }];
       const title = item.title.toLocaleLowerCase();
       const haystack = [title, ...item.searchTerms].join(" ").toLocaleLowerCase();
       const match = item.kind === "thread" ? matches.get(item.key) : undefined;
@@ -49,7 +51,14 @@ export function filterCommandPaletteItems(
               ? 1
               : 0;
       return [
-        { item, rank, index, about, activityAt: item.activityAt ?? match?.activityAt ?? null },
+        {
+          item,
+          rank,
+          index,
+          about,
+          matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(item.title) : 0),
+          activityAt: item.activityAt ?? match?.activityAt ?? null,
+        },
       ];
     })
     .sort((left, right) => {

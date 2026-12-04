@@ -2,6 +2,9 @@ import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/thre
 
 export type ThreadSyncPhase = "loading" | "syncing";
 
+/** How long a sync must last before the composer says so; most finish sooner. */
+export const THREAD_SYNC_SHOW_DELAY_MS = 600;
+
 export function resolveThreadSyncPhase(input: {
   readonly detailExists: boolean;
   readonly shellExists: boolean;
@@ -23,5 +26,5 @@ export function resolveThreadSyncPhase(input: {
 }
 
 export function threadSyncLabel(phase: ThreadSyncPhase): string {
-  return phase === "loading" ? "Loading messages..." : "Syncing messages...";
+  return phase === "loading" ? "Loading messages…" : "Syncing messages…";
 }

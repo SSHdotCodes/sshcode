@@ -26,7 +26,7 @@ export function WorkspaceFileWebPreview(props: {
   const file = preview.kind === "file" ? preview.file : null;
   const viewUri = preview.kind === "plain" ? props.uri : file?.uri;
   if (!viewUri) {
-    return <FilePreviewLoading message="Preparing preview..." background="card" />;
+    return <FilePreviewLoading message="Preparing preview…" background="card" />;
   }
 
   return (

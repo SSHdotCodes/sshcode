@@ -58,7 +58,7 @@ import {
   pickComposerMedia,
   removePersistedComposerAttachmentFile,
 } from "../lib/composerImages";
-import type { DraftComposerImageAttachment } from "../lib/composerImages";
+import type { DraftComposerAttachment, DraftComposerImageAttachment } from "../lib/composerImages";
 import {
   isCompressingComposerVideo,
   withComposerVideoPreparation,
@@ -198,8 +198,13 @@ export function useThreadDraftForThread(input: {
 }
 
 const NO_WINDOW_SEQUENCE = Atom.make<number | null>(null);
+const EMPTY_COMPOSER_DRAFTS_ATOM = Atom.make<
+  Readonly<Record<string, ReturnType<typeof getComposerDraftSnapshot>>>
+>({});
+const EMPTY_DRAFT_ATTACHMENTS: ReadonlyArray<DraftComposerAttachment> = [];
 
-export function useThreadComposerState() {
+export function useThreadComposerState(options?: { readonly subscribeToDraft?: boolean }) {
+  const subscribeToDraft = options?.subscribeToDraft ?? true;
   const {
     selectedThread: selectedThreadShell,
     selectedThreadCreation,
@@ -208,7 +213,9 @@ export function useThreadComposerState() {
   } = useThreadSelection();
   const selectedThreadProjection = useSelectedThreadProjection();
   const selectedThreadVisibleTurnItems = useSelectedThreadVisibleTurnItems();
-  const composerDrafts = useAtomValue(composerDraftsAtom);
+  const composerDrafts = useAtomValue(
+    subscribeToDraft ? composerDraftsAtom : EMPTY_COMPOSER_DRAFTS_ATOM,
+  );
   const acknowledgedMessages = useAtomValue(acknowledgedThreadMessagesAtom);
   const boundedWindowSequence = useAtomValue(
     acknowledgedMessages.length > 0 && selectedThreadDetailRef != null
@@ -396,9 +403,10 @@ export function useThreadComposerState() {
         ? selectedThreadKey
         : queuedEditDraftKey(selectedThreadKey, queuedRunEdit.runId);
   // Content stays in the local draft; model and mode pickers follow the shared thread.
-  const editedDraft = composerDraftKey ? composerDrafts[composerDraftKey] : null;
+  const editedDraft =
+    subscribeToDraft && composerDraftKey ? composerDrafts[composerDraftKey] : null;
   const draftMessage = editedDraft?.text ?? "";
-  const draftAttachments = editedDraft?.attachments ?? [];
+  const draftAttachments = editedDraft?.attachments ?? EMPTY_DRAFT_ATTACHMENTS;
   const selectedThreadQueueCount = selectedThreadQueuedMessages.length;
   const selectedThread = selectedThreadShell;
   const modelSelection =
@@ -1000,12 +1008,7 @@ export function useThreadComposerState() {
         `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`,
       );
     }
-  }, [
-    composerDrafts,
-    reservePastedTextFileName,
-    selectedEnvironmentRuntime?.serverConfig,
-    selectedThreadShell,
-  ]);
+  }, [reservePastedTextFileName, selectedEnvironmentRuntime?.serverConfig, selectedThreadShell]);
 
   const onNativePasteImages = useCallback(
     async (uris: ReadonlyArray<string>) => {
@@ -1049,7 +1052,7 @@ export function useThreadComposerState() {
         });
       }
     },
-    [composerDrafts, selectedThreadShell],
+    [selectedThreadShell],
   );
 
   const onNativePasteText = useCallback(
@@ -1098,12 +1101,7 @@ export function useThreadComposerState() {
         );
       }
     },
-    [
-      composerDrafts,
-      reservePastedTextFileName,
-      selectedEnvironmentRuntime?.serverConfig,
-      selectedThreadShell,
-    ],
+    [reservePastedTextFileName, selectedEnvironmentRuntime?.serverConfig, selectedThreadShell],
   );
 
   const onRemoveDraftImage = useCallback(

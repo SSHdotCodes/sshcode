@@ -710,6 +710,10 @@ export function buildManagedConnectorCommand(input: {
     forceKillAfter: input.forceKillAfter,
     env: {
       ...input.env,
+      // cloudflared otherwise still offers the edge classical P-256 key agreement after its
+      // hybrid groups. The server's own value wins. The lookup is by this exact name: a
+      // differently cased one (Windows allows it) is not seen, and this one is added beside it.
+      ...(input.env.TUNNEL_POST_QUANTUM?.trim() ? {} : { TUNNEL_POST_QUANTUM: "true" }),
       TUNNEL_TOKEN: input.connectorToken,
     },
     shell: false,

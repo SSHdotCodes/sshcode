@@ -8,6 +8,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2CreationSource,
   OrchestrationV2DomainEvent,
+  OrchestrationV2DelegatedCompletionTaskDelivery,
   OrchestrationV2ProviderRef,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
@@ -58,8 +59,9 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
+  const { accountTipDismissed: _accountTipDismissed, ...parentThread } = input.parentThread;
   return {
-    ...input.parentThread,
+    ...parentThread,
     createdBy: input.createdBy,
     creationSource: input.creationSource,
     id: input.childThreadId,
@@ -68,6 +70,9 @@ export function makeSubagentChildThread(input: {
     linkedPullRequest: null,
     pullRequests: [],
     historyOrigin: undefined,
+    movedFrom: undefined,
+    movedTo: undefined,
+    moveImport: undefined,
     providerInstanceId: input.providerInstanceId,
     modelSelection: input.modelSelection,
     activeProviderThreadId: input.activeProviderThreadId,
@@ -343,13 +348,23 @@ export function delegatedTaskResult(
   };
 }
 
+/** An unread result carried on the next independent turn has no wake left to wait for. */
+export function completionWakeOutstanding(
+  delivery: OrchestrationV2DelegatedCompletionTaskDelivery | undefined,
+): boolean {
+  return delivery?.state === "claimed" || (delivery?.state === "pending" && !delivery.withNextTurn);
+}
+
 /** A finished turn can still own live children or queued completion follow-ups. */
 export function delegatedTaskProgress(projection: {
   readonly hasOpenMonitors?: boolean;
   readonly initialRunId?: RunId | undefined;
   readonly runs: OrchestrationV2ThreadProjection["runs"];
   readonly messages: ReadonlyArray<
-    Pick<OrchestrationV2ConversationMessage, "id" | "runId" | "notification">
+    Pick<
+      OrchestrationV2ConversationMessage,
+      "id" | "runId" | "notification" | "delegatedCompletion"
+    >
   >;
   readonly subagents: ReadonlyArray<
     Pick<OrchestrationV2ThreadProjection["subagents"][number], "status" | "completionDelivery">
@@ -401,15 +416,22 @@ export function delegatedTaskProgress(projection: {
         isOrchestrationV2WorkActive(task.status) ||
         // Publishing a child's result precedes scheduling its parent's wake.
         // The parent still owes that follow-up even between those transactions.
-        task.completionDelivery?.state === "pending" ||
-        task.completionDelivery?.state === "claimed",
+        completionWakeOutstanding(task.completionDelivery),
     ) ||
     projection.providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0);
   const resultRun = workRuns
     .filter(
       (run) =>
         terminal(run.status) &&
-        (run.startedAt !== null || run.ordinal === 1 || run.id === projection.initialRunId),
+        (run.startedAt !== null ||
+          run.ordinal === 1 ||
+          run.id === projection.initialRunId ||
+          // A completion wake can fail opening its session before it ever starts.
+          ((run.status === "failed" || run.status === "interrupted") &&
+            projection.messages.some(
+              (message) =>
+                message.id === run.userMessageId && message.delegatedCompletion !== undefined,
+            ))),
     )
     .sort((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   return {

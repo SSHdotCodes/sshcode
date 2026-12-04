@@ -26,6 +26,7 @@ import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
+  type SupervisorConnectionState,
   PrimaryConnectionTarget,
   type NetworkStatus,
   type PreparedConnection,
@@ -55,6 +56,8 @@ const THREAD: OrchestrationV2ThreadProjection = {
 const SNAPSHOT: OrchestrationV2ThreadDetailSnapshot = { snapshotSequence: 7, projection: THREAD };
 
 const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?: {
+  /** The environment is connected, as it is when a user returns to a chat. */
+  readonly connected?: boolean;
   readonly snapshot?: OrchestrationV2ThreadDetailSnapshot;
   readonly snapshotUnavailable?: boolean;
   readonly firstScreen?: OrchestrationV2ThreadDetailSnapshot;
@@ -112,7 +115,11 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
   };
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
-    state: yield* SubscriptionRef.make(AVAILABLE_CONNECTION_STATE),
+    state: yield* SubscriptionRef.make<SupervisorConnectionState>(
+      options?.connected === true
+        ? { ...AVAILABLE_CONNECTION_STATE, desired: true, network: "online", phase: "connected" }
+        : AVAILABLE_CONNECTION_STATE,
+    ),
     session: yield* SubscriptionRef.make(Option.some(session)),
     prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
       Option.some({
@@ -142,6 +149,8 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
     reorderRoutes: () => Effect.die("Unexpected route reorder"),
     removeRelayEnvironments: () => Effect.die("Unexpected environment removal"),
     retryNow: () => Effect.void,
+    connectWithoutEncryption: () => Effect.void,
+    stopConnectingWithoutEncryption: () => Effect.void,
     setEnabled: () => Effect.die("Unexpected environment toggle"),
     setCompatibility: () => Effect.die("Unexpected compatibility update"),
     state: () => SubscriptionRef.get(supervisor.state),
@@ -452,6 +461,48 @@ describe("createEnvironmentThreadStateAtoms", () => {
       const next = yield* Queue.take(h.subscriptions);
       expect(next.afterSequence).toBe(8);
       expect(h.counts()).toEqual({ httpLoads: 1, diskLoads: 1, opened: 2, active: 1 });
+      remount();
+      yield* Deferred.await(next.closed);
+    }),
+  );
+
+  it.effect("keeps a warm thread live while it replays what it missed", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ connected: true });
+      const unmount = h.registry.mount(h.stateAtom);
+      const first = yield* Queue.take(h.subscriptions);
+      yield* Queue.offer(first.events, { kind: "synchronized" });
+      yield* observeState(h.registry, h.stateAtom, (state) => state.status === "live");
+      unmount();
+      yield* Deferred.await(first.closed);
+
+      // Returning to a recently viewed chat: its messages are on screen and
+      // marked synced. A missed event must not show the chat syncing again.
+      const statuses: Array<EnvironmentThreadState["status"]> = [];
+      const remount = h.registry.mount(h.stateAtom);
+      const unsubscribe = h.registry.subscribe(h.stateAtom, (state) => {
+        statuses.push(state.status);
+      });
+      const next = yield* Queue.take(h.subscriptions);
+      yield* Queue.offer(next.events, {
+        kind: "event",
+        sequence: 8,
+        event: {
+          id: EventId.make("metadata-missed"),
+          type: "thread.metadata-updated",
+          threadId: THREAD_ID,
+          occurredAt: THREAD.thread.updatedAt,
+          payload: { ...THREAD.thread, title: "Missed title" },
+        },
+      });
+      const replayed = yield* observeState(
+        h.registry,
+        h.stateAtom,
+        (state) => Option.isSome(state.data) && state.data.value.thread.title === "Missed title",
+      );
+      expect(replayed.status).toBe("live");
+      expect(statuses).not.toContain("synchronizing");
+      unsubscribe();
       remount();
       yield* Deferred.await(next.closed);
     }),

@@ -903,7 +903,7 @@ it.effect("continues a cut run past queued follow-ups, which stay held", () =>
       ...cut,
       runs: [...cut.runs, queuedFollowUp],
     } as unknown as OrchestrationV2ThreadProjection);
-    assert.deepEqual(texts, ["Continue where you left off."]);
+    assert.deepEqual(texts, [RESTART_CONTINUE_PROMPT]);
   }),
 );
 
@@ -931,7 +931,7 @@ it.effect("continues a run after the user removed a later queued message", () =>
     assert.equal(restartContinuationRun(settled, discarded.completedAt!)?.id, runId);
     const cut = cutMidTurn({ startedAt: now, completedAt: now });
     assert.deepEqual(yield* continuationTexts({ ...cut, runs: [...cut.runs, discarded] }), [
-      "Continue where you left off.",
+      RESTART_CONTINUE_PROMPT,
     ]);
   }),
 );
@@ -964,7 +964,7 @@ it.effect("continues a resumed queued run that ran after an earlier continuation
       ...cut,
       runs: [...cut.runs, finishedContinuation],
     } as unknown as OrchestrationV2ThreadProjection);
-    assert.deepEqual(texts, ["Continue where you left off."]);
+    assert.deepEqual(texts, [RESTART_CONTINUE_PROMPT]);
   }),
 );
 
@@ -1005,7 +1005,7 @@ it.effect("tells a turn cut mid-way about the background work it lost", () =>
     );
     assert.lengthOf(texts, 1);
     assert.include(texts[0]!, "Background reviewer");
-    assert.isTrue(texts[0]!.endsWith("Continue where you left off."));
+    assert.isTrue(texts[0]!.endsWith(RESTART_CONTINUE_PROMPT));
   }),
 );
 
@@ -1016,7 +1016,7 @@ it.effect("shows a continuation as a SSHCode notice whose detail is the prompt",
       source: { kind: "system" },
       outcome: "updated",
       summary: "SSHCode restarted and resumed this turn",
-      detail: "Continue where you left off.",
+      detail: RESTART_CONTINUE_PROMPT,
     });
   }),
 );
@@ -1225,19 +1225,16 @@ it.effect("does not report a request the restart closed on an earlier turn", () 
   }),
 );
 
-it.effect("does not wake a snoozed or settled thread, but continues once a snooze elapsed", () =>
+it.effect("continues a snoozed thread but not a settled one", () =>
   Effect.gen(function* () {
     const live = makeProjection();
-    for (const held of [
-      { snoozedUntil: DateTime.add(now, { days: 1 }) },
-      { settledOverride: "settled" as const },
-    ]) {
-      const thread = { ...live.thread, ...held };
-      assert.isUndefined(restartContinuationRun({ ...live, thread }, now));
-      assert.deepEqual(yield* continuationTexts({ ...cutMidTurn(), thread }), []);
-    }
-    const thread = { ...live.thread, snoozedUntil: DateTime.subtract(now, { minutes: 1 }) };
-    assert.equal(restartContinuationRun({ ...live, thread }, now)?.id, runId);
+    const settled = { ...live.thread, settledOverride: "settled" as const };
+    assert.isUndefined(restartContinuationRun({ ...live, thread: settled }, now));
+    assert.deepEqual(yield* continuationTexts({ ...cutMidTurn(), thread: settled }), []);
+    // Snooze only moves a chat down and mutes it; a restart still finishes its turn.
+    const snoozed = { ...live.thread, snoozedUntil: DateTime.add(now, { days: 1 }) };
+    assert.equal(restartContinuationRun({ ...live, thread: snoozed }, now)?.id, runId);
+    assert.lengthOf(yield* continuationTexts({ ...cutMidTurn(), thread: snoozed }), 1);
   }),
 );
 
@@ -1333,7 +1330,7 @@ it.effect("re-sends mid-turn messages that arrived after the cut run's last outp
     assert.include(resumed!.text, "possibly unread");
     assert.notInclude(resumed!.text, "already seen");
     assert.isTrue(resumed!.text.indexOf("try the other") < resumed!.text.indexOf("look at"));
-    assert.isTrue(resumed!.text.endsWith("Continue where you left off."));
+    assert.isTrue(resumed!.text.endsWith(RESTART_CONTINUE_PROMPT));
     assert.deepEqual(resumed!.attachments, [screenshot]);
     assert.deepEqual(
       resumed!.context?.records.map((record) => record.contextId),

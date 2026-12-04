@@ -1,9 +1,11 @@
+import { formatWorkDuration } from "@t3tools/shared/orchestrationTiming";
 import { selectSteerReasoningReplies, type SteerReasoningReply } from "@t3tools/shared/casualVoice";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { botActivityLabel, isShowCardTool } from "@t3tools/client-runtime/state/bots";
 export { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { isLiveSubagentTurnItem } from "@t3tools/client-runtime/state/subagentRuntime";
+import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execution";
 import {
   mergeMonitorUpdates,
   monitorUpdateContinues,
@@ -1421,8 +1423,8 @@ function deriveTurnFolds(input: {
       ? duration
         ? `You stopped after ${duration}`
         : "You stopped this response"
-      : duration
-        ? `Worked for ${duration}`
+      : elapsedMs !== null
+        ? `Worked for ${formatWorkDuration(elapsedMs)}`
         : "Worked";
     // A bot turn reads as what it did ("Checked 4 chats"); a reply with no work has no row.
     const botToolNames = input.botChat
@@ -1603,6 +1605,47 @@ function settleSupersededReasoning(entries: ReadonlyArray<TimelineEntry>) {
   });
 }
 
+const repeatedSubagentNotices = new WeakMap<TimelineEntry, TimelineEntry>();
+
+/**
+ * Marks a notice about a subagent whose card already shows earlier in the same
+ * turn (since the user's last message), so it draws as one line, not a second card.
+ * A card folded away with its finished turn doesn't count: the notice then is the card.
+ */
+function markRepeatedSubagentNotices(
+  entries: ReadonlyArray<TimelineEntry>,
+  cardShown: (entryId: string) => boolean,
+) {
+  let cards: Array<{ readonly id: string; readonly childThreadId: ThreadId | null }> = [];
+  return entries.map((entry) => {
+    if (entry.kind === "message" && entry.message.role === "user") {
+      cards = [];
+      return entry;
+    }
+    if (entry.kind === "event" && entry.projectedItem.item.type === "subagent") {
+      const item = entry.projectedItem.item;
+      if (cardShown(entry.id))
+        cards.push({ id: item.subagentId, childThreadId: item.childThreadId });
+      return entry;
+    }
+    if (entry.kind !== "work") return entry;
+    const item = entry.entry.projectedItem?.item;
+    if (
+      item?.type !== "notification" ||
+      cards.length === 0 ||
+      notificationSubagent(cards, item.source) === undefined
+    ) {
+      return entry;
+    }
+    let marked = repeatedSubagentNotices.get(entry);
+    if (!marked) {
+      marked = { ...entry, entry: { ...entry.entry, repeatsSubagentCard: true } };
+      repeatedSubagentNotices.set(entry, marked);
+    }
+    return marked;
+  });
+}
+
 function isBlankAssistantMessage(entry: TimelineEntry) {
   return (
     entry.kind === "message" &&
@@ -1701,7 +1744,8 @@ export function deriveMessagesTimelineRows(input: {
   /** A bot's home chat: settled turns fold their tools into one row named for what it did. */
   botChat?: boolean | undefined;
 }): MessagesTimelineRow[] {
-  const timelineEntries = timelineRowEntries(input.timelineEntries);
+  // Repeated subagent notices are marked once the folds are known, below.
+  let timelineEntries = timelineRowEntries(input.timelineEntries);
   // A saved secret's notice repeats its card's row. It still starts the agent's next
   // response, so it stays an entry for turn boundaries and only its row is skipped.
   const repeatedSecretNoticeIds = secretAnswerNoticeIds(
@@ -1776,6 +1820,10 @@ export function deriveMessagesTimelineRows(input: {
       }
     }
   }
+  timelineEntries = markRepeatedSubagentNotices(
+    timelineEntries,
+    (entryId) => !collapsedEntryIds.has(entryId) && !collapsedSupersededEntryIds.has(entryId),
+  );
   const runIdIsActiveResponse = (runId: RunId | null | undefined) =>
     runId == null ? runlessWorkActive : activeVisualResponseRunIds.has(runId);
   const workEntryIsInActiveRun = (entry: WorkLogEntry) =>
@@ -2696,6 +2744,28 @@ function isRunningToolOutputUpdate(
   return Equal.equals(beforeMetadata, afterMetadata);
 }
 
+/** Progress and result updates keep a card's group, delegation match and fold membership. */
+function isSubagentCardContentUpdate(
+  previous: Extract<TimelineEntry, { kind: "event" }>,
+  next: Extract<TimelineEntry, { kind: "event" }>,
+): boolean {
+  const before = previous.projectedItem.item;
+  const after = next.projectedItem.item;
+  return (
+    before.type === "subagent" &&
+    after.type === "subagent" &&
+    previous.id === next.id &&
+    previous.createdAt === next.createdAt &&
+    previous.attempt === next.attempt &&
+    before.runId === after.runId &&
+    before.providerTurnId === after.providerTurnId &&
+    before.origin === after.origin &&
+    before.subagentId === after.subagentId &&
+    before.childThreadId === after.childThreadId &&
+    isLiveSubagentTurnItem(before) === isLiveSubagentTurnItem(after)
+  );
+}
+
 function replaceStreamingContentRows(
   input: MessagesTimelineRowsInput,
   previous: MessagesTimelineRowsProjection,
@@ -2733,10 +2803,19 @@ function replaceStreamingContentRows(
   }
   const replacements = new Map<ChatMessage, Extract<TimelineEntry, { kind: "message" }>>();
   const workUpdates = new Map<OrchestrationV2ProjectedTurnItem, WorkLogEntry>();
+  const cardUpdates = new Map<OrchestrationV2ProjectedTurnItem, OrchestrationV2ProjectedTurnItem>();
   const runningTools = new Set<OrchestrationV2ProjectedTurnItem>();
   for (const [index, entry] of timelineEntries.entries()) {
     const previousEntry = previousEntries[index]!;
     if (entry === previousEntry) continue;
+    if (
+      entry.kind === "event" &&
+      previousEntry.kind === "event" &&
+      isSubagentCardContentUpdate(previousEntry, entry)
+    ) {
+      cardUpdates.set(previousEntry.projectedItem, entry.projectedItem);
+      continue;
+    }
     if (
       entry.kind === "work" &&
       previousEntry.kind === "work" &&
@@ -2813,7 +2892,8 @@ function replaceStreamingContentRows(
       }
     }
   }
-  if (replacements.size === 0 && workUpdates.size === 0) return previous.rows;
+  if (replacements.size === 0 && workUpdates.size === 0 && cardUpdates.size === 0)
+    return previous.rows;
   const replaceWorkEntry = (entry: WorkLogEntry): WorkLogEntry => {
     const next =
       entry.projectedItem === undefined ? undefined : workUpdates.get(entry.projectedItem);
@@ -2827,6 +2907,25 @@ function replaceStreamingContentRows(
       : { ...next, toolLifecycleStatus: entry.toolLifecycleStatus };
   };
   return previous.rows.map((row) => {
+    if (
+      cardUpdates.size > 0 &&
+      row.kind === "event" &&
+      row.projectedItem.item.type === "subagent"
+    ) {
+      const projectedItem = cardUpdates.get(row.projectedItem) ?? row.projectedItem;
+      if (
+        projectedItem === row.projectedItem &&
+        !row.subagents?.some((item) => cardUpdates.has(item))
+      )
+        return row;
+      return {
+        ...row,
+        projectedItem,
+        ...(row.subagents === undefined
+          ? {}
+          : { subagents: row.subagents.map((item) => cardUpdates.get(item) ?? item) }),
+      };
+    }
     if (workUpdates.size > 0 && (row.kind === "work" || row.kind === "work-live")) {
       const groupedEntries = row.groupedEntries.map(replaceWorkEntry);
       if (groupedEntries.every((entry, index) => entry === row.groupedEntries[index])) return row;

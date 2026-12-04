@@ -10,7 +10,10 @@ import {
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
-import { currentAgentToolPolicyState } from "../mcp/AgentToolPolicy.ts";
+import {
+  currentAgentToolPolicyState,
+  remoteLinkFileAccessForThread,
+} from "../mcp/AgentToolPolicy.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { SUBAGENTS_OFF_USER_LINE, SUBAGENTS_ON_USER_LINE } from "@t3tools/shared/chatControls";
 import {
@@ -56,6 +59,7 @@ import {
   handoffBudget,
   attachmentTokenAllowance,
   contextUsageForHandoff,
+  handoffMessage,
   historicalMessage,
   latestNativeContextUsage,
   renderHandoffWorkspace,
@@ -85,7 +89,7 @@ import {
   continuesAccountMove,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
-  RESTART_CONTINUE_PROMPT,
+  isBareRestartContinuePrompt,
   restartCancelledBackgroundWorkNote,
 } from "./RestartBackgroundNote.ts";
 
@@ -191,6 +195,24 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2,
   ProviderTurnStartServiceV2Shape
 >()("t3/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
+
+// Lives outside the layer: a closure built inside the turn-start scope would
+// keep that scope's startup history alive for as long as the run runs.
+const recentHistoryForRecovery = (
+  projectionStore: ProjectionStore.ProjectionStoreV2Shape,
+  threadId: ThreadId,
+  messageId: string,
+) =>
+  projectionStore.getTimelinePage(threadId, { fromEnd: true, limit: 160, view: "activity" }).pipe(
+    Effect.map((page) =>
+      page.items.flatMap(({ item }) => {
+        if (item.type === "error" || (item.type === "user_message" && item.messageId === messageId))
+          return [];
+        const history = handoffMessage(item);
+        return history === null ? [] : [history];
+      }),
+    ),
+  );
 
 // How long a send waits for the outgoing model's brief before handing off without it.
 const HANDOFF_BRIEF_WAIT_MS = 30_000;
@@ -870,15 +892,22 @@ export const layer: Layer.Layer<
               item: { type: "error", title: failed.title, failure: failed.failure },
             });
           });
-        if (sessionResult._tag === "Failure") {
-          const failure = sessionResult.failure;
-          const requiresSignIn =
+        const canRetryOpen = (
+          failure: ProviderSessionManager.ProviderSessionManagerV2Error,
+          classified: ReturnType<typeof startFailure>,
+        ) =>
+          input.willRetry === true &&
+          failure._tag !== "ProviderWorkspaceMissingError" &&
+          classified.class !== "usage_limit" &&
+          !(
             "cause" in failure &&
             isProviderAdapterOpenSessionError(failure.cause) &&
-            failure.cause.requiresSignIn === true;
+            failure.cause.requiresSignIn === true
+          );
+        if (sessionResult._tag === "Failure") {
+          const failure = sessionResult.failure;
           const classified = startFailure(failure);
-          if (input.willRetry === true && !requiresSignIn && classified.class !== "usage_limit")
-            return yield* failure;
+          if (canRetryOpen(failure, classified)) return yield* failure;
           yield* settleStartFailure({
             signal: "provider-session-open-failure",
             title: "Provider session failed to open",
@@ -971,8 +1000,7 @@ export const layer: Layer.Layer<
             );
             if (opened._tag === "Failure") {
               const classified = startFailure(opened.failure);
-              if (input.willRetry === true && classified.class !== "usage_limit")
-                return yield* opened.failure;
+              if (canRetryOpen(opened.failure, classified)) return yield* opened.failure;
               yield* settleStartFailure({
                 signal: "provider-session-open-failure",
                 title: "Provider session failed to open",
@@ -1513,7 +1541,7 @@ export const layer: Layer.Layer<
             projection.providerTurns,
           ) ||
             carriedTaskIds.length > 0 ||
-            message.text !== RESTART_CONTINUE_PROMPT ||
+            !isBareRestartContinuePrompt(message.text) ||
             message.attachments.length > 0 ||
             isRestartNoteContinuation(
               run,
@@ -1865,7 +1893,15 @@ export const layer: Layer.Layer<
             !providerMessage.text.trimStart().startsWith("/")) &&
           (run.restartContinuationOfRunId === undefined || promptedContinuation);
         const awareness = acceptsLinkContext
-          ? yield* prepareThreadLinkAwareness(projection.thread, projectionStore, providerThread.id)
+          ? yield* prepareThreadLinkAwareness(
+              projection.thread,
+              projectionStore,
+              providerThread.id,
+              yield* remoteLinkFileAccessForThread(
+                projection.thread.id,
+                providerThread.providerInstanceId,
+              ),
+            )
           : [];
         const quiet =
           acceptsLinkContext && message.createdBy === "user"
@@ -1979,6 +2015,7 @@ export const layer: Layer.Layer<
           },
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
+          recoveryHistory: recentHistoryForRecovery(projectionStore, input.threadId, message.id),
         });
       }).pipe(
         Effect.catch((cause) => {

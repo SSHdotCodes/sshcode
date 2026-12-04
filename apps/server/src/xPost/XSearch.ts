@@ -359,7 +359,9 @@ const make = Effect.gen(function* () {
         }
         const instances = yield* registry.listInstances;
         const signedIn = instances.flatMap((instance) =>
-          instance.enabled && instance.xSearch !== undefined ? [instance.xSearch] : [],
+          instance.enabled && instance.xSearch !== undefined
+            ? [{ run: instance.xSearch, label: instance.displayName || instance.instanceId }]
+            : [],
         );
         // Spreading searches over several Grok accounts is account balancing, off by default:
         // then the first account answers every search.
@@ -380,19 +382,20 @@ const make = Effect.gen(function* () {
               : X_SEARCH_UNAVAILABLE,
           });
         }
-        // With balancing, searches alternate between Grok accounts and a failed one moves to the next.
-        const grokSearch = (text: string) => {
+        // Searches alternate between Grok accounts, and one that fails is retried on the next.
+        const grokSearch = Effect.fnUntraced(function* (text: string) {
           const first = nextSearcher++ % searchers.length;
-          const second = (first + 1) % searchers.length;
-          return searchers[first]!(text).pipe(
-            Effect.catch((error) =>
-              second === first ? Effect.fail(error) : searchers[second]!(text),
-            ),
-            Effect.mapError(
-              (error) => new XSearchError({ reason: "failed", detail: error.detail }),
-            ),
-          );
-        };
+          const failures: string[] = [];
+          for (let offset = 0; offset < searchers.length; offset++) {
+            const account = searchers[(first + offset) % searchers.length]!;
+            const result = yield* Effect.result(account.run(text));
+            if (Result.isSuccess(result)) return result.success;
+            failures.push(
+              account.label ? `${account.label}: ${result.failure.detail}` : result.failure.detail,
+            );
+          }
+          return yield* new XSearchError({ reason: "failed", detail: failures.join(" ") });
+        });
         if (!history) {
           return `${yield* readLinkedPosts(yield* grokSearch(query))}\n\n${X_SEARCH_RECENT_NOTE}`;
         }

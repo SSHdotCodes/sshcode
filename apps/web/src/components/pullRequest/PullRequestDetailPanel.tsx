@@ -1319,7 +1319,7 @@ export function PullRequestDetailPanel({
     // never expires, and an explicit one would survive the update and pin the result on screen.
     const toastId = toastManager.add({
       type: "loading",
-      title: "Preparing the pull request checkout...",
+      title: "Preparing the pull request checkout…",
     });
     // Wherever the reader chose to act: the thread, the checkout it is pointed at and the composer
     // the task lands in are all one server's, and picking another one moves all three.
@@ -1713,11 +1713,11 @@ export function PullRequestDetailPanel({
                   <Button
                     size="xs"
                     variant="outline"
-                    aria-label={handoff?.startsWith("checkout") ? "Checking out..." : "Check out"}
+                    aria-label={handoff?.startsWith("checkout") ? "Checking out…" : "Check out"}
                   >
                     <GitBranchIcon aria-hidden className="size-3.5" />
                     <span className="@max-[35rem]/pr-header:hidden">
-                      {handoff?.startsWith("checkout") ? "Checking out..." : "Check out"}
+                      {handoff?.startsWith("checkout") ? "Checking out…" : "Check out"}
                     </span>
                     <ChevronDownIcon aria-hidden className="size-3.5 text-muted-foreground" />
                   </Button>
@@ -1768,18 +1768,18 @@ export function PullRequestDetailPanel({
               variant="destructive-outline"
               disabled={handoff !== null || (attachTarget === null && checkoutRoot === null)}
               onClick={startResolveConflicts}
-              aria-label={handoff === "conflicts" ? "Preparing..." : "Resolve conflicts"}
+              aria-label={handoff === "conflicts" ? "Preparing…" : "Resolve conflicts"}
             >
               <PullRequestGlyph.conflicting aria-hidden className="size-3.5" />
               <span className="@max-[30rem]/pr-header:hidden">
-                {handoff === "conflicts" ? "Preparing..." : "Resolve conflicts"}
+                {handoff === "conflicts" ? "Preparing…" : "Resolve conflicts"}
               </span>
             </Button>
           </span>
         }
       />
       <TooltipPopup side="top">
-        {handoff === "conflicts" ? "Preparing..." : "Resolve conflicts"}
+        {handoff === "conflicts" ? "Preparing…" : "Resolve conflicts"}
       </TooltipPopup>
     </Tooltip>
   ) : null;
@@ -2086,7 +2086,7 @@ export function PullRequestDetailPanel({
                           )}
                           aria-label={
                             pendingAction === "enable-auto-merge"
-                              ? "Enabling..."
+                              ? "Enabling…"
                               : inlineConfirm.isArmed("enable-auto-merge")
                                 ? "Confirm auto-merge?"
                                 : pendingAutoMergeLabel
@@ -2104,7 +2104,7 @@ export function PullRequestDetailPanel({
                               </span>
                               <span className="col-start-1 row-start-1">
                                 {pendingAction === "enable-auto-merge"
-                                  ? "Enabling..."
+                                  ? "Enabling…"
                                   : inlineConfirm.isArmed("enable-auto-merge")
                                     ? "Confirm auto-merge?"
                                     : pendingAutoMergeLabel}
@@ -2117,7 +2117,7 @@ export function PullRequestDetailPanel({
                   />
                   <TooltipPopup side="top">
                     {pendingAction === "enable-auto-merge"
-                      ? "Enabling..."
+                      ? "Enabling…"
                       : inlineConfirm.isArmed("enable-auto-merge")
                         ? "Confirm auto-merge?"
                         : pendingAutoMergeLabel}
@@ -2158,7 +2158,7 @@ export function PullRequestDetailPanel({
                           )}
                           aria-label={
                             pendingAction === "merge"
-                              ? "Merging..."
+                              ? "Merging…"
                               : inlineConfirm.isArmed("merge")
                                 ? "Confirm merge?"
                                 : selectedMergeMethodLabel
@@ -2176,7 +2176,7 @@ export function PullRequestDetailPanel({
                               </span>
                               <span className="col-start-1 row-start-1">
                                 {pendingAction === "merge"
-                                  ? "Merging..."
+                                  ? "Merging…"
                                   : inlineConfirm.isArmed("merge")
                                     ? "Confirm merge?"
                                     : selectedMergeMethodLabel}
@@ -2189,7 +2189,7 @@ export function PullRequestDetailPanel({
                   />
                   <TooltipPopup side="top">
                     {pendingAction === "merge"
-                      ? "Merging..."
+                      ? "Merging…"
                       : inlineConfirm.isArmed("merge")
                         ? "Confirm merge?"
                         : selectedMergeMethodLabel}
@@ -2258,7 +2258,7 @@ export function PullRequestDetailPanel({
                       <MenuItem disabled={handoff !== null} onClick={askAboutPullRequest}>
                         <MessageCircleQuestionIcon className="mt-1 size-3.5 shrink-0 self-start" />
                         <span className="flex min-w-0 flex-col">
-                          <span>{handoff === "ask" ? "Opening..." : "Ask a question"}</span>
+                          <span>{handoff === "ask" ? "Opening…" : "Ask a question"}</span>
                           <span className="text-xs text-muted-foreground">
                             {attachTarget !== null
                               ? "Adds the pull request to this chat's composer."
@@ -2269,7 +2269,7 @@ export function PullRequestDetailPanel({
                       <MenuItem disabled={handoff !== null} onClick={explainPullRequest}>
                         <BookOpenIcon className="mt-1 size-3.5 shrink-0 self-start" />
                         <span className="flex min-w-0 flex-col">
-                          <span>{handoff === "explain" ? "Opening..." : "Explain this PR"}</span>
+                          <span>{handoff === "explain" ? "Opening…" : "Explain this PR"}</span>
                           <span className="text-xs text-muted-foreground">
                             A walk through the diff and what to read closely.
                           </span>
@@ -2280,7 +2280,7 @@ export function PullRequestDetailPanel({
                   {canFixFindings ? (
                     <MenuItem disabled={handoff !== null} onClick={startFixFindings}>
                       <HammerIcon className="size-3.5" />
-                      {handoff === "findings" ? "Preparing..." : handoffLabels.fixFindings}
+                      {handoff === "findings" ? "Preparing…" : handoffLabels.fixFindings}
                     </MenuItem>
                   ) : null}
                   {reviewGuidesEnabled &&
@@ -2289,7 +2289,7 @@ export function PullRequestDetailPanel({
                     <MenuItem disabled={guideWriter.running} onClick={writeGuide}>
                       <SparklesIcon className="size-3.5" />
                       {guideWriter.running
-                        ? "Writing guide..."
+                        ? "Writing guide…"
                         : guideWriter.data?.guide == null
                           ? "Write guide"
                           : "Rewrite guide"}
@@ -2488,7 +2488,7 @@ export function PullRequestDetailPanel({
                         <span className="flex min-w-0 flex-col">
                           <span>
                             {pendingAction === "delete-branch"
-                              ? "Deleting branch..."
+                              ? "Deleting branch…"
                               : "Delete branch"}
                           </span>
                           <span className="truncate text-xs text-muted-foreground">
@@ -2716,7 +2716,7 @@ export function PullRequestDetailPanel({
                           }
                           onClick={() => void saveTitle(titleDraft)}
                         >
-                          {titleSaving ? "Saving..." : "Save"}
+                          {titleSaving ? "Saving…" : "Save"}
                         </Button>
                       </div>
                     </div>
@@ -2842,7 +2842,7 @@ export function PullRequestDetailPanel({
                           )}
                           aria-label={
                             pendingAction === "approve-workflows"
-                              ? "Approving..."
+                              ? "Approving…"
                               : inlineConfirm.isArmed("approve-workflows")
                                 ? "Confirm approve?"
                                 : "Approve workflows to run"
@@ -2858,7 +2858,7 @@ export function PullRequestDetailPanel({
                             </span>
                             <span className="col-start-1 row-start-1">
                               {pendingAction === "approve-workflows"
-                                ? "Approving..."
+                                ? "Approving…"
                                 : inlineConfirm.isArmed("approve-workflows")
                                   ? "Confirm approve?"
                                   : "Approve workflows to run"}
@@ -2870,7 +2870,7 @@ export function PullRequestDetailPanel({
                   />
                   <TooltipPopup side="top">
                     {pendingAction === "approve-workflows"
-                      ? "Approving..."
+                      ? "Approving…"
                       : inlineConfirm.isArmed("approve-workflows")
                         ? "Confirm approve?"
                         : "Approve workflows to run"}
@@ -3091,7 +3091,7 @@ export function PullRequestDetailPanel({
             ) : null}
             {mountedTabs.has("code") ? (
               <div className={cn("absolute inset-0", tab !== "code" && "invisible")}>
-                <Suspense fallback={<DiffPanelLoadingState label="Loading pull request diff..." />}>
+                <Suspense fallback={<DiffPanelLoadingState label="Loading pull request diff…" />}>
                   <PullRequestCodeTab
                     scrollerRef={scrollerRefs.code}
                     {...(canAsk ? { onAddToAgentSelection: addSelectionToAgent } : {})}

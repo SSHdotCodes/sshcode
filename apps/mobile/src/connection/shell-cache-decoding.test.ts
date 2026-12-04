@@ -11,7 +11,13 @@ import {
   SHELL_PREVIEW_THREAD_LIMIT,
   encodeStoredShellPreview,
   decodeStoredShellPreview,
+  decodeStoredShellSnapshot,
 } from "./shell-cache-decoding";
+import {
+  ORCHESTRATION_CACHE_SCHEMA_VERSION,
+  StoredOrchestrationShellSnapshot,
+} from "@t3tools/client-runtime/platform";
+import * as Schema from "effect/Schema";
 import { homeMachineSummaries } from "../lib/thread-summaries";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 
@@ -165,4 +171,89 @@ describe("first screen shell cache", () => {
     expect(full.threads).toHaveLength(5_000);
     expect(preview.snapshotSequence).toBe(full.snapshotSequence);
   });
+
+  it.effect(
+    "matches canonical schema decoding for fast-hydrated, fallback, and invalid shells",
+    () =>
+      Effect.gen(function* () {
+        const encodeCanonical = Schema.encodeSync(
+          Schema.fromJsonString(StoredOrchestrationShellSnapshot),
+        );
+        const decodeCanonical = Schema.decodeUnknownEffect(
+          Schema.fromJsonString(StoredOrchestrationShellSnapshot),
+        );
+        const environmentId = EnvironmentId.make("decode-parity");
+        const raw = encodeCanonical({
+          schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION,
+          environmentId,
+          snapshot: {
+            ...v2ShellSnapshot,
+            threads: [
+              v2ThreadShell,
+              {
+                ...v2ThreadShell,
+                id: ThreadId.make("thread-with-extras"),
+                pinnedAt: v2ThreadShell.updatedAt,
+                latestVisibleMessage: {
+                  id: MessageId.make("msg-1"),
+                  role: "assistant",
+                  text: "Done",
+                  updatedAt: v2ThreadShell.updatedAt,
+                },
+              },
+            ],
+          },
+        });
+        // Inject an unknown key and untrimmed id on one thread to force per-thread fallback.
+        const parsed = JSON.parse(raw);
+        parsed.snapshot.threads[1].unknownFutureKey = "strip-me";
+        parsed.snapshot.threads[1].id = " thread-with-extras ";
+        const modifiedRaw = JSON.stringify(parsed);
+
+        const fast = yield* decodeStoredShellSnapshot(modifiedRaw);
+        const canonical = yield* decodeCanonical(modifiedRaw);
+        const { loadPullRequests: _deferred, ...fastSnapshot } = fast.snapshot;
+        expect({ ...fast, snapshot: fastSnapshot }).toEqual(canonical);
+
+        // Corrupt thread status still fails cleanly.
+        parsed.snapshot.threads[0].status = "not-a-valid-status";
+        expect((yield* Effect.result(decodeStoredShellSnapshot(JSON.stringify(parsed))))._tag).toBe(
+          "Failure",
+        );
+      }),
+  );
+
+  it.effect("rejects invalid provider IDs and unsafe counts matching Schema", () =>
+    Effect.gen(function* () {
+      const codec = Schema.fromJsonString(StoredOrchestrationShellSnapshot);
+      const raw = JSON.parse(
+        Schema.encodeSync(codec)({
+          schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION,
+          environmentId: EnvironmentId.make("review"),
+          snapshot: { ...v2ShellSnapshot, threads: [v2ThreadShell] },
+        }),
+      );
+      for (const [field, invalid] of Object.entries({
+        providerInstanceId: "invalid/provider",
+        modelSelection: {
+          ...raw.snapshot.threads[0].modelSelection,
+          instanceId: "invalid/provider",
+        },
+        providerInstanceHistory: ["invalid/provider"],
+        itemCount: Number.MAX_SAFE_INTEGER + 1,
+      })) {
+        const json = JSON.stringify({
+          ...raw,
+          snapshot: {
+            ...raw.snapshot,
+            threads: [{ ...raw.snapshot.threads[0], [field]: invalid }],
+          },
+        });
+        expect((yield* Effect.result(Schema.decodeUnknownEffect(codec)(json)))._tag).toBe(
+          "Failure",
+        );
+        expect((yield* Effect.result(decodeStoredShellSnapshot(json)))._tag).toBe("Failure");
+      }
+    }),
+  );
 });

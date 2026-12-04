@@ -256,7 +256,9 @@ describe("durable monitors", () => {
                 wakeOn: "ready|after",
                 clientRequestId: "one",
               });
-              expect((yield* nextEvent(service)).notification.detail).toBe("ready");
+              const event = yield* nextEvent(service);
+              expect(event.notification.detail).toBe("ready");
+              yield* service.acknowledge(event);
               return result;
             }),
           );
@@ -295,6 +297,39 @@ describe("durable monitors", () => {
       ),
   );
 
+  it.live("replays an unacknowledged match with its original sequence after adoption", () =>
+    provide(
+      Effect.gen(function* () {
+        const { base } = yield* fixture;
+        const fifo = `${base}/finish`;
+        yield* Effect.promise(() => execFile("/usr/bin/mkfifo", [fifo]));
+        const original = yield* serverRun(base, (service) =>
+          Effect.gen(function* () {
+            yield* service.start({
+              ...input,
+              command: `echo ready; read x < '${fifo}'; exit 0`,
+              wakeOn: "^ready",
+            });
+            const event = yield* nextEvent(service);
+            expect(event.notification.detail).toBe("ready");
+            return event;
+          }),
+        );
+        yield* serverRun(base, (service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("ok"));
+            // Let the process exit so the stream yields a result even if it lost the match.
+            yield* Effect.promise(() => NodeFSP.writeFile(fifo, "finish\n"));
+            const replayed = yield* nextEvent(service);
+            expect(replayed).toEqual(original);
+            yield* service.acknowledge(replayed);
+            yield* service.acknowledge(yield* nextEvent(service));
+          }),
+        );
+      }),
+    ),
+  );
+
   it.live("an exit while the server is down produces one exit wake and is never relaunched", () =>
     provide(
       Effect.gen(function* () {
@@ -308,7 +343,7 @@ describe("durable monitors", () => {
               wakeOn: "ready",
               command: `echo launch >> '${base}/launches'; echo ready; read x < '${fifo}'; echo finished; exit 3`,
             });
-            yield* nextEvent(service);
+            yield* service.acknowledge(yield* nextEvent(service));
           }),
         );
         yield* Effect.promise(() => NodeFSP.writeFile(fifo, "continue\n"));

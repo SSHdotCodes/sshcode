@@ -8,7 +8,6 @@ import { CommandId, EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 
 const state = vi.hoisted(() => ({
-  guestSharing: true as boolean | undefined,
   invites: undefined as "ok" | "no-guest-address" | "encryption-required" | undefined,
   writing: false,
   command: vi.fn<(input: unknown) => Promise<unknown>>(),
@@ -24,7 +23,6 @@ vi.mock("~/state/entities", () => ({
             capabilities: {
               threadLinksRemoteInvites: state.invites,
               threadLinksWrite: state.writing,
-              ...(state.guestSharing === undefined ? {} : { guestSharing: state.guestSharing }),
             },
           },
         },
@@ -57,7 +55,6 @@ function button(name: string) {
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  state.guestSharing = true;
   state.invites = "ok";
   state.writing = false;
   state.command.mockReset();
@@ -75,7 +72,7 @@ afterEach(() => {
 it.each([
   [
     "no-guest-address",
-    "This computer needs a guest address before it can invite another computer.",
+    "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below.",
   ],
   [
     "encryption-required",
@@ -84,8 +81,6 @@ it.each([
 ] as const)(
   "offers no invite while the server says %s, says why, and keeps paste",
   (invites, line) => {
-    // Bug covered: the pane offered Create invite from guest-sharing state the server's invite
-    // capability did not agree with, so the button could only fail (review 2 L4).
     state.invites = invites;
     render();
     expect(container.textContent).toContain("Invite the other computer");
@@ -96,13 +91,12 @@ it.each([
 );
 
 it("shows the public-address line without Create invite on a dialer-only server and keeps paste", () => {
-  state.guestSharing = undefined;
   state.invites = "no-guest-address";
   render();
   expect(container.textContent).toContain("Invite the other computer");
   expect(container.textContent).not.toContain("Create invite");
   expect(container.textContent).toContain(
-    "To invite someone, use a computer with a public address.",
+    "Sign in to T3 Connect in Settings › Connections to create invites here. Or paste their invite below.",
   );
   expect(button("Link")).toBeDefined();
 });
@@ -159,7 +153,7 @@ it("shows the write warning before creating an invite in the shared Mac and web 
 it.each([
   [
     "no-guest-address",
-    "This computer has no guest address, so it cannot create invites. Create the invite on the other computer and paste it here, or set up a guest address in Settings › Connections.",
+    "To create invites here, sign in to T3 Connect in Settings › Connections. Or paste their invite.",
   ],
   [
     "encryption-required",

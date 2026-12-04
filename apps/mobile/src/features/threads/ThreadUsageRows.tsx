@@ -56,7 +56,8 @@ export function UsageRow({
         accessibilityLabel={`${label}: ${value}`}
         accessibilityState={{ expanded }}
         onPress={() => setExpanded((value) => !value)}
-        className="h-6 flex-row items-center gap-3 px-4"
+        hitSlop={4}
+        className="min-h-9 flex-row items-center gap-3 px-4"
       >
         <Text className="text-xs text-foreground-muted">{label}</Text>
         <View className="min-w-6 flex-1">

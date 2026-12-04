@@ -23,8 +23,11 @@ import {
   TEAM_BOARD_CLAUSE,
   foldLedger,
   jsonBytes,
+  normalizePaths,
   POST_LIMIT,
   pruneLedger,
+  readPosts,
+  RECEIPT_BYTES,
   RETENTION_MS,
   type BoardMember,
   type BoardTeam,
@@ -293,6 +296,226 @@ it.effect(
         value: { threadId: neon.threadId, text: BOARD_USER_PREFIX + "Keep the file format" },
       });
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("reports the submitted length and limit for an oversized team_board post", () =>
+  Effect.gen(function* () {
+    const decode = Schema.decodeUnknownEffect(TeamBoard.TeamBoardToolInput);
+    // Posts slightly over the old 280-char cap now succeed without a retry round-trip.
+    expect(
+      (yield* decode({ post: { kind: "finding", text: "x".repeat(348) } })).post?.text,
+    ).toHaveLength(348);
+    const input = { post: { kind: "finding", text: "x".repeat(517) } };
+    const error = yield* decode(input).pipe(Effect.flip);
+    expect(error.message).toContain("Post text is 517 characters. Limit is 480.");
+    expect(
+      (yield* decode({ post: { ...input.post, text: input.post.text.slice(0, 480) } })).post?.text,
+    ).toHaveLength(480);
+  }),
+);
+
+it.effect("accepts ten realistic repo paths in one claim and bounds oversized lists cleanly", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    // Ten realistic repo paths (~620 JSON bytes) fit in one claim without bouncing.
+    const realistic = Array.from(
+      { length: 10 },
+      (_, i) => `apps/mobile/src/features/threads/PendingNotice${i}.tsx`,
+    );
+    expect(jsonBytes(realistic)).toBeGreaterThan(420);
+    const claimed = yield* claim(board, sol, ...realistic);
+    expect(claimed.conflicts).toBeUndefined();
+    expect(jsonBytes(claimed)).toBeLessThanOrEqual(RECEIPT_BYTES);
+    expect(board.claimsFor(leadId).map(({ file }) => file)).toEqual(realistic);
+
+    // An oversized list (>800 JSON bytes) still explains its normalized byte count and limit.
+    const oversized = Array.from(
+      { length: 10 },
+      (_, i) =>
+        `apps/mobile/src/features/threads/very-long-module-directory-name/Component${i}.test.tsx`,
+    );
+    const error = yield* claim(board, neon, ...oversized).pipe(Effect.flip);
+    expect(error.message).toContain(`${jsonBytes(oversized)} bytes`);
+    expect(error.message).toContain("800");
+  }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "chunks wide file lists and 480-char posts inside the 1,200-byte receipt budget without stalling",
+  () =>
+    Effect.gen(function* () {
+      const board = yield* TeamBoard.TeamBoard;
+      yield* board.updateTeam(team);
+      const files = Array.from(
+        { length: 10 },
+        (_, i) => `apps/mobile/src/features/threads/PendingNotice${i}.tsx`,
+      );
+      yield* board.access(neon.threadId, {
+        post: { kind: "claim", text: "c".repeat(450), files },
+      });
+      const seenFiles: string[] = [];
+      let seenText = "";
+      for (let i = 0; i < 8; i++) {
+        const page = yield* board.access(sol.threadId, {});
+        expect(jsonBytes(page)).toBeLessThanOrEqual(RECEIPT_BYTES);
+        for (const post of page.posts) {
+          if (post.by === neon.name || post.by === "") {
+            if (post.files) seenFiles.push(...post.files);
+            seenText += post.text;
+          }
+        }
+        if (page.more === undefined) break;
+      }
+      expect(seenFiles).toEqual(files);
+      expect(seenText).toBe("c".repeat(450));
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "bounds mixed claims inside RECEIPT_BYTES and never drops pinned guidance without a hint",
+  () =>
+    Effect.gen(function* () {
+      const granted = `src/${"g".repeat(100)}/${"g".repeat(150)}.ts`;
+      const denied = [
+        `src/${"a".repeat(200)}/${"a".repeat(202)}.ts`,
+        ...Array.from({ length: 8 }, (_, i) => `hold-${i}.ts`),
+      ];
+      yield* normalizePaths([granted, ...denied]);
+      const pin = {
+        id: "pin-1",
+        at: DateTime.makeUnsafe("2026-12-03T00:00:00.000Z"),
+        author: { name: "Owner", user: true },
+        kind: "decision" as const,
+        text: "Keep the existing wire schema and never break legacy clients.",
+        pinned: true,
+      };
+      const { result } = readPosts({
+        actor: { leadId, repo: "repo", author: { name: "Neon" } },
+        files: [],
+        posts: [pin],
+        read: new Set(),
+        claimed: [granted],
+        conflicts: denied.map((file) => ({ file, owner: "Sol", claim: "9876543210123456" })),
+      });
+      expect(jsonBytes(result)).toBeLessThanOrEqual(RECEIPT_BYTES);
+      expect(result.claimed).toEqual([granted]);
+      expect(result.conflicts?.length).toBeGreaterThanOrEqual(1);
+      expect(result.conflicts?.[0]).toEqual({
+        file: denied[0],
+        owner: "Sol",
+        claim: "9876543210123456",
+      });
+      const reportedDenied = [
+        ...(result.conflicts?.map(({ file }) => file) ?? []),
+        ...(result.notGranted ?? []),
+      ];
+      expect(reportedDenied).toEqual(denied);
+      // Pinned post was pushed out by the mixed claim, so receipt must carry both more and a one-line hint.
+      expect(result.posts).toEqual([]);
+      expect(result.more).toBe(1);
+      expect(result.notice).toContain("1 pinned post omitted; read team_board.");
+
+      // A follow-up ordinary read recovers the pinned guidance cleanly.
+      const followUp = readPosts({
+        actor: { leadId, repo: "repo", author: { name: "Neon" } },
+        files: [],
+        posts: [pin],
+        read: new Set(),
+        conflicts: [],
+      });
+      expect(followUp.result.posts.map((p) => p.id)).toEqual(["pin-1"]);
+      expect(followUp.result.more).toBeUndefined();
+      expect(followUp.result.notice).toBeUndefined();
+    }),
+);
+
+it.effect(
+  "never silently omits an additional blocker's owner and claim handle for the same denied path",
+  () =>
+    Effect.gen(function* () {
+      const denied = `src/${"d".repeat(195)}/${"d".repeat(195)}`;
+      const granted = `src/${"g".repeat(180)}/${"g".repeat(180)}.ts`;
+      yield* normalizePaths([denied, granted]);
+      const { result } = readPosts({
+        actor: { leadId, repo: "repo", author: { name: "Review" } },
+        files: [],
+        posts: [],
+        read: new Set(),
+        claimed: [granted],
+        conflicts: [
+          { file: denied, owner: "One", claim: "1111111111111111" },
+          { file: denied, owner: "Two", claim: "2222222222222222" },
+        ],
+      });
+      expect(jsonBytes(result)).toBeLessThanOrEqual(RECEIPT_BYTES);
+      expect(result.conflicts).toEqual([{ file: denied, owner: "One", claim: "1111111111111111" }]);
+      expect(result.notice).toContain("1 more conflict");
+      expect(result.notice).toContain("Two (2222222222222222)");
+      expect(result.notice).toContain("read team_board.");
+
+      // When many distinct blockers overflow even the handle list, keep the exact omitted count + hint within RECEIPT_BYTES.
+      const manyConflicts = Array.from({ length: 24 }, (_, i) => ({
+        file: denied,
+        owner: `Owner${i}`,
+        claim: `${String(i).padStart(16, "0")}`,
+      }));
+      const crowded = readPosts({
+        actor: { leadId, repo: "repo", author: { name: "Review" } },
+        files: [],
+        posts: [],
+        read: new Set(),
+        claimed: [granted],
+        conflicts: manyConflicts,
+      }).result;
+      expect(jsonBytes(crowded)).toBeLessThanOrEqual(RECEIPT_BYTES);
+      expect(crowded.conflicts).toHaveLength(1);
+      expect(crowded.notice).toContain("23 more conflicts");
+      expect(crowded.notice).toContain("read team_board.");
+    }),
+);
+
+it.effect(
+  "surfaces both blockers when a mixed claim collides with two teammates holding disjoint symbols on one long path",
+  () =>
+    Effect.gen(function* () {
+      const board = yield* TeamBoard.TeamBoard;
+      yield* board.updateTeam({ ...team, members: [sol, neon, opus] });
+      const denied = `src/${"d".repeat(190)}/${"d".repeat(190)}.ts`;
+      const granted = `src/${"g".repeat(180)}/${"g".repeat(180)}.ts`;
+      yield* claim(board, sol, `${denied}#alpha`);
+      yield* claim(board, opus, `${denied}#beta`);
+      const solClaim = board.claimsFor(leadId).find((c) => c.memberId === sol.taskId)!;
+      const opusClaim = board.claimsFor(leadId).find((c) => c.memberId === opus.taskId)!;
+      const receipt = yield* claim(board, neon, denied, granted);
+      expect(jsonBytes(receipt)).toBeLessThanOrEqual(RECEIPT_BYTES);
+      expect(receipt.claimed).toEqual([granted]);
+      expect(receipt.conflicts).toEqual([{ file: denied, owner: sol.name, claim: solClaim.post }]);
+      expect(receipt.notice).toContain("1 more conflict");
+      expect(receipt.notice).toContain(`${opus.name} (${opusClaim.post})`);
+      expect(receipt.notice).toContain("read team_board.");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect("names the subagent's claims and tells it how to claim a decision path", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    yield* board.updateTeam(team);
+    const decision = {
+      post: { kind: "decision" as const, text: "Use a shared error", files: ["new.ts"] },
+    };
+    const noClaims = yield* board.access(sol.threadId, decision).pipe(Effect.flip);
+    expect(noClaims.message).toContain("Your claims: none.");
+    yield* claim(board, sol, "rules.ts#tags", "limits.ts");
+    yield* claim(board, neon, "other.ts");
+    const forbidden = yield* board.access(sol.threadId, decision).pipe(Effect.flip);
+    expect(forbidden.message).toContain("Your claims: rules.ts#tags, limits.ts.");
+    expect(forbidden.message).not.toContain("other.ts");
+    expect(forbidden.message).toContain('post.kind="claim" with the desired post.files');
+    yield* claim(board, sol, "new.ts");
+    const result = yield* board.access(sol.threadId, decision);
+    expect(result.posts.some((post) => post.pinned && post.files?.includes("new.ts"))).toBe(true);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect(
@@ -1278,6 +1501,40 @@ it.effect(
       expect(board.available(leadId)).toBe(false);
       expect(board.reserveNotices(leadId, leadRun)).toBeUndefined();
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("sends generic guidance at most once across a lead run's board cohorts", () =>
+  Effect.gen(function* () {
+    const board = yield* TeamBoard.TeamBoard;
+    const leadRun = RunId.make("lead-run");
+    const secondTeam = { ...team, repo: "another-repo", members: [member("Two"), member("Three")] };
+    yield* board.updateTeam(team);
+    yield* board.updateTeam(secondTeam);
+    yield* Effect.all(
+      [board.queueLeadGuidance(leadId, leadRun), board.queueLeadGuidance(leadId, leadRun)],
+      { concurrency: "unbounded" },
+    );
+    const first = board.reserveNotices(leadId, leadRun)!;
+    expect(first.notices).toHaveLength(1);
+    yield* first.finish(false);
+    const retried = board.reserveNotices(leadId, leadRun)!;
+    expect(retried.text).toContain("The team board is open.");
+    yield* retried.finish(true);
+
+    for (const subagent of [...team.members, ...secondTeam.members]) {
+      yield* board.endRun({ threadId: subagent.threadId, runId: subagent.runId! });
+    }
+    yield* board.updateTeam({ ...team, members: [member("Four"), member("Five")] });
+    yield* board.queueLeadGuidance(leadId, leadRun);
+    expect(board.reserveNotices(leadId, leadRun)).toBeUndefined();
+
+    board.endRunNotices(leadId, leadRun);
+    const nextRun = RunId.make("next-lead-run");
+    yield* board.queueLeadGuidance(leadId, nextRun);
+    const next = board.reserveNotices(leadId, nextRun)!;
+    expect(next.text).toContain("The team board is open.");
+    yield* next.finish(true);
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("checkpoints changed open-push stats on restart and leaves identical stats alone", () =>

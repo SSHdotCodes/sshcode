@@ -105,19 +105,18 @@ it.live("switched off, /api/e2e/ws answers byte for byte what the router answers
   Effect.scoped(
     Effect.gen(function* () {
       const without = yield* serve(neighbour, {});
-      const absent = yield* serve(Layer.merge(neighbour, offLayer), {});
       const explicitOff = yield* serve(Layer.merge(neighbour, offLayer), { e2eSocket: false });
       for (const request of Object.values(REQUESTS)) {
         const today = yield* exchange(without, request);
         expect(today).toMatch(/^HTTP\/1\.1 404 /);
-        expect(yield* exchange(absent, request)).toBe(today);
         expect(yield* exchange(explicitOff, request)).toBe(today);
       }
     }),
   ),
 );
 
-it.live("switched on, the same upgrade reaches the encrypted socket", () =>
+// Gate 1 of end-to-end by default: the socket is there without anyone setting anything.
+it.live("the upgrade reaches the encrypted socket unless the setting says off", () =>
   Effect.scoped(
     Effect.gen(function* () {
       // Stand-ins: the per-session services are used only by an open session.
@@ -138,14 +137,16 @@ it.live("switched on, the same upgrade reaches the encrypted socket", () =>
         }),
       );
       const on = E2eSocketRoute.layer as unknown as SettingsOnly;
-      const port = yield* serve(
-        Layer.merge(neighbour, on),
-        { e2eSocket: true },
-        standIns as unknown as Layer.Layer<never>,
-      );
-      const answer = yield* exchange(port, REQUESTS.upgrade);
-      expect(answer).toMatch(/^HTTP\/1\.1 101 /);
-      expect(answer.toLowerCase()).not.toContain("sec-websocket-extensions");
+      for (const settings of [{}, { e2eSocket: true }]) {
+        const port = yield* serve(
+          Layer.merge(neighbour, on),
+          settings,
+          standIns as unknown as Layer.Layer<never>,
+        );
+        const answer = yield* exchange(port, REQUESTS.upgrade);
+        expect(answer, JSON.stringify(settings)).toMatch(/^HTTP\/1\.1 101 /);
+        expect(answer.toLowerCase()).not.toContain("sec-websocket-extensions");
+      }
     }),
   ),
 );

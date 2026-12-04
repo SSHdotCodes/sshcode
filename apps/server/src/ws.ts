@@ -47,6 +47,7 @@ import {
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
 import { subscribeCodexAuthCallback } from "./provider/CodexAuthCallback.ts";
 import {
+  AuthAccessWriteScope,
   AuthSettingsWriteScope,
   AcpRegistryOperationError,
   CommandId,
@@ -144,6 +145,7 @@ import { RpcServer } from "effect/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as ServerConfig from "./config.ts";
+import { managedWorktreesDirectories } from "./worktreesDirectory.ts";
 import { registerRoute } from "./http/routeRegistry.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -178,6 +180,7 @@ import {
   idleSubagentOmissionMarkers,
   type IdleSubagentOmission,
   loadShellSnapshotParts,
+  projectIdentitiesDigest,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -282,6 +285,7 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as E2eRequire from "./e2e/E2eRequire.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as OwnerSession from "./auth/OwnerSession.ts";
@@ -1333,6 +1337,12 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (input.afterSequence > highWater) {
         return yield* snapshotThenLive();
       }
+      if (input.afterSequence === highWater) {
+        // Caught-up fast path: skip replay stats and event-log scan when no newer events exist.
+        return withLiveDedupe(
+          Stream.concat(rpcInitialItems(completionItems), liveTailFrom(highWater)),
+        );
+      }
       const stats = yield* applicationEvents
         .getAgentReplayStats({
           threadId: input.threadId,
@@ -1576,7 +1586,10 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
             projectEnrichment,
           ),
           Effect.map((loaded) => ({
-            items: shellStreamItemsFromInitialSnapshot(loaded),
+            items: shellStreamItemsFromInitialSnapshot({
+              ...loaded,
+              projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
+            }),
             snapshotSequence: loaded.snapshot.snapshotSequence,
           })),
         ),
@@ -1681,6 +1694,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         ...shellStreamItemsFromInitialSnapshot({
           snapshot: loaded.snapshot,
           resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+          projectIdentities: projectIdentitiesDigest(loaded.snapshot.projects),
         }),
         ...completionItems,
       ]);
@@ -1741,14 +1755,21 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
         return yield* snapshotAndFollow;
       }
       const loaded = yield* loadProjectMetadataSnapshot(highWater);
+      const projectIdentities = projectIdentitiesDigest(loaded.snapshot.projects);
+      const resumeMetadataItems =
+        input.knownProjectIdentities !== undefined &&
+        input.knownProjectIdentities === projectIdentities
+          ? []
+          : shellStreamItemsFromResumeSnapshot({
+              snapshot: loaded.snapshot,
+              resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
+              projectIdentities,
+            });
       const replay = yield* projectShellItems(changes);
       const patches = patchIds.size === 0 ? [] : [yield* threadPatchFrame(patchIds, true)];
       return composeShellStreamWithEnrichment({
         initial: rpcInitialItems([
-          ...shellStreamItemsFromResumeSnapshot({
-            snapshot: loaded.snapshot,
-            resolvedRepositoryIdentityRoots: loaded.resolvedRepositoryIdentityRoots,
-          }),
+          ...resumeMetadataItems,
           ...replay,
           ...patches,
           ...completionItems.map((item) => ({
@@ -1946,6 +1967,8 @@ export const layerWsRpc = (
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
       const workspaceScope = yield* WorkspaceScope.WorkspaceScope;
       const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+      // Read once, as the socket route is mounted once: the two must agree until a restart.
+      const withSessionCapability = yield* E2eRequire.sessionCapability;
       const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
       const rpcClientIds = yield* Ref.make(new Set<RpcClientId>());
       yield* Effect.addFinalizer(() =>
@@ -2205,10 +2228,15 @@ export const layerWsRpc = (
           const providers = options.usageLimitsCommand
             ? withUsageLimitsCommands(currentProviders, yield* usageLimitSources.current)
             : currentProviders;
-          const settings = ServerSettings.redactServerSettingsForClient(
-            yield* serverSettings.getSettings,
+          const rawSettings = yield* serverSettings.getSettings;
+          const settings = ServerSettings.redactServerSettingsForClient(rawSettings);
+          const worktreesRoots = managedWorktreesDirectories(
+            rawSettings,
+            config.worktreesDir,
+            yield* Path.Path,
+            yield* HostProcess.HomeDirectory,
           );
-          const descriptor = yield* serverEnvironment.getDescriptor;
+          const descriptor = withSessionCapability(yield* serverEnvironment.getDescriptor);
           // Links to other computers run here; the screens also show why invites can't be made.
           const linkCapabilities = LinkServices.remoteLinkCapabilities({
             servicesPresent: Option.isSome(remoteLinks) && Option.isSome(remoteLinkInvites),
@@ -2304,6 +2332,7 @@ export const layerWsRpc = (
               onSome: (root) => ({ scratchWorkspaceRoot: root }),
             }),
             newProjectsRoot: managedFolders.namedProjectsRoot,
+            worktreesRoots,
           };
         });
 
@@ -2969,7 +2998,13 @@ export const layerWsRpc = (
         [WS_METHODS.threadLinksCommand]: (input) => eventSink.commandThreadLink(input),
         [WS_METHODS.threadLinksRemote]: (input) =>
           Option.isSome(remoteLinks)
-            ? remoteLinks.value.command(input, { sessionId: currentSessionId })
+            ? remoteLinks.value.command(input, {
+                sessionId: currentSessionId,
+                allowEnableRemoteLinks:
+                  currentSession.scopes.includes(AuthAccessWriteScope) &&
+                  currentSession.scopes.includes(AuthSettingsWriteScope) &&
+                  currentSession.subject !== "mcp-client",
+              })
             : Effect.fail(RemoteLinkService.unavailable),
         [WS_METHODS.threadLinksEdits]: (input) =>
           Option.isSome(remoteLinks)

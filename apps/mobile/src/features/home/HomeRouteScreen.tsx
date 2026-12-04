@@ -1,4 +1,4 @@
-import { isWorkflowThread } from "../workflows/workflowVisibility";
+import { isHiddenWorkflowThread } from "../workflows/workflowVisibility";
 import { withoutBotThreads } from "../bots/botVisibility";
 import { useBotThreadKeys } from "../bots/state";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -25,6 +25,7 @@ import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics
 import { WorkspaceEmptyDetail } from "../layout/WorkspaceEmptyDetail";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { checkForAppUpdateOnLaunch, startAppUpdateForegroundRecheck } from "../updates/app-updates";
+import { onPostLaunchIdleReady } from "./home-launch-splash";
 import { AndroidHomeFabLayout } from "./AndroidHomeFab";
 import { HomeScreen } from "./HomeScreen";
 import { HomeHeader } from "./HomeHeader";
@@ -80,7 +81,8 @@ export function HomeRouteScreen() {
   const navigationThreads = useMemo(
     () =>
       threads.filter(
-        (thread) => thread.lineage.relationshipToParent !== "subagent" && !isWorkflowThread(thread),
+        (thread) =>
+          thread.lineage.relationshipToParent !== "subagent" && !isHiddenWorkflowThread(thread),
       ),
     [threads],
   );
@@ -139,10 +141,14 @@ export function HomeRouteScreen() {
     [navigation],
   );
 
-  useEffect(() => {
-    void checkForAppUpdateOnLaunch();
-    startAppUpdateForegroundRecheck();
-  }, []);
+  useEffect(
+    () =>
+      onPostLaunchIdleReady(() => {
+        void checkForAppUpdateOnLaunch();
+        startAppUpdateForegroundRecheck();
+      }),
+    [],
+  );
 
   const {
     archiveThread,

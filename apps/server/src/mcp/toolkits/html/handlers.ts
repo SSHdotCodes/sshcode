@@ -21,7 +21,12 @@ const INVALID_PAGE_ERRORS = new Set([
 // Every HTML render error message is built on the server and tells the agent what to do next.
 const toFailure = (error: { readonly _tag: string; readonly message: string }) =>
   new OrchestratorMcpFailure({
-    code: INVALID_PAGE_ERRORS.has(error._tag) ? "invalid_request" : "orchestration_error",
+    code:
+      error._tag === "HtmlRenderImagesOutsideWorkspaceError"
+        ? "capability_denied"
+        : INVALID_PAGE_ERRORS.has(error._tag)
+          ? "invalid_request"
+          : "orchestration_error",
     message: error.message,
   });
 
@@ -29,7 +34,27 @@ const pageSource = Effect.fn("HtmlToolkit.pageSource")(function* (input: {
   readonly html?: string | undefined;
   readonly path?: string | undefined;
 }) {
-  if (input.html !== undefined && input.path === undefined) return { html: input.html };
+  if (input.html !== undefined && input.path === undefined) {
+    const context = yield* loadCaller();
+    if (context.caller !== undefined && context.limits.runtimeMode === "full-access") {
+      return { html: input.html };
+    }
+    const allowedImageRoots: Array<string> = [];
+    if (context.caller !== undefined) {
+      if (context.caller.worktreePath) {
+        allowedImageRoots.push(context.caller.worktreePath);
+      } else {
+        const projects = yield* ProjectService.ProjectService;
+        const project = yield* projects
+          .getById(context.caller.projectId)
+          .pipe(Effect.catchCause(() => Effect.succeed(Option.none())));
+        if (Option.isSome(project)) {
+          allowedImageRoots.push(project.value.workspaceRoot);
+        }
+      }
+    }
+    return { html: input.html, allowedImageRoots };
+  }
   if (input.path === undefined || input.html !== undefined) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",

@@ -178,6 +178,14 @@ describe("V2 session presentation", () => {
         failure: { ...retryItem.failure, class: "usage_limit" },
       }),
     ).toMatchObject({ label: "Usage limit reached after 2/10 retries" });
+    expect(
+      providerErrorPresentation({
+        ...retryItem,
+        status: "completed",
+        title: "Provider recovered",
+        retry: { attempt: 332, maxAttempts: 5, retryDelayMs: null },
+      }).label,
+    ).toBe("Provider recovered");
     const recoveredLimit = {
       ...retryItem,
       status: "completed" as const,
@@ -1073,6 +1081,40 @@ describe("native provider presentation in the v2 timeline", () => {
     sourceThreadId: item.threadId,
     sourceItemId: item.id,
     item,
+  });
+
+  it("removes a withdrawn streaming reply without leaving an empty message", () => {
+    const draft: OrchestrationV2TurnItem = {
+      ...base,
+      type: "assistant_message",
+      messageId: MessageId.make("draft"),
+      status: "running",
+      text: "Draft answer",
+      streaming: true,
+    };
+    const reply: OrchestrationV2TurnItem = {
+      ...draft,
+      id: TurnItemId.make("reply"),
+      messageId: MessageId.make("reply"),
+      status: "completed",
+      text: "Final answer",
+      streaming: false,
+    };
+    const previous = deriveTimelineEntriesFromVisibleTurnItemsWithState({
+      visibleTurnItems: [visible(draft)],
+      optimisticMessages: [],
+    });
+    const next = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+      {
+        visibleTurnItems: [
+          visible({ ...draft, status: "cancelled", text: "", streaming: false }),
+          visible(reply),
+        ],
+        optimisticMessages: [],
+      },
+      previous,
+    );
+    expect(next.entries).toMatchObject([{ kind: "message", message: { text: "Final answer" } }]);
   });
 
   it("folds async answers into an answer row, including incrementally appended replies", () => {

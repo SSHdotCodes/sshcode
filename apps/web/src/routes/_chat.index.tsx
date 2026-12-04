@@ -118,14 +118,16 @@ export function IndexDraftLanding() {
     if (scratchTargetEnvironmentId !== null) {
       startingRef.current = true;
       void openScratchProject(scratchTargetEnvironmentId)
-        .then((project) =>
-          project === null
+        .then((project) => {
+          // Scratch can arrive after the user has opened a chat from the sidebar.
+          if (!isStillOnIndex()) return;
+          return project === null
             ? null
             : handleNewThread(scopeProjectRef(project.environmentId, project.id), {
                 replace: true,
                 fresh: questPanelRole() === "new",
-              }),
-        )
+              });
+        })
         .then((opened) => {
           if (opened === null) markFailed();
         })

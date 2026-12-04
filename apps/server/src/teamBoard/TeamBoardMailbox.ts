@@ -239,9 +239,9 @@ export const make = Effect.fnUntraced(function* (
     [...(boxes.get(threadId)?.values() ?? [])].some(
       (notice) => notice.guidance && notice.runId === runId,
     );
-  const pendingLeadGuidance = (threadId: ThreadId, runId: RunId, pushId: string) =>
+  const pendingLeadGuidance = (threadId: ThreadId, runId: RunId) =>
     [...(boxes.get(threadId)?.values() ?? [])].some(
-      (notice) => notice.leadGuidance && notice.runId === runId && notice.pushId === pushId,
+      (notice) => notice.leadGuidance && notice.runId === runId,
     );
   const markUsed = (runId: RunId) => {
     if (usedGuidance.size >= 4_096) usedGuidance.delete(usedGuidance.values().next().value!);
@@ -255,11 +255,7 @@ export const make = Effect.fnUntraced(function* (
           (usedGuidance.has(notice.runId) || pendingGuidance(notice.threadId, notice.runId))
         )
           return { immediate: false, saved: true };
-        if (
-          notice.leadGuidance &&
-          notice.pushId !== undefined &&
-          pendingLeadGuidance(notice.threadId, notice.runId, notice.pushId)
-        )
+        if (notice.leadGuidance && pendingLeadGuidance(notice.threadId, notice.runId))
           return { immediate: false, saved: true };
         const box = getBox(notice.threadId);
         if (box.has(notice.id)) return { immediate: false, saved: yield* save };

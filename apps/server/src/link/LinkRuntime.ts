@@ -138,6 +138,12 @@ const MINUTE_MS = 60 * 1_000;
 const ACTIVITY_STORE_MS = MINUTE_MS;
 /** Facts on one socket at least this far apart: the peer's interval plus a margin (M3). */
 const FACTS_GAP_MS = LINK_LIMITS.factsIntervalMs + 250;
+/**
+ * Outbox messages flushed per 1 s window on reconnect: stays well under the peer's
+ * `LINK_LIMITS.framesPerSecond` (20/s) alongside handshake, facts, ack, and file frames.
+ */
+const OUTBOX_FLUSH_BATCH_SIZE = 10;
+const OUTBOX_FLUSH_WINDOW_MS = 1_050;
 const EARLY_FACTS_CAP = 256;
 const MAX_CREDENTIAL_BYTES = 16 * 1024;
 const textEncoder = new TextEncoder();
@@ -161,6 +167,10 @@ export interface LinkRuntimeOptions {
   readonly messageSeam: LinkMessageSeam;
   readonly fileSeam?: LinkFileSeam;
   readonly counterFlushIntervalMs?: number;
+  /** Optional idle keepalive ping interval; when set (> 0), detects and closes half-open sockets. */
+  readonly keepaliveIntervalMs?: number;
+  /** Time to wait for a peer response to a keepalive ping before closing (default 10 s). */
+  readonly keepaliveTimeoutMs?: number;
   readonly waitBeforeReconnect?: (
     linkId: string,
     attempt: number,
@@ -240,8 +250,7 @@ export interface LinkRuntimeService {
 }
 
 /**
- * The running link runtime, for the host's link socket (`GuestListener`). Whoever builds the
- * runtime with its message seam (L5) provides it; without it the host refuses link sockets.
+ * The host accepts link sockets when the remote link service provides this runtime.
  */
 export class LinkRuntime extends Context.Service<LinkRuntime, LinkRuntimeService>()(
   "t3/link/LinkRuntime",
@@ -294,13 +303,17 @@ export const makeLinkRuntime = (
 
     const dialFibers = new Map<string, Fiber.Fiber<void, never>>();
     const hostFibers = new Map<string, Fiber.Fiber<void, never>>();
+    const outboxFlushes = new Map<
+      string,
+      { readonly handleId: number; fiber?: Fiber.Fiber<void, never> }
+    >();
     const linksCache = new Map<string, StoredRemoteLink>();
     /** Host facts set before the dialer's first socket made a record; that socket takes them (M3). */
     const earlyFacts = new Map<string, LinkFactsFrame>();
     /** When this socket last carried this side's facts, and whether a paced send waits (M3). */
     const factsSentAt = new Map<string, number>();
     const factsDue = new Set<string>();
-    /** The host's guest-sharing side of a link, told when the link ends (M1). */
+    /** Notify the invite host when the link ends. */
     const hostEndHooks = new Map<string, (reason: LinkEndedReason) => Effect.Effect<void>>();
     let nowFallbackId = 1;
     const pendingFileOps = new Map<
@@ -468,7 +481,7 @@ export const makeLinkRuntime = (
         yield* deleteCredential(linkId);
         const nowMs = yield* Clock.currentTimeMillis;
         // Ended before the socket closes, so whoever sees the close (or ends it again) finds it
-        // ended, and the host's guest share is ended first (M1).
+        // ended, and the host revokes the invitation first (M1).
         const updated = yield* mutateLink(linkId, (existing) =>
           compactEndedLink(existing, reason, nowMs),
         ).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
@@ -539,6 +552,11 @@ export const makeLinkRuntime = (
 
     const flushOutboxOnActiveSocket = (linkId: string) =>
       Effect.gen(function* () {
+        const previousFlush = outboxFlushes.get(linkId);
+        if (previousFlush) {
+          outboxFlushes.delete(linkId);
+          if (previousFlush.fiber) yield* Fiber.interrupt(previousFlush.fiber);
+        }
         const handle = registry.get(linkId);
         const current = linksCache.get(linkId);
         if (!handle || !handle.isOpen() || !current || current.state !== "active") return;
@@ -555,12 +573,98 @@ export const makeLinkRuntime = (
               .pipe(Effect.catchCause(() => Effect.void));
           }
         }
-        for (const entry of pruned.outbox) {
-          if (!handle.isOpen()) break;
-          yield* handle
-            .sendFrame({ t: "msg", id: entry.id, text: entry.text, sentAt: entry.sentAt })
-            .pipe(Effect.catchCause(() => Effect.void));
-        }
+        if (pruned.outbox.length === 0) return;
+
+        // Track active flush on this socket so concurrent `sendMessage` calls stay behind older
+        // queued entries in FIFO order instead of overtaking the paced batches.
+        const flushState: { readonly handleId: number; fiber?: Fiber.Fiber<void, never> } = {
+          handleId: handle.id,
+        };
+        outboxFlushes.set(linkId, flushState);
+        const dispatched = new Set<string>();
+
+        const clearIfCurrent = () => {
+          if (outboxFlushes.get(linkId) === flushState) {
+            outboxFlushes.delete(linkId);
+          }
+        };
+
+        const sendBatch = (entries: ReadonlyArray<OutboxEntry>) =>
+          Effect.gen(function* () {
+            for (const entry of entries) {
+              if (registry.get(linkId)?.id !== handle.id || !handle.isOpen()) return false;
+              const live = linksCache.get(linkId);
+              if (!live || live.state !== "active") return false;
+              if (!live.outbox.some((queued) => queued.id === entry.id)) continue;
+              yield* handle
+                .sendFrame({ t: "msg", id: entry.id, text: entry.text, sentAt: entry.sentAt })
+                .pipe(Effect.catchCause(() => Effect.void));
+              dispatched.add(entry.id);
+            }
+            return true;
+          });
+
+        const hasUnsent = () => {
+          const live = linksCache.get(linkId);
+          return (
+            live !== undefined &&
+            live.state === "active" &&
+            live.outbox.some((queued) => !dispatched.has(queued.id))
+          );
+        };
+
+        const firstBatch = pruned.outbox.slice(0, OUTBOX_FLUSH_BATCH_SIZE);
+        const ok = yield* sendBatch(firstBatch);
+        const needsPacing = yield* Effect.sync(() => {
+          if (!ok || !hasUnsent()) {
+            clearIfCurrent();
+            return false;
+          }
+          return true;
+        });
+        if (!needsPacing) return;
+
+        // Pace remaining (and any newly appended) outbox batches in a scoped fiber so processLoop
+        // keeps handling acks/frames and the peer's 20 frames/s cap is never exceeded.
+        const fiber = yield* Effect.gen(function* () {
+          while (true) {
+            yield* Effect.sleep(Duration.millis(OUTBOX_FLUSH_WINDOW_MS));
+            const nextBatch = yield* Effect.sync(() => {
+              if (registry.get(linkId)?.id !== handle.id || !handle.isOpen()) {
+                clearIfCurrent();
+                return undefined;
+              }
+              const live = linksCache.get(linkId);
+              if (!live || live.state !== "active") {
+                clearIfCurrent();
+                return undefined;
+              }
+              const pending = live.outbox
+                .filter((queued) => !dispatched.has(queued.id))
+                .slice(0, OUTBOX_FLUSH_BATCH_SIZE);
+              if (pending.length === 0) {
+                clearIfCurrent();
+                return undefined;
+              }
+              return pending;
+            });
+            if (!nextBatch) break;
+            const continued = yield* sendBatch(nextBatch);
+            const done = yield* Effect.sync(() => {
+              if (!continued || !hasUnsent()) {
+                clearIfCurrent();
+                return true;
+              }
+              return false;
+            });
+            if (done) break;
+          }
+        }).pipe(
+          Effect.catchCause(() => Effect.void),
+          Effect.ensuring(Effect.sync(clearIfCurrent)),
+          Effect.forkIn(scope),
+        );
+        flushState.fiber = fiber;
       });
 
     const buildSessionRateCheckers = (linkId: string) => {
@@ -665,6 +769,12 @@ export const makeLinkRuntime = (
             ),
           checkMessageRate,
           checkFileOpRate,
+          ...(options.keepaliveIntervalMs !== undefined
+            ? { keepaliveIntervalMs: options.keepaliveIntervalMs }
+            : {}),
+          ...(options.keepaliveTimeoutMs !== undefined
+            ? { keepaliveTimeoutMs: options.keepaliveTimeoutMs }
+            : {}),
           onRegistered: (handle) =>
             Effect.gen(function* () {
               if (input.onRegistered) {
@@ -674,15 +784,19 @@ export const makeLinkRuntime = (
               if (!current) return;
               if (input.role === "dialer") {
                 if (current.state === "unlinking") {
-                  yield* handle
+                  const sentUnlink = yield* handle
                     .sendFrame({
                       t: "unlink",
                       ...(current.pendingUnlink?.reason
                         ? { reason: current.pendingUnlink.reason }
                         : {}),
                     })
-                    .pipe(Effect.catchCause(() => Effect.void));
+                    .pipe(
+                      Effect.as(true),
+                      Effect.catchCause(() => Effect.succeed(false)),
+                    );
                   yield* handle.close(1000, "Unlinked");
+                  if (!sentUnlink) return;
                   yield* deleteCredential(input.linkId);
                   const nowMs = yield* Clock.currentTimeMillis;
                   yield* mutateLink(input.linkId, (existing) =>
@@ -701,6 +815,9 @@ export const makeLinkRuntime = (
                   })
                   .pipe(Effect.catchCause(() => Effect.void));
                 if (current.localFacts) {
+                  // Record factsSentAt so a reconnect-triggered sendFacts paces past the host's
+                  // 2 s facts interval instead of being dropped by the host throttle.
+                  factsSentAt.set(input.linkId, yield* Clock.currentTimeMillis);
                   yield* handle
                     .sendFrame(current.localFacts)
                     .pipe(Effect.catchCause(() => Effect.void));
@@ -1039,6 +1156,10 @@ export const makeLinkRuntime = (
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
         yield* stopAllDialFibers;
+        for (const flush of outboxFlushes.values()) {
+          if (flush.fiber) yield* Fiber.interrupt(flush.fiber);
+        }
+        outboxFlushes.clear();
         for (const fiber of hostFibers.values()) {
           yield* Fiber.interrupt(fiber);
         }
@@ -1065,7 +1186,7 @@ export const makeLinkRuntime = (
         }
 
         const parsed = yield* parseLinkInviteUrlEffect(input.inviteUrl);
-        const { accessToken } = yield* options.transport.redeemInvite(parsed);
+        const { accessToken, matchCode } = yield* options.transport.redeemInvite(parsed);
 
         // Re-check require state after async network call before persisting credential.
         const reqAfter = yield* requireGate.requireState;
@@ -1087,6 +1208,7 @@ export const makeLinkRuntime = (
           role: "dialer",
           origin: parsed.origin,
           state: "pending",
+          ...(matchCode !== undefined ? { matchCode } : {}),
           createdAt: nowMs,
           lastSeenAt: nowMs,
           peerCaps: [],
@@ -1151,7 +1273,9 @@ export const makeLinkRuntime = (
         const waiting = current.outbox.find((queued) => queued.id === id);
         if (waiting !== undefined) {
           const open = registry.get(linkId);
-          if (open?.isOpen() && current.state === "active") {
+          const flushingOnOpen =
+            open !== undefined && outboxFlushes.get(linkId)?.handleId === open.id;
+          if (open?.isOpen() && current.state === "active" && !flushingOnOpen) {
             const resent = yield* open
               .sendFrame({ t: "msg", id, text: waiting.text, sentAt: waiting.sentAt })
               .pipe(
@@ -1186,7 +1310,9 @@ export const makeLinkRuntime = (
 
         const handle = registry.get(linkId);
         const latest = linksCache.get(linkId);
-        if (handle && handle.isOpen() && latest?.state === "active") {
+        const flushingOnHandle =
+          handle !== undefined && outboxFlushes.get(linkId)?.handleId === handle.id;
+        if (handle && handle.isOpen() && latest?.state === "active" && !flushingOnHandle) {
           const sent = yield* handle.sendFrame({ t: "msg", id, text, sentAt }).pipe(
             Effect.as(true),
             Effect.catchCause(() => Effect.succeed(false)),
@@ -1212,7 +1338,7 @@ export const makeLinkRuntime = (
         const current = linksCache.get(linkId);
         if (!current) {
           // A host link approved before the dialer ever connected has no record yet: its first
-          // socket takes these facts (M3). Bounded by the guest shares that can attach.
+          // socket takes these facts (M3). Bounded by the number of active invitations.
           if (earlyFacts.size < EARLY_FACTS_CAP || earlyFacts.has(linkId))
             earlyFacts.set(linkId, facts);
           return;
@@ -1417,13 +1543,22 @@ export const makeLinkRuntime = (
           };
           yield* persistLink(record);
         } else {
-          // Connected again: the host's record is online (M4A).
+          // Connected again: the host's record is online (M4A). Never downgrade an already-active
+          // host link back to pending if `notifyHostApproved` raced ahead of socket attach.
           yield* mutateLink(input.linkId, (current) => {
             const { offlineSince: _online, ...rest } = current;
+            const nextState =
+              current.state === "ended"
+                ? "ended"
+                : current.state === "active"
+                  ? "active"
+                  : input.initialState;
             return {
               ...rest,
-              state: current.state === "ended" ? "ended" : input.initialState,
-              ...(input.matchCode !== undefined ? { matchCode: input.matchCode } : {}),
+              state: nextState,
+              ...(nextState === "pending" && input.matchCode !== undefined
+                ? { matchCode: input.matchCode }
+                : {}),
               ...(localFacts !== undefined ? { localFacts } : {}),
               lastSeenAt: nowMs,
             };
@@ -1479,11 +1614,34 @@ export const makeLinkRuntime = (
           return;
         }
         const nowMs = yield* Clock.currentTimeMillis;
+        const existing = linksCache.get(linkId);
+        if (!existing) {
+          // Host approved before the dialer's first WebSocket attached: persist an active offline
+          // host record now so outgoing messages and facts queue durably until the dialer connects.
+          const localFacts = earlyFacts.get(linkId);
+          earlyFacts.delete(linkId);
+          const record: StoredRemoteLink = {
+            linkId,
+            role: "host",
+            state: "active",
+            offlineSince: nowMs,
+            ...(localFacts !== undefined ? { localFacts } : {}),
+            createdAt: nowMs,
+            lastSeenAt: nowMs,
+            peerCaps: [],
+            outbox: [],
+            seenMessageIds: [],
+            counters: emptyLinkCounters(),
+          };
+          yield* persistLink(record);
+          return;
+        }
         let transitioned = false;
-        const updated = yield* mutateLink(linkId, (existing) => {
-          if (existing.state !== "pending") return existing;
+        const updated = yield* mutateLink(linkId, (current) => {
+          if (current.state !== "pending") return current;
           transitioned = true;
-          return { ...existing, state: "active" as const, lastSeenAt: nowMs };
+          const { matchCode: _dropMatchCode, ...rest } = current;
+          return { ...rest, state: "active" as const, lastSeenAt: nowMs };
         });
         if (!updated || !transitioned) return;
         const handle = registry.get(linkId);

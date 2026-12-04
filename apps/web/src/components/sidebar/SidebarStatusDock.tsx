@@ -239,7 +239,7 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
               className={cn(
                 "flex h-8 min-w-8 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-(--control-radius) px-2 text-xs font-medium tabular-nums outline-hidden ring-ring transition-[background-color,color,scale] duration-100 ease-out hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100",
                 needsYouCount > 0
-                  ? "text-warning-foreground"
+                  ? "text-attention-foreground"
                   : "text-sidebar-muted-foreground/80 hover:text-sidebar-foreground",
                 props.needsYouActive && "bg-sidebar-row-selected",
               )}

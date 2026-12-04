@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import { RESTART_CONTINUE_PROMPT } from "./RestartBackgroundNote.ts";
 import {
   CommandId,
   EventId,
@@ -723,7 +724,7 @@ it.live.each([
         if (final.instanceId === old.instanceId) {
           const resumed = sourceStarts.find((start) => start.runId === later[0]?.id);
           assert.equal(resumed?.prompted, true);
-          assert.include(resumed!.text, "Continue where you left off.");
+          assert.include(resumed!.text, RESTART_CONTINUE_PROMPT);
           assert.equal(
             after.messages.find((m) => m.runId === later[0]?.id)?.notification?.summary,
             `Continued on ${old.instanceId}`,
@@ -892,7 +893,7 @@ it.live.each([true, false])(
         );
         assert.deepEqual(
           (yield* Ref.get(second.captured)).map((turn) => turn.text),
-          ["Continue where you left off."],
+          [RESTART_CONTINUE_PROMPT],
         );
         assert.deepEqual(
           second.nativeResumes,

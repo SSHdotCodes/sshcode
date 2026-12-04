@@ -54,11 +54,11 @@ describe("what the lead reads about a subagent the user started", () => {
       delegatedCompletionWakeDetail([silent.id], [silent]),
       'No result text. Read t3_thread_read({threadId:"thread:child"}).',
     );
-    const long = task({ createdBy: "user", result: "y".repeat(7000) });
-    assert.isTrue(
-      delegatedCompletionWakeDetail([long.id], [long]).endsWith(
-        '\n… rest: t3_thread_read({threadId:"thread:child"})',
-      ),
+    const long = task({ createdBy: "user", result: "y".repeat(17_000) });
+    const [continuation, , excerpt] = delegatedCompletionWakeDetail([long.id], [long]).split("\n");
+    assert.equal(
+      continuation,
+      `… ${17_000 - excerpt!.length} report bytes omitted. Continue with t3_thread_read({threadId:"thread:child"}).`,
     );
     // The lead's own subagents read as before.
     const own = task({ result: null });
@@ -87,25 +87,130 @@ describe("what the lead reads about a subagent the user started", () => {
     );
   });
 
-  it("includes a 5 KiB report in the wake", () => {
-    const report = "r".repeat(5 * 1024);
+  it("includes a 12 KiB report in the wake without forcing a task_status follow-up", () => {
+    const report = "r".repeat(12 * 1024);
     const own = task({ result: report });
     const [, ...result] = delegatedCompletionWakeDetail([own.id], [own]).split("\n");
     assert.equal(result.join("\n"), report);
   });
 
-  it("gives the lead a UTF-16 offset after the preview of a long result", () => {
-    const report = "a" + "🧪界".repeat(1_500);
+  it("puts the omitted byte count and exact UTF-16 continuation call before the excerpt", () => {
+    const report = "a" + "🧪界".repeat(3_000);
     const own = task({ result: report });
     const wake = delegatedCompletionWakeDetail([own.id], [own]);
-    const [header, preview, continuation] = wake.split("\n");
+    const [continuation, header, preview] = wake.split("\n");
     const offset = Number(/summaryOffset:(\d+)/u.exec(continuation ?? "")?.[1]);
-    assert.isAtMost(Buffer.byteLength(wake), 6144);
+    assert.isAtMost(Buffer.byteLength(wake), 16_384);
     assert.include(header!, taskReference(own.id));
     assert.isAbove(offset, 0);
+    assert.equal(
+      continuation,
+      `… ${Buffer.byteLength(report.slice(offset))} report bytes omitted. Continue with task_status({taskId:"${taskReference(own.id)}",summaryOffset:${offset}}).`,
+    );
     assert.equal(preview!.length, offset);
     assert.equal(preview! + report.slice(offset), report);
     assert.isTrue(preview!.isWellFormed());
+  });
+
+  it("caps a combined multi-subagent wake at 24 KiB with exact continuations for every child", () => {
+    const report = "界".repeat(6_000);
+    const tasks = Array.from({ length: 4 }, (_, index) =>
+      task({
+        id: NodeId.make(`node:combined-${index}`),
+        childThreadId: ThreadId.make(`thread:combined-${index}`),
+        result: report,
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    const sections = wake.split("\n\n");
+    assert.lengthOf(sections, 4);
+    for (const [index, section] of sections.entries()) {
+      const [continuation, header, preview] = section.split("\n");
+      const reference = taskReference(tasks[index]!.id);
+      const offset = Number(/summaryOffset:(\d+)/u.exec(continuation ?? "")?.[1]);
+      assert.include(header!, reference);
+      assert.isAbove(offset, 0);
+      assert.equal(
+        continuation,
+        `… ${Buffer.byteLength(report.slice(offset))} report bytes omitted. Continue with task_status({taskId:"${reference}",summaryOffset:${offset}}).`,
+      );
+      assert.equal(preview!.length, offset);
+      assert.equal(preview! + report.slice(offset), report);
+      assert.isTrue(preview!.isWellFormed());
+    }
+  });
+
+  it("gives short reports their full text while fairly clipping large siblings within 24 KiB", () => {
+    const shortReport = "Done in 1s.";
+    const hugeReport = "h".repeat(18_000);
+    const tasks = [
+      task({ id: NodeId.make("node:mix-short-1"), result: shortReport }),
+      task({ id: NodeId.make("node:mix-huge-1"), result: hugeReport }),
+      task({ id: NodeId.make("node:mix-short-2"), result: shortReport }),
+      task({ id: NodeId.make("node:mix-huge-2"), result: hugeReport }),
+    ];
+    const wake = delegatedCompletionWakeDetail(
+      tasks.map(({ id }) => id),
+      tasks,
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    const sections = wake.split("\n\n");
+    assert.lengthOf(sections, 4);
+    assert.notInclude(sections[0]!, "report bytes omitted");
+    assert.include(sections[0]!, shortReport);
+    assert.notInclude(sections[2]!, "report bytes omitted");
+    assert.include(sections[2]!, shortReport);
+    assert.include(sections[1]!, "report bytes omitted");
+    assert.include(sections[3]!, "report bytes omitted");
+    assert.isAtMost(Buffer.byteLength(sections[1]!), 16_384);
+    assert.isAtMost(Buffer.byteLength(sections[3]!), 16_384);
+  });
+
+  it("stays within 24 KiB for 32 children with long board headers without dropping any child or offset", () => {
+    const report = "界".repeat(6_000);
+    const crowded = Array.from({ length: 32 }, (_, index) =>
+      task({
+        id: NodeId.make(`crowded-${index}`),
+        childThreadId: ThreadId.make(`thread:crowded-${index}`),
+        result: report,
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      crowded.map(({ id }) => id),
+      crowded,
+      () => `Board: claims src/${"界".repeat(195)}.ts; handoffs —; overlaps —.`,
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    assert.lengthOf([...wake.matchAll(/summaryOffset:0/gu)], crowded.length);
+    for (const child of crowded) {
+      const reference = taskReference(child.id);
+      assert.include(wake, `task_status({taskId:"${reference}",summaryOffset:0})`);
+    }
+  });
+
+  it("stays within 24 KiB at extreme fan-out without dropping any child or continuation offset", () => {
+    const report = "r".repeat(18_000);
+    const huge = Array.from({ length: 240 }, (_, index) =>
+      task({
+        id: NodeId.make(`fanout-${index}`),
+        childThreadId: ThreadId.make(`thread:fanout-${index}`),
+        result: report,
+      }),
+    );
+    const wake = delegatedCompletionWakeDetail(
+      huge.map(({ id }) => id),
+      huge,
+    );
+    assert.isAtMost(Buffer.byteLength(wake), 24 * 1024);
+    assert.lengthOf([...wake.matchAll(/summaryOffset:0/gu)], huge.length);
+    for (const child of huge) {
+      const reference = taskReference(child.id);
+      assert.include(wake, `task_status({taskId:"${reference}",summaryOffset:0})`);
+    }
   });
 });
 

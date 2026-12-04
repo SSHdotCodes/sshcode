@@ -10,6 +10,7 @@ import {
 import { gitHubRoutingConnectionKey } from "./githubRoutingPermissions.ts";
 import { BearerConnectionTarget, RelayConnectionTarget } from "./model.ts";
 import {
+  addressKeepsItsHost,
   connectionRouteId,
   connectionRouteKind,
   connectionRouteLabel,
@@ -18,6 +19,7 @@ import {
   entryWithRoutes,
   mergeLearnedRoutes,
   removedWithRelay,
+  routeKeepsItsHost,
   routesAfterRemoving,
   upsertRoute,
 } from "./routes.ts";
@@ -371,5 +373,21 @@ describe("learned routes", () => {
     });
     expect(moved).not.toBeNull();
     expect(profileOf(moved![0]!)).toMatchObject({ httpBaseUrl: "https://desk.local:3773/" });
+  });
+
+  it("identifies TLS and loopback addresses as keeping their host while plain LAN does not", () => {
+    expect(addressKeepsItsHost("https://mac.tailnet.ts.net:3773")).toBe(true);
+    expect(addressKeepsItsHost("wss://mac.tailnet.ts.net:3773/ws")).toBe(true);
+    expect(addressKeepsItsHost("http://127.0.0.1:3773")).toBe(true);
+    expect(addressKeepsItsHost("http://localhost:3773")).toBe(true);
+    expect(addressKeepsItsHost("http://[::1]:3773")).toBe(true);
+    expect(addressKeepsItsHost("http://192.168.1.10:3773")).toBe(false);
+    expect(addressKeepsItsHost("ws://10.0.0.5:3773/ws")).toBe(false);
+    expect(addressKeepsItsHost("not a url")).toBe(false);
+
+    expect(routeKeepsItsHost(RELAY)).toBe(true);
+    expect(routeKeepsItsHost(direct("tailnet", "https://mac.tailnet.ts.net:3773"))).toBe(true);
+    expect(routeKeepsItsHost(direct("loopback", "http://127.0.0.1:3773"))).toBe(true);
+    expect(routeKeepsItsHost(direct("lan", "http://192.168.1.10:3773"))).toBe(false);
   });
 });

@@ -14,9 +14,9 @@ function noticeTitle(phase: EnvironmentConnectionPhase, environmentLabel: string
     case "offline":
       return "You are offline";
     case "connecting":
-      return `Connecting to ${environmentLabel}...`;
+      return `Connecting to ${environmentLabel}…`;
     case "reconnecting":
-      return `Reconnecting to ${environmentLabel}...`;
+      return `Reconnecting to ${environmentLabel}…`;
     case "unsupported":
       return "Client not supported";
     case "error":

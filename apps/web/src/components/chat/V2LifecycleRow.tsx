@@ -8,6 +8,7 @@ import {
 } from "./SubagentCard";
 export { SubagentAvatar } from "./SubagentCard";
 import { notificationSubagent } from "@t3tools/client-runtime/state/thread-execution";
+import { findProjectedSubagent } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { AgentElapsed } from "./AgentElapsed";
 import {
@@ -58,7 +59,14 @@ import {
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { ArrowRightLeftIcon, ArrowRightIcon, GitForkIcon, MinusIcon, XIcon } from "lucide-react";
+import {
+  ArrowRightLeftIcon,
+  ArrowRightIcon,
+  ChevronRightIcon,
+  GitForkIcon,
+  MinusIcon,
+  XIcon,
+} from "lucide-react";
 
 import { getExplicitModelEffortLabel, resolveSelectableModel } from "@t3tools/shared/model";
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
@@ -245,7 +253,11 @@ const NOTIFICATION_OUTCOME_LABEL: Record<OrchestrationV2Notification["outcome"],
   unknown: "Finished",
 };
 
-/** A notification about one subagent, drawn as that subagent's card. Renders `fallback` when the parent has no record of it. */
+/**
+ * A notification about one subagent, drawn as that subagent's card, or as one
+ * line when its card already shows earlier in the turn. Renders `fallback`
+ * when the parent has no record of it.
+ */
 export function SubagentNotificationLink(props: {
   readonly parentRef: ScopedThreadRef;
   readonly childThreadId: ThreadId;
@@ -255,6 +267,7 @@ export function SubagentNotificationLink(props: {
   readonly timestampFormat: TimestampFormat;
   readonly providerStatuses: ReadonlyArray<ServerProvider>;
   readonly onOpenThread: (threadId: ThreadId) => void;
+  readonly repeatsCard: boolean;
   readonly fallback: ReactNode;
 }) {
   const agent = useAtomValue(
@@ -262,6 +275,38 @@ export function SubagentNotificationLink(props: {
     (thread) => notificationSubagent(thread?.projection.subagents ?? [], props.source) ?? null,
   );
   if (agent === null) return props.fallback;
+  if (props.repeatsCard) {
+    const title = formatSubagentDisplayTitle(agent.title ?? "Subagent");
+    const status = NOTIFICATION_OUTCOME_STATUS[props.outcome];
+    const timestamp = formatShortTimestamp(props.createdAt, props.timestampFormat);
+    return (
+      <button
+        type="button"
+        data-subagent-notice="line"
+        aria-label={`Open ${title}`}
+        onClick={() => props.onOpenThread(props.childThreadId)}
+        className="group/notice flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-sm py-1 text-left text-xs text-muted-foreground transition-colors duration-120 ease-out hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 motion-reduce:transition-none"
+      >
+        {status ? (
+          <span
+            aria-hidden
+            className={cn("size-1.5 shrink-0 rounded-full", subagentStatusVisual(status).dotClass)}
+          />
+        ) : null}
+        <span className="min-w-0 truncate">
+          {title} {NOTIFICATION_OUTCOME_LABEL[props.outcome].toLowerCase()}
+        </span>
+        <span aria-hidden className="shrink-0 opacity-60">
+          ·
+        </span>
+        <span className="shrink-0 tabular-nums">{timestamp}</span>
+        <ChevronRightIcon
+          aria-hidden
+          className="size-3 shrink-0 opacity-55 transition-transform duration-150 ease-out group-hover/notice:translate-x-0.5 motion-reduce:transition-none motion-reduce:group-hover/notice:translate-x-0"
+        />
+      </button>
+    );
+  }
   return (
     <SubagentTimelineLink
       parentRef={props.parentRef}
@@ -316,7 +361,7 @@ function SubagentTimelineLink(props: {
 }) {
   const agent = useAtomValue(
     environmentThreadDetails.threadAtom(props.parentRef),
-    (thread) => thread?.projection.subagents.find((agent) => agent.id === props.subagentId) ?? null,
+    (thread) => findProjectedSubagent(thread?.projection.subagents, props.subagentId) ?? null,
   );
   const threadId = props.threadId;
   const openLink = useOpenLink(props.parentRef);
@@ -377,104 +422,116 @@ function SubagentTimelineLink(props: {
     );
   }
   const trailing = (
-    <>
-      <SubagentGradeBadge
-        environmentId={props.parentRef.environmentId}
-        taskId={props.subagentId}
-        origin={agent?.origin ?? props.origin}
-        status={liveStatus}
-      />
-      {props.event === undefined &&
-      agent?.origin === "app_owned" &&
-      isActiveSubagentStatus(agent.status) ? (
-        <FirstSubagentAsk parentRef={props.parentRef} agent={agent} />
-      ) : null}
-    </>
+    <SubagentGradeBadge
+      environmentId={props.parentRef.environmentId}
+      taskId={props.subagentId}
+      origin={agent?.origin ?? props.origin}
+      status={liveStatus}
+    />
   );
+  // Its own line under the card, so the card keeps its width and the buttons stay easy to tap.
+  const firstAsk =
+    props.event === undefined &&
+    agent?.origin === "app_owned" &&
+    isActiveSubagentStatus(agent.status) ? (
+      <FirstSubagentAsk parentRef={props.parentRef} agent={agent} />
+    ) : null;
   if (props.event === undefined && agent !== null && isResearchSubagent(agent)) {
     const done = SETTLED_SUBAGENT_STATUSES.has(liveStatus);
     const report = done && liveStatus !== "failed" ? (result ?? null) : null;
     return (
-      <div className="flex min-w-0 items-center">
-        <div className="min-w-0 flex-1">
-          <ResearchCard
-            title={props.title}
-            status={liveStatus}
-            statusLabel={
-              waitingLabel ??
-              (!done
-                ? "Researching…"
-                : liveStatus === "completed"
-                  ? "Research done"
-                  : subagentStatusVisual(liveStatus).label)
-            }
-            modelLabel={[
-              agent.model?.trim() ? modelLabel : null,
-              speed ? SUBAGENT_SPEED_LABELS[speed] : null,
-              nestedLabel,
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-            elapsed={<SubagentElapsed agent={timing} />}
-            threadId={threadId}
-            onOpenThread={props.onOpenThread}
-            progress={done ? null : subagentCardDetail(progress)}
-            preview={researchReportPreview(report)}
-            failure={liveStatus === "failed" ? subagentCardDetail(result || progress) : null}
-            sources={researchSources(report)}
-            onOpenSource={(url, event) => {
-              event.preventDefault();
-              void openLink(url, { event }).catch((error: unknown) => console.error(error));
-            }}
-          />
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center">
+          <div className="min-w-0 flex-1">
+            <ResearchCard
+              title={props.title}
+              status={liveStatus}
+              statusLabel={
+                waitingLabel ??
+                (!done
+                  ? "Researching…"
+                  : liveStatus === "completed"
+                    ? "Research done"
+                    : subagentStatusVisual(liveStatus).label)
+              }
+              modelLabel={[
+                agent.model?.trim() ? modelLabel : null,
+                speed ? SUBAGENT_SPEED_LABELS[speed] : null,
+                nestedLabel,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+              elapsed={<SubagentElapsed agent={timing} />}
+              threadId={threadId}
+              onOpenThread={props.onOpenThread}
+              progress={done ? null : subagentCardDetail(progress)}
+              preview={researchReportPreview(report)}
+              failure={liveStatus === "failed" ? subagentCardDetail(result || progress) : null}
+              sources={researchSources(report)}
+              onOpenSource={(url, event) => {
+                event.preventDefault();
+                void openLink(url, { event }).catch((error: unknown) => console.error(error));
+              }}
+            />
+          </div>
+          {trailing}
         </div>
-        {trailing}
+        {firstAsk}
       </div>
     );
   }
   return (
-    <div className="flex min-w-0 items-center">
-      <div className="min-w-0 flex-1">
-        <SubagentCard
-          title={props.title}
-          status={status}
-          statusLabel={statusLabel}
-          detail={detail}
-          driver={props.driver}
-          provider={props.provider}
-          modelLabel={
-            // A past event keeps its own moment; only the live card reads what the app saw.
-            [
-              // An unknown model says nothing; "Not reported" read as the subagent not reporting.
-              agent?.model?.trim() ? modelLabel : null,
-              speed ? SUBAGENT_SPEED_LABELS[speed] : null,
-              props.event || agent === null ? null : subagentSeenLine(agent),
-              nestedLabel,
-            ]
-              .filter(Boolean)
-              .join(" · ")
-          }
-          speed={speed}
-          elapsed={props.event ? props.event.timestamp : <SubagentElapsed agent={timing} />}
-          threadId={threadId}
-          onOpenThread={props.onOpenThread}
-          itemType="subagent"
-          liveProgress={liveProgress}
-        >
-          <SubagentTimelineTooltip
-            {...props}
-            elapsed={
-              agent ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
+    <div className="min-w-0">
+      <div className="flex min-w-0 items-center">
+        <div className="min-w-0 flex-1">
+          <SubagentCard
+            title={props.title}
+            status={status}
+            statusLabel={statusLabel}
+            detail={detail}
+            driver={props.driver}
+            provider={props.provider}
+            modelLabel={
+              // A past event keeps its own moment; only the live card reads what the app saw.
+              [
+                // An unknown model says nothing; "Not reported" read as the subagent not reporting.
+                agent?.model?.trim() ? modelLabel : null,
+                speed ? SUBAGENT_SPEED_LABELS[speed] : null,
+                props.event || agent === null ? null : subagentSeenLine(agent),
+                nestedLabel,
+              ]
+                .filter(Boolean)
+                .join(" · ")
             }
-            model={agent?.model ?? null}
-            modelSelection={agent?.modelSelection}
-            status={liveStatus}
-            result={agent?.result ?? props.result}
-            progress={agent?.progress ?? props.progress}
-          />
-        </SubagentCard>
+            speed={speed}
+            elapsed={props.event ? props.event.timestamp : <SubagentElapsed agent={timing} />}
+            threadId={threadId}
+            onOpenThread={props.onOpenThread}
+            itemType="subagent"
+            liveProgress={liveProgress}
+            inline={
+              // A harness's own subagent has no chat here: its card opens in place instead.
+              threadId === null && props.event === undefined && agent?.origin === "provider_native"
+                ? { prompt: agent.prompt?.trim() || null, output: rawDetail || null }
+                : undefined
+            }
+          >
+            <SubagentTimelineTooltip
+              {...props}
+              elapsed={
+                agent ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null
+              }
+              model={agent?.model ?? null}
+              modelSelection={agent?.modelSelection}
+              status={liveStatus}
+              result={agent?.result ?? props.result}
+              progress={agent?.progress ?? props.progress}
+            />
+          </SubagentCard>
+        </div>
+        {trailing}
       </div>
-      {trailing}
+      {firstAsk}
     </div>
   );
 }

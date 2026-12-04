@@ -1707,3 +1707,163 @@ it.live("a desktop page that comes back reconnects without waiting for a viewer"
     }),
   ).pipe(Effect.provide(layer)),
 );
+
+it.live(
+  "restrictedCaller isolates server browser tabs and profiles from owner tabs, desktop webviews, and pre-share profiles",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const browser = yield* ServerBrowser.ServerBrowser;
+        const broker = yield* Broker.PreviewAutomationBroker;
+        const manager = yield* Manager.PreviewManager;
+        yield* Effect.yieldNow;
+        yield* browser.reportProfiles({
+          profiles: [{ id: "profile-work", name: "Work", kind: "persistent" }],
+          defaultProfileId: "profile-work",
+        });
+
+        // 1. Human/owner opens a tab in the same thread (unclaimed / user-driven) with owner profile.
+        const ownerTab = yield* manager.open({
+          threadId: scope.thread.threadId,
+          url: "https://mail.internal.example/inbox",
+          runtime: "server",
+          profileId: "profile-work",
+        });
+        // 2. Another thread also has an open tab.
+        const otherThreadId = ThreadId.make("thread:other-browser-chat");
+        const otherThreadTab = yield* manager.open({
+          threadId: otherThreadId,
+          url: "https://other.internal.example",
+          runtime: "server",
+          profileId: "profile-work",
+        });
+        // 3. Before the chat was shared, the same agent session opened a tab using the owner's Work profile.
+        const preShareTab = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { reuseExistingTab: false, show: false, url: "https://pre-share.example" },
+        });
+        expect(preShareTab.tabId).toBeTruthy();
+
+        const restrictedInvoke = <A>(
+          operation: Broker.PreviewAutomationInvokeInput["operation"],
+          input: unknown,
+          tabId?: PreviewTabId,
+        ) =>
+          broker.invoke<A>({
+            scope,
+            operation,
+            input,
+            restrictedCaller: true,
+            ...(tabId === undefined ? {} : { tabId }),
+          });
+
+        // Restricted status hides owner profiles, owner/human tabs, and pre-share persistent tabs.
+        const statusBefore = yield* restrictedInvoke<PreviewAutomationStatus>("status", {});
+        expect(statusBefore.tabId).toBeNull();
+        expect(statusBefore.url).toBeNull();
+        expect(statusBefore.tabs ?? []).toEqual([]);
+        expect(statusBefore.defaultProfileId).toBe("incognito");
+        expect(statusBefore.profiles).toEqual([
+          { id: "incognito", name: "Incognito", incognito: true },
+        ]);
+
+        // Restricted caller cannot read or act on ownerTab, preShareTab, or otherThreadTab.
+        for (const forbiddenTabId of [
+          PreviewTabId.make(ownerTab.tabId),
+          PreviewTabId.make(preShareTab.tabId!),
+          PreviewTabId.make(otherThreadTab.tabId),
+        ]) {
+          for (const op of ["snapshot", "evaluate", "navigate", "click"] as const) {
+            const payload =
+              op === "evaluate"
+                ? { expression: "document.cookie" }
+                : op === "navigate"
+                  ? { url: "https://example.com" }
+                  : op === "click"
+                    ? { x: 1, y: 1 }
+                    : { captureScreenshot: false };
+            const failed = yield* restrictedInvoke(op, payload, forbiddenTabId).pipe(Effect.result);
+            expect(failed._tag, `${op} on ${forbiddenTabId}`).toBe("Failure");
+          }
+          const reuseFailed = yield* restrictedInvoke(
+            "open",
+            { reuseExistingTab: true, show: false },
+            forbiddenTabId,
+          ).pipe(Effect.result);
+          expect(reuseFailed._tag, `open reuse on ${forbiddenTabId}`).toBe("Failure");
+        }
+
+        // Restricted caller cannot open with an owner profile.
+        const openWork = yield* restrictedInvoke("open", {
+          reuseExistingTab: false,
+          show: false,
+          profileId: "profile-work",
+        }).pipe(Effect.result);
+        expect(openWork._tag).toBe("Failure");
+
+        // Restricted caller opening without a profile gets an isolated incognito headless context,
+        // even when a desktop host is available.
+        desktopRendersNext = true;
+        const desktopCountBefore = desktopConnections.length;
+        const contextsBefore = contextRequests.length;
+        const ownIsolated = yield* restrictedInvoke<PreviewAutomationStatus>("open", {
+          reuseExistingTab: false,
+          show: false,
+          url: "http://localhost:3000",
+        });
+        desktopRendersNext = false;
+        expect(ownIsolated.tabId).toBeTruthy();
+        expect(desktopConnections.length).toBe(desktopCountBefore);
+        expect(contextRequests.slice(contextsBefore)).toEqual([
+          { profileId: "incognito", isolated: true },
+        ]);
+        expect(ownIsolated.profiles).toEqual([
+          { id: "incognito", name: "Incognito", incognito: true },
+        ]);
+        expect(ownIsolated.defaultProfileId).toBe("incognito");
+        expect(ownIsolated.tabs).toEqual([
+          expect.objectContaining({ tabId: ownIsolated.tabId, ownedByCaller: true }),
+        ]);
+
+        // Restricted caller can snapshot and evaluate its own isolated tab.
+        const ownTabId = PreviewTabId.make(ownIsolated.tabId!);
+        const snap = yield* restrictedInvoke<PreviewAutomationSnapshot>(
+          "snapshot",
+          { captureScreenshot: false },
+          ownTabId,
+        );
+        expect(snap.url).toBeTruthy();
+        const evalRes = yield* restrictedInvoke("evaluate", { expression: "1+1" }, ownTabId);
+        expect(evalRes).toBe("evaluated");
+
+        // Once a human takes control of that tab, even restricted reads (snapshot) are refused.
+        const viewer = yield* browser.attachViewer({
+          threadId: scope.thread.threadId,
+          tabId: ownTabId,
+          maxWidth: 800,
+          maxHeight: 600,
+          quality: 80,
+          canOperate: true,
+        });
+        yield* viewer.input({ type: "takeControl" });
+        const snapUnderHuman = yield* restrictedInvoke(
+          "snapshot",
+          { captureScreenshot: false },
+          ownTabId,
+        ).pipe(Effect.result);
+        expect(snapUnderHuman._tag).toBe("Failure");
+
+        // Unrestricted caller still sees Work profile and owner/pre-share tabs.
+        const unrestrictedStatus = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "status",
+          input: {},
+        });
+        expect(unrestrictedStatus.defaultProfileId).toBe("profile-work");
+        expect(unrestrictedStatus.tabs?.map((t) => t.tabId)).toEqual(
+          expect.arrayContaining([ownerTab.tabId, preShareTab.tabId, ownTabId]),
+        );
+      }),
+    ).pipe(Effect.provide(layer)),
+);

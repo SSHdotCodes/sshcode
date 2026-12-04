@@ -174,7 +174,7 @@ export function PullRequestReviewForm({
             if (selectedVerdict !== undefined) void submit(selectedVerdict);
           }}
         >
-          {pending ? "Submitting..." : "Submit review"}
+          {pending ? "Submitting…" : "Submit review"}
         </Button>
       </div>
     </>

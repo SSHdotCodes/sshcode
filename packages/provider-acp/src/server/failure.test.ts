@@ -29,6 +29,9 @@ it("shows what the agent said behind a bare Internal error", () => {
     requestError("Internal error", { details: "409 Token quota is exhausted" }),
   );
   expect(failure.message).toBe("409 Token quota is exhausted");
+  expect(failure.summary).toBe(
+    "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
+  );
   expect(failure.class).toBe("usage_limit");
   expect(failure.code).toBe("-32603");
 });

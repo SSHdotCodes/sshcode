@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { useAtomValue } from "@effect/atom-react";
 import {
   useSharedSettingsSyncTargetIds,
@@ -2555,7 +2556,7 @@ export function GeneralSettingsPanel() {
               </span>
             ) : !hasTextGenerationProvider ? (
               <span className="text-xs text-muted-foreground">
-                No text generation providers available.
+                No agent is signed in yet. Sign in under Providers.
               </span>
             ) : (
               <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -4052,7 +4053,7 @@ export function ArchivedThreadsPanel() {
                     }
                   })();
                 }}
-                title={thread.title}
+                title={displayThreadTitle(thread.title)}
                 description={
                   <>
                     Archived {formatRelativeTimeLabel(thread.archivedAt ?? thread.createdAt, nowMs)}

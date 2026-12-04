@@ -5,6 +5,7 @@ import {
   liveLinkById,
   prepareThreadLinkAwareness,
 } from "./ThreadLinks.ts";
+import { remoteLinkFileAccessForThread } from "../mcp/AgentToolPolicy.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import {
   MessageId,
@@ -398,6 +399,10 @@ export const layer: Layer.Layer<
                   linkedThread,
                   projections,
                   loaded.providerThread.id,
+                  yield* remoteLinkFileAccessForThread(
+                    linkedThread.id,
+                    loaded.providerThread.providerInstanceId,
+                  ),
                 );
           const editNote = !message.text.trimStart().startsWith("/")
             ? (linkedThread ?? (yield* projections.getThread(input.threadId)))?.linkedEditNote

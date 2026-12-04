@@ -434,7 +434,7 @@ function OpenDevicePreview({
       ) : (
         <>
           <AppActivityIndicator color={themeVariables["--color-icon"]} />
-          <AppText className="text-sm text-foreground-muted">Connecting to device...</AppText>
+          <AppText className="text-sm text-foreground-muted">Connecting to device…</AppText>
         </>
       )}
     </View>

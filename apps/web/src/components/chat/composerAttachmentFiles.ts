@@ -205,7 +205,9 @@ export function shouldHandleComposerAttachmentPaste(input: {
   }
 
   if (input.plainText.length > 0) {
-    return false;
+    const names = new Set(input.files.map((file) => file.name));
+    const lines = input.plainText.split(/\r?\n/).filter((line) => line.length > 0);
+    return lines.length > 0 && lines.every((line) => names.has(line));
   }
 
   return input.files.some((file) => classifyComposerAttachmentFile(file) === "file");

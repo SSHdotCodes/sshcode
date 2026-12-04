@@ -246,7 +246,7 @@ function LinkPullRequestDialog({
             onClick={() => void submit()}
             disabled={pending || resolved === null || "error" in resolved}
           >
-            {pending ? "Linking..." : "Link"}
+            {pending ? "Linking…" : "Link"}
           </Button>
         </DialogFooter>
       </DialogPopup>

@@ -1,4 +1,10 @@
-import type { EnvironmentId, WorkflowRunId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  WorkflowAgentStatus,
+  WorkflowRun,
+  WorkflowRunId,
+  WorkflowRunStatus,
+} from "@t3tools/contracts";
 import { workflowHiddenThreadIds } from "@t3tools/shared/workflows";
 import { useEffect, useMemo } from "react";
 import { create } from "zustand";
@@ -9,8 +15,8 @@ import { useWorkflowsBeta } from "./workflowsBeta";
 
 /**
  * Chats a Workflows run created live in the Workflows section, so the main
- * list leaves them out the way it leaves out subagents. Keys are
- * `environmentId:threadId`.
+ * list leaves them out the way it leaves out subagents; each run's lead stays
+ * in the list with a workflow line. Keys are `environmentId:threadId`.
  */
 export interface WorkflowRunLink {
   readonly runId: WorkflowRunId;
@@ -56,10 +62,53 @@ const useRunChatsStore = create<{
     }),
 }));
 
+/** One agent's place in its lead's workflow line; `needs` while it waits on an approval or answer. */
+export type WorkflowLineAgentStatus = WorkflowAgentStatus | "needs";
+
+/** What a lead's row shows of its newest run. */
+export interface WorkflowLeadSummary {
+  readonly runId: WorkflowRunId;
+  readonly name: string;
+  readonly status: WorkflowRunStatus;
+  /** The run's agents (the lead and replaced attempts left out), in run order. */
+  readonly agents: ReadonlyArray<WorkflowLineAgentStatus>;
+}
+
 export interface EnvironmentRunChats {
   readonly hidden: ReadonlySet<string>;
   /** Every chat in a run, lead included, to the newest run it belongs to. */
   readonly runs: ReadonlyMap<string, WorkflowRunLink>;
+  /** Each lead's newest run, for the workflow line on its row. */
+  readonly leads?: ReadonlyMap<string, WorkflowLeadSummary>;
+}
+
+/** A lead's newest run as its row shows it. */
+export function workflowLeadSummary(run: WorkflowRun): WorkflowLeadSummary {
+  const replaced = new Set(run.agents.flatMap((agent) => (agent.retryOf ? [agent.retryOf] : [])));
+  return {
+    runId: run.id,
+    name: run.snapshot.name,
+    status: run.status,
+    agents: run.agents
+      .filter((agent) => agent.threadId !== run.leadThreadId && !replaced.has(agent.threadId))
+      .map((agent) =>
+        agent.needs !== undefined && (agent.status === "running" || agent.status === "waiting")
+          ? "needs"
+          : agent.status,
+      ),
+  };
+}
+
+/** The workflow line for a chat that leads a run, or null. */
+export function useWorkflowLeadSummary(
+  environmentId: string,
+  threadId: string,
+): WorkflowLeadSummary | null {
+  const enabled = useWorkflowsBeta();
+  const summary = useRunChatsStore(
+    (state) => state.byEnvironment.get(environmentId)?.leads?.get(threadId) ?? null,
+  );
+  return enabled ? summary : null;
 }
 
 /** The run a chat belongs to, for a way back from the chat to its run. */
@@ -80,23 +129,17 @@ export function useHiddenWorkflowChatKeys(): ReadonlySet<string> | null {
 }
 
 /**
- * Leaves out leads the Workflows section started (the server marks them, so
- * this holds after old runs are pruned) and the run chats the tracker knows.
+ * Leaves out the run agents the tracker knows; leads stay, however their run started.
  * Subagents are already left out by lineage.
  */
 export function withoutWorkflowRunChats<
   T extends {
     readonly environmentId: string;
     readonly id: string;
-    readonly source: { readonly creationSource: string };
   },
 >(threads: ReadonlyArray<T>, hidden: ReadonlySet<string> | null): ReadonlyArray<T> {
   if (hidden === null) return threads;
-  return threads.filter(
-    (thread) =>
-      thread.source.creationSource !== "workflows" &&
-      !hidden.has(`${thread.environmentId}:${thread.id}`),
-  );
+  return threads.filter((thread) => !hidden.has(`${thread.environmentId}:${thread.id}`));
 }
 
 function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: EnvironmentId }) {
@@ -105,14 +148,16 @@ function EnvironmentRunChatsSource({ environmentId }: { readonly environmentId: 
   const ready = !loading && error === null;
   const chats = useMemo((): EnvironmentRunChats => {
     const runs = new Map<string, WorkflowRunLink>();
+    const leads = new Map<string, WorkflowLeadSummary>();
     // Runs come newest first, so a chat links to its latest run.
     for (const run of state.runs) {
       const link = { runId: run.id, name: run.snapshot.name };
       for (const id of [run.leadThreadId, ...run.agents.map((agent) => agent.threadId)]) {
         if (!runs.has(id)) runs.set(id, link);
       }
+      if (!leads.has(run.leadThreadId)) leads.set(run.leadThreadId, workflowLeadSummary(run));
     }
-    return { hidden: workflowHiddenThreadIds(state.runs), runs };
+    return { hidden: workflowHiddenThreadIds(state.runs), runs, leads };
   }, [state.runs]);
   const update = useRunChatsStore((store) => store.update);
   useEffect(() => {

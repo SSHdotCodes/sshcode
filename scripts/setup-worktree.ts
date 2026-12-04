@@ -58,6 +58,9 @@ for (const file of ENV_FILES) {
     continue;
   }
   const target = NodePath.join(worktree, file);
+  // Older branches and sparse checkouts can omit the relay directory.
+  if (!NodeFS.statSync(NodePath.dirname(target), { throwIfNoEntry: false })?.isDirectory())
+    continue;
   const existing = NodeFS.lstatSync(target, { throwIfNoEntry: false });
   if (existing && !existing.isSymbolicLink()) continue;
   if (existing && NodeFS.readlinkSync(target) === source) continue;

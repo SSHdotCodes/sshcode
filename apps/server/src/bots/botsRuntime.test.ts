@@ -10,7 +10,11 @@ import {
 import * as AgentToolPolicy from "../mcp/AgentToolPolicy.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ChatControls from "../sessionBoxes/chatControls.ts";
-import { resetBotsRuntimeForTests, setBotThreads } from "./botsRuntime.ts";
+import {
+  registerThreadLinkAndLineageCheck,
+  resetBotsRuntimeForTests,
+  setBotThreads,
+} from "./botsRuntime.ts";
 
 const BOT = "thread:bot:test";
 const scope = (threadId: string) =>
@@ -97,4 +101,47 @@ describe("bot tool visibility", () => {
     });
     expect(withBotAlwaysLoad({ name: "delegate_task" })).toEqual({ name: "delegate_task" });
   });
+
+  it.effect("D-2: hides and refuses message_bot in linked chats and their subagents", () =>
+    Effect.gen(function* () {
+      setBotThreads({
+        active: true,
+        threads: new Map([[BOT, { permissions: DEFAULT_BOT_PERMISSIONS }]]),
+      });
+      const linkedIds = new Set(["linked-root"]);
+      const lineages = new Map<
+        string,
+        { parentThreadId: string | null; relationshipToParent: string | null }
+      >([
+        ["linked-sub", { parentThreadId: "linked-root", relationshipToParent: "subagent" }],
+        ["linked-fork", { parentThreadId: "linked-root", relationshipToParent: "fork" }],
+      ]);
+      registerThreadLinkAndLineageCheck({
+        isLinked: (id) => linkedIds.has(id),
+        lineageOf: (id) => lineages.get(id),
+      });
+
+      expect(visible("message_bot", "private-chat")).toBe(true);
+      expect(visible("message_bot", "linked-root")).toBe(false);
+      expect(visible("message_bot", "linked-sub")).toBe(false);
+      // A fork of a linked chat is a chat of its own (matching sharedOrLinkedChat).
+      expect(visible("message_bot", "linked-fork")).toBe(true);
+
+      // Cached tool calls from linked chats are refused by AgentToolPolicy too.
+      for (const blocked of ["linked-root", "linked-sub"]) {
+        const refused = yield* AgentToolPolicy.refuseUnavailableAgentTool("message_bot").pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope(blocked)),
+        );
+        expect(refused?.isError, blocked).toBe(true);
+      }
+      const allowed = yield* AgentToolPolicy.refuseUnavailableAgentTool("message_bot").pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope("private-chat")),
+      );
+      expect(allowed).toBeUndefined();
+
+      // Ending the link restores visibility.
+      linkedIds.clear();
+      expect(visible("message_bot", "linked-root")).toBe(true);
+    }),
+  );
 });

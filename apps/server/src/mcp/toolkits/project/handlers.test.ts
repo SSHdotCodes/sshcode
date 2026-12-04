@@ -1,3 +1,4 @@
+import { testThreadLink } from "../../McpToolAccess.testkit.ts";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -22,6 +23,7 @@ import * as ServerConfig from "../../../config.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
+import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -42,6 +44,7 @@ it.effect("attributes a launched thread's first message to the calling thread", 
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
+      lineage: { rootThreadId: sourceThreadId, parentThreadId: null, relationshipToParent: null },
       activeRunId: "active-run",
       archivedAt: null,
       deletedAt: null,
@@ -114,6 +117,7 @@ it.effect("launches a scratch thread into the Scratch project", () =>
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
+      lineage: { rootThreadId: sourceThreadId, parentThreadId: null, relationshipToParent: null },
       activeRunId: "active-run",
       archivedAt: null,
       deletedAt: null,
@@ -201,6 +205,7 @@ it.effect("starts a project from just a title when workspaceRoot is omitted", ()
       modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
       runtimeMode: "full-access",
       interactionMode: "default",
+      lineage: { rootThreadId: sourceThreadId, parentThreadId: null, relationshipToParent: null },
       activeRunId: "active-run",
       archivedAt: null,
       deletedAt: null,
@@ -589,6 +594,7 @@ it.effect("refuses to delete the built-in No project", () =>
       modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
       runtimeMode: "full-access",
       interactionMode: "default",
+      lineage: { rootThreadId: sourceThreadId, parentThreadId: null, relationshipToParent: null },
       activeRunId: "active-run",
       archivedAt: null,
       deletedAt: null,
@@ -641,4 +647,176 @@ it.effect("refuses to delete the built-in No project", () =>
     });
     expect(deleted).toEqual([]);
   }),
+);
+
+it.effect(
+  "refuses project mutations and cross-project reads/listings for shared chats while preserving unshared chats",
+  () =>
+    Effect.gen(function* () {
+      const sharedThreadId = ThreadId.make("thread:project-shared");
+      const ownProjectId = ProjectId.make("project:own");
+      const privateProjectId = ProjectId.make("project:private");
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const caller = {
+        id: sharedThreadId,
+        projectId: ownProjectId,
+        providerInstanceId,
+        modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        lineage: { rootThreadId: sharedThreadId, parentThreadId: null, relationshipToParent: null },
+        activeRunId: "active-run",
+        archivedAt: null,
+        deletedAt: null,
+      } as OrchestrationV2ThreadShell;
+      const ownProject = {
+        id: ownProjectId,
+        title: "Own",
+        workspaceRoot: "/workspace/own",
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-12-03T00:00:00.000Z",
+        updatedAt: "2026-12-03T00:00:00.000Z",
+        deletedAt: null,
+      } as unknown as ProjectRecord;
+      const privateProject = {
+        ...ownProject,
+        id: privateProjectId,
+        title: "Private",
+        workspaceRoot: "/workspace/private",
+      } as unknown as ProjectRecord;
+      let mutations = 0;
+
+      const buildToolkit = (shared: boolean) => {
+        const deps = Layer.mergeAll(
+          ServerSettings.layerTest(),
+          NodeCrypto.layer,
+          Layer.succeed(McpInvocationContext.McpInvocationContext, {
+            environmentId: EnvironmentId.make("environment"),
+            requestNamespace: "session",
+            thread: { threadId: sharedThreadId, providerSessionId: "session", providerInstanceId },
+            client: undefined,
+            issuedAt: 0,
+            capabilities: new Set(["orchestration" as const]),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: () =>
+              Effect.succeed(
+                shared ? { ...caller, threadLink: testThreadLink(sharedThreadId) } : caller,
+              ),
+            mayHaveThreadLink: () => Effect.succeed(shared),
+          }),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+          Layer.mock(Project.ProjectService)({
+            snapshot: Effect.succeed({ projects: [ownProject, privateProject] } as never),
+            getById: (id) =>
+              Effect.succeed(
+                id === ownProjectId
+                  ? Option.some(ownProject)
+                  : id === privateProjectId
+                    ? Option.some(privateProject)
+                    : Option.none(),
+              ),
+            create: () =>
+              Effect.sync(() => {
+                mutations += 1;
+                return ownProject;
+              }),
+            update: () =>
+              Effect.sync(() => {
+                mutations += 1;
+                return ownProject;
+              }),
+            delete: () =>
+              Effect.sync(() => {
+                mutations += 1;
+                return ownProject;
+              }),
+          }),
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/projects",
+            isScratchProject: () => Effect.succeed(false),
+            createNamedProject: () =>
+              Effect.sync(() => {
+                mutations += 1;
+                return { projectId: ownProjectId };
+              }) as never,
+          }),
+          Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
+            cloneRepository: () =>
+              Effect.sync(() => {
+                mutations += 1;
+                return { cwd: "/tmp/cloned" };
+              }) as never,
+          }),
+          Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          NodeServices.layer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-sec14-proj-" }).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        );
+        return ProjectToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(deps)),
+          ),
+          Effect.map((toolkit) => ({
+            call: <Name extends keyof typeof ProjectToolkit.tools>(
+              name: Name,
+              params: Parameters<typeof toolkit.handle<Name>>[1],
+            ) =>
+              toolkit.handle(name, params).pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.map((chunk) => chunk.at(-1)?.result),
+                Effect.provide(deps),
+              ),
+          })),
+        );
+      };
+
+      const sharedClient = yield* buildToolkit(true);
+      expect(yield* sharedClient.call("t3_project_list", {})).toMatchObject({
+        projects: [{ id: ownProjectId }],
+      });
+      expect(
+        yield* sharedClient.call("t3_project_read", { projectId: privateProjectId }),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* sharedClient.call("t3_project_read", { projectId: ownProjectId }),
+      ).toMatchObject({ id: ownProjectId });
+      expect(
+        yield* sharedClient.call("t3_project_create", {
+          title: "Injected",
+          workspaceRoot: "/tmp/injected",
+        }),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* sharedClient.call("t3_project_update", {
+          projectId: privateProjectId,
+          title: "Hijacked",
+        }),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* sharedClient.call("t3_project_delete", {
+          projectId: privateProjectId,
+          force: true,
+        }),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(
+        yield* sharedClient.call("t3_project_clone", {
+          remoteUrl: "https://example.com/repo.git",
+          destinationPath: "/tmp/cloned",
+        }),
+      ).toMatchObject({ code: "capability_denied" });
+      expect(mutations).toBe(0);
+
+      // Unshared caller keeps full project visibility and read access.
+      const unsharedClient = yield* buildToolkit(false);
+      expect(yield* unsharedClient.call("t3_project_list", {})).toMatchObject({
+        projects: [{ id: ownProjectId }, { id: privateProjectId }],
+      });
+      expect(
+        yield* unsharedClient.call("t3_project_read", { projectId: privateProjectId }),
+      ).toMatchObject({ id: privateProjectId });
+    }),
 );

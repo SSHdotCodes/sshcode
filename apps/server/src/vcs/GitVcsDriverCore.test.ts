@@ -3850,6 +3850,60 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         }),
     );
 
+    it.effect("resolves qualified worktree bases in their explicit namespace", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["remote", "add", "origin", cwd]);
+        const sha = yield* git(cwd, ["rev-parse", "HEAD"]);
+        yield* git(cwd, ["update-ref", "refs/remotes/origin/topic", sha]);
+        yield* git(cwd, ["update-ref", "refs/remotes/origin/origin/topic", sha]);
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        for (const [refName, remoteRefName] of [
+          ["refs/remotes/origin/topic", "origin/topic"],
+          ["refs/heads/origin/topic", "origin/origin/topic"],
+        ] as const) {
+          assert.deepEqual(
+            yield* driver.resolveRemoteTrackingCommit({
+              cwd,
+              refName,
+              fallbackRemoteName: "origin",
+            }),
+            { commitSha: sha, remoteRefName },
+          );
+        }
+      }),
+    );
+
+    it.effect("returns the created checkout when saving its PR base fails", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["branch", "base"]);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) &&
+          command.args.includes("branch.topic.gh-merge-base")
+            ? Effect.succeed(makeNonRepositoryHandle())
+            : delegate.spawn(command),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const path = (yield* Path.Path).join(yield* makeTmpDir(), "topic");
+        const result = yield* driver.createWorktree({
+          cwd,
+          path,
+          newRefName: "topic",
+          refName: "base",
+          baseRefName: "base",
+        });
+        assert.equal(result.worktree.path, path);
+        assert.equal(yield* git(path, ["branch", "--show-current"]), "topic");
+      }),
+    );
+
     it.effect.each(["release/v2", "refs/heads/release/v2", "deadbeef"])(
       "records the branch name when creating a worktree from %s",
       (baseRef) =>
@@ -4824,6 +4878,37 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           status: "skipped_up_to_date",
           branch: "feature/push",
         });
+      }),
+    );
+
+    it.effect.each([
+      ["fatal: Authentication failed for secret-url", "Git credentials"],
+      [" ! [rejected] main -> main (fetch first)", "Fetch and integrate"],
+      [" ! [rejected] main -> main (non-fast-forward)", "Fetch and integrate"],
+      [" ! [remote rejected] main -> main (protected branch hook declined)", "protected branch"],
+    ] as const)("explains a push refusal from Git: %s", ([diagnostic, expected]) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        yield* initRepoWithCommit(cwd);
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) =>
+          ChildProcess.isStandardCommand(command) && command.args[0] === "push"
+            ? Effect.succeed(
+                ChildProcessSpawner.makeHandle({
+                  ...makeNonRepositoryHandle(),
+                  stderr: Stream.encodeText(Stream.make(diagnostic)),
+                }),
+              )
+            : delegate.spawn(command),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(layerServerConfig),
+        );
+        const error = yield* driver
+          .pushCurrentBranch(cwd, null, { remoteName: "origin" })
+          .pipe(Effect.flip);
+        assert.include(error.detail, expected);
       }),
     );
 

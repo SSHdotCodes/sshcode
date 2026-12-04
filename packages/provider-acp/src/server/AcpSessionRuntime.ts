@@ -27,7 +27,12 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpProtocol from "effect-acp/protocol";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
-import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@t3tools/shared/AgentScope";
+import {
+  agentExitWasSigkill,
+  AgentScope,
+  AgentScopeThreadId,
+  RAISE_OOM_SCORE_LINE,
+} from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -1257,6 +1262,9 @@ export class AcpSessionRuntime extends Context.Service<
     readonly getModeState: Effect.Effect<AcpSessionModeState | undefined>;
     /** Latest configuration options observed from session setup and configuration writes. */
     readonly getConfigOptions: Effect.Effect<ReadonlyArray<EffectAcpSchema.SessionConfigOption>>;
+    readonly createSession: (
+      options?: AcpSessionActivationOptions,
+    ) => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
     readonly loadSession: (
       sessionId: string,
       options?: AcpSessionActivationOptions,
@@ -1618,8 +1626,11 @@ export const make = (
       scopedLaunch === undefined ? spawnCommand : { ...scopedLaunch, shell: false };
     // Finalizers run in reverse order: reap detached work after terminating the agent.
     const scopeUnit = scopedLaunch?.unit;
+    let agentWasKilled = false;
     const stopScope =
-      scopeUnit === undefined ? Effect.void : yield* Effect.cached(agentScope.stop(scopeUnit));
+      scopeUnit === undefined
+        ? Effect.void
+        : yield* Effect.cached(Effect.suspend(() => agentScope.stop(scopeUnit, agentWasKilled)));
     yield* Scope.addFinalizer(runtimeScope, stopScope);
     const containedSpawnCommand =
       linuxCgroupLease === undefined
@@ -1667,7 +1678,11 @@ export const make = (
     // after raw exit so the protocol terminates even when EOF never arrives.
     const stdoutDrainExpired = yield* Deferred.make<void>();
     yield* child.exitCode.pipe(
-      Effect.ignore,
+      Effect.catch((error) =>
+        Effect.sync(() => {
+          agentWasKilled = agentExitWasSigkill(error);
+        }),
+      ),
       Effect.andThen(stopScope.pipe(Effect.forkIn(runtimeScope))),
       Effect.andThen(Effect.sleep("1 second")),
       Effect.andThen(Deferred.succeed(stdoutDrainExpired, undefined)),
@@ -2321,6 +2336,20 @@ export const make = (
       return options.mapMcpServers?.(servers, initializeResult) ?? servers;
     };
 
+    const createSession = (
+      initializeResult: EffectAcpSchema.InitializeResponse,
+      activationOptions?: AcpSessionActivationOptions,
+    ) => {
+      const payload = {
+        cwd: options.cwd,
+        mcpServers: sessionMcpServers(initializeResult, activationOptions),
+        ...(options.additionalDirectories?.length
+          ? { additionalDirectories: options.additionalDirectories }
+          : {}),
+      } satisfies EffectAcpSchema.NewSessionRequest;
+      return runLoggedRequest("session/new", payload, acp.agent.createSession(payload));
+    };
+
     const startOnce = Effect.gen(function* () {
       const initializeResult = yield* initialize;
 
@@ -2422,16 +2451,7 @@ export const make = (
             });
           }
         } else {
-          const createPayload = {
-            cwd: options.cwd,
-            mcpServers: sessionMcpServers(initializeResult),
-            ...additionalDirectories,
-          } satisfies EffectAcpSchema.NewSessionRequest;
-          const created = yield* runLoggedRequest(
-            "session/new",
-            createPayload,
-            acp.agent.createSession(createPayload),
-          );
+          const created = yield* createSession(initializeResult);
           sessionId = created.sessionId;
           sessionSetupResult = created;
         }
@@ -2639,6 +2659,11 @@ export const make = (
       drainEvents,
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: Ref.get(configOptionsRef),
+      createSession: (activationOptions) =>
+        start.pipe(
+          Effect.flatMap((started) => createSession(started.initializeResult, activationOptions)),
+          Effect.flatMap((response) => adoptSession(response.sessionId, response)),
+        ),
       loadSession: (sessionId, activationOptions) =>
         start.pipe(
           Effect.flatMap((started) => {

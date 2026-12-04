@@ -1,3 +1,4 @@
+import { parseThreadLinkActionId } from "@t3tools/client-runtime/thread-links";
 import type { MenuAction } from "@react-native-menu/menu";
 
 import type { ThreadListV2Status } from "./threadListV2";
@@ -21,18 +22,30 @@ export function threadRowAccessibilityActions(
   menu: ReadonlyArray<MenuAction>,
   canOperate: boolean,
 ): Array<{ name: string; label: string }> {
-  if (!canOperate) return [];
   const flatten = (
     actions: ReadonlyArray<MenuAction>,
     parent?: string,
   ): Array<{ name: string; label: string }> =>
     actions.flatMap((action) => {
       if (action.attributes?.disabled || action.attributes?.hidden) return [];
+      const linkAction = action.id ? parseThreadLinkActionId(action.id) : null;
+      if (action.id && linkAction) {
+        if (linkAction.action === "link-chat") return [];
+        if (!canOperate && linkAction.action === "unlink") return [];
+        return [{ name: action.id, label: action.title }];
+      }
+      if (
+        !parent &&
+        action.id !== "linked-chats" &&
+        !(canOperate && action.id && QUICK_ACTION_IDS.has(action.id))
+      ) {
+        return [];
+      }
       const label = [parent, action.title, action.subtitle].filter(Boolean).join(", ");
       if (action.subactions) return flatten(action.subactions, label);
       return action.id ? [{ name: action.id, label }] : [];
     });
-  return flatten(menu.filter((action) => action.id && QUICK_ACTION_IDS.has(action.id)));
+  return flatten(menu);
 }
 
 type DisplayStatus = ThreadListV2Status | "connecting" | "reconnecting" | "offline";

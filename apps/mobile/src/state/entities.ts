@@ -88,8 +88,8 @@ export function useProjects(): ReadonlyArray<EnvironmentProject> {
 
 const EMPTY_SHELL_LIST_ATOM = Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]);
 
-export function useThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
-  return useAtomValue(environmentThreadShells.threadShellsAtom);
+export function useThreadShells(enabled = true): ReadonlyArray<EnvironmentThreadShell> {
+  return useAtomValue(enabled ? environmentThreadShells.threadShellsAtom : EMPTY_SHELL_LIST_ATOM);
 }
 
 export function useThreadPickerShells(enabled: boolean): ReadonlyArray<EnvironmentThreadShell> {

@@ -89,7 +89,7 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
               "Connected with your Codex CLI."
             )
           ) : existingChecking ? (
-            "Checking your Codex CLI..."
+            "Checking your Codex CLI…"
           ) : props.provider?.installed ? (
             existingSummary.headline
           ) : (
@@ -103,7 +103,7 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
               Ready
             </span>
           ) : existingChecking ? (
-            <span className="text-xs text-muted-foreground">Checking...</span>
+            <span className="text-xs text-muted-foreground">Checking…</span>
           ) : existingAuthenticated ? (
             <span className="text-xs text-muted-foreground">{existingSummary.headline}</span>
           ) : (
@@ -584,7 +584,7 @@ function ManagedCodexSetup({
             ? `${installation?.source === "local" ? "Using your installed Codex" : "Managed by SSHCode"}${installation?.installedVersion ? ` · v${installation.installedVersion}` : ""}.`
             : (installation?.message ?? "SSHCode downloads and manages Codex for you.");
   const accountDescription = finishingSignIn ? (
-    "Finishing sign-in..."
+    "Finishing sign-in…"
   ) : installActive ? (
     runtimeDescription
   ) : authActive || auth?.phase === "failed" || auth?.phase === "cancelled" ? (
@@ -642,18 +642,18 @@ function ManagedCodexSetup({
       }}
     >
       {finishingSignIn
-        ? "Finishing sign-in..."
+        ? "Finishing sign-in…"
         : handoffQuery.data?.phase === "finished"
           ? transferFailed
             ? "Retry connection"
-            : "Finishing sign-in..."
+            : "Finishing sign-in…"
           : auth?.phase === "waiting"
             ? remoteWeb
               ? "Open ChatGPT sign-in"
               : "Open sign-in page"
             : presentation === "onboarding"
               ? "Open sign-in page"
-              : "Signing in..."}
+              : "Signing in…"}
     </Button>
   );
   const callbackCompletion =
@@ -833,7 +833,7 @@ function ManagedCodexSetup({
                 }}
               >
                 {installActive || pending
-                  ? "Setting up..."
+                  ? "Setting up…"
                   : hasSavedAccount
                     ? "Reconnect account"
                     : "Continue with ChatGPT"}
@@ -984,7 +984,7 @@ function ManagedCodexSetup({
                   }}
                 >
                   {pending
-                    ? "Setting up..."
+                    ? "Setting up…"
                     : hasSavedAccount
                       ? "Reconnect account"
                       : "Continue with ChatGPT"}

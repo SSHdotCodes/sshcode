@@ -184,7 +184,7 @@ chose. Steer calls in **Local + cloud for steers** do not.
 
 **save cloud rewrites for training** keeps a private log on this server of the masked text the
 cloud model saw, what it wrote, and whether the rewrite was kept. The log lives in your SSHCode
-data folder. It is not uploaded, and guest sharing cannot read it. Turn the switch off to stop
+data folder. It stays on your server. Turn the switch off to stop
 saving new rows. Choosing **show original** on a cloud rewrite is saved as a note that you
 preferred the original, without storing the message again.
 

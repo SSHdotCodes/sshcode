@@ -13,16 +13,20 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
+import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import { RpcClientError } from "effect/rpc";
+import { RpcClient, RpcClientError, RpcSerialization } from "effect/rpc";
 
 import { ConnectionTimings, MOBILE_CONNECTION_TIMINGS } from "../connection/timings.ts";
 import {
@@ -33,7 +37,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcSession from "../rpc/session.ts";
-import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
+import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   EnvironmentRpcRequestObserver,
   request,
@@ -76,12 +80,16 @@ const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
   const activeSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
     Option.none(),
   );
+  const openingSession = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+    Option.none(),
+  );
   const prepared = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none());
   const retryCount = yield* Ref.make(0);
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
     target: TARGET,
     state,
     session: activeSession,
+    openingSession,
     prepared,
     connect: Effect.void,
     disconnect: Effect.void,
@@ -89,8 +97,66 @@ const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
   } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
   return {
     activeSession,
+    openingSession,
     retryCount,
     supervisor,
+  };
+});
+
+const lifecycleMigrationEvent = (sequence: number): ServerLifecycleStreamEvent => ({
+  version: 1,
+  sequence,
+  type: "legacyThreadMigration",
+  payload: {
+    status: "running",
+    totalThreadCount: sequence,
+  },
+});
+
+const makeSocketBackedProtocolClient = Effect.fn(
+  "TestEnvironmentRpc.makeSocketBackedProtocolClient",
+)(function* () {
+  const inbound = yield* Queue.unbounded<string>();
+  const outbound = yield* Queue.unbounded<string>();
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const writeChunk = (chunk: string | Uint8Array | Socket.CloseEvent) =>
+    chunk instanceof Socket.CloseEvent
+      ? Effect.void
+      : Queue.offer(outbound, typeof chunk === "string" ? chunk : decoder.decode(chunk)).pipe(
+          Effect.asVoid,
+        );
+  const socket = Socket.make({
+    reader: Effect.succeed({
+      upgrade: () => Effect.void,
+      pull: Queue.take(inbound).pipe(Effect.map((frame) => [encoder.encode(frame)] as const)),
+    }),
+    writer: Effect.succeed({
+      write: writeChunk,
+      writeAll: (chunks) => Effect.forEach(chunks, writeChunk, { discard: true }),
+    }),
+  });
+  const protocolLayer = Layer.effect(
+    RpcClient.Protocol,
+    RpcClient.makeProtocolSocket({
+      pingTimeout: Duration.infinity,
+      retryTransientErrors: false,
+      retryPolicy: Schedule.recurs(0),
+    }),
+  ).pipe(
+    Layer.provide(Layer.mergeAll(Layer.succeed(Socket.Socket, socket), RpcSerialization.layerJson)),
+  );
+  const protocolContext = yield* Layer.build(protocolLayer);
+  const rawClient = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocolContext));
+  const client = rawClient as unknown as WsRpcProtocolClient;
+  const takeSentMessage = () =>
+    Queue.take(outbound).pipe(Effect.map((raw) => JSON.parse(raw) as Record<string, unknown>));
+  const pushServerMessage = (message: Record<string, unknown>) =>
+    Queue.offer(inbound, JSON.stringify(message)).pipe(Effect.asVoid);
+  return {
+    client,
+    takeSentMessage,
+    pushServerMessage,
   };
 });
 
@@ -804,5 +870,280 @@ describe("environment RPC", () => {
       expect(observations).toEqual(["input 1", "stream", "expected failure", "input 2", "defect"]);
       expect(observedDefects).toEqual([defect]);
     }),
+  );
+
+  it.live(
+    "does not deadlock the RPC socket reader when an opening subscription receives >16 items in one chunk before publication",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const { client, takeSentMessage, pushServerMessage } =
+          yield* makeSocketBackedProtocolClient();
+        const opening = session(client);
+        const received = yield* Queue.unbounded<number>();
+
+        yield* SubscriptionRef.set(openingSession, Option.some(opening));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        const subRequest = yield* takeSentMessage();
+        expect(subRequest._tag).toBe("Request");
+        expect(subRequest.tag).toBe(WS_METHODS.subscribeServerLifecycle);
+        const subRequestId = subRequest.id;
+
+        // Start a second RPC on the same socket representing initial config validation
+        // that must complete before `supervisor.session` publishes `opening`.
+        const probeFiber = yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.forkChild);
+        const probeRequest = yield* takeSentMessage();
+        expect(probeRequest._tag).toBe("Request");
+        expect(probeRequest.tag).toBe(WS_METHODS.serverProbe);
+
+        // Deliver 43 items (> Effect RpcClient's default streamBufferSize of 16)
+        // on the held opening subscription BEFORE the probe/config response arrives.
+        const prePublishValues = Array.from({ length: 43 }, (_, index) =>
+          lifecycleMigrationEvent(index + 1),
+        );
+        yield* pushServerMessage({
+          _tag: "Chunk",
+          requestId: subRequestId,
+          values: prePublishValues,
+        });
+        yield* pushServerMessage({
+          _tag: "Exit",
+          requestId: probeRequest.id,
+          exit: { _tag: "Success", value: {} },
+        });
+
+        // The socket reader must stay unblocked so the probe/config completes while
+        // the opening subscription's items remain held until publication.
+        const probeCompleted = yield* Fiber.join(probeFiber).pipe(
+          Effect.as(true),
+          Effect.timeoutOption("500 millis"),
+        );
+        expect(Option.isSome(probeCompleted)).toBe(true);
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        // Publish `opening` (as the supervisor does after validating initialConfig).
+        yield* SubscriptionRef.set(activeSession, Option.some(opening));
+        yield* SubscriptionRef.set(openingSession, Option.none());
+
+        // Deliver one more live event after publication to confirm direct streaming resumes.
+        yield* pushServerMessage({
+          _tag: "Chunk",
+          requestId: subRequestId,
+          values: [lifecycleMigrationEvent(44)],
+        });
+
+        const delivered: number[] = [];
+        for (let i = 0; i < 44; i++) {
+          delivered.push(yield* Queue.take(received));
+        }
+        expect(delivered).toEqual(Array.from({ length: 44 }, (_, index) => index + 1));
+
+        yield* Fiber.interrupt(subFiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "does not deadlock the RPC socket reader when multiple pre-publish chunks exceed the RPC stream buffer",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const { client, takeSentMessage, pushServerMessage } =
+          yield* makeSocketBackedProtocolClient();
+        const opening = session(client);
+        const received = yield* Queue.unbounded<number>();
+
+        yield* SubscriptionRef.set(openingSession, Option.some(opening));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        const subRequest = yield* takeSentMessage();
+        const subRequestId = subRequest.id;
+
+        const probeFiber = yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.forkChild);
+        const probeRequest = yield* takeSentMessage();
+
+        // Deliver 4 chunks of 10 items (40 > 16) before the probe response.
+        for (let batch = 0; batch < 4; batch++) {
+          yield* pushServerMessage({
+            _tag: "Chunk",
+            requestId: subRequestId,
+            values: Array.from({ length: 10 }, (_, index) =>
+              lifecycleMigrationEvent(batch * 10 + index + 1),
+            ),
+          });
+        }
+        yield* pushServerMessage({
+          _tag: "Exit",
+          requestId: probeRequest.id,
+          exit: { _tag: "Success", value: {} },
+        });
+
+        const probeCompleted = yield* Fiber.join(probeFiber).pipe(
+          Effect.as(true),
+          Effect.timeoutOption("500 millis"),
+        );
+        expect(Option.isSome(probeCompleted)).toBe(true);
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(opening));
+        yield* SubscriptionRef.set(openingSession, Option.none());
+
+        const delivered: number[] = [];
+        for (let i = 0; i < 40; i++) {
+          delivered.push(yield* Queue.take(received));
+        }
+        expect(delivered).toEqual(Array.from({ length: 40 }, (_, index) => index + 1));
+
+        yield* Fiber.interrupt(subFiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "discards buffered opening-session items when the opening session is cleared without being published",
+    () =>
+      Effect.gen(function* () {
+        const { openingSession, supervisor } = yield* makeHarness();
+        const { client, takeSentMessage, pushServerMessage } =
+          yield* makeSocketBackedProtocolClient();
+        const opening = session(client);
+        const delivered: number[] = [];
+        const expectedFailures: unknown[] = [];
+
+        yield* SubscriptionRef.set(openingSession, Option.some(opening));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          {
+            includeOpeningSession: true,
+            holdUntilPublished: true,
+            onExpectedFailure: (cause) =>
+              Effect.sync(() => {
+                expectedFailures.push(Cause.squash(cause));
+              }),
+          },
+        ).pipe(
+          Stream.runForEach((event) =>
+            Effect.sync(() => {
+              delivered.push(event.sequence);
+            }),
+          ),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        const subRequest = yield* takeSentMessage();
+        yield* pushServerMessage({
+          _tag: "Chunk",
+          requestId: subRequest.id,
+          values: Array.from({ length: 25 }, (_, index) => lifecycleMigrationEvent(index + 1)),
+        });
+        yield* Effect.yieldNow;
+
+        // Clear openingSession without publishing it (validation failed).
+        yield* SubscriptionRef.set(openingSession, Option.none());
+        yield* Effect.yieldNow;
+
+        expect(delivered).toEqual([]);
+        expect(expectedFailures).toEqual([]);
+
+        yield* Fiber.interrupt(subFiber);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "delivers pre-publish buffered items and then propagates pre-publish stream completion once published",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const received = yield* Queue.unbounded<number>();
+        const opening = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.fromIterable([lifecycleMigrationEvent(1), lifecycleMigrationEvent(2)]),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(openingSession, Option.some(opening));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          { includeOpeningSession: true, holdUntilPublished: true },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Effect.yieldNow;
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(opening));
+        yield* SubscriptionRef.set(openingSession, Option.none());
+
+        const delivered = [yield* Queue.take(received), yield* Queue.take(received)];
+        expect(delivered).toEqual([1, 2]);
+        yield* Fiber.interrupt(subFiber);
+      }),
+  );
+
+  it.effect(
+    "holds a pre-publish stream failure until publication and delivers buffered items first",
+    () =>
+      Effect.gen(function* () {
+        const { activeSession, openingSession, supervisor } = yield* makeHarness();
+        const received = yield* Queue.unbounded<number>();
+        const observedFailure = yield* Deferred.make<unknown>();
+        const expectedError = new Error("opening stream failed");
+        const opening = session({
+          [WS_METHODS.subscribeServerLifecycle]: () =>
+            Stream.concat(Stream.make(lifecycleMigrationEvent(1)), Stream.fail(expectedError)),
+        } as unknown as WsRpcProtocolClient);
+
+        yield* SubscriptionRef.set(openingSession, Option.some(opening));
+
+        const subFiber = yield* subscribe(
+          WS_METHODS.subscribeServerLifecycle,
+          {},
+          {
+            includeOpeningSession: true,
+            holdUntilPublished: true,
+            onExpectedFailure: (cause) =>
+              Deferred.succeed(observedFailure, Cause.squash(cause)).pipe(Effect.asVoid),
+          },
+        ).pipe(
+          Stream.runForEach((event) => Queue.offer(received, event.sequence).pipe(Effect.asVoid)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* Effect.yieldNow;
+        expect(Option.isNone(yield* Queue.poll(received))).toBe(true);
+        expect(yield* Deferred.isDone(observedFailure)).toBe(false);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(opening));
+        yield* SubscriptionRef.set(openingSession, Option.none());
+
+        expect(yield* Queue.take(received)).toBe(1);
+        expect(yield* Deferred.await(observedFailure)).toBe(expectedError);
+        yield* Fiber.interrupt(subFiber);
+      }),
   );
 });

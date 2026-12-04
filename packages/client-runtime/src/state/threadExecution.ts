@@ -577,6 +577,57 @@ export function presentPendingBackgroundWork(
   return { title, items, waiting, running };
 }
 
+/** Compact progress for an idle lead. The id connects its line to live monitor output. */
+export function waitingChatProgress(
+  tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+  nowMs: number,
+) {
+  const age = (at: string | undefined) => {
+    const elapsed = at ? nowMs - Date.parse(at) : NaN;
+    if (!Number.isFinite(elapsed)) return "";
+    const minutes = Math.max(0, Math.floor(elapsed / 60_000));
+    if (minutes < 60) return `${minutes}m`;
+    if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+    return `${Math.floor(minutes / 1440)}d`;
+  };
+  let monitor: Extract<OrchestrationV2PendingBackgroundTask, { kind: "monitor" }> | undefined;
+  let running = 0;
+  let done = 0;
+  let oldest: string | undefined;
+  for (const task of tasks) {
+    if (
+      task.kind === "monitor" &&
+      (!monitor || (task.lastEventAt ?? "") > (monitor.lastEventAt ?? ""))
+    )
+      monitor = task;
+    if (task.kind !== "subagent" || task.held) continue;
+    running++;
+    done += task.finishedSiblingCount ?? 0;
+    if (task.startedAt && (!oldest || task.startedAt < oldest)) oldest = task.startedAt;
+  }
+  if (monitor) {
+    const description = monitor.description?.trim() || "monitor";
+    const prefix = `${description}:`;
+    const raw = monitor.lastEventSummary?.trim() ?? "";
+    const summary = raw.startsWith(prefix) ? raw.slice(prefix.length).trim() : raw;
+    const elapsed = age(monitor.lastEventAt);
+    const detail = summary && elapsed ? `${elapsed}: ${summary}` : summary;
+    const short = description.length > 48 ? description.slice(0, 47).trimEnd() + "…" : description;
+    return {
+      taskId: monitor.taskId,
+      detail,
+      line: `Watching ${short}${detail ? ` · ${detail}` : ""}`,
+    };
+  }
+  if (!running) return null;
+  const elapsed = age(oldest);
+  return {
+    taskId: null,
+    detail: "",
+    line: `Subagents: ${done} of ${running + done} done${elapsed ? ` · longest ${elapsed}` : ""}`,
+  };
+}
+
 /** Timer and wake-command labels also fit the thread row's compact status. */
 export function presentBackgroundWaitInThreadRow(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
@@ -679,4 +730,24 @@ export function notificationSubagent<
   return threadId === undefined
     ? undefined
     : agents.find((agent) => agent.childThreadId === threadId);
+}
+
+/**
+ * Options a pick keeps when it only changes the account: the same model on another account of
+ * the same harness keeps the chat's effort and speed. Each account still
+ * remembers its own options per model, but those are for picking the model, not for moving a
+ * chat between accounts. Undefined means "no carry-over".
+ */
+export function optionsKeptOnAccountSwitch(input: {
+  readonly current: Pick<ModelSelection, "instanceId" | "model" | "options"> | null | undefined;
+  readonly currentDriver: string | null | undefined;
+  readonly nextInstanceId: string;
+  readonly nextDriver: string | null | undefined;
+  readonly nextModel: string;
+}): ModelSelection["options"] | undefined {
+  const { current } = input;
+  if (current == null || current.instanceId === input.nextInstanceId) return undefined;
+  if (current.model !== input.nextModel) return undefined;
+  if (input.currentDriver == null || input.currentDriver !== input.nextDriver) return undefined;
+  return current.options ?? [];
 }

@@ -1,7 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { computeDpopJwkThumbprint, type DpopPublicJwk } from "@t3tools/shared/dpop";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
 import * as Exit from "effect/Exit";
 import * as ServerConfig from "../config.ts";
@@ -14,6 +19,7 @@ import { SecretStorePersistError } from "./ServerSecretStore.ts";
 import {
   mapDpopFailureReason,
   mapDpopReplayStoreError,
+  prepareRequestDpopProof,
   recordDpopReplayMarker,
   DPOP_REPLAY_MARKER_CAPACITY,
 } from "./dpop.ts";
@@ -174,6 +180,98 @@ it.effect(
       Effect.provide(
         ServerSecretStore.layer.pipe(
           Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-dpop-bounded-" })),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);
+
+it.effect(
+  "rejects request targets whose authority or scheme overrides the Host header and protocol",
+  () =>
+    Effect.gen(function* () {
+      const { privateKey, publicKey } = NodeCrypto.generateKeyPairSync("ec", {
+        namedCurve: "P-256",
+      });
+      const publicJwk = publicKey.export({ format: "jwk" }) as DpopPublicJwk;
+      const thumbprint = computeDpopJwkThumbprint(publicJwk);
+      const now = yield* DateTime.now;
+      const iat = Math.floor(now.epochMilliseconds / 1_000);
+      let proofCount = 0;
+      const sign = (htu: string) => {
+        const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+        const header = encode({ typ: "dpop+jwt", alg: "ES256", jwk: publicJwk });
+        const payload = encode({
+          htm: "POST",
+          htu,
+          jti: `proof-${++proofCount}`,
+          iat,
+        });
+        const signature = NodeCrypto.sign("sha256", Buffer.from(`${header}.${payload}`), {
+          key: privateKey,
+          dsaEncoding: "ieee-p1363",
+        }).toString("base64url");
+        return `${header}.${payload}.${signature}`;
+      };
+      const makeRequest = (
+        url: string,
+        headers: Record<string, string>,
+      ): HttpServerRequest.HttpServerRequest =>
+        HttpServerRequest.fromWeb(
+          new Request("http://victim.local:3774/oauth/token", {
+            method: "POST",
+            headers,
+          }),
+        ).modify({ url });
+
+      const smuggledCases = [
+        {
+          url: "https://other-host.example/oauth/token",
+          htu: "https://other-host.example/oauth/token",
+          headers: { host: "victim.local:3774" },
+        },
+        {
+          url: "//other-host.example/oauth/token",
+          htu: "http://other-host.example/oauth/token",
+          headers: { host: "victim.local:3774" },
+        },
+        {
+          url: "/\\other-host.example/oauth/token",
+          htu: "http://other-host.example/oauth/token",
+          headers: { host: "victim.local:3774" },
+        },
+        {
+          url: "http://victim.local:3774/oauth/token",
+          htu: "http://victim.local:3774/oauth/token",
+          headers: { host: "victim.local:3774", "x-forwarded-proto": "https" },
+        },
+      ] as const;
+
+      for (const testCase of smuggledCases) {
+        const error = yield* prepareRequestDpopProof({
+          request: makeRequest(testCase.url, {
+            ...testCase.headers,
+            dpop: sign(testCase.htu),
+          }),
+          expectedThumbprint: thumbprint,
+        }).pipe(Effect.flip);
+        expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+      }
+
+      const valid = yield* prepareRequestDpopProof({
+        request: makeRequest("/oauth/token", {
+          host: "victim.local:3774",
+          "x-forwarded-proto": "https",
+          dpop: sign("https://victim.local:3774/oauth/token"),
+        }),
+        expectedThumbprint: thumbprint,
+      });
+      expect(valid.thumbprint).toBe(thumbprint);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-dpop-origin-" })),
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

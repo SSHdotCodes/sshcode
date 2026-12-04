@@ -28,6 +28,7 @@ import {
 } from "@t3tools/contracts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link ids only; the sink layer has no Crypto service and adding one changes every layer that builds it.
 import * as NodeCrypto from "node:crypto";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -38,6 +39,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+
+import {
+  registerThreadLinkAndLineageCheck,
+  unregisterThreadLinkAndLineageCheck,
+} from "../bots/botsRuntime.ts";
 
 import { replayAndBufferProjectedLiveEvents } from "./LiveStreamBudget.ts";
 import { ResourceCleanupService } from "./ResourceCleanupService.ts";
@@ -52,6 +58,7 @@ import { retrySqliteTransaction } from "../persistence/retrySqliteFull.ts";
 import {
   activeLinkAfterOwnerInput,
   deniesLinkedThreadMutation,
+  isBindingLink,
   isRemoteLink,
   linkPeerTitle,
   quietLinkTarget,
@@ -69,6 +76,7 @@ import {
   withThreadLinks,
 } from "./ThreadLinks.ts";
 import { remoteLinkNotice } from "./RemoteLinks.ts";
+import * as ThreadLinkFiles from "./ThreadLinkFiles.ts";
 import { exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { threadSendCompletionEffects } from "./ThreadSendCompletion.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -353,14 +361,75 @@ const layerBase: Layer.Layer<
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const resourceCleanup = yield* ResourceCleanupService;
+    const linkFiles = Option.getOrUndefined(
+      yield* Effect.serviceOption(ThreadLinkFiles.ThreadLinkFiles),
+    );
     // A positive is only a hint: unlink and rollback may leave an ID here. Mark
     // candidates before committing so a concurrent transaction cannot miss a link.
-    const possibleLinks = new Set(
-      (yield* sql<{ thread_id: ThreadId }>`
-        SELECT thread_id FROM orchestration_v2_projection_threads
-        WHERE json_type(payload_json, '$.threadLink') = 'object'
-          OR json_type(payload_json, '$.threadLinks') = 'array'
-      `.pipe(Effect.orDie)).map(({ thread_id }) => thread_id),
+    // One startup scan seeds both the link hint and the lineage map for bot visibility.
+    const startupRows = yield* sql<{
+      thread_id: ThreadId;
+      has_link: number;
+      parent_id: string | null;
+      rel: string | null;
+      parent_env: string | null;
+    }>`
+      SELECT
+        thread_id,
+        (json_type(payload_json, '$.threadLink') = 'object'
+          OR json_type(payload_json, '$.threadLinks') = 'array') AS has_link,
+        json_extract(payload_json, '$.lineage.parentThreadId') AS parent_id,
+        json_extract(payload_json, '$.lineage.relationshipToParent') AS rel,
+        json_extract(payload_json, '$.lineage.parentEnvironmentId') AS parent_env
+      FROM orchestration_v2_projection_threads
+      WHERE json_type(payload_json, '$.threadLink') = 'object'
+        OR json_type(payload_json, '$.threadLinks') = 'array'
+        OR json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL
+    `.pipe(Effect.orDie);
+    const clock = yield* Clock.Clock;
+    const possibleLinks = new Set<ThreadId>();
+    const linkedThreadLinks = new Map<string, ReadonlyArray<ThreadLink>>();
+    const syncLinkedThread = (
+      threadId: string,
+      thread: {
+        readonly threadLink?: ThreadLink | undefined;
+        readonly threadLinks?: ReadonlyArray<ThreadLink> | undefined;
+      },
+    ) => {
+      const links = linksOf(thread);
+      if (links.length > 0) linkedThreadLinks.set(threadId, links);
+      else linkedThreadLinks.delete(threadId);
+    };
+    const threadLineages = new Map<
+      string,
+      {
+        readonly parentThreadId: string | null;
+        readonly relationshipToParent: string | null;
+        readonly parentEnvironmentId?: string | undefined;
+      }
+    >();
+    for (const row of startupRows) {
+      if (row.has_link) possibleLinks.add(row.thread_id);
+      if (row.parent_id !== null) {
+        threadLineages.set(row.thread_id, {
+          parentThreadId: row.parent_id,
+          relationshipToParent: row.rel,
+          ...(row.parent_env !== null ? { parentEnvironmentId: row.parent_env } : {}),
+        });
+      }
+    }
+    const linkAndLineageCheck = {
+      isLinked: (threadId: string) => {
+        const links = linkedThreadLinks.get(threadId);
+        if (links === undefined || links.length === 0) return false;
+        const now = clock.currentTimeMillisUnsafe();
+        return links.some((link) => isBindingLink(link, now));
+      },
+      lineageOf: (threadId: string) => threadLineages.get(threadId),
+    };
+    registerThreadLinkAndLineageCheck(linkAndLineageCheck);
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => unregisterThreadLinkAndLineageCheck(linkAndLineageCheck)),
     );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByType = new Map<
@@ -383,8 +452,36 @@ const layerBase: Layer.Layer<
       ReadonlyArray<OrchestrationV2StoredEvent>,
       Effect.Effect<void>
     >();
+    const rememberLinkFiles = (events: ReadonlyArray<OrchestrationV2StoredEvent>) => {
+      let threads: OrchestrationV2AppThread[] | undefined;
+      for (const { event } of events) {
+        if (event.type === "thread.created") {
+          const { parentThreadId, relationshipToParent, parentEnvironmentId } =
+            event.payload.lineage;
+          if (parentThreadId !== null) {
+            threadLineages.set(event.threadId, {
+              parentThreadId,
+              relationshipToParent,
+              ...(parentEnvironmentId !== undefined ? { parentEnvironmentId } : {}),
+            });
+          }
+          // `ProjectionStore` strips link state on `thread.created` (subagents spread their
+          // parent thread), so a newly created thread starts unlinked until `threadLinkChanged`.
+        } else if (event.type === "thread.deleted" || event.type === "thread.archived") {
+          linkedThreadLinks.delete(event.threadId);
+        }
+        if ("threadLinkChanged" in event && event.threadLinkChanged === true) {
+          syncLinkedThread(event.payload.id, event.payload);
+          if (linkFiles !== undefined) (threads ??= []).push(event.payload);
+        }
+      }
+      return linkFiles === undefined || threads === undefined
+        ? Effect.void
+        : linkFiles.remember(threads);
+    };
     const publishStoredEvents = (events: ReadonlyArray<OrchestrationV2StoredEvent>) =>
-      (commitObservers.get(events) ?? Effect.void).pipe(
+      rememberLinkFiles(events).pipe(
+        Effect.andThen(commitObservers.get(events) ?? Effect.void),
         Effect.andThen(eventStore.publishCommitted(events)),
         Effect.andThen(publishLiveEvents(events)),
       );
@@ -897,6 +994,16 @@ const layerBase: Layer.Layer<
         }),
       );
 
+    if (possibleLinks.size > 0) {
+      const threads = (yield* Effect.forEach(possibleLinks, (id) =>
+        readLinkThread(id).pipe(Effect.orElseSucceed(() => undefined)),
+      )).filter((thread) => thread !== undefined);
+      for (const thread of threads) {
+        syncLinkedThread(thread.id, thread);
+      }
+      if (linkFiles !== undefined) yield* linkFiles.remember(threads);
+    }
+
     const cancelFormerPeerRuns = Effect.fnUntraced(function* (
       key: string,
       member: OrchestrationV2AppThread,
@@ -1252,7 +1359,7 @@ const layerBase: Layer.Layer<
       )
         return yield* new ThreadLinkDeliveryBlocked({});
       if (!delivering) return events;
-      if (peer.quiet === true || quietLinkTarget(target, incoming.occurredAt, link.id))
+      if (peer.quiet === true || quietLinkTarget(target, link.id))
         return yield* new ThreadLinkDeliveryBlocked({});
 
       const pending = yield* sql<{ pending: number }>`

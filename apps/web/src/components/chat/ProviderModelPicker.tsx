@@ -460,12 +460,13 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
 });
 
 /**
- * The composer's effort dial, in the slider's colours: the theme colour sweeping a half ring,
- * glowing from Max up and burning coral at Ultracode. Scales with the trigger's cap height.
+ * The composer's effort dial: the label's own colour sweeping a half ring over a firm track,
+ * so it reads as a setting rather than a loading spinner. It glows from Max up and burns
+ * coral at Ultracode. Scales with the trigger's cap height.
  */
 function EffortGaugeIcon(props: { readonly effort: EffortDisplay }) {
   const gauge = effortGauge(props.effort);
-  const tone = props.effort.accent ?? "var(--effort-accent)";
+  const tone = props.effort.accent ?? "currentColor";
   return (
     <svg
       viewBox={`0 0 ${gauge.width} ${gauge.height}`}
@@ -481,7 +482,7 @@ function EffortGaugeIcon(props: { readonly effort: EffortDisplay }) {
           : undefined
       }
     >
-      <path d={gauge.track} stroke="currentColor" strokeOpacity={0.3} />
+      <path d={gauge.track} stroke="currentColor" strokeOpacity={0.55} />
       {gauge.fill ? <path d={gauge.fill} stroke={tone} /> : null}
     </svg>
   );

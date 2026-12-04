@@ -6,6 +6,7 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -13,6 +14,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
+  buildManagedConnectorCommand,
   generateCloudflaredSandboxProfile,
   hasLoopbackNameserver,
   makeSandboxExecProber,
@@ -73,6 +75,34 @@ function openEphemeralTcpServer(): Promise<{
 }
 
 describe("tunnelConfinement", () => {
+  describe("buildManagedConnectorCommand", () => {
+    // Port of upstream b19a84307b (#48046). Without the variable cloudflared lists classical
+    // P-256 after its hybrid groups, so a tunnel can still be opened without post-quantum
+    // key agreement.
+    it("starts cloudflared in post-quantum mode unless the server's environment chose", () => {
+      const envOf = (chosen: string | undefined, profile: string | null) =>
+        buildManagedConnectorCommand({
+          sandboxExecPath: "/usr/bin/sandbox-exec",
+          executablePath: "cloudflared",
+          connectorToken: "token-1",
+          env:
+            chosen === undefined ? { PATH: "/bin" } : { PATH: "/bin", TUNNEL_POST_QUANTUM: chosen },
+          profile,
+          forceKillAfter: Duration.seconds(1),
+        }).options.env;
+
+      for (const profile of [null, "(version 1)"]) {
+        for (const unset of [undefined, "", " "]) {
+          expect(envOf(unset, profile)?.TUNNEL_POST_QUANTUM).toBe("true");
+        }
+        // The owner's own value wins either way, so a tunnel that cannot agree can be reopened.
+        expect(envOf("false", profile)?.TUNNEL_POST_QUANTUM).toBe("false");
+        expect(envOf("true", profile)?.TUNNEL_POST_QUANTUM).toBe("true");
+        expect(envOf(undefined, profile)).toMatchObject({ PATH: "/bin", TUNNEL_TOKEN: "token-1" });
+      }
+    });
+  });
+
   describe("generateCloudflaredSandboxProfile", () => {
     it("emits a default-deny Seatbelt profile permitting only the target port, Cloudflare edge 7844, and DNS", () => {
       const profile = generateCloudflaredSandboxProfile({

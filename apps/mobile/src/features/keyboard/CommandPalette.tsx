@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { useWithoutBotThreads } from "../bots/state";
 import { usePrivacyLabel, usePrivacyMode } from "../../state/use-privacy-mode";
 import {
@@ -209,6 +210,7 @@ export function CommandPalette(props: {
               key,
               {
                 about: isThreadSearchMatchAbout(match),
+                matchStrength: match.matchStrength,
                 activityAt: match.activityAt ?? match.messageCreatedAt,
               },
             ] as const,
@@ -374,7 +376,7 @@ export function CommandPalette(props: {
         return {
           key: scopedThreadKey(thread.environmentId, thread.id),
           kind: "thread",
-          title: thread.title || "Untitled chat",
+          title: thread.title ? displayThreadTitle(thread.title) : "Untitled chat",
           detail: [project?.title, environment].filter(Boolean).join(" · "),
           searchTerms: [...searchAboutTerms, environment],
           searchAboutTerms,

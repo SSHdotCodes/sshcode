@@ -44,6 +44,7 @@ import * as Schema from "effect/Schema";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EventSink from "./EventSink.ts";
@@ -469,11 +470,13 @@ function makeLocalCommandHarness(input: {
               }).pipe(
                 Effect.andThen(
                   Effect.fail(
-                    new ProviderSessionManager.ProviderSessionOpenError({
-                      instanceId: newInstanceId,
-                      providerSessionId,
-                      cause: input.openFailure,
-                    }),
+                    Schema.is(ProviderWorkspaceMissingError)(input.openFailure)
+                      ? input.openFailure
+                      : new ProviderSessionManager.ProviderSessionOpenError({
+                          instanceId: newInstanceId,
+                          providerSessionId,
+                          cause: input.openFailure,
+                        }),
                   ),
                 ),
               )
@@ -1034,6 +1037,23 @@ effectIt.effect("leaves the run starting when a session-open failure will be ret
     expect(error._tag).toBe("ProviderTurnStartError");
     expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+  }),
+);
+
+effectIt.effect("reports a missing workspace on the first start attempt", () =>
+  Effect.gen(function* () {
+    const error = new ProviderWorkspaceMissingError({
+      threadId: "thread-native-account-command",
+      cwd: "/missing-workspace",
+    });
+    const harness = makeLocalCommandHarness({ text: "Continue", openFailure: error });
+
+    yield* harness.startWithRetry;
+    expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+    expect(harness.projection().turnItems).toMatchObject([
+      { type: "error", failure: { code: error._tag, message: error.message } },
+    ]);
+    expect(harness.startRootRun).not.toHaveBeenCalled();
   }),
 );
 

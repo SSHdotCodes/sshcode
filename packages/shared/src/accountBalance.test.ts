@@ -685,4 +685,276 @@ describe("what holds an account back", () => {
     expect(pick(pinned, "one")?.instanceId).toBe("two");
     expect(betterPlanTip(pinned, selection, { now: NOW })?.toInstanceId).toBe("two");
   });
+
+  it("pools per-instance Antigravity plans for new sessions while keeping continuation rules strict for running chats", () => {
+    const googleUltra = account("antigravity", [weekly(24, 103)], {
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Google Ultra",
+      continuation: { groupKey: "antigravity:instance:antigravity" },
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Ultra" },
+    });
+    const googlePro = account("antigravity_pro", null, {
+      driver: ProviderDriverKind.make("antigravity"),
+      displayName: "Google Pro",
+      continuation: { groupKey: "antigravity:instance:antigravity_pro" },
+      auth: { status: "authenticated", type: "oauth-personal", label: "Google AI Pro" },
+      usageLimits: unavailableGoogleLimits(inHours(0)),
+    });
+    // New sessions prefer open Google Ultra over unknown Google Pro regardless of order.
+    expect(
+      pickAccountForNewSession(
+        [googlePro, googleUltra],
+        { instanceId: "antigravity_pro", model: fable },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("antigravity");
+    // When Google Ultra is out, new sessions route to Google Pro.
+    const ultraOut = {
+      ...googleUltra,
+      usageLimits: { checkedAt: inHours(0), windows: [{ ...weekly(100, 103), limited: true }] },
+    };
+    expect(
+      pickAccountForNewSession(
+        [ultraOut, googlePro],
+        { instanceId: "antigravity", model: fable },
+        { now: NOW },
+      )?.instanceId,
+    ).toBe("antigravity_pro");
+    // Running chats CANNOT switch between separate Antigravity profiles.
+    expect(
+      accountSwitchTip(
+        [ultraOut, googlePro],
+        { instanceId: "antigravity", model: fable },
+        { now: NOW, nameOf: (id) => (id === "antigravity" ? "Google Ultra" : "Google Pro") },
+      ),
+    ).toBeNull();
+    expect(
+      betterPlanTip(
+        [
+          ultraOut,
+          { ...googlePro, usageLimits: { checkedAt: inHours(0), windows: [weekly(10, 103)] } },
+        ],
+        { instanceId: "antigravity", model: fable },
+        { now: NOW, newSession: false },
+      ),
+    ).toBeNull();
+  });
+
+  it("picks order-independently on near-ties when preferAsked is false", () => {
+    const max1 = account("claudeAgent", [weekly(35, 133)], { displayName: "Max 1" });
+    const max2 = account("claudeAgent_work", [weekly(22, 159)], { displayName: "Max 2" });
+    // Within 10% spare per hour, Max 1 resets 26 hours sooner so it wins in either order.
+    expect(
+      pickAccountForNewSession(
+        [max1, max2],
+        { instanceId: "claudeAgent", model: opus },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("claudeAgent");
+    expect(
+      pickAccountForNewSession(
+        [max2, max1],
+        { instanceId: "claudeAgent_work", model: opus },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("claudeAgent");
+  });
+
+  it("breaks a three-plan near-tie independently of provider list order (48/53/58h)", () => {
+    const early = account("early", [weekly(52, 48)], { displayName: "C" });
+    const middle = account("middle", [weekly(47, 53)], { displayName: "B" });
+    const late = account("late", [weekly(42, 58)], { displayName: "A" });
+    const perms = [
+      [early, middle, late],
+      [early, late, middle],
+      [middle, early, late],
+      [middle, late, early],
+      [late, early, middle],
+      [late, middle, early],
+    ];
+    const winners = perms.map(
+      (providers) =>
+        pickAccountForNewSession(
+          providers,
+          { instanceId: early.instanceId, model: opus },
+          { now: NOW, preferAsked: false },
+        )?.instanceId,
+    );
+    expect(new Set(winners)).toEqual(new Set(["middle"]));
+  });
+
+  it("keeps the same winner for distinct numeric-equivalent instance IDs (claude-01 vs claude-001)", () => {
+    const plans = ["claude-1", "claude-01", "claude-001"].map((id) =>
+      account(id, [weekly(50, 100)], { displayName: "Ultra" }),
+    );
+    const reversed = [plans[2]!, plans[1]!, plans[0]!];
+    const choose = (providers: ReadonlyArray<ServerProvider>) =>
+      pickAccountForNewSession(
+        providers,
+        { instanceId: plans[0]!.instanceId, model: opus },
+        {
+          now: NOW,
+          preferAsked: false,
+          accepts: (provider) => provider.instanceId !== plans[0]!.instanceId,
+        },
+      )?.instanceId;
+    expect(choose(plans)).toBe(choose(reversed));
+  });
+
+  it("does not treat a guessed window midpoint (missing resetsAt) as an earlier reset", () => {
+    const knownReset = account("known", [weekly(20, 100)], { displayName: "A" });
+    const missingReset = account(
+      "missing",
+      [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: 33,
+          windowDurationMins: 10_080,
+        },
+      ],
+      { displayName: "B" },
+    );
+    expect(
+      pickAccountForNewSession(
+        [missingReset, knownReset],
+        { instanceId: "missing", model: opus },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("known");
+    expect(
+      pickAccountForNewSession(
+        [knownReset, missingReset],
+        { instanceId: "known", model: opus },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("known");
+  });
+
+  it("keeps the usage badge stable when two plans have different default models", () => {
+    const first = account("one", [weekly(10, 50), weeklyFable(97, 50)]);
+    const second = account("two", [weekly(70, 50), weeklyFable(10, 50)]);
+    const withDefault = (provider: ServerProvider, slug: string): ServerProvider => ({
+      ...provider,
+      models: provider.models.map((entry) => ({ ...entry, isDefault: entry.slug === slug })),
+    });
+    const one = withDefault(first, opus);
+    const two = withDefault(second, fable);
+    const badge = (providers: ReadonlyArray<ServerProvider>) => [
+      ...newSessionAccountKeys(
+        new Map([
+          [
+            EnvironmentId.make("mac"),
+            { entry: { target: { label: "Mac" } }, serverConfig: { providers } },
+          ],
+        ]),
+        NOW,
+      ),
+    ];
+    expect(badge([one, two])).toEqual(badge([two, one]));
+  });
+
+  it("moves from Google Ultra under 5% to confirmed Pro, keeps comfortable Ultra, and rejects unconfirmed/unrunnable Pro", () => {
+    const google = (
+      id: string,
+      windows: ReadonlyArray<ServerProviderUsageWindow> | null,
+      overrides: Partial<ServerProvider> = {},
+    ): ServerProvider =>
+      account(id, windows, {
+        driver: ProviderDriverKind.make("antigravity"),
+        continuation: { groupKey: `antigravity:instance:${id}` },
+        auth: { status: "authenticated", type: "oauth-personal" },
+        ...(windows === null ? { usageLimits: unavailableGoogleLimits(inHours(0)) } : {}),
+        ...overrides,
+      });
+
+    const pro = google("antigravity_pro", null);
+    const ultraNearlyOut = google("antigravity", [weekly(96, 50)]);
+    const ultraComfortable = google("antigravity", [weekly(50, 50)]);
+
+    expect(pick([ultraNearlyOut, pro], ultraNearlyOut.instanceId)?.instanceId).toBe(pro.instanceId);
+    expect(pick([ultraComfortable, pro], ultraComfortable.instanceId)?.instanceId).toBe(
+      ultraComfortable.instanceId,
+    );
+    expect(pick([pro, ultraComfortable], pro.instanceId)?.instanceId).toBe(
+      ultraComfortable.instanceId,
+    );
+
+    const blockedCases: ReadonlyArray<Partial<ServerProvider>> = [
+      { auth: { status: "unknown", type: "oauth-personal" } },
+      { auth: { status: "unauthenticated" } },
+      { enabled: false },
+      { installed: false },
+      { status: "error" },
+      { status: "disabled" },
+      { models: [] },
+    ];
+    for (const overrides of blockedCases) {
+      const blockedPro = google("antigravity_pro", null, overrides);
+      const selected = pick([ultraNearlyOut, blockedPro], ultraNearlyOut.instanceId);
+      expect(selected?.instanceId ?? ultraNearlyOut.instanceId).toBe(ultraNearlyOut.instanceId);
+    }
+
+    // Even when Pro reports cached quota (80% weekly left), unconfirmed sign-in or
+    // availability must NOT receive an automatic unpinned/scheduled move.
+    for (const overrides of [
+      { auth: { status: "unknown" as const, type: "oauth-personal" } },
+      { status: "warning" as const },
+      { availability: "unavailable" as const },
+    ]) {
+      const cachedUnconfirmedPro = google("antigravity_pro", [weekly(20, 50)], overrides);
+      const selected = pick([ultraNearlyOut, cachedUnconfirmedPro], ultraNearlyOut.instanceId);
+      expect(selected?.instanceId ?? ultraNearlyOut.instanceId).toBe(ultraNearlyOut.instanceId);
+    }
+  });
+
+  it("never picks an unconfirmed sibling when the seed is signed out, nor seeds one in the picker", () => {
+    const signedOutSeed = account("one", [weekly(50, 50)], { auth: { status: "unauthenticated" } });
+    const unconfirmedSibling = account("two", [weekly(20, 50)], { auth: { status: "unknown" } });
+    expect(pick([signedOutSeed, unconfirmedSibling], "one", opus)).toBeNull();
+
+    // New-chat picker (`preferAsked: false`) must not recommend an unconfirmed sibling over a
+    // confirmed plan even when the unconfirmed sibling reports more cached quota.
+    const confirmedTight = account("one", [weekly(96, 50)]);
+    expect(
+      pickAccountForNewSession(
+        [confirmedTight, unconfirmedSibling],
+        { instanceId: "one", model: opus },
+        { now: NOW, preferAsked: false },
+      )?.instanceId,
+    ).toBe("one");
+  });
+
+  it("requires continuation compatibility for a running plan tip even without a clock override", () => {
+    const google = (id: string, used: number): ServerProvider =>
+      account(id, [weekly(used, 50)], {
+        driver: ProviderDriverKind.make("antigravity"),
+        continuation: { groupKey: `antigravity:instance:${id}` },
+        auth: { status: "authenticated", type: "oauth-personal" },
+      });
+    const ultra = google("antigravity", 96);
+    const pro = google("antigravity_pro", 5);
+    expect(betterPlanTip([ultra, pro], { instanceId: ultra.instanceId, model: opus })).toBeNull();
+  });
+
+  it("selects the snapshot's canonical Claude plan with the reported weekly windows", () => {
+    const plans = [
+      account("claudeAgent", [weekly(35, 133.3), weeklyFable(45, 133.3)]),
+      account("claudeAgent_work", [weekly(22, 159.3), weeklyFable(39, 159.3)]),
+    ];
+    const reversed = [plans[1]!, plans[0]!];
+    for (const model of [opus, fable]) {
+      for (const providers of [plans, reversed]) {
+        expect(
+          pickAccountForNewSession(
+            providers,
+            { instanceId: "claudeAgent_work", model },
+            { now: NOW, preferAsked: false },
+          )?.instanceId,
+        ).toBe("claudeAgent");
+        expect(pick(providers, "claudeAgent_work", model)?.instanceId).toBe("claudeAgent_work");
+      }
+    }
+  });
 });

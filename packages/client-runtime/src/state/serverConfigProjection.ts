@@ -122,8 +122,35 @@ function expandServerConfigEvent(
   current: Option.Option<ServerConfigProjection>,
   event: ServerConfigStreamWireEvent,
   held: ReadonlyArray<ServerProvider>,
-): ServerConfigStreamEvent {
+  cachedSnapshot?: ServerConfig,
+): ServerConfigStreamEvent | undefined {
   if (event.type === "snapshot") {
+    if (event.snapshotUnchanged === true || event.config === undefined) {
+      const base = Option.isSome(current) ? current.value.config : cachedSnapshot;
+      if (base === undefined) return undefined;
+      const checkedAtById = event.providerCheckedAt;
+      const providers =
+        checkedAtById === undefined
+          ? base.providers
+          : reuseProviderList(
+              base.providers,
+              base.providers.map((provider) => {
+                const checkedAt = checkedAtById[provider.instanceId];
+                return checkedAt === undefined || checkedAt === provider.checkedAt
+                  ? provider
+                  : { ...provider, checkedAt };
+              }),
+            );
+      return {
+        version: 1,
+        type: "snapshot",
+        config: {
+          ...base,
+          ...(event.environment === undefined ? {} : { environment: event.environment }),
+          ...(providers === base.providers ? {} : { providers }),
+        },
+      };
+    }
     const byId = new Map(
       (Option.isSome(current) ? current.value.config.providers : held).map((provider) => [
         provider.instanceId,
@@ -131,7 +158,8 @@ function expandServerConfigEvent(
       ]),
     );
     return {
-      ...event,
+      version: 1,
+      type: "snapshot",
       config: {
         ...event.config,
         providers: event.config.providers.map((provider) =>
@@ -139,6 +167,12 @@ function expandServerConfigEvent(
         ),
       },
     };
+  }
+  if (event.type === "keybindingsUpdated") {
+    return { version: 1, type: "keybindingsUpdated", payload: event.payload };
+  }
+  if (event.type === "settingsUpdated") {
+    return { version: 1, type: "settingsUpdated", payload: event.payload };
   }
   if (event.type !== "providerStatuses") return event;
   const previous = Option.isSome(current) ? current.value.config.providers : [];
@@ -149,7 +183,8 @@ function expandServerConfigEvent(
   };
   if (!("removedProviderIds" in event.payload)) {
     return {
-      ...event,
+      version: 1,
+      type: "providerStatuses",
       payload: {
         providers: reuseProviderList(previous, event.payload.providers.map(expandAndReuse)),
       },
@@ -165,19 +200,26 @@ function expandServerConfigEvent(
     const provider = byId.get(id);
     return provider === undefined ? [] : [provider];
   });
-  return { ...event, payload: { providers: reuseProviderList(previous, providers) } };
+  return {
+    version: 1,
+    type: "providerStatuses",
+    payload: { providers: reuseProviderList(previous, providers) },
+  };
 }
 
 /**
  * `held` lists the providers a new subscription reported as `heldCatalogs`; its
- * first snapshot leaves their unchanged catalogs out.
+ * first snapshot leaves their unchanged catalogs out. `cachedSnapshot` hydrates
+ * a `snapshotUnchanged: true` frame when the client's `knownConfigDigest` matched.
  */
 export function applyServerConfigProjection(
   current: Option.Option<ServerConfigProjection>,
   wireEvent: ServerConfigStreamWireEvent,
   held: ReadonlyArray<ServerProvider> = [],
+  cachedSnapshot?: ServerConfig,
 ): Option.Option<ServerConfigProjection> {
-  const event = expandServerConfigEvent(current, wireEvent, held);
+  const event = expandServerConfigEvent(current, wireEvent, held, cachedSnapshot);
+  if (event === undefined) return Option.none();
   switch (event.type) {
     case "snapshot": {
       // Wire snapshots never contain published themes. Keep the previous set

@@ -1,3 +1,7 @@
+export function displayThreadTitle(title: string): string {
+  return title === "New thread" ? "New chat" : title;
+}
+
 /** Stable display aliases only. Never use these labels as persisted names or operation targets. */
 export function privacyLabel(
   enabled: boolean,
@@ -5,7 +9,7 @@ export function privacyLabel(
   identity: string,
   label: string,
 ): string {
-  if (!enabled) return label;
+  if (!enabled) return kind === "Chat" ? displayThreadTitle(label) : label;
   let hash = 2166136261;
   for (const character of `${kind}:${identity}`) {
     hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);

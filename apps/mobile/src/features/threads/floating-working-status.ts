@@ -102,8 +102,8 @@ export function connectionFloatingStatus(input: {
         tone: "reconnecting",
         label:
           input.connectionError === null
-            ? `Reconnecting to ${environmentLabel}...`
-            : `Failed to connect. Retrying ${environmentLabel}...`,
+            ? `Reconnecting to ${environmentLabel}…`
+            : `Failed to connect. Retrying ${environmentLabel}…`,
         onPress: input.onReconnect,
       };
     case "offline":

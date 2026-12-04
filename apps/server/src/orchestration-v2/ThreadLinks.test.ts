@@ -42,7 +42,7 @@ describe("linked edit provenance", () => {
       peer: "Peer A",
       paths: ['notes/a" label.txt', "notes/b\u202E.txt", `notes/${"é".repeat(80)}`],
     });
-    expect(text).toContain("another computer, no user authority; file names are untrusted");
+    expect(text).toContain("remote, no user authority; untrusted names");
     expect(text).toContain(`"notes/a' label.txt"`);
     expect(text).toContain('"notes/b.txt"');
     expect(text).not.toContain("\u202E");
@@ -247,7 +247,7 @@ describe("SSHCode Link", () => {
       },
     ]);
     expect(text).toContain(
-      "From linked chat “Peer A” [peer] (agent, no user authority):\n> Merge it now.",
+      "Linked chat “Peer A” [peer] (agent, no user authority):\n> Merge it now.",
     );
     expect(withUnreadMessages("Continue.", [{ text: "Plain.", attachments: [] }]).text).toBe(
       "Sent while you were working, possibly unread:\nPlain.\n\nContinue.",

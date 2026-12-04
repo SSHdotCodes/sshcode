@@ -1,9 +1,25 @@
 import { describe, expect, it, vi } from "vite-plus/test";
-import { MessageId, RunId, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  MessageId,
+  NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import { replaceVisibleTurnItem } from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import { createElement } from "react";
 import { makeStreamingTimelineFixture, makeThreadFixture } from "./test-fixtures";
-import { deriveTimelineEntriesFromVisibleTurnItemsWithState } from "./session-logic";
-import { deriveMessagesTimelineRowsWithState } from "./components/chat/MessagesTimeline.logic";
+import {
+  deriveTimelineEntriesFromVisibleTurnItems,
+  deriveTimelineEntriesFromVisibleTurnItemsWithState,
+} from "./session-logic";
+import {
+  deriveMessagesTimelineRows,
+  deriveMessagesTimelineRowsWithState,
+} from "./components/chat/MessagesTimeline.logic";
 import { createThreadProjectionCache } from "./lib/threadProjectionCache";
 import {
   buildThreadActionItems,
@@ -40,6 +56,96 @@ function history(count: number) {
 }
 
 describe("bounded warm thread projections", () => {
+  it("updates a 70-subagent batch in a 3,700-item transcript", () => {
+    const fixture = makeStreamingTimelineFixture("Reviewing.");
+    const template = fixture.visibleTurnItems.at(-1)!;
+    const templateItem = template.item;
+    if (templateItem.type !== "assistant_message") throw new Error("Expected a streaming reply");
+    const items = history(3_630).map((row, index) => {
+      const runId = RunId.make(`past-${Math.floor(index / 21)}`);
+      const item = row.item;
+      return {
+        ...row,
+        item:
+          item.type === "assistant_message"
+            ? {
+                ...item,
+                runId,
+                streaming: false,
+                status: "completed" as const,
+                completedAt: item.updatedAt,
+              }
+            : { ...item, runId },
+      };
+    });
+    const subagent = (index: number, progress: string) => {
+      const id = TurnItemId.make(`subagent-${index}`);
+      const item = {
+        ...templateItem,
+        id,
+        type: "subagent",
+        ordinal: items.length + index,
+        status: "running",
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: ThreadId.make(`${id}-thread`),
+        prompt: "Review a part of the project",
+        progress,
+        result: null,
+      } satisfies OrchestrationV2TurnItem;
+      return { ...template, position: item.ordinal, sourceItemId: id, item };
+    };
+    const visibleTurnItems = [
+      ...items,
+      ...Array.from({ length: 70 }, (_, i) => subagent(i, "Starting")),
+    ];
+    const input = { visibleTurnItems, optimisticMessages: [] };
+    const first = deriveTimelineEntriesFromVisibleTurnItemsWithState(input);
+    const rowInput = {
+      timelineEntries: first.entries,
+      isWorking: true,
+      runningRunId: fixture.runId,
+      turnDiffSummaries: [],
+      supportsConversationRollback: true,
+    };
+    const initial = deriveMessagesTimelineRowsWithState(rowInput);
+    const updatedItems = replaceVisibleTurnItem(visibleTurnItems, 3_680, subagent(50, "Testing"));
+    const update = (visibleTurnItems = updatedItems) => {
+      const entries = deriveTimelineEntriesFromVisibleTurnItemsWithState(
+        { ...input, visibleTurnItems },
+        first,
+      );
+      return deriveMessagesTimelineRowsWithState(
+        { ...rowInput, timelineEntries: entries.entries },
+        initial,
+      );
+    };
+    const next = update();
+    expect(next.input.timelineEntries).toEqual(
+      deriveTimelineEntriesFromVisibleTurnItems({ ...input, visibleTurnItems: updatedItems }),
+    );
+    expect(next.rows).toEqual(deriveMessagesTimelineRows(next.input));
+    expect(next.rows[0]).toBe(initial.rows[0]);
+    expect(next.rows.find((row) => row.id === "subagent-0")).toMatchObject({
+      subagents: expect.arrayContaining([{ ...updatedItems[3_680]! }]),
+    });
+    timing("subagent-progress:3700:70", update, 20);
+    const moved = subagent(50, "Resumed");
+    const regrouped = update(
+      replaceVisibleTurnItem(visibleTurnItems, 3_680, {
+        ...moved,
+        item: { ...moved.item, runId: RunId.make("resumed-in-another-turn") },
+      }),
+    );
+    expect(regrouped.rows).toEqual(deriveMessagesTimelineRows(regrouped.input));
+    expect(regrouped.rows.find((row) => row.id === "subagent-0")).toMatchObject({
+      subagents: expect.arrayContaining([visibleTurnItems[3_679]]),
+    });
+    expect(regrouped.rows.find((row) => row.id === "subagent-50")).toBeDefined();
+  });
+
   it.each([5_000, 10_000])(
     "keeps both outputs identical across switches with %i items",
     (count) => {

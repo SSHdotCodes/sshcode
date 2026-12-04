@@ -812,7 +812,7 @@ function PullRequestCodeTab({
               </Button>
             </>
           ) : diffQuery.isPending ? (
-            "Loading more files..."
+            "Loading more files…"
           ) : null}
         </div>
       ),
@@ -1425,7 +1425,7 @@ function PullRequestCodeTab({
   // Under the toolbar rather than in place of it, so choosing a commit does not take the
   // dropdown that was just used off the screen while its diff loads.
   if (diffQuery.isPending && loadedSlices.length === 0) {
-    return withToolbar(<DiffPanelLoadingState label="Loading pull request diff..." />);
+    return withToolbar(<DiffPanelLoadingState label="Loading pull request diff…" />);
   }
 
   // A slice that fails once there are files on screen is reported at the end of them instead:
@@ -1642,7 +1642,7 @@ function PullRequestCodeTab({
                       {diffQuery.error !== null
                         ? "Retry"
                         : diffQuery.isPending
-                          ? "Loading more files..."
+                          ? "Loading more files…"
                           : "Load more files"}
                     </Button>
                   </div>

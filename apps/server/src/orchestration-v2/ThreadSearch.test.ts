@@ -21,6 +21,7 @@ import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -93,7 +94,11 @@ const createProject = (projectId: ProjectId) =>
 const thread = (
   threadId: ThreadId,
   projectId: ProjectId,
-  overrides: { readonly archivedAt?: DateTime.Utc; readonly deletedAt?: DateTime.Utc } = {},
+  overrides: {
+    readonly title?: string;
+    readonly archivedAt?: DateTime.Utc;
+    readonly deletedAt?: DateTime.Utc;
+  } = {},
 ): Extract<OrchestrationV2DomainEvent, { type: "thread.created" }> => ({
   id: EventId.make(`created:${threadId}`),
   type: "thread.created",
@@ -105,7 +110,7 @@ const thread = (
     creationSource: "web",
     id: threadId,
     projectId,
-    title: threadId,
+    title: overrides.title ?? threadId,
     providerInstanceId,
     modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
     runtimeMode: "full-access",
@@ -616,6 +621,85 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     }),
   );
 
+  it.effect("keeps title word matches above newer mentions through hybrid search", () =>
+    Effect.gen(function* () {
+      const search = yield* ThreadSearch.ThreadSearch;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const project = ProjectId.make("project:black-hole-search");
+      yield* createProject(project);
+      const chats = [
+        {
+          id: "mention",
+          title: "SSHCode megathread",
+          minute: 1008,
+          text: "We can find the black-hole prompt later",
+        },
+        {
+          id: "archived",
+          title: "AI Tracker Bot megathread",
+          minute: 1007,
+          text: "Revisit that prompt",
+          archivedAt: at(1009),
+        },
+        {
+          id: "tracker",
+          title: "AI Tracker Bot #2",
+          minute: 1006,
+          text: "The next item is Black Hole",
+        },
+        { id: "wanted", title: "Find the Prompt for Bhbench", minute: 1005 },
+        { id: "build", title: "Build a Black Hole Simulation", minute: 1004 },
+      ];
+      for (const { id, title, minute, text, archivedAt } of chats) {
+        const owner = ThreadId.make(`black-hole-search:${id}`);
+        const events = [
+          thread(owner, project, { title, ...(archivedAt ? { archivedAt } : {}) }),
+          message(owner, `${owner}:intro`, "user", "Let's get started", { minute: minute - 1 }),
+          ...(text
+            ? [
+                message(owner, `${owner}:hit`, id === "mention" ? "assistant" : "user", text, {
+                  minute,
+                }),
+              ]
+            : []),
+        ];
+        for (const event of events) {
+          yield* projections.apply(event);
+          yield* search.handle(event);
+        }
+      }
+      assert.isTrue(yield* search.embedBatch);
+      const frames = yield* search
+        .searchStream({ query: "find black hole prompt" })
+        .pipe(Stream.runCollect);
+      const titles = chats.map(({ title }) => title);
+      assert.deepEqual(
+        frames.map(({ matches }) => matches.map(({ title }) => title)),
+        [
+          [titles[3], titles[4]],
+          [titles[3], titles[4], titles[0]],
+          [titles[3], titles[4], titles[0], titles[1], titles[2]],
+        ],
+      );
+      assert.equal(frames[2]?.matches[2]?.snippet, "Let's get started");
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, async (_url, init) => {
+        const { input } = JSON.parse(await new Response(init?.body).text()) as { input: string[] };
+        return Response.json({
+          data: input.map((text, index) => ({
+            index,
+            embedding:
+              /task: search result|Revisit that prompt|The next item is Black Hole|SSHCode megathread \| text: Let's get started/.test(
+                text,
+              )
+                ? [1, 0]
+                : [0, 1],
+          })),
+        });
+      }),
+    ),
+  );
+
   it.effect("emits matching chat names before completing message search", () =>
     Effect.gen(function* () {
       const search = yield* ThreadSearch.ThreadSearch;
@@ -643,7 +727,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       assert.isTrue(frames[1]?.complete);
       assert.deepEqual(
         frames[1]?.matches.map((match) => match.threadId),
-        [discussed, named],
+        [named, discussed],
       );
       const modelResults = yield* search.search({ query: "gpt 5", mode: "keyword" });
       assert.equal(

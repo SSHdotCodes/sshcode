@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import type { LinkFilesCatalogSnapshot } from "./LinkFilesCatalog.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -58,6 +59,8 @@ export interface McpInvocationScope {
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
+  /** The last tools/list sent under this provider credential, even if that HTTP session closed. */
+  readonly linkFilesCatalog?: { latest?: LinkFilesCatalogSnapshot };
   readonly acknowledgeBoardRead?: (settle: (accepted: boolean) => Effect.Effect<void>) => void;
 }
 

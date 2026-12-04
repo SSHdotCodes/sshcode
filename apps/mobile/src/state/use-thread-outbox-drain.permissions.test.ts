@@ -481,6 +481,41 @@ describe("queued task operation access", () => {
     expect(remaining()).toEqual([]);
   });
 
+  it("reuses the exact queued command after the server accepts it but the socket drops", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.config.attachmentReceiptReplay = true;
+    state.connected = false;
+    const queued = message();
+    await state.manager.enqueue(queued);
+    useThreadOutboxDrain();
+    expect(remaining()).toEqual([queued]);
+    expect(state.start).not.toHaveBeenCalled();
+
+    const receipts = new Map<CommandId, number>();
+    state.start.mockImplementation(async ({ input }) => {
+      const prior = receipts.get(input.commandId);
+      if (prior !== undefined) return AsyncResult.success({ sequence: prior });
+      receipts.set(input.commandId, 9);
+      return AsyncResult.failure(Cause.fail(new Error("Socket closed before receipt")));
+    });
+    state.connected = true;
+    await runDrain();
+    const attempted = remaining()[0]?.attempted;
+    expect(attempted).toMatchObject({ commandId: queued.commandId, messageId: queued.messageId });
+
+    state.connected = false;
+    useThreadOutboxDrain();
+    expect(state.start).toHaveBeenCalledOnce();
+    state.connected = true;
+    await runDrain();
+    expect(state.start.mock.calls.map(([request]) => request.input)).toEqual([
+      attempted,
+      attempted,
+    ]);
+    expect(receipts.size).toBe(1);
+    expect(remaining()).toEqual([]);
+  });
+
   it("parks a connected read-only target, then delivers its unchanged queue after a grant", async () => {
     const queued = message();
     await state.manager.enqueue(queued);

@@ -40,6 +40,7 @@ import {
   registerBotThreadCheck,
   SubagentsEnabled,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { museModelCapabilities } from "./modelCatalog.ts";
 import type { MuseItem } from "./protocol.ts";
 import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -850,6 +851,108 @@ describe("MuseAdapterV2", () => {
         ["max"],
       );
       assert.isBelow(methods.indexOf("session/setReasoningEffort"), methods.indexOf("turn/start"));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("reapplies the standing effort after changing the session model", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      for (const [index, model] of [MODEL, "muse-another-model"].entries()) {
+        const input = yield* turnInput(harness.providerThread, index + 1);
+        yield* harness.runtime.startTurn({
+          ...input,
+          modelSelection: { ...input.modelSelection, model },
+        });
+        const call = yield* fake.takeCall("turn/start");
+        assert.equal(call.params.reasoningEffort, "max");
+        yield* fake.emit("turn/completed", { turnId: call.commandId!, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+      }
+      assert.deepEqual(
+        fake.calls
+          .filter((call) => call.method === "session/setReasoningEffort")
+          .map((call) => call.params.reasoningEffort),
+        ["max", "max"],
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("applies the selected model when the resumed session omits its model", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      fake.queueResponse("session/resume", { session: { sessionId: "saved-session" } });
+      const harness = yield* makeHarness(fake, INSTANCE_ID, "saved-session");
+      yield* harness.runtime.startTurn(yield* turnInput(harness.providerThread, 1));
+      yield* fake.takeCall("turn/start");
+      const model = fake.calls.find((call) => call.method === "session/setModel");
+      assert.deepEqual(model?.params.model, { modelId: MODEL, providerId: "meta" });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("uses the next lower advertised effort and reports a repeated mismatch once", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(
+        fake,
+        INSTANCE_ID,
+        undefined,
+        undefined,
+        undefined,
+        runtimePolicy,
+        {
+          modelCatalog: Effect.succeed([
+            {
+              slug: MODEL,
+              name: MODEL,
+              isCustom: false,
+              capabilities: museModelCapabilities({ variants: ["low", "high"] }),
+            },
+          ]),
+        },
+      );
+      for (const [index, value] of ["high", "medium", "medium", "high"].entries()) {
+        if (index === 3)
+          fake.queueResponse(
+            "session/setReasoningEffort",
+            new MspError({ code: -32602, message: "Unavailable", data: { kind: "invalidParams" } }),
+          );
+        const input = yield* turnInput(harness.providerThread, index + 1);
+        yield* harness.runtime.startTurn({
+          ...input,
+          modelSelection: { ...input.modelSelection, options: [{ id: "reasoningEffort", value }] },
+        });
+        const call = yield* fake.takeCall("turn/start");
+        assert.equal(call.params.reasoningEffort, index === 0 ? "high" : "low");
+        yield* fake.emit("turn/completed", { turnId: call.commandId!, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+        assert.lengthOf(
+          harness.allEvents.filter(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+          ),
+          index === 0 ? 0 : index === 3 ? 2 : 1,
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("starts a turn with the session default for an unknown saved reasoning level", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const input = yield* turnInput(harness.providerThread, 1);
+      const result = yield* Effect.result(
+        harness.runtime.startTurn({
+          ...input,
+          modelSelection: {
+            ...input.modelSelection,
+            options: [{ id: "reasoningEffort", value: "unsupported-tier" }],
+          },
+        }),
+      );
+      assert.equal(result._tag, "Success");
+      assert.isUndefined((yield* fake.takeCall("turn/start")).params.reasoningEffort);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

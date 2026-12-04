@@ -96,12 +96,16 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
     persistence,
     initialState,
     isFinal,
+    staleTimeMs,
+    revalidateOnReconnect,
   }: {
     readonly refreshTrigger?: Atom.Atom<unknown>;
     readonly isFinal?: (value: A) => boolean;
     readonly idleTtlMs?: number;
     readonly persistence?: QueryPersistence<A>;
     readonly initialState?: SupervisorConnectionState;
+    readonly staleTimeMs?: number;
+    readonly revalidateOnReconnect?: "always" | "stale" | "never";
   } = {},
 ) {
   const supervisorState = yield* SubscriptionRef.make(initialState ?? queryConnectionState());
@@ -127,11 +131,15 @@ const makeEnvironmentQueryHarness = Effect.fn("TestEnvironmentQuery.makeHarness"
     stateChanges: () => SubscriptionRef.changes(supervisorState),
   } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
   const runtime = Atom.runtime(
-    Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+    Layer.merge(
+      Layer.succeed(Clock.Clock, yield* Clock.Clock),
+      Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+    ),
   );
   const family = createEnvironmentQueryAtomFamily(runtime, {
     label: "test.environment-query",
-    staleTimeMs: 60_000,
+    staleTimeMs: staleTimeMs ?? 60_000,
+    ...(revalidateOnReconnect === undefined ? {} : { revalidateOnReconnect }),
     ...(persistence === undefined ? {} : { persistence }),
     execute: () => execute,
     ...(refreshTrigger === undefined ? {} : { refreshTrigger: () => refreshTrigger }),
@@ -1461,5 +1469,277 @@ describe("mobile heavy feed lifetime", () => {
         }
       }),
     ),
+  );
+});
+
+describe("reconnect revalidation", () => {
+  it.effect(
+    "reuses fresh values across reconnect when revalidateOnReconnect is 'stale' and refreshes on expiry",
+    () =>
+      Effect.gen(function* () {
+        let shownByServer = "old total";
+        let reads = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.sync(() => {
+            reads += 1;
+            return shownByServer;
+          }),
+          { staleTimeMs: 60_000, revalidateOnReconnect: "stale" },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        const result = AtomRegistry.getResult(registry, harness.atom, { suspendOnWaiting: true });
+        expect(yield* result).toBe("old total");
+        expect(reads).toBe(1);
+
+        yield* TestClock.adjust("10 seconds");
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "preparing" }),
+        );
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "synchronizing" }),
+        );
+        yield* Effect.yieldNow;
+        shownByServer = "current total";
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 2 }),
+        );
+        yield* Effect.yieldNow;
+        expect(yield* result).toBe("old total");
+        expect(reads).toBe(1);
+
+        // Repeated reconnects inside the same freshness window schedule only one expiry refresh.
+        yield* TestClock.adjust("10 seconds");
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 3 }),
+        );
+        yield* Effect.yieldNow;
+        expect(reads).toBe(1);
+
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* result).toBe("current total");
+        expect(reads).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("closing the last view cancels the deferred stale refresh while retaining cache", () =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const harness = yield* makeEnvironmentQueryHarness(
+        Effect.sync(() => {
+          reads += 1;
+          return reads;
+        }),
+        { staleTimeMs: 60_000, revalidateOnReconnect: "stale" },
+      );
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      const unmount = registry.mount(harness.atom);
+      expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);
+
+      yield* TestClock.adjust("10 seconds");
+      yield* SubscriptionRef.set(
+        harness.supervisorState,
+        queryConnectionState({ phase: "connecting", stage: "opening" }),
+      );
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(harness.supervisorState, queryConnectionState({ generation: 2 }));
+      yield* Effect.yieldNow;
+      expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);
+
+      unmount();
+      yield* TestClock.adjust("51 seconds");
+      expect(reads).toBe(1);
+
+      // Remounting after expiry refreshes on view mount.
+      const remount = registry.mount(harness.atom);
+      yield* Effect.yieldNow;
+      expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(2);
+      remount();
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["stale", "never"] as const)(
+    "an explicit refresh during reconnect survives (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        let reads = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.sync(() => {
+            reads += 1;
+            return reads;
+          }),
+          { staleTimeMs: 60_000, revalidateOnReconnect: mode },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);
+
+        yield* TestClock.adjust("5 seconds");
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+
+        registry.refresh(harness.atom);
+        yield* Effect.yieldNow;
+
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 2 }),
+        );
+        yield* Effect.yieldNow;
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("connected explicit refresh supersedes the reconnect expiry timer", () =>
+    Effect.gen(function* () {
+      let reads = 0;
+      const harness = yield* makeEnvironmentQueryHarness(
+        Effect.sync(() => {
+          reads += 1;
+          return reads;
+        }),
+        { staleTimeMs: 60_000, revalidateOnReconnect: "stale" },
+      );
+      const registry = yield* mountEnvironmentQuery(harness.atom);
+      expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);
+
+      yield* TestClock.adjust("10 seconds");
+      yield* SubscriptionRef.set(
+        harness.supervisorState,
+        queryConnectionState({ phase: "connecting", stage: "opening" }),
+      );
+      yield* Effect.yieldNow;
+      yield* SubscriptionRef.set(harness.supervisorState, queryConnectionState({ generation: 2 }));
+      yield* Effect.yieldNow;
+      expect(reads).toBe(1);
+
+      yield* TestClock.adjust("10 seconds");
+      registry.refresh(harness.atom);
+      expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(2);
+
+      // Original 60s expiry at t=60s was superseded by the manual refresh at t=20s.
+      yield* TestClock.adjust("45 seconds");
+      expect(reads).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "retries on reconnect when revalidateOnReconnect is 'never' if a fetch was interrupted or failed",
+    () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        let reads = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.suspend(() => {
+            reads += 1;
+            if (reads === 1) {
+              return Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never));
+            }
+            if (reads === 2) {
+              return Effect.fail(new TestQueryError({ message: "boom" }));
+            }
+            return Effect.succeed("settled");
+          }),
+          { revalidateOnReconnect: "never" },
+        );
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        yield* Deferred.await(started);
+
+        // Drop mid-flight, reconnect -> retries (#2 fails).
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 2 }),
+        );
+        const failed = yield* AtomRegistry.getResult(registry, harness.atom, {
+          suspendOnWaiting: true,
+        }).pipe(Effect.exit);
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(reads).toBe(2);
+
+        // Drop after failure, reconnect -> retries (#3 succeeds).
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 3 }),
+        );
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe("settled");
+        expect(reads).toBe(3);
+
+        // Drop after settled success, reconnect -> reuses without fetching.
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 4 }),
+        );
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe("settled");
+        expect(reads).toBe(3);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "does not extend a mounted query past its freshness window when the wall clock jumps backward",
+    () =>
+      Effect.gen(function* () {
+        const underlying = yield* Clock.Clock;
+        let offsetMs = 0;
+        const clock = {
+          ...underlying,
+          currentTimeMillisUnsafe: () => underlying.currentTimeMillisUnsafe() + offsetMs,
+          currentTimeMillis: underlying.currentTimeMillis.pipe(Effect.map((now) => now + offsetMs)),
+          sleep: underlying.sleep,
+        } satisfies Clock.Clock;
+        let reads = 0;
+        const harness = yield* makeEnvironmentQueryHarness(
+          Effect.sync(() => ++reads),
+          {
+            staleTimeMs: 60_000,
+            revalidateOnReconnect: "stale",
+          },
+        ).pipe(Effect.provideService(Clock.Clock, clock));
+        const registry = yield* mountEnvironmentQuery(harness.atom);
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(1);
+        yield* TestClock.adjust("10 seconds");
+        offsetMs = -120_000;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ phase: "connecting", stage: "opening" }),
+        );
+        yield* Effect.yieldNow;
+        yield* SubscriptionRef.set(
+          harness.supervisorState,
+          queryConnectionState({ generation: 2 }),
+        );
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("51 seconds");
+        expect(yield* readEnvironmentQuery(registry, harness.atom)).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 });

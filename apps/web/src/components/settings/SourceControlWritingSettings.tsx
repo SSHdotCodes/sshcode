@@ -348,7 +348,7 @@ export function SourceControlWritingSettingsSection() {
             <div className="flex flex-wrap items-center justify-end gap-2">
               {usesDedicatedModel && !canEnableDedicatedModel ? (
                 <span className="text-xs text-muted-foreground">
-                  No text generation providers available.
+                  No agent is signed in yet. Sign in under Providers.
                 </span>
               ) : null}
               {usesDedicatedModel && canEnableDedicatedModel ? (

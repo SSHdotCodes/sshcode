@@ -205,7 +205,7 @@ function ProjectDefaultsSettingsRows({
             description={
               isProjectScope
                 ? "How new worktrees in this project populate git submodules."
-                : "How new worktrees populate git submodules. Projects and their t3.json can override it."
+                : "How new worktrees fetch Git submodules. A project can override this."
             }
             resetAction={
               !isProjectScope && settings.worktreeSubmodules !== null ? (

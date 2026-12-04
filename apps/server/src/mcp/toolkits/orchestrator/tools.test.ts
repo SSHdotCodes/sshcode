@@ -2,6 +2,8 @@ import { assert, describe, it } from "@effect/vitest";
 import { NodeId, ProviderInstanceId } from "@t3tools/contracts";
 import { Tool } from "effect/ai";
 import * as Context from "effect/Context";
+import { withCompactAgentCatalog } from "../../EagerAgentToolCatalog.ts";
+import { advertisedJsonSchema } from "../../advertisedJsonSchema.ts";
 import { compactDelegateTaskResult } from "../../delegateTaskDetails.ts";
 import { ProjectToolkit } from "../project/tools.ts";
 
@@ -14,6 +16,21 @@ import {
 } from "./tools.ts";
 
 describe("orchestrator MCP tool guidance", () => {
+  it("advertises the team board post limits and commit rule in both catalogs", () => {
+    const tool = OrchestratorToolkit.tools.team_board;
+    const definition = {
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+    };
+    for (const catalog of [definition, withCompactAgentCatalog(definition)]) {
+      const description = typeof catalog.description === "string" ? catalog.description : "";
+      assert.match(description, /480 characters/);
+      assert.match(description, /10 repo-relative paths or path#symbol/i);
+      assert.match(description, /commit only on done/i);
+    }
+  });
+
   const completedTask = {
     taskId: NodeId.make("task"),
     providerInstanceId: ProviderInstanceId.make("codex"),

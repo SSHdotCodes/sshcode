@@ -289,6 +289,8 @@ describe("Antigravity runtime quota stops", () => {
       class: "usage_limit",
       code: "antigravity_quota",
       message: notice(reset),
+      summary:
+        "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
       retryable: false,
       ...(resetAt === undefined ? {} : { resetAt }),
     });
@@ -854,6 +856,8 @@ describe("Antigravity CLI quota stops", () => {
       class: "usage_limit",
       code: "antigravity_quota",
       message: replyText.trim(),
+      summary:
+        "The provider’s quota is exhausted, so wait for it to reset or choose another provider.",
       retryable: false,
       resetAt,
     });

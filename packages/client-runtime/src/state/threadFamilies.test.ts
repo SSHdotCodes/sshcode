@@ -32,6 +32,11 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
 import {
+  applyShellStreamEvents,
+  carryOmittedShellDecorations,
+  mergeShellSnapshotProjects,
+} from "./shellReducer.ts";
+import {
   createThreadFamilyAtoms,
   threadFamilyRead,
   threadFamilyRowsMissingFromShell,
@@ -146,7 +151,7 @@ const makeFamilyRuntime = Effect.fnUntraced(function* (supported: boolean) {
       ),
     ),
   );
-  return { runtime, replies, readCount: () => reads };
+  return { runtime, replies, supervisor, readCount: () => reads };
 });
 
 describe("createThreadFamilyAtoms", () => {
@@ -438,5 +443,394 @@ describe("createThreadFamilyAtoms", () => {
         expect(readCount()).toBe(7);
       }),
     ),
+  );
+
+  it.effect(
+    "skips re-fetching a settled family on incremental reconnect while applying omitted decorations",
+    () =>
+      Effect.gen(function* () {
+        const { runtime, replies, supervisor, readCount } = yield* makeFamilyRuntime(true);
+        const parent = row("parent");
+        const oldChild = { ...row("idle-child", "Idle child", "parent"), boxName: "Old box" };
+        const updatedChild = { ...oldChild, boxName: "New box" };
+        const snapshot: OrchestrationV2ShellSnapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          idleSubagentsOmitted: true,
+          decorationCursor: { epoch: "e1", revision: 1 },
+          projects: [],
+          threads: [parent],
+          archivedThreads: [],
+        };
+        const shell: EnvironmentShellState = {
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          snapshot: Option.some(snapshot),
+        };
+        const source = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+          AsyncResult.success(shell),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const merged = families.snapshotAtom(TARGET.environmentId);
+        const family = families.familyAtom(TARGET.environmentId, parent.id);
+        registry.mount(merged);
+        families.mount(registry, TARGET.environmentId, parent.id);
+        yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 10, threads: [oldChild] }));
+        yield* AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        expect(registry.get(merged)?.threads.at(-1)?.boxName).toBe("Old box");
+        expect(readCount()).toBe(1);
+
+        const liveState = yield* SubscriptionRef.get(supervisor.state);
+        const liveSession = yield* SubscriptionRef.get(supervisor.session);
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...liveState,
+          phase: "connecting",
+          stage: "opening",
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        yield* Effect.yieldNow;
+
+        const decorated = mergeShellSnapshotProjects(
+          snapshot,
+          { ...snapshot, threads: [updatedChild] },
+          { resolvedRepositoryIdentityRoots: [] },
+        );
+        expect(decorated.threads.map((thread) => thread.id)).toEqual([parent.id]);
+        // Non-authoritative metadata clone preserves omitted decorations.
+        const cursorUpdated = carryOmittedShellDecorations(decorated, {
+          ...decorated,
+          decorationCursor: { epoch: "e1", revision: 2 },
+        });
+        registry.set(
+          source,
+          AsyncResult.success({ ...shell, snapshot: Option.some(cursorUpdated) }),
+        );
+
+        yield* SubscriptionRef.set(supervisor.session, liveSession);
+        yield* SubscriptionRef.set(supervisor.state, { ...liveState, generation: 2 });
+        yield* Effect.yieldNow;
+        yield* AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        expect(registry.get(merged)?.threads.at(-1)?.boxName).toBe("New box");
+        expect(registry.get(merged)?.threads.map((t) => t.id)).toEqual([parent.id, oldChild.id]);
+        // Applied directly from the enrichment frame: no extra family RPC needed.
+        expect(readCount()).toBe(1);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "updates a family anchored at an omitted child when a sibling is decorated, without flicker or duplicate RPCs",
+    () =>
+      Effect.gen(function* () {
+        const { runtime, replies, supervisor, readCount } = yield* makeFamilyRuntime(true);
+        const root = row("parent");
+        const anchor = { ...row("omitted-a", "Anchor", "parent", "parent"), boxName: "Anchor" };
+        const siblingBefore = {
+          ...row("omitted-b", "Sibling", "parent", "parent"),
+          boxName: "Before",
+          longRunningWork: { monitorCount: 1, backgroundTaskCount: 0, runningSubagentCount: 0 },
+        };
+        const siblingAfter = {
+          ...siblingBefore,
+          boxName: "After",
+          longRunningWork: { monitorCount: 2, backgroundTaskCount: 0, runningSubagentCount: 0 },
+        };
+        const snapshot: OrchestrationV2ShellSnapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          idleSubagentsOmitted: true,
+          decorationCursor: { epoch: "e1", revision: 1 },
+          projects: [],
+          threads: [root],
+          archivedThreads: [],
+        };
+        const shell: EnvironmentShellState = {
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          snapshot: Option.some(snapshot),
+        };
+        const source = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+          AsyncResult.success(shell),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const merged = families.snapshotAtom(TARGET.environmentId);
+        const family = families.familyAtom(TARGET.environmentId, anchor.id);
+        registry.mount(merged);
+        families.mount(registry, TARGET.environmentId, anchor.id);
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({ snapshotSequence: 10, threads: [anchor, siblingBefore] }),
+        );
+        const initial = yield* AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        expect(initial.threads.at(-1)?.boxName).toBe("Before");
+        expect(registry.get(merged)?.threads.map((t) => t.id)).toEqual([
+          root.id,
+          anchor.id,
+          siblingBefore.id,
+        ]);
+
+        // Reconnect + enrichment patch for omitted sibling.
+        const connected = yield* SubscriptionRef.get(supervisor.state);
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...connected,
+          phase: "connecting",
+          stage: "opening",
+        });
+        yield* Effect.yieldNow;
+        const decorated1 = mergeShellSnapshotProjects(
+          snapshot,
+          { ...snapshot, threads: [siblingAfter] },
+          { resolvedRepositoryIdentityRoots: [] },
+        );
+        registry.set(source, AsyncResult.success({ ...shell, snapshot: Option.some(decorated1) }));
+        // Visible rows are never dropped while decorated.
+        expect(registry.get(merged)?.threads.map((t) => t.id)).toEqual([
+          root.id,
+          anchor.id,
+          siblingBefore.id,
+        ]);
+
+        // Replaying the exact same monitor patch does not trigger another read or churn.
+        const decorated2 = mergeShellSnapshotProjects(
+          decorated1,
+          { ...snapshot, threads: [siblingAfter] },
+          { resolvedRepositoryIdentityRoots: [] },
+        );
+        registry.set(source, AsyncResult.success({ ...shell, snapshot: Option.some(decorated2) }));
+
+        yield* SubscriptionRef.set(supervisor.state, { ...connected, generation: 2 });
+        yield* Effect.yieldNow;
+        const updated = yield* AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        expect(updated.threads.at(-1)?.boxName).toBe("After");
+        expect(updated.threads.at(-1)?.longRunningWork?.monitorCount).toBe(2);
+        expect(readCount()).toBe(1);
+
+        // An authoritative full snapshot resets omitted decorations and starts a new generation.
+        const freshSnapshot = mergeShellSnapshotProjects(decorated2, {
+          ...snapshot,
+          snapshotSequence: 11,
+        });
+        const freshSibling = { ...siblingBefore, boxName: "FromServer" };
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({ snapshotSequence: 11, threads: [anchor, freshSibling] }),
+        );
+        registry.set(
+          source,
+          AsyncResult.success({ ...shell, generation: 2, snapshot: Option.some(freshSnapshot) }),
+        );
+        const refreshed = yield* AtomRegistry.getResult(registry, family, {
+          suspendOnWaiting: true,
+        });
+        expect(refreshed.threads.at(-1)?.boxName).toBe("FromServer");
+        expect(readCount()).toBe(2);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "does not overwrite a fresher family read with an older omitted decoration and isolates unrelated families",
+    () =>
+      Effect.gen(function* () {
+        const { runtime, replies, readCount } = yield* makeFamilyRuntime(true);
+        const rootA = row("root-a", "Root A", undefined, "root-a");
+        const rootB = row("root-b", "Root B", undefined, "root-b");
+        const childA = { ...row("child-a", "Child A", "root-a", "root-a"), boxName: "A1" };
+        const childBStale = { ...row("child-b", "Child B", "root-b", "root-b"), boxName: "StaleB" };
+        const childBFresh = { ...row("child-b", "Child B", "root-b", "root-b"), boxName: "FreshB" };
+        const baseSnapshot: OrchestrationV2ShellSnapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          idleSubagentsOmitted: true,
+          decorationCursor: { epoch: "e1", revision: 1 },
+          projects: [],
+          threads: [rootA, rootB],
+          archivedThreads: [],
+        };
+        // Pre-existing omitted decoration for childB before family B is ever fetched.
+        const decoratedBeforeFetch = mergeShellSnapshotProjects(
+          baseSnapshot,
+          { ...baseSnapshot, threads: [childBStale] },
+          { resolvedRepositoryIdentityRoots: [] },
+        );
+        const shell: EnvironmentShellState = {
+          ...EMPTY_SHELL_STATE,
+          status: "live",
+          generation: 1,
+          snapshot: Option.some(decoratedBeforeFetch),
+        };
+        const source = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+          AsyncResult.success(shell),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (reg) =>
+          Effect.sync(() => reg.dispose()),
+        );
+        const familyA = families.familyAtom(TARGET.environmentId, rootA.id);
+        const familyB = families.familyAtom(TARGET.environmentId, rootB.id);
+        registry.mount(familyA);
+        registry.mount(familyB);
+
+        yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 10, threads: [childA] }));
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({ snapshotSequence: 10, threads: [childBFresh] }),
+        );
+        const resA = yield* AtomRegistry.getResult(registry, familyA, { suspendOnWaiting: true });
+        const resB = yield* AtomRegistry.getResult(registry, familyB, { suspendOnWaiting: true });
+        expect(resA.threads[0]?.boxName).toBe("A1");
+        // Older omitted decoration from before family B's read must not overwrite FreshB.
+        expect(resB.threads[0]?.boxName).toBe("FreshB");
+        expect(readCount()).toBe(2);
+
+        // New decoration on childB leaves familyA's result untouched and causes zero extra RPCs.
+        const childBNewer = { ...childBFresh, boxName: "NewerB" };
+        const afterNewer = mergeShellSnapshotProjects(
+          decoratedBeforeFetch,
+          { ...baseSnapshot, threads: [childBNewer] },
+          { resolvedRepositoryIdentityRoots: [] },
+        );
+        const prevAResult = registry.get(familyA);
+        registry.set(source, AsyncResult.success({ ...shell, snapshot: Option.some(afterNewer) }));
+        expect(registry.get(familyA)).toBe(prevAResult);
+        expect(
+          Option.getOrNull(AsyncResult.value(registry.get(familyB)))?.threads[0]?.boxName,
+        ).toBe("NewerB");
+        expect(readCount()).toBe(2);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "preserves the decoration sequence across unrelated removals so later omitted patches apply",
+    () =>
+      Effect.gen(function* () {
+        const { runtime, replies, supervisor, readCount } = yield* makeFamilyRuntime(true);
+        const root = row("parent");
+        const child = { ...row("idle-child", "Child", "parent"), boxName: "Before" };
+        const other = {
+          ...row("unrelated-child", "Other", "other-root", "other-root"),
+          boxName: "Other",
+        };
+        const base: OrchestrationV2ShellSnapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          idleSubagentsOmitted: true,
+          decorationCursor: { epoch: "e1", revision: 1 },
+          projects: [],
+          threads: [root],
+          archivedThreads: [],
+        };
+        const decorate = (
+          snapshot: OrchestrationV2ShellSnapshot,
+          changed: OrchestrationV2ThreadShell,
+        ) =>
+          mergeShellSnapshotProjects(
+            snapshot,
+            { ...snapshot, threads: [changed] },
+            { resolvedRepositoryIdentityRoots: [] },
+          );
+        const snapshot = decorate(base, other);
+        const shell = { ...EMPTY_SHELL_STATE, generation: 1, snapshot: Option.some(snapshot) };
+        const source = Atom.make<AsyncResult.AsyncResult<EnvironmentShellState>>(
+          AsyncResult.success(shell),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (r) =>
+          Effect.sync(() => r.dispose()),
+        );
+        const family = families.familyAtom(TARGET.environmentId, root.id);
+        registry.mount(family);
+        const result = AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 10, threads: [child] }));
+        expect((yield* result).threads[0]?.boxName).toBe("Before");
+
+        const connected = yield* SubscriptionRef.get(supervisor.state);
+        const session = yield* SubscriptionRef.get(supervisor.session);
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...connected,
+          phase: "connecting",
+          stage: "opening",
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        yield* Effect.yieldNow;
+
+        // Replay removes the only decorated omitted row, then patches a different omitted row.
+        const removed = applyShellStreamEvents(snapshot, [
+          { kind: "thread.removed", threadId: other.id, sequence: 11, location: "active" },
+        ]);
+        const renamed = { ...child, boxName: "After" };
+        registry.set(
+          source,
+          AsyncResult.success({ ...shell, snapshot: Option.some(decorate(removed, renamed)) }),
+        );
+        yield* SubscriptionRef.set(supervisor.session, session);
+        yield* SubscriptionRef.set(supervisor.state, { ...connected, generation: 2 });
+        yield* Effect.yieldNow;
+        expect((yield* result).threads[0]?.boxName).toBe("After");
+        expect(readCount()).toBe(1);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "revalidates a mounted family on incremental reconnect against a server without decorationCursor",
+    () =>
+      Effect.gen(function* () {
+        const { runtime, replies, supervisor, readCount } = yield* makeFamilyRuntime(true);
+        const parent = row("parent");
+        const child = { ...row("idle-child", "Child", "parent"), boxName: "Before" };
+        const snapshot: OrchestrationV2ShellSnapshot = {
+          schemaVersion: 1,
+          snapshotSequence: 10,
+          idleSubagentsOmitted: true,
+          projects: [],
+          threads: [parent],
+          archivedThreads: [],
+        };
+        const source = Atom.make(
+          AsyncResult.success({
+            ...EMPTY_SHELL_STATE,
+            generation: 1,
+            snapshot: Option.some(snapshot),
+          }),
+        );
+        const families = createThreadFamilyAtoms(runtime, () => source);
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (r) =>
+          Effect.sync(() => r.dispose()),
+        );
+        const family = families.familyAtom(TARGET.environmentId, parent.id);
+        registry.mount(family);
+        const result = AtomRegistry.getResult(registry, family, { suspendOnWaiting: true });
+        yield* Queue.offer(replies, Effect.succeed({ snapshotSequence: 10, threads: [child] }));
+        expect((yield* result).threads[0]?.boxName).toBe("Before");
+
+        const connected = yield* SubscriptionRef.get(supervisor.state);
+        const session = yield* SubscriptionRef.get(supervisor.session);
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...connected,
+          phase: "connecting",
+          stage: "opening",
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        yield* Effect.yieldNow;
+        // A server predating the decoration journal omits decorationCursor and emits no patch.
+        yield* Queue.offer(
+          replies,
+          Effect.succeed({
+            snapshotSequence: 10,
+            threads: [{ ...child, boxName: "After" }],
+          }),
+        );
+        yield* SubscriptionRef.set(supervisor.session, session);
+        yield* SubscriptionRef.set(supervisor.state, { ...connected, generation: 2 });
+        yield* Effect.yieldNow;
+        expect((yield* result).threads[0]?.boxName).toBe("After");
+        expect(readCount()).toBe(2);
+      }).pipe(Effect.scoped),
   );
 });

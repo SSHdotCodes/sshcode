@@ -57,7 +57,7 @@ describe("row status lines", () => {
     [{ working: true, workingStartedAtMs: now - 18_000 }, "Working 18s"],
     [{ working: true, workingStartedAtMs: now - 12 * 60_000 }, "Working 12m"],
     [{ working: true, workingStartedAtMs: now - 134 * 60_000 }, "Working 2h 14m"],
-    [{ working: true }, "Working 0s"],
+    [{ working: true }, "Working"],
     [{ working: true, workingStartedAtMs: now + 1000 }, "Working 0s"],
     [{ runningSubagentCount: 1, monitorCount: 2 }, "1 subagent running"],
     [{ runningSubagentCount: 3 }, "3 subagents running"],

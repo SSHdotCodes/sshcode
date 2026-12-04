@@ -849,6 +849,11 @@ export const ServerConfig = Schema.Struct({
    */
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   /**
+   * Folders that hold this machine's managed worktrees (the default and any
+   * configured one). Clients hide these app-made folder names from people.
+   */
+  worktreesRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
+  /**
    * Folder that holds projects started from just a name. Present only on
    * servers that answer projects.createNew.
    */

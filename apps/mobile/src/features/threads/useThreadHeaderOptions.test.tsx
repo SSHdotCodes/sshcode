@@ -247,7 +247,7 @@ describe("ThreadHeader", () => {
       ?.find((item) => item.identifier === "thread-right-more") as
       | { menu: { items: Array<{ label: string; onPress: () => void }> } }
       | undefined;
-    expect(menu?.menu.items.map((item) => item.label)).toEqual(["Archive chat"]);
+    expect(menu?.menu.items.map((item) => item.label)).toEqual(["Archive"]);
     act(() => menu?.menu.items[0]?.onPress());
     expect(archive).toHaveBeenCalledOnce();
   });

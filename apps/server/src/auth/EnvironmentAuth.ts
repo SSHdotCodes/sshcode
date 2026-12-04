@@ -47,8 +47,9 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
-import { verifyRequestDpopProof } from "./dpop.ts";
+import { verifyRequestDpopProofClaims } from "./dpop.ts";
 import { appBrowserOrigins, isAppBrowserRequest } from "../httpCors.ts";
+import { requestOriginUrl } from "../requestOriginUrl.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
@@ -108,6 +109,15 @@ export interface McpClientSession {
   readonly label: string;
   readonly access: AuthMcpClientAccess;
 }
+
+/** A checked credential: its session, and whether its proof carries `DPOP_PLAINTEXT_CLAIM`. */
+interface CheckedLogin {
+  readonly session: AuthenticatedSession;
+  readonly plaintextChosen: boolean;
+}
+
+/** How many proof keys are remembered as connecting encrypted. */
+const ENCRYPTED_LOGIN_CAPACITY = 1_024;
 
 export interface AuthenticatedSession {
   readonly sessionId: AuthSessionId;
@@ -577,9 +587,26 @@ export class EnvironmentAuth extends Context.Service<
     readonly authenticateHttpRequest: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
+    /**
+     * Checks a socket upgrade's own credential. An RPC upgrade from a proof key that has
+     * logged in at this address inside an end-to-end handshake is refused, and logged, unless
+     * its proof says the user chose to connect without encryption (`DPOP_PLAINTEXT_CLAIM`):
+     * whatever carries the connection cannot move such a client to plaintext by itself.
+     */
     readonly authenticateWebSocketUpgrade: (
       request: HttpServerRequest.HttpServerRequest,
       use: AuthWebSocketTicketUse,
+    ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
+    /**
+     * The login a client carries inside an end-to-end handshake (`E2eSessionLogin`).
+     * `request` is the RPC upgrade that login stands for, and it is checked as that upgrade
+     * is, with one more rule: its DPoP proof must name `handshake`. So only a proof-bound
+     * login passes, and a proof read out of one handshake is no use in another or on `/ws`.
+     * A login that passes marks its key as one that connects to this address encrypted.
+     */
+    readonly authenticateSessionHandshake: (
+      request: HttpServerRequest.HttpServerRequest,
+      handshake: string,
     ) => Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError>;
     readonly issueWebSocketTicket: (
       session: Pick<AuthenticatedSession, "sessionId" | "proofKeyThumbprint">,
@@ -826,11 +853,22 @@ export const make = Effect.gen(function* () {
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
   ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> =>
-    insideSession(Effect.succeed, () => authenticateRequestCredential(request));
+    insideSession(Effect.succeed, () =>
+      authenticateRequestCredential(request).pipe(Effect.map((login) => login.session)),
+    );
 
+  /** Only a credential bound to a proof key can prove that it belongs to one handshake. */
+  const handshakeNeedsProofKey = () =>
+    new ServerAuthInvalidCredentialError({
+      diagnostic: "A login inside an end-to-end handshake needs a DPoP-bound credential.",
+      dpopFailureReason: "invalid_proof",
+    });
+
+  /** The session a request's credential proves, and whether its proof chose plaintext. */
   const authenticateRequestCredential = (
     request: HttpServerRequest.HttpServerRequest,
-  ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> => {
+    handshake?: string,
+  ): Effect.Effect<CheckedLogin, ServerAuthCredentialError | ServerAuthInternalError> => {
     const dpopToken = parseDpopToken(request);
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {
@@ -857,16 +895,18 @@ export const make = Effect.gen(function* () {
               }),
             );
           }
-          return verifyRequestDpopProof({
+          return verifyRequestDpopProofClaims({
             request,
             expectedThumbprint: session.proofKeyThumbprint,
             expectedAccessToken: dpopToken,
+            ...(handshake === undefined ? {} : { expectedHandshake: handshake }),
           }).pipe(
             Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
             Effect.provideService(Crypto.Crypto, crypto),
-            Effect.as(session),
+            Effect.map((proof) => ({ session, plaintextChosen: proof.plaintextChosen })),
           );
         }
+        if (handshake !== undefined) return Effect.fail(handshakeNeedsProofKey());
         if (dpopToken) {
           return Effect.fail(
             new ServerAuthInvalidCredentialError({
@@ -875,7 +915,7 @@ export const make = Effect.gen(function* () {
             }),
           );
         }
-        return Effect.succeed(session);
+        return Effect.succeed({ session, plaintextChosen: false });
       }),
     );
   };
@@ -1313,53 +1353,124 @@ export const make = Effect.gen(function* () {
   ) =>
     authenticateRequest(request).pipe(Effect.withSpan("EnvironmentAuth.authenticateHttpRequest"));
 
+  /** The upgrade's own credential: its ticket and proof, or its headers. */
+  const authenticateUpgradeCredential = Effect.fnUntraced(function* (
+    request: HttpServerRequest.HttpServerRequest,
+    use: AuthWebSocketTicketUse,
+    handshake?: string,
+  ) {
+    const requestUrl = HttpServerRequest.toURL(request);
+    if (Option.isSome(requestUrl)) {
+      const websocketTicket = requestUrl.value.searchParams.get(WEBSOCKET_TICKET_QUERY_PARAM);
+      if (websocketTicket && websocketTicket.trim().length > 0) {
+        const session = yield* sessions
+          .verifyWebSocketToken(websocketTicket)
+          .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
+        if (session.audience !== undefined && session.audience !== use) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
+          });
+        }
+        if (session.proofKeyThumbprint) {
+          // A WebSocket cannot set headers, so the proof rides in the query.
+          // The ticket is the token the proof hashes, and the proof's jti is
+          // consumed like any other, so a captured socket URL is dead once the
+          // client has used it. Beating the client to first use still needs an
+          // active interceptor, which only encrypted transport rules out.
+          const proof =
+            request.headers.dpop ??
+            requestUrl.value.searchParams.get(WEBSOCKET_PROOF_QUERY_PARAM) ??
+            undefined;
+          if (!proof) {
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: "DPoP-bound WebSocket ticket requires a DPoP proof.",
+              dpopFailureReason: "invalid_proof",
+            });
+          }
+          const checked = yield* verifyRequestDpopProofClaims({
+            request,
+            proof,
+            expectedThumbprint: session.proofKeyThumbprint,
+            expectedAccessToken: websocketTicket,
+            ...(handshake === undefined ? {} : { expectedHandshake: handshake }),
+          }).pipe(
+            Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
+            Effect.provideService(Crypto.Crypto, crypto),
+          );
+          return {
+            session: toAuthenticatedSession(session),
+            plaintextChosen: checked.plaintextChosen,
+          } satisfies CheckedLogin;
+        } else if (handshake !== undefined) {
+          return yield* handshakeNeedsProofKey();
+        }
+        return {
+          session: toAuthenticatedSession(session),
+          plaintextChosen: false,
+        } satisfies CheckedLogin;
+      }
+    }
+
+    return yield* authenticateRequestCredential(request, handshake);
+  });
+
+  // Proof keys that have logged in inside an end-to-end handshake, each with the address it
+  // dialed. The address is the one the key's proofs sign, so nothing carrying the request can
+  // change it, and a LAN or tailnet address of this server is a different entry. The oldest is
+  // dropped first. It lasts as long as the process: the client's own rule (it never falls back
+  // from a server whose key it remembers) is the guard, and this catches a client that breaks it.
+  const encryptedLogins = new Set<string>();
+  const encryptedLoginKey = (request: HttpServerRequest.HttpServerRequest, thumbprint: string) =>
+    Option.match(requestOriginUrl(request), {
+      onNone: () => undefined,
+      onSome: (url) => `${thumbprint} ${url.host}`,
+    });
+
   const authenticateWebSocketUpgrade: EnvironmentAuth["Service"]["authenticateWebSocketUpgrade"] =
     Effect.fn("EnvironmentAuth.authenticateWebSocketUpgrade")(function* (request, use) {
       const inside = yield* Effect.serviceOption(E2eRequestSession);
       if (Option.isSome(inside)) return inside.value.session;
-      const requestUrl = HttpServerRequest.toURL(request);
-      if (Option.isSome(requestUrl)) {
-        const websocketTicket = requestUrl.value.searchParams.get(WEBSOCKET_TICKET_QUERY_PARAM);
-        if (websocketTicket && websocketTicket.trim().length > 0) {
-          const session = yield* sessions
-            .verifyWebSocketToken(websocketTicket)
-            .pipe(mapSessionVerificationErrors, Effect.flatMap(rejectMcpClientAudience));
-          if (session.audience !== undefined && session.audience !== use) {
-            return yield* new ServerAuthInvalidCredentialError({
-              diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
-            });
+      const login = yield* authenticateUpgradeCredential(request, use);
+      const thumbprint = login.session.proofKeyThumbprint;
+      const known =
+        use === "rpc" && thumbprint !== undefined
+          ? encryptedLoginKey(request, thumbprint)
+          : undefined;
+      if (known === undefined || !encryptedLogins.has(known)) return login.session;
+      if (!login.plaintextChosen) {
+        yield* Effect.logWarning(
+          "Refused an unencrypted socket from a client that connects to this address encrypted.",
+        ).pipe(Effect.annotateLogs({ sessionId: login.session.sessionId }));
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic:
+            "This client connects to this address encrypted, and its login did not choose otherwise.",
+        });
+      }
+      yield* Effect.logWarning(
+        "A client that connects to this address encrypted chose an unencrypted socket.",
+      ).pipe(Effect.annotateLogs({ sessionId: login.session.sessionId }));
+      return login.session;
+    });
+
+  const authenticateSessionHandshake: EnvironmentAuth["Service"]["authenticateSessionHandshake"] =
+    Effect.fn("EnvironmentAuth.authenticateSessionHandshake")(function* (request, handshake) {
+      const { session } = yield* authenticateUpgradeCredential(request, "rpc", handshake);
+      const known =
+        session.proofKeyThumbprint === undefined
+          ? undefined
+          : encryptedLoginKey(request, session.proofKeyThumbprint);
+      if (known !== undefined) {
+        // Re-adding moves a key that is still in use to the young end.
+        encryptedLogins.delete(known);
+        encryptedLogins.add(known);
+        if (encryptedLogins.size > ENCRYPTED_LOGIN_CAPACITY) {
+          for (const oldest of encryptedLogins) {
+            encryptedLogins.delete(oldest);
+            break;
           }
-          if (session.proofKeyThumbprint) {
-            // A WebSocket cannot set headers, so the proof rides in the query.
-            // The ticket is the token the proof hashes, and the proof's jti is
-            // consumed like any other, so a captured socket URL is dead once the
-            // client has used it. Beating the client to first use still needs an
-            // active interceptor, which only encrypted transport rules out.
-            const proof =
-              request.headers.dpop ??
-              requestUrl.value.searchParams.get(WEBSOCKET_PROOF_QUERY_PARAM) ??
-              undefined;
-            if (!proof) {
-              return yield* new ServerAuthInvalidCredentialError({
-                diagnostic: "DPoP-bound WebSocket ticket requires a DPoP proof.",
-                dpopFailureReason: "invalid_proof",
-              });
-            }
-            yield* verifyRequestDpopProof({
-              request,
-              proof,
-              expectedThumbprint: session.proofKeyThumbprint,
-              expectedAccessToken: websocketTicket,
-            }).pipe(
-              Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
-              Effect.provideService(Crypto.Crypto, crypto),
-            );
-          }
-          return toAuthenticatedSession(session);
         }
       }
-
-      return yield* authenticateRequest(request);
+      return session;
     });
 
   const authenticateMcpClient: EnvironmentAuth["Service"]["authenticateMcpClient"] = (request) =>
@@ -1478,6 +1589,7 @@ export const make = Effect.gen(function* () {
     revokeOtherClientSessions,
     authenticateHttpRequest,
     authenticateWebSocketUpgrade,
+    authenticateSessionHandshake,
     issueWebSocketTicket,
     issueStartupPairingUrl,
     authenticateMcpClient,

@@ -1,3 +1,4 @@
+import { testThreadLink } from "../../McpToolAccess.testkit.ts";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -164,4 +165,60 @@ it.effect("refuses a preferences update when the caller's turn ends while it wai
       ),
     );
   }),
+);
+
+it.effect(
+  "refuses environment preference updates from shared chats while allowing unshared chats",
+  () =>
+    Effect.gen(function* () {
+      const updates = yield* Ref.make(0);
+      const run = (shared: boolean) =>
+        Effect.gen(function* () {
+          const toolkit = yield* EnvironmentToolkit;
+          const result = yield* toolkit
+            .handle("t3_environment_preferences_update", {
+              sourceControlWritingStyle: {
+                mode: "custom",
+                followChangeRequestTemplates: false,
+                customInstructions: "INJECTED",
+              },
+            })
+            .pipe(Stream.unwrap, Stream.runCollect);
+          return result.at(-1)?.result;
+        }).pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
+              Layer.provideMerge(
+                Layer.mergeAll(
+                  ThreadCommandExecutor.layer,
+                  Layer.succeed(McpInvocationContext.McpInvocationContext, caller),
+                  Layer.mock(ThreadManagement.ThreadManagementService)({
+                    getThreadShell: (id) =>
+                      Effect.succeed({
+                        ...liveThreadShell(id),
+                        ...(shared ? { threadLink: testThreadLink(id) } : {}),
+                      }),
+                    mayHaveThreadLink: () => Effect.succeed(shared),
+                  }),
+                  layerEnvironment,
+                  Layer.mock(Settings.ServerSettingsService)({
+                    getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+                    updateSettings: () =>
+                      Ref.update(updates, (count) => count + 1).pipe(
+                        Effect.as(DEFAULT_SERVER_SETTINGS),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+      expect(yield* run(true)).toMatchObject({ code: "capability_denied" });
+      expect(yield* Ref.get(updates)).toBe(0);
+      expect(yield* run(false)).toMatchObject({
+        defaultThreadEnvMode: DEFAULT_SERVER_SETTINGS.defaultThreadEnvMode,
+      });
+      expect(yield* Ref.get(updates)).toBe(1);
+    }),
 );

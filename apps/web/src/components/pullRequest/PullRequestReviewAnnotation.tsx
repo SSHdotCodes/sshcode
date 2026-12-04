@@ -267,7 +267,7 @@ export function ReviewThreadCard({
             onClick={onFix}
           >
             <HammerIcon className="size-3" />
-            {fixPending ? "Preparing..." : fixLabel}
+            {fixPending ? "Preparing…" : fixLabel}
           </Button>
         ) : null}
         {canResolve ? (
@@ -341,7 +341,7 @@ export function ReviewThreadCard({
                 disabled={loadingMore}
                 onClick={() => void loadMore()}
               >
-                {loadingMore ? "Loading..." : "Load more comments"}
+                {loadingMore ? "Loading…" : "Load more comments"}
               </Button>
             </div>
           ) : null}

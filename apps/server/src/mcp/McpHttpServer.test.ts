@@ -17,6 +17,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -26,6 +27,7 @@ import {
   HttpClient,
   HttpClientRequest,
   HttpRouter,
+  HttpServerRequest,
   HttpServerResponse,
 } from "effect/http";
 
@@ -1303,3 +1305,21 @@ it.effect(
       }),
     ),
 );
+
+it("mcpResourceMetadataUrl refuses smuggled request-target origins", () => {
+  const smuggled = HttpServerRequest.fromWeb(
+    new Request("http://victim.local:3774/mcp", {
+      headers: { host: "victim.local:3774" },
+    }),
+  ).modify({ url: "https://other.example/mcp" });
+  expect(Option.isNone(McpHttpServer.mcpResourceMetadataUrl(smuggled))).toBe(true);
+
+  const originForm = HttpServerRequest.fromWeb(
+    new Request("http://victim.local:3774/mcp", {
+      headers: { host: "victim.local:3774", "x-forwarded-proto": "https" },
+    }),
+  ).modify({ url: "/mcp" });
+  expect(Option.getOrUndefined(McpHttpServer.mcpResourceMetadataUrl(originForm))).toBe(
+    "https://victim.local:3774/.well-known/oauth-protected-resource/mcp",
+  );
+});

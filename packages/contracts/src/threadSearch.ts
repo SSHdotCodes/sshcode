@@ -18,6 +18,7 @@ const MessageSearchPosition = Schema.Struct({
 });
 const NameSearchPosition = Schema.Struct({
   score: Schema.Int,
+  matchStrength: Schema.optionalKey(Schema.Int),
   archived: Schema.Int,
   updatedAt: Schema.String.check(Schema.isMaxLength(32)),
   threadId: ThreadId,
@@ -55,6 +56,8 @@ export const OrchestrationThreadSearchMatch = Schema.Struct({
   activityAt: Schema.optionalKey(IsoDateTime),
   /** The title, workspace context or opening user message matched. */
   about: Schema.optionalKey(Schema.Boolean),
+  /** Keyword hits start at one, plus any title strength. Semantic-only hits have zero. */
+  matchStrength: Schema.optionalKey(Schema.Int),
 });
 export type OrchestrationThreadSearchMatch = typeof OrchestrationThreadSearchMatch.Type;
 

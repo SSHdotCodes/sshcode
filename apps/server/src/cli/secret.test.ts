@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Real loopback fixture tests the Promise CLI adapter without a SSHCode server.
 import * as NodeHttp from "node:http";
-import { createSecretRedactor, runSecretCommand } from "./secret.ts";
+import { createSecretRedactor, runSecretCommand, TICKET_USED } from "./secret.ts";
 
 const fake = "obviously-fake-κ-api-key";
 describe("API key child output redaction", () => {
@@ -81,6 +81,18 @@ it("does not spawn on denied tickets or expose server response bodies", () =>
       }),
     ).rejects.toThrow("Call prepare_api_key again");
   }, 403));
+
+it("a ticket used twice says so plainly and how to get a new one", () =>
+  withEndpoint(async (endpoint) => {
+    await expect(
+      runSecretCommand({
+        endpoint,
+        ticket: "fake-used",
+        name: "FAKE_API_KEY",
+        command: [process.execPath, "-e", "throw new Error('must not run')"],
+      }),
+    ).rejects.toThrow(TICKET_USED);
+  }, 410));
 
 it("refuses remote endpoints, credentials in URLs, and mismatched names", async () => {
   await expect(

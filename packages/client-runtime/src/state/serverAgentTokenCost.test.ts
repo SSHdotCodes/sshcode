@@ -155,11 +155,36 @@ const makeHarness = Effect.fn("ServerAgentTokenCostTest.makeHarness")(function* 
       Stream.runHead,
     );
   });
+  const updateProviderVersion = Effect.fn("ServerAgentTokenCostTest.updateProviderVersion")(
+    function* (version: string) {
+      const providers = [
+        { driver: "opencode", instanceId: "opencode", enabled: true, version },
+      ] as unknown as ServerConfig["providers"];
+      yield* Queue.offer(events, {
+        version: 1,
+        type: "providerStatuses",
+        payload: { providers },
+      });
+      yield* AtomRegistry.toStream(
+        registry,
+        atoms.configProjection({ environmentId: TARGET.environmentId, input: {} }),
+      ).pipe(
+        Stream.filter(
+          (current) =>
+            AsyncResult.isSuccess(current) &&
+            current.value.latestEvent.type === "providerStatuses" &&
+            current.value.config.providers[0]?.version === version,
+        ),
+        Stream.runHead,
+      );
+    },
+  );
   return {
     registry,
     atoms,
     requests: () => requests,
     updateSettings,
+    updateProviderVersion,
     tokenCost: () => atoms.agentTokenCost({ environmentId: TARGET.environmentId, input: {} }),
   };
 });
@@ -231,4 +256,26 @@ it.effect(
         remount();
       }),
     ),
+);
+
+it.effect("refreshes agentTokenCost when only a provider's installed version changes", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      const query = harness.tokenCost();
+      const unmount = harness.registry.mount(query);
+      yield* harness.updateProviderVersion("1.9.0");
+      yield* waitForDefaultBytes(harness.registry, query, 8_000);
+      const before = harness.requests();
+
+      // OpenCode 1 → 2 sends a different tool list: the same instance, a new version.
+      yield* harness.updateProviderVersion("2.0.0");
+      yield* AtomRegistry.toStream(harness.registry, query).pipe(
+        Stream.filter(() => harness.requests() > before),
+        Stream.runHead,
+      );
+      expect(harness.requests()).toBe(before + 1);
+      unmount();
+    }),
+  ),
 );

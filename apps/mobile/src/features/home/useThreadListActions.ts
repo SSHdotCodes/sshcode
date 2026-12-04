@@ -1,6 +1,7 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
@@ -226,7 +227,7 @@ function useConfirmDeleteThread(
     (thread: EnvironmentThreadShell) => {
       if (!checkThreadOperationPermission(thread, actionFailureTitle("delete"))) return;
       const title = "Delete chat?";
-      const message = `“${thread.title}” will be permanently deleted, including its terminal history.`;
+      const message = `“${displayThreadTitle(thread.title)}” will be permanently deleted, including its terminal history.`;
       if (process.env.EXPO_OS === "ios") {
         Alert.alert(title, message, [
           { text: "Cancel", style: "cancel" },
@@ -312,17 +313,6 @@ export function useThreadListActions(): {
           Alert.alert(
             "Could not snooze chat",
             "This environment's server does not support snoozing yet. Update the server to use Snooze.",
-          );
-          return false;
-        }
-        if (!canSnooze(thread, { now: new Date().toISOString() })) {
-          Alert.alert(
-            "Could not snooze chat",
-            thread.hasPendingApprovals ||
-              thread.hasPendingUserInput ||
-              thread.pendingSubagentRequest != null
-              ? "This chat is waiting on you. Respond to the pending request before snoozing it."
-              : "This chat is still starting a turn. Try again once it's running.",
           );
           return false;
         }

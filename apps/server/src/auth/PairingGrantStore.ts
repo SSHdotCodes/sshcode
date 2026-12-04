@@ -436,7 +436,6 @@ export const make = Effect.gen(function* () {
     if (subject === DESKTOP_BOOTSTRAP_SUBJECT) {
       return yield* new ReservedDesktopBootstrapSubjectError({});
     }
-    // A relay mint (`cloud-connect`), guest links with guests off: never under require.
     if (E2eRequire.refusesSubject(policy(), subject)) {
       return yield* new PairingCredentialIssueError({
         pairingLinkId: "",

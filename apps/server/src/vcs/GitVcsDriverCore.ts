@@ -525,6 +525,16 @@ function isMissingWorktreeStderr(stderr: string): boolean {
   );
 }
 
+function pushFailureDetail(stderr: string): string | undefined {
+  if (/^ *! +\[rejected\].+\((?:fetch first|non-fast-forward)\)$/m.test(stderr)) {
+    return "The remote branch has changes. Fetch and integrate them before pushing again.";
+  }
+  if (/^ *! +\[remote rejected\].+\(protected branch hook declined\)$/m.test(stderr)) {
+    return "The remote rejected a direct push to a protected branch. Push a topic branch and open a pull request.";
+  }
+  return fetchFailureDetail(stderr);
+}
+
 // Fetch stderr can contain remote credentials. Only fixed diagnoses may enter
 // persisted errors; unrecognized output keeps the generic failure message.
 function fetchFailureDetail(stderr: string): string | undefined {
@@ -1164,7 +1174,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       cwd,
       args,
       ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
-      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(args[0] === "push"
+        ? { env: { ...options.env, LC_ALL: "C" } }
+        : options.env !== undefined
+          ? { env: options.env }
+          : {}),
       allowNonZeroExit: true,
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(options.maxOutputBytes !== undefined ? { maxOutputBytes: options.maxOutputBytes } : {}),
@@ -1182,7 +1196,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           new GitCommandError({
             ...gitCommandContext({ operation, cwd, args }),
             ...(reason === null ? {} : { reason }),
-            detail: options.fallbackErrorDetail ?? "Git command exited with a non-zero status.",
+            detail:
+              (args[0] === "push" ? pushFailureDetail(result.stderr) : undefined) ??
+              options.fallbackErrorDetail ??
+              "Git command exited with a non-zero status.",
             ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
             stdoutLength: result.stdout.length,
             stderrLength: result.stderr.length,
@@ -3734,14 +3751,23 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
     if (input.newRefName && input.baseRefName) {
       // A checkout can start at a commit or tag, but a PR must target a branch.
-      const baseBranch = yield* resolveBranchName(input.cwd, input.baseRefName);
-      if (baseBranch) {
-        yield* runGit("GitVcsDriver.createWorktree.configureBaseRef", input.cwd, [
-          "config",
-          `branch.${input.newRefName}.gh-merge-base`,
-          baseBranch,
-        ]);
-      }
+      yield* resolveBranchName(input.cwd, input.baseRefName).pipe(
+        Effect.flatMap((baseBranch) =>
+          baseBranch
+            ? runGit("GitVcsDriver.createWorktree.configureBaseRef", input.cwd, [
+                "config",
+                `branch.${input.newRefName}.gh-merge-base`,
+                baseBranch,
+              ])
+            : Effect.void,
+        ),
+        Effect.catch((cause) =>
+          Effect.logWarning("Worktree created but its PR base could not be recorded", {
+            worktreePath,
+            cause,
+          }),
+        ),
+      );
     }
 
     return {
@@ -3940,13 +3966,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const resolveRemoteTrackingCommit: GitVcsDriver.GitVcsDriver["Service"]["resolveRemoteTrackingCommit"] =
     Effect.fn("resolveRemoteTrackingCommit")(function* (input) {
-      const remoteNames = yield* listRemoteNames(input.cwd);
-      const parsedRemoteRef = parseRemoteRefWithRemoteNames(
-        input.refName,
-        remoteNames.toSorted((left, right) => right.length - left.length),
-      );
+      const localBranch = input.refName.startsWith("refs/heads/")
+        ? input.refName.slice("refs/heads/".length)
+        : null;
+      const parsedRemoteRef =
+        localBranch === null
+          ? parseRemoteRefWithRemoteNames(
+              input.refName.replace(/^refs\/remotes\//, ""),
+              (yield* listRemoteNames(input.cwd)).toSorted(
+                (left, right) => right.length - left.length,
+              ),
+            )
+          : null;
       const remoteRefName =
-        parsedRemoteRef?.remoteRef ?? `${input.fallbackRemoteName}/${input.refName}`;
+        parsedRemoteRef?.remoteRef ?? `${input.fallbackRemoteName}/${localBranch ?? input.refName}`;
       const commitSha = yield* runGitStdout("GitVcsDriver.resolveRemoteTrackingCommit", input.cwd, [
         "rev-parse",
         "--verify",

@@ -1,4 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 const ConnectionTargetBase = {
@@ -75,6 +76,13 @@ export const ConnectionBlockedReason = Schema.Literals([
 ]);
 export type ConnectionBlockedReason = typeof ConnectionBlockedReason.Type;
 
+/**
+ * Set on the failure of an environment that connects encrypted when that connection could not
+ * be made while the environment itself answers. Nothing connects in its place by itself: a
+ * client may offer its user `connectWithoutEncryption`.
+ */
+const PlaintextOffer = Schema.optionalKey(Schema.Boolean);
+
 const ConnectionFailureSource = {
   source: Schema.optionalKey(Schema.Literals(["relay", "cloud-session"])),
   relayCode: Schema.optionalKey(Schema.String),
@@ -87,6 +95,9 @@ export class ConnectionTransientError extends Schema.TaggedError<ConnectionTrans
     reason: ConnectionTransientReason,
     detail: Schema.String,
     traceId: Schema.optionalKey(Schema.String),
+    /** HTTP status of a refused header-authorized WebSocket upgrade before open. */
+    httpStatus: Schema.optionalKey(Schema.Number),
+    plaintextOffer: PlaintextOffer,
     ...ConnectionFailureSource,
   },
 ) {
@@ -105,6 +116,7 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
     ...ConnectionFailureSource,
     /** The host speaks an older orchestration protocol; updating it restores the connection. */
     serverUpdateRequired: Schema.optionalKey(Schema.Boolean),
+    plaintextOffer: PlaintextOffer,
   },
 ) {
   override get message(): string {
@@ -113,6 +125,13 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
 }
 
 export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlockedError;
+
+/** The same failure, as one its user may answer by connecting without encryption. */
+export function withPlaintextOffer(error: ConnectionAttemptError): ConnectionAttemptError {
+  return error._tag === "ConnectionTransientError"
+    ? new ConnectionTransientError({ ...error, plaintextOffer: true })
+    : new ConnectionBlockedError({ ...error, plaintextOffer: true });
+}
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
 
@@ -139,10 +158,82 @@ export interface PreparedConnection {
    */
   readonly displayBaseUrl?: string;
   readonly socketUrl: string;
+  readonly socketHeaders?: Readonly<Record<string, string>>;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
+  /** True when the HTTP descriptor check was skipped ahead of a TLS/loopback upgrade-header WS. */
+  readonly skipDescriptor?: true;
+  /** True when a cached relay token was signed locally without contacting the endpoint yet. */
+  readonly fromCachedRelayToken?: true;
   /** Set on an end-to-end encrypted connection; `socketUrl` is then the route's address. */
   readonly e2e?: true;
+  /**
+   * Session mode: the login this encrypted socket carries inside its handshake, in place of an
+   * enrolled key. Always set together with `plain`.
+   */
+  readonly session?: SessionModeLogin;
+  /**
+   * Session mode: this same route as it connects without encryption. Read it with
+   * {@link plainConnection}.
+   */
+  readonly plain?: PreparedConnection;
+  /**
+   * Session mode: this device remembers the server's key from an earlier encrypted connection,
+   * so this route has no unencrypted form of its own. Only its user can choose one.
+   */
+  readonly keyRemembered?: true;
+  /**
+   * The user chose to connect this environment without encryption when the encrypted
+   * connection cannot be made. Its unencrypted socket says so in its signed login, and an
+   * unencrypted connection is reported as chosen ({@link connectionEncryption}).
+   */
+  readonly plaintextChosen?: true;
+}
+
+/**
+ * Whether the server and this client alone can read a live connection that a third party
+ * carries: `end-to-end`, `none`, or `none-chosen` when the user picked an unencrypted
+ * connection over an encrypted one that could not be made.
+ */
+export type ConnectionEncryption = "end-to-end" | "none" | "none-chosen";
+
+/**
+ * A connection's {@link ConnectionEncryption}. Undefined for a route nobody else carries (this
+ * machine, a LAN or tailnet address, SSH), where the question does not come up.
+ */
+export function connectionEncryption(
+  connection: PreparedConnection,
+): ConnectionEncryption | undefined {
+  if (connection.e2e === true) return "end-to-end";
+  if (connection.target._tag !== "RelayConnectionTarget") return undefined;
+  return connection.plaintextChosen === true ? "none-chosen" : "none";
+}
+
+/**
+ * A route's login as session mode carries it: what its `/ws` upgrade would have held, without
+ * that upgrade's proof. The proof is made during the handshake and for it, so a login read by
+ * anyone but the server it was meant for opens nothing.
+ */
+export interface SessionModeLogin {
+  /** The upgrade's path and query: its socket ticket and client parameters. */
+  readonly url: string;
+  /** The upgrade's `Authorization` header, on a platform that sends its access token there. */
+  readonly authorization?: string;
+  /**
+   * A proof of the login's key that names the encrypted socket and one handshake (its
+   * transcript hash, base64url).
+   */
+  readonly prove: (handshake: string) => Effect.Effect<string, ConnectionAttemptError>;
+}
+
+/**
+ * The connection for what an encrypted session cannot carry yet: live Device panel and browser
+ * preview streams, which need channels. In session mode that is the route's own login outside
+ * the session, as before; a device-keyed connection has none and gets itself back.
+ */
+export function plainConnection(connection: PreparedConnection): PreparedConnection {
+  return connection.plain ?? connection;
 }
 
 /** The address to show for a connection, or to key its identity by (§8.4). */
@@ -174,6 +265,8 @@ export interface SupervisorConnectionState {
   readonly routeFailures: ReadonlyMap<string, ConnectionAttemptError>;
   readonly activeRouteId: string | null;
   readonly retryAt: number | null;
+  /** The live connection's {@link ConnectionEncryption}; absent while not connected. */
+  readonly encryption?: ConnectionEncryption;
 }
 
 export type ConnectionProjectionPhase = "disconnected" | "synchronizing" | "ready";

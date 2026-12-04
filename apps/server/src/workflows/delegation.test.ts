@@ -167,7 +167,8 @@ describe("workflow delegation policy", () => {
     expect(rollupWorkflowRun([{ ...lead, status: "interrupted" }], lead.threadId)).toBe(
       "cancelled",
     );
-    expect(workflowHiddenThreadIds([run]).has(lead.threadId)).toBe(true);
+    // The lead stays in the normal list however the run started.
+    expect(workflowHiddenThreadIds([run]).has(lead.threadId)).toBe(false);
     expect(workflowHiddenThreadIds([{ ...run, origin: "chat" }]).has(lead.threadId)).toBe(false);
   });
   it("counts the newest attempt and checks predecessor results and successors when replacing a slot", () => {

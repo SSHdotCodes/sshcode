@@ -19,10 +19,8 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
-import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { createModelCapabilities } from "@t3tools/shared/model";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import {
@@ -32,7 +30,6 @@ import {
   isCommandMissingCause,
   parseGenericCliVersion,
   providerModelsFromSettings,
-  spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
 import {
@@ -40,6 +37,7 @@ import {
   type ProviderMaintenanceCapabilities,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
+  GROK_AUTH_METHOD_CACHED_TOKEN,
   GROK_DEFAULT_MODEL_SLUG,
   GROK_SUPPORTED_RUNTIME_MODES,
   grokFastVariantBase,
@@ -50,7 +48,7 @@ import {
 } from "./acpSupport.ts";
 import { sessionModelStateFromInitialize } from "@t3tools/provider-acp/server/runtimeModel";
 import { discoverGrokSkills } from "./skills.ts";
-import { grokProbeEnvironment } from "./probeEnvironment.ts";
+import { grokProbeEnvironment, runGrokCliCommand } from "./probeEnvironment.ts";
 
 const GROK_PRESENTATION = {
   displayName: "Grok",
@@ -358,23 +356,6 @@ function displayNameFromGrokModelSlug(slug: string): string {
     .join(" ");
 }
 
-const runGrokCliCommand = (
-  grokSettings: GrokSettings,
-  args: ReadonlyArray<string>,
-  environment: NodeJS.ProcessEnv,
-) =>
-  Effect.gen(function* () {
-    const command = grokSettings.binaryPath || "grok";
-    const spawnCommand = yield* resolveSpawnCommand(command, args, { env: environment });
-    return yield* spawnAndCollect(
-      command,
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: environment,
-        shell: spawnCommand.shell,
-      }),
-    );
-  });
-
 const decodeAvailableCommands = Schema.decodeUnknownOption(Schema.Array(Schema.Unknown));
 const decodeAvailableCommand = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -437,6 +418,9 @@ const discoverGrokMetadataViaAcpInitialize = (
     });
     const initialized = yield* acp.initialize();
     return {
+      hasCachedLogin: initialized.authMethods?.some(
+        (method) => method.id === GROK_AUTH_METHOD_CACHED_TOKEN,
+      ),
       models: buildGrokModelsFromSessionModelState(sessionModelStateFromInitialize(initialized)),
       slashCommands: grokSlashCommandsFromInitialize(initialized),
     };
@@ -580,15 +564,17 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     });
   }
 
+  const acpMetadata = Exit.isSuccess(acpExit) ? Option.getOrUndefined(acpExit.value) : undefined;
+  // The agent that will run the chat advertises cached_token only when it sees
+  // a cached login. Use that signal even if the separate model listing reports signed out.
   const auth: ServerProviderAuth = environment[GROK_API_KEY_ENV]?.trim()
     ? { status: "authenticated", type: "api_key", label: "xAI API key" }
-    : cliModels.authenticated === true
+    : acpMetadata?.hasCachedLogin || cliModels.authenticated === true
       ? { status: "authenticated", type: "cached_token", label: "Grok account" }
       : cliModels.authenticated === false
         ? { status: "unauthenticated" }
         : { status: "unknown" };
 
-  const acpMetadata = Exit.isSuccess(acpExit) ? Option.getOrUndefined(acpExit.value) : undefined;
   const acpModels = acpMetadata?.models ?? [];
   const acpFailed = Exit.isFailure(acpExit) || Option.isNone(acpExit.value);
   if (acpFailed) {

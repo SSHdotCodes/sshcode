@@ -1,12 +1,28 @@
 import {
   makeThreadCacheRowEncoder,
+  ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
   StoredOrchestrationThreadSnapshot,
 } from "@t3tools/client-runtime/platform";
-import { OrchestrationV2ThreadProjection, OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  OrchestrationV2ThreadProjection,
+  OrchestrationV2TurnItem,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2ProjectedTurnItem,
+} from "@t3tools/contracts";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import {
+  hasOnlyAllowedKeys,
+  isNonNegativeInt,
+  isNullableTrimmedNonEmptyString,
+  isPlainObject,
+  isSafeInt,
+  isTrimmedNonEmptyString,
+  parseIsoUtc,
+  parseNullableIsoUtc,
+} from "./cache-decode-fast";
 
 // A separate mobile cache version prevents an older app from reading compacted
 // bodies without restoring them. The existing shared format is still readable.
@@ -79,12 +95,356 @@ const rowCodecs = {
   turnItems: Schema.encodeEffect(ProjectionJson.fields.turnItems),
   visibleTurnItems: Schema.encodeEffect(ProjectionJson.fields.visibleTurnItems),
 };
-const decodeStored = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
-    Schema.Union([StoredOrchestrationThreadSnapshot, CompactStoredThreadSnapshot]),
-  ),
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeLegacyRecord = Schema.decodeUnknownEffect(StoredOrchestrationThreadSnapshot);
+const decodeCompactRecord = Schema.decodeUnknownEffect(CompactStoredThreadSnapshot);
+const decodeMessagesArray = Schema.decodeUnknownEffect(ProjectionJson.fields.messages);
+const decodeTurnItemsArray = Schema.decodeUnknownEffect(ProjectionJson.fields.turnItems);
+const decodeVisibleTurnItemsArray = Schema.decodeUnknownEffect(
+  ProjectionJson.fields.visibleTurnItems,
 );
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
+
+const ACTORS = new Set(["user", "agent", "system"]);
+const CREATION_SOURCES = new Set(["web", "mobile", "mcp", "provider", "server", "workflows"]);
+const MESSAGE_ROLES = new Set(["user", "assistant", "system"]);
+const TURN_ITEM_STATUSES = new Set([
+  "idle",
+  "pending",
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
+const USER_INPUT_INTENTS = new Set([
+  "turn_start",
+  "queued_turn",
+  "steer",
+  "promoted_queued_to_steer",
+]);
+const VISIBILITIES = new Set(["local", "inherited", "synthetic"]);
+
+const MESSAGE_KEYS = new Set([
+  "id",
+  "threadId",
+  "runId",
+  "nodeId",
+  "role",
+  "text",
+  "attachments",
+  "streaming",
+  "createdBy",
+  "creationSource",
+  "createdAt",
+  "updatedAt",
+  "scheduledTaskId",
+]);
+
+const BASE_ITEM_KEY_LIST = [
+  "id",
+  "threadId",
+  "runId",
+  "nodeId",
+  "providerThreadId",
+  "providerTurnId",
+  "nativeItemRef",
+  "parentItemId",
+  "ordinal",
+  "status",
+  "title",
+  "startedAt",
+  "completedAt",
+  "updatedAt",
+  "toolNonExecutionKind",
+  "toolSurface",
+  "type",
+] as const;
+
+const REASONING_ITEM_KEYS = new Set([...BASE_ITEM_KEY_LIST, "text", "streaming"]);
+const USER_MESSAGE_ITEM_KEYS = new Set([
+  ...BASE_ITEM_KEY_LIST,
+  "createdBy",
+  "creationSource",
+  "messageId",
+  "scheduledTaskId",
+  "inputIntent",
+  "agentWasWaiting",
+  "text",
+  "textOmitted",
+  "attachments",
+]);
+const ASSISTANT_MESSAGE_ITEM_KEYS = new Set([
+  ...BASE_ITEM_KEY_LIST,
+  "messageId",
+  "text",
+  "cutText",
+  "textOmitted",
+  "attachments",
+  "streaming",
+]);
+const COMMAND_EXECUTION_ITEM_KEYS = new Set([
+  ...BASE_ITEM_KEY_LIST,
+  "input",
+  "output",
+  "outputOmitted",
+  "outputIndicatesFailure",
+  "exitCode",
+  "monitor",
+  "wakesAgent",
+]);
+const FILE_CHANGE_ITEM_KEYS = new Set([
+  ...BASE_ITEM_KEY_LIST,
+  "fileName",
+  "additions",
+  "deletions",
+  "diffStr",
+  "diffOmitted",
+  "oldStr",
+  "newStr",
+]);
+const DYNAMIC_TOOL_ITEM_KEYS = new Set([
+  ...BASE_ITEM_KEY_LIST,
+  "toolName",
+  "viewedImagePath",
+  "input",
+  "output",
+  "outputOmitted",
+]);
+const PROJECTED_ITEM_KEYS = new Set([
+  "position",
+  "visibility",
+  "sourceThreadId",
+  "sourceItemId",
+  "item",
+]);
+
+function tryFastHydrateMessage(raw: unknown): OrchestrationV2ConversationMessage | null {
+  if (!isPlainObject(raw) || !hasOnlyAllowedKeys(raw, MESSAGE_KEYS)) return null;
+  if (
+    !isTrimmedNonEmptyString(raw.id) ||
+    !isTrimmedNonEmptyString(raw.threadId) ||
+    !isNullableTrimmedNonEmptyString(raw.runId) ||
+    !isNullableTrimmedNonEmptyString(raw.nodeId) ||
+    typeof raw.role !== "string" ||
+    !MESSAGE_ROLES.has(raw.role) ||
+    typeof raw.text !== "string" ||
+    !Array.isArray(raw.attachments) ||
+    raw.attachments.length > 0 ||
+    typeof raw.streaming !== "boolean" ||
+    typeof raw.createdBy !== "string" ||
+    !ACTORS.has(raw.createdBy) ||
+    typeof raw.creationSource !== "string" ||
+    !CREATION_SOURCES.has(raw.creationSource) ||
+    (raw.scheduledTaskId !== undefined && !isTrimmedNonEmptyString(raw.scheduledTaskId))
+  ) {
+    return null;
+  }
+  const createdAt = parseIsoUtc(raw.createdAt);
+  const updatedAt = parseIsoUtc(raw.updatedAt);
+  if (createdAt === undefined || updatedAt === undefined) return null;
+  raw.createdAt = createdAt;
+  raw.updatedAt = updatedAt;
+  return raw as unknown as OrchestrationV2ConversationMessage;
+}
+
+function tryFastHydrateTurnItem(raw: unknown): OrchestrationV2TurnItem | null {
+  if (!isPlainObject(raw) || typeof raw.type !== "string") return null;
+
+  let allowedKeys: ReadonlySet<string>;
+  switch (raw.type) {
+    case "reasoning":
+      allowedKeys = REASONING_ITEM_KEYS;
+      break;
+    case "user_message":
+      allowedKeys = USER_MESSAGE_ITEM_KEYS;
+      break;
+    case "assistant_message":
+      allowedKeys = ASSISTANT_MESSAGE_ITEM_KEYS;
+      break;
+    case "command_execution":
+      allowedKeys = COMMAND_EXECUTION_ITEM_KEYS;
+      break;
+    case "file_change":
+      allowedKeys = FILE_CHANGE_ITEM_KEYS;
+      break;
+    case "dynamic_tool":
+      allowedKeys = DYNAMIC_TOOL_ITEM_KEYS;
+      break;
+    default:
+      return null;
+  }
+
+  if (!hasOnlyAllowedKeys(raw, allowedKeys)) return null;
+  if (
+    !isTrimmedNonEmptyString(raw.id) ||
+    !isTrimmedNonEmptyString(raw.threadId) ||
+    !isNullableTrimmedNonEmptyString(raw.runId) ||
+    !isNullableTrimmedNonEmptyString(raw.nodeId) ||
+    !isNullableTrimmedNonEmptyString(raw.providerThreadId) ||
+    !isNullableTrimmedNonEmptyString(raw.providerTurnId) ||
+    raw.nativeItemRef !== null ||
+    !isNullableTrimmedNonEmptyString(raw.parentItemId) ||
+    !isNonNegativeInt(raw.ordinal) ||
+    typeof raw.status !== "string" ||
+    !TURN_ITEM_STATUSES.has(raw.status) ||
+    !(raw.title === null || typeof raw.title === "string") ||
+    (raw.toolNonExecutionKind !== undefined && typeof raw.toolNonExecutionKind !== "string") ||
+    (raw.toolSurface !== undefined &&
+      raw.toolSurface !== "browser" &&
+      raw.toolSurface !== "computer")
+  ) {
+    return null;
+  }
+
+  switch (raw.type) {
+    case "reasoning":
+      if (typeof raw.text !== "string" || typeof raw.streaming !== "boolean") return null;
+      break;
+    case "user_message":
+      if (
+        typeof raw.createdBy !== "string" ||
+        !ACTORS.has(raw.createdBy) ||
+        typeof raw.creationSource !== "string" ||
+        !CREATION_SOURCES.has(raw.creationSource) ||
+        !isTrimmedNonEmptyString(raw.messageId) ||
+        (raw.scheduledTaskId !== undefined && !isTrimmedNonEmptyString(raw.scheduledTaskId)) ||
+        typeof raw.inputIntent !== "string" ||
+        !USER_INPUT_INTENTS.has(raw.inputIntent) ||
+        (raw.agentWasWaiting !== undefined && raw.agentWasWaiting !== true) ||
+        typeof raw.text !== "string" ||
+        (raw.textOmitted !== undefined && raw.textOmitted !== true) ||
+        !Array.isArray(raw.attachments) ||
+        raw.attachments.length > 0
+      ) {
+        return null;
+      }
+      break;
+    case "assistant_message":
+      if (
+        !isTrimmedNonEmptyString(raw.messageId) ||
+        typeof raw.text !== "string" ||
+        (raw.cutText !== undefined && typeof raw.cutText !== "string") ||
+        (raw.textOmitted !== undefined && raw.textOmitted !== true) ||
+        (raw.attachments !== undefined &&
+          (!Array.isArray(raw.attachments) || raw.attachments.length > 0)) ||
+        typeof raw.streaming !== "boolean"
+      ) {
+        return null;
+      }
+      break;
+    case "command_execution":
+      if (
+        typeof raw.input !== "string" ||
+        (raw.output !== undefined && typeof raw.output !== "string") ||
+        (raw.outputOmitted !== undefined && typeof raw.outputOmitted !== "boolean") ||
+        (raw.outputIndicatesFailure !== undefined &&
+          typeof raw.outputIndicatesFailure !== "boolean") ||
+        (raw.exitCode !== undefined && !isSafeInt(raw.exitCode)) ||
+        (raw.monitor !== undefined && typeof raw.monitor !== "boolean") ||
+        (raw.wakesAgent !== undefined && raw.wakesAgent !== true)
+      ) {
+        return null;
+      }
+      break;
+    case "file_change":
+      if (
+        !isTrimmedNonEmptyString(raw.fileName) ||
+        (raw.additions !== undefined && !isNonNegativeInt(raw.additions)) ||
+        (raw.deletions !== undefined && !isNonNegativeInt(raw.deletions)) ||
+        (raw.diffStr !== undefined && typeof raw.diffStr !== "string") ||
+        (raw.diffOmitted !== undefined && typeof raw.diffOmitted !== "boolean") ||
+        (raw.oldStr !== undefined && typeof raw.oldStr !== "string") ||
+        (raw.newStr !== undefined && typeof raw.newStr !== "string")
+      ) {
+        return null;
+      }
+      break;
+    case "dynamic_tool":
+      if (
+        !isNullableTrimmedNonEmptyString(raw.toolName) ||
+        (raw.viewedImagePath !== undefined && !isTrimmedNonEmptyString(raw.viewedImagePath)) ||
+        !("input" in raw) ||
+        (raw.outputOmitted !== undefined && typeof raw.outputOmitted !== "boolean")
+      ) {
+        return null;
+      }
+      break;
+  }
+
+  const startedAt = parseNullableIsoUtc(raw.startedAt);
+  const completedAt = parseNullableIsoUtc(raw.completedAt);
+  const updatedAt = parseIsoUtc(raw.updatedAt);
+  if (startedAt === undefined || completedAt === undefined || updatedAt === undefined) return null;
+  raw.startedAt = startedAt;
+  raw.completedAt = completedAt;
+  raw.updatedAt = updatedAt;
+  return raw as unknown as OrchestrationV2TurnItem;
+}
+
+function tryFastHydrateProjectedTurnItem(raw: unknown): OrchestrationV2ProjectedTurnItem | null {
+  if (!isPlainObject(raw) || !hasOnlyAllowedKeys(raw, PROJECTED_ITEM_KEYS)) return null;
+  if (
+    !isNonNegativeInt(raw.position) ||
+    typeof raw.visibility !== "string" ||
+    !VISIBILITIES.has(raw.visibility) ||
+    !isTrimmedNonEmptyString(raw.sourceThreadId) ||
+    !isTrimmedNonEmptyString(raw.sourceItemId)
+  ) {
+    return null;
+  }
+  const item = tryFastHydrateTurnItem(raw.item);
+  if (item === null) return null;
+  raw.item = item;
+  return raw as unknown as OrchestrationV2ProjectedTurnItem;
+}
+
+const hydrateMessages = Effect.fnUntraced(function* (rawMessages: ReadonlyArray<unknown>) {
+  const result: Array<OrchestrationV2ConversationMessage> = [];
+  for (let index = 0; index < rawMessages.length; index += 1) {
+    const fast = tryFastHydrateMessage(rawMessages[index]);
+    if (fast !== null) {
+      result.push(fast);
+    } else {
+      const decoded = yield* decodeMessagesArray([rawMessages[index]]);
+      result.push(decoded[0]!);
+    }
+  }
+  return result;
+});
+
+const hydrateTurnItems = Effect.fnUntraced(function* (rawItems: ReadonlyArray<unknown>) {
+  const result: Array<OrchestrationV2TurnItem> = [];
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const fast = tryFastHydrateTurnItem(rawItems[index]);
+    if (fast !== null) {
+      result.push(fast);
+    } else {
+      const decoded = yield* decodeTurnItemsArray([rawItems[index]]);
+      for (let decodedIndex = 0; decodedIndex < decoded.length; decodedIndex += 1) {
+        result.push(decoded[decodedIndex]!);
+      }
+    }
+  }
+  return result;
+});
+
+const hydrateVisibleTurnItems = Effect.fnUntraced(function* (rawRows: ReadonlyArray<unknown>) {
+  const result: Array<OrchestrationV2ProjectedTurnItem> = [];
+  for (let index = 0; index < rawRows.length; index += 1) {
+    const fast = tryFastHydrateProjectedTurnItem(rawRows[index]);
+    if (fast !== null) {
+      result.push(fast);
+    } else {
+      const decoded = yield* decodeVisibleTurnItemsArray([rawRows[index]]);
+      for (let decodedIndex = 0; decodedIndex < decoded.length; decodedIndex += 1) {
+        result.push(decoded[decodedIndex]!);
+      }
+    }
+  }
+  return result;
+});
 
 /** A display-only tail; the complete copy below retains every row and cursor. */
 function firstScreenProjection(projection: OrchestrationV2ThreadProjection) {
@@ -215,8 +575,60 @@ export function makeStoredThreadSnapshotEncoder() {
 export const encodeStoredThreadSnapshot = makeStoredThreadSnapshotEncoder();
 
 export const decodeStoredThreadSnapshot = Effect.fnUntraced(function* (raw: string) {
-  const stored = yield* decodeStored(raw);
-  if (stored.schemaVersion !== MOBILE_THREAD_CACHE_SCHEMA_VERSION) return stored;
+  const parsed = yield* decodeJson(raw);
+  if (isPlainObject(parsed) && parsed.schemaVersion === ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION) {
+    return yield* decodeLegacyRecord(parsed);
+  }
+  let stored: typeof CompactStoredThreadSnapshot.Type;
+  const rawProjection =
+    isPlainObject(parsed) &&
+    parsed.schemaVersion === MOBILE_THREAD_CACHE_SCHEMA_VERSION &&
+    isPlainObject(parsed.snapshot) &&
+    isPlainObject(parsed.snapshot.projection)
+      ? parsed.snapshot.projection
+      : null;
+  if (
+    rawProjection !== null &&
+    isPlainObject(parsed) &&
+    isPlainObject(parsed.snapshot) &&
+    Array.isArray(rawProjection.messages) &&
+    Array.isArray(rawProjection.turnItems) &&
+    Array.isArray(rawProjection.visibleTurnItems)
+  ) {
+    const rawMessages: ReadonlyArray<unknown> = rawProjection.messages;
+    const rawTurnItems: ReadonlyArray<unknown> = rawProjection.turnItems;
+    const rawVisibleTurnItems: ReadonlyArray<unknown> = rawProjection.visibleTurnItems;
+    const envelope = yield* decodeCompactRecord({
+      ...parsed,
+      ...(typeof parsed.firstScreen === "string" ? { firstScreen: "" } : {}),
+      snapshot: {
+        ...parsed.snapshot,
+        projection: {
+          ...rawProjection,
+          messages: [],
+          turnItems: [],
+          visibleTurnItems: [],
+        },
+      },
+    });
+    const messages = yield* hydrateMessages(rawMessages);
+    const turnItems = yield* hydrateTurnItems(rawTurnItems);
+    const visibleTurnItems = yield* hydrateVisibleTurnItems(rawVisibleTurnItems);
+    stored = {
+      ...envelope,
+      snapshot: {
+        ...envelope.snapshot,
+        projection: {
+          ...envelope.snapshot.projection,
+          messages,
+          turnItems,
+          visibleTurnItems,
+        },
+      },
+    };
+  } else {
+    stored = yield* decodeCompactRecord(parsed);
+  }
   const { firstScreen: _firstScreen, ...complete } = stored;
   const { turnItemsOmitLocalVisible, ...snapshot } = complete.snapshot;
   return {

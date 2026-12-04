@@ -115,25 +115,33 @@ export function routeAccountDetails(
   };
 }
 
-/** The route a model row stages: the displayed one, else the last used here, else the best. */
+/** The route a model row stages: the displayed harness (resolved through the plan chooser), else the last used, else the best. */
 export function makerModelRoute(
   model: ModelOptionMakerModel,
   displayed: ModelOption | null,
   memory: ModelRouteMemory,
   account?: ReturnType<typeof accountRouteStep<ModelOptionRoute>>,
 ): ModelRoute<ModelOptionRoute> | null {
-  return (
-    (displayed
-      ? model.routes.find((route) =>
-          route.sources.some((source) => source.option.key === displayed.key),
-        )
-      : null) ??
-    defaultModelRoute(model, {
-      lastUsed: memory[model.key],
-      isAvailable: (route) => !route.source.option.isUnavailable && !route.source.option.isHidden,
-      account,
-    })
-  );
+  const isAvailable = (route: ModelRoute<ModelOptionRoute>) =>
+    !route.source.option.isUnavailable && !route.source.option.isHidden;
+  const activeRoute = displayed
+    ? model.routes.find((route) =>
+        route.sources.some((source) => source.option.key === displayed.key),
+      )
+    : null;
+  if (activeRoute) {
+    if (!account) return activeRoute;
+    const available = model.routes.filter(isAvailable);
+    const candidates = available.length > 0 ? available : model.routes;
+    return (
+      account(activeRoute, candidates, model.routes, memory[model.key]?.instanceId) ?? activeRoute
+    );
+  }
+  return defaultModelRoute(model, {
+    lastUsed: memory[model.key],
+    isAvailable,
+    account,
+  });
 }
 
 /** The maker's mark for headers: a harness glyph or its registry icon. */

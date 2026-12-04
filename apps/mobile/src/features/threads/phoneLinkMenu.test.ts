@@ -2,6 +2,7 @@ import { threadLinkActionMenuItems } from "@t3tools/client-runtime/thread-links"
 import { CommandId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
+import { androidMenuTitleLimits } from "../../lib/androidControlSizing";
 import { phoneLinkMenuEntries } from "./phoneLinkMenu";
 
 type MenuThread = Parameters<typeof threadLinkActionMenuItems>[0]["thread"];
@@ -47,6 +48,24 @@ describe("phoneLinkMenuEntries", () => {
   it("keeps Open and Unlink for a chat that already has a link", () => {
     const linked = ids(chat([["a", "b"]]), false);
     expect(linked).not.toContain("link-chat");
-    expect(linked).toEqual(expect.arrayContaining(["open-linked-chat", "unlink-chat"]));
+    expect(linked).toEqual(expect.arrayContaining(["open-linked-chat:a-b", "unlink-chat:a-b"]));
   });
+});
+
+it("bounds every peer title and action at either Link setting", () => {
+  const thread = chat([
+    ["a", "b"],
+    ["a", "c"],
+  ]);
+  for (const remoteSupported of [false, true]) {
+    const peerItems = ids(thread, remoteSupported).filter(
+      (id) => id !== "linked-chats" && id !== "link-chat",
+    );
+    expect(peerItems).toHaveLength(6);
+    for (const id of [...peerItems, "link-settings:remote"]) {
+      expect(androidMenuTitleLimits(id)).toEqual({ maxLines: 2, overflow: "ellipsis" });
+    }
+  }
+  expect(androidMenuTitleLimits("link-chat")).toEqual({});
+  expect(androidMenuTitleLimits("rename")).toEqual({});
 });

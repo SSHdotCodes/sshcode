@@ -12,6 +12,10 @@ import {
 export const DEVICE_KEY_ITEM = "t3code.e2e.device-key";
 export const PIN_ITEM_PREFIX = "t3code.e2e.pin.";
 export const PLAIN_CHOICE_ITEM_PREFIX = "t3code.e2e.plain.";
+/** The server key first seen in session mode. Not a pin: no device was enrolled. */
+export const SERVER_KEY_ITEM_PREFIX = "t3code.e2e.seen.";
+/** The newest protocol version a server said it runs, in an authenticated handshake. */
+export const SERVER_VERSION_ITEM_PREFIX = "t3code.e2e.version.";
 
 /** Explicit per-server plaintext choice in the public build (§13.3, A-E17.2). */
 export interface PlaintextChoice {
@@ -46,6 +50,26 @@ export interface ClientTrustStore {
   readonly setPlaintextChoice: (environmentId: string, choice: PlaintextChoice) => Promise<void>;
   /** Removes any stored plaintext choice ("Stop connecting without encryption", §13.3). */
   readonly clearPlaintextChoice: (environmentId: string) => Promise<void>;
+  /** The server key a session-mode connection to this environment first reached. */
+  readonly readServerKey: (environmentId: string) => Promise<Uint8Array | undefined>;
+  /**
+   * Remembers the key of a session-mode `ready`. The first key stays: a different one is
+   * refused with `changed`, so a later answer from another key can never replace it.
+   */
+  readonly rememberServerKey: (
+    environmentId: string,
+    publicKey: Uint8Array,
+    seenAt: string,
+  ) => Promise<void>;
+  /** A local forget, when the user removes the environment from this device. */
+  readonly forgetServerKey: (environmentId: string) => Promise<void>;
+  /**
+   * The newest protocol version this environment's server last said it runs. It only saves a
+   * round trip: a client that starts too low is told so in message 2, and one that starts too
+   * high falls back and is told the same. Nothing here is trusted for security.
+   */
+  readonly readServerVersion: (environmentId: string) => Promise<number | undefined>;
+  readonly rememberServerVersion: (environmentId: string, version: number) => Promise<void>;
   readonly watchPin: (environmentId: string, onChange: () => void) => () => void;
 }
 
@@ -163,6 +187,54 @@ function pinItem(id: string): string {
 function plainItem(id: string): string {
   if (!id.length) throw new ClientTrustError("corrupt");
   return PLAIN_CHOICE_ITEM_PREFIX + id;
+}
+
+function serverKeyItem(id: string): string {
+  if (!id.length) throw new ClientTrustError("corrupt");
+  return SERVER_KEY_ITEM_PREFIX + id;
+}
+
+function serverVersionItem(id: string): string {
+  if (!id.length) throw new ClientTrustError("corrupt");
+  return SERVER_VERSION_ITEM_PREFIX + id;
+}
+
+/** An unreadable hint is no hint: the handshake finds the version out again. */
+function readServerVersionValue(raw: unknown): number | undefined {
+  if (typeof raw !== "string") return undefined;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null || !("vmax" in value)) return undefined;
+    const version = value.vmax;
+    return typeof version === "number" && Number.isSafeInteger(version) && version >= 1
+      ? version
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readServerKeyValue(raw: unknown): Uint8Array | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    if (typeof raw !== "string") throw new ClientTrustError("corrupt");
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("v" in value) ||
+      value.v !== 1 ||
+      !("s" in value) ||
+      typeof value.s !== "string"
+    ) {
+      throw new ClientTrustError("corrupt");
+    }
+    const publicKey = keyBytes(value.s);
+    checkX25519Secret(noblePrimitives.equal, publicKey);
+    return publicKey;
+  } catch {
+    throw new ClientTrustError("corrupt");
+  }
 }
 
 function readPlaintextChoiceValue(raw: unknown): PlaintextChoice | undefined {
@@ -369,6 +441,45 @@ export function createClientTrustStore(storage: ClientTrustStorage): ClientTrust
         return true;
       });
       if (removed) storage.announcePinChange(id);
+    },
+    readServerKey(id) {
+      const item = serverKeyItem(id);
+      return transact([item], "readonly", (items) => readServerKeyValue(items.get(item)));
+    },
+    async rememberServerKey(id, publicKey, seenAt) {
+      const item = serverKeyItem(id);
+      try {
+        checkX25519Secret(noblePrimitives.equal, publicKey);
+      } catch {
+        throw new ClientTrustError("corrupt");
+      }
+      if (publicKey.length !== KEY_BYTES || !seenAt.length) throw new ClientTrustError("corrupt");
+      const value = JSON.stringify({ v: 1, s: Base64Url.encode(publicKey), seenAt });
+      await transact([item], "readwrite", (items) => {
+        const current = readServerKeyValue(items.get(item));
+        if (current === undefined) items.set(item, value);
+        else if (!noblePrimitives.equal(current, publicKey)) throw new ClientTrustError("changed");
+      });
+    },
+    async forgetServerKey(id) {
+      const item = serverKeyItem(id);
+      const version = serverVersionItem(id);
+      await transact([item, version], "readwrite", (items) => {
+        if (items.get(item) !== undefined) items.delete(item);
+        if (items.get(version) !== undefined) items.delete(version);
+      });
+    },
+    readServerVersion(id) {
+      const item = serverVersionItem(id);
+      return transact([item], "readonly", (items) => readServerVersionValue(items.get(item)));
+    },
+    async rememberServerVersion(id, version) {
+      if (!Number.isSafeInteger(version) || version < 1) throw new ClientTrustError("corrupt");
+      const item = serverVersionItem(id);
+      const value = JSON.stringify({ v: 1, vmax: version });
+      await transact([item], "readwrite", (items) => {
+        if (items.get(item) !== value) items.set(item, value);
+      });
     },
     watchPin: storage.watchPin,
   };

@@ -134,7 +134,7 @@ export function TerminalSessionChat(props: {
     props.hostMessage ??
     watch.error ??
     (state?.phase === "disconnected"
-      ? (state.message ?? "Disconnected. Reconnect or return to Terminal sessions.")
+      ? (state.message ?? "Disconnected. Reconnect or return to Remote sessions.")
       : state?.phase === "connecting" || state === null
         ? (state?.message ?? "Connecting…")
         : state.message);
@@ -227,7 +227,7 @@ export function TerminalSessionChat(props: {
           (watch.error || state?.phase === "disconnected" || props.hostReady === false) ? (
             <div className="mb-2 flex gap-2">
               <Button variant="ghost" size="sm" onClick={props.onBack}>
-                Back to Terminal sessions
+                Back to Remote sessions
               </Button>
               <Button variant="ghost" size="sm" onClick={() => watch.refresh()}>
                 Reconnect

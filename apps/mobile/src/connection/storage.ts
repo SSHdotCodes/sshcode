@@ -22,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as CatalogStore from "./catalog-store";
+import { forgetEnvironmentLaunchHint } from "./launch-hint";
 
 function targetPersistenceError(
   operation:
@@ -70,11 +71,17 @@ export const layer = Layer.effectContext(
       remove: (environmentId) =>
         catalog
           .update((document) => removeConnectionFromCatalog(document, environmentId))
-          .pipe(Effect.mapError((error) => targetPersistenceError("remove-connection", error))),
+          .pipe(
+            Effect.tap(() => Effect.sync(() => forgetEnvironmentLaunchHint(environmentId))),
+            Effect.mapError((error) => targetPersistenceError("remove-connection", error)),
+          ),
       setEnabled: (environmentId, enabled) =>
         catalog
           .update((document) => setConnectionEnabledInCatalog(document, environmentId, enabled))
           .pipe(
+            Effect.tap(() =>
+              enabled ? Effect.void : Effect.sync(() => forgetEnvironmentLaunchHint(environmentId)),
+            ),
             Effect.mapError((error) => targetPersistenceError("set-connection-enabled", error)),
           ),
     });

@@ -57,6 +57,7 @@ import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { type DelegateTaskDetails } from "../mcp/delegateTaskDetails.ts";
 import { pendingTaskNeeds } from "../mcp/pendingTaskRequests.ts";
 import { resolveRuntimeMode, resolveInteractionMode } from "../mcp/delegationModes.ts";
+import * as MonitorService from "../monitors/MonitorService.ts";
 import * as Rankings from "../subagentRankings/SubagentRankings.ts";
 import * as Projects from "../project/ProjectService.ts";
 import * as Git from "../vcs/GitVcsDriver.ts";
@@ -265,6 +266,7 @@ const make = Effect.gen(function* () {
   const folders = yield* Folders.ManagedProjectFolders;
   const providers = yield* Providers.ProviderRegistry;
   const generation = yield* Generation.TextGeneration;
+  const monitors = yield* Effect.serviceOption(MonitorService.MonitorService);
   const rankings = yield* Effect.serviceOption(Rankings.SubagentRankings);
   const projects = yield* Effect.serviceOption(Projects.ProjectService);
   const git = yield* Effect.serviceOption(Git.GitVcsDriver);
@@ -604,8 +606,10 @@ const make = Effect.gen(function* () {
                   actual.worktreePath && !inScratch(actual.worktreePath) ? "worktree" : "shared",
               };
               const latest = [...projection.value.runs].sort((a, b) => b.ordinal - a.ordinal)[0];
-              // Agents end their turn while their subagents work; that is waiting, not done.
-              const busy = projection.value.subagents.some((task) => live(task.status));
+              // Work that can wake an agent keeps it waiting after the turn ends.
+              const busy =
+                projection.value.subagents.some((task) => live(task.status)) ||
+                (!settled && Option.isSome(monitors) && monitors.value.hasOpenWork(agent.threadId));
               const stop = threadAdmissions.get(agent.threadId);
               const stopped = stop?.stopApplied || (stop?.stopped && agent.status === "cancelled");
               if (settled)
@@ -1589,16 +1593,29 @@ const make = Effect.gen(function* () {
         ),
       };
     });
-    const cancelled = new Set<ThreadId>(),
-      failures: unknown[] = [];
-    for (const agent of pending) {
-      if (
-        agent.threadLink &&
-        agent.parentThreadId &&
-        selected.has(agent.parentThreadId) &&
-        run.agents.find((a) => a.threadId === agent.parentThreadId)?.threadLink
-      )
+    const cancelled = new Set<ThreadId>();
+    const stoppedRemoteBranches = new Set<ThreadId>();
+    const failures: unknown[] = [];
+    const agentsByThread = new Map(run.agents.map((agent) => [agent.threadId, agent]));
+    const remoteAncestors = (agent: WorkflowRunAgent) => {
+      const ancestors = new Set<ThreadId>();
+      let parentId = agent.threadLink ? agent.parentThreadId : null;
+      while (parentId && !ancestors.has(parentId)) {
+        const parent = agentsByThread.get(parentId);
+        if (!parent?.threadLink) break;
+        ancestors.add(parentId);
+        parentId = parent.parentThreadId;
+      }
+      return [...ancestors];
+    };
+    const ordered = pending
+      .map((agent) => ({ agent, ancestors: remoteAncestors(agent) }))
+      .sort((a, b) => a.ancestors.length - b.ancestors.length);
+    for (const { agent, ancestors } of ordered) {
+      if (ancestors.some((id) => stoppedRemoteBranches.has(id))) {
+        cancelled.add(agent.threadId);
         continue;
+      }
       // A terminal parent's own work is done, but its live descendants still stop.
       const stopped = yield* Effect.gen(function* () {
         const effectiveParent =
@@ -1639,19 +1656,6 @@ const make = Effect.gen(function* () {
           if (admission) yield* saveAdmission({ ...admission, stopApplied: true });
         }
       }
-    }
-    for (let changed = true; changed;) {
-      changed = false;
-      for (const agent of pending)
-        if (
-          agent.threadLink &&
-          agent.parentThreadId &&
-          cancelled.has(agent.parentThreadId) &&
-          !cancelled.has(agent.threadId)
-        ) {
-          cancelled.add(agent.threadId);
-          changed = true;
-        }
     }
     yield* update((s) => ({
       ...s,
@@ -1926,14 +1930,19 @@ const make = Effect.gen(function* () {
     if (operation.type === "save") yield* scheduleNaming(operation.workflow.id);
   });
 
-  yield* threads.streamDomainEvents.pipe(
+  const threadChanges = threads.streamDomainEvents.pipe(
     Stream.filter(
       (e) =>
         e.type === "run.updated" ||
         e.type === "subagent.updated" ||
         e.type === "runtime-request.updated",
     ),
-    Stream.map((e) => activeMembership.get(e.threadId)?.id),
+    Stream.map((event) => event.threadId),
+  );
+  yield* (
+    Option.isSome(monitors) ? Stream.merge(threadChanges, monitors.value.settled) : threadChanges
+  ).pipe(
+    Stream.map((threadId) => activeMembership.get(threadId)?.id),
     Stream.filter((id): id is WorkflowRunId => id !== undefined),
     // Progress bursts share one write and one canvas update.
     Stream.groupedWithin(64, "100 millis"),

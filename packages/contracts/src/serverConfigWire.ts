@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { ForwardCompatibleArray } from "./baseSchemas.ts";
+import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import {
   ServerConfig,
@@ -73,15 +74,30 @@ export const ServerConfigStreamWireEvent = Schema.Union([
   Schema.Struct({
     version: Schema.Literal(1),
     type: Schema.Literal("snapshot"),
-    config: ServerConfigWire,
+    /** Omitted only when `snapshotUnchanged: true` (client echoed a matching `knownConfigDigest`). */
+    config: Schema.optionalKey(ServerConfigWire),
+    configDigest: Schema.optionalKey(Schema.String),
+    snapshotUnchanged: Schema.optionalKey(Schema.Literal(true)),
+    environment: Schema.optionalKey(ExecutionEnvironmentDescriptor),
+    /** Fresh provider `checkedAt` timestamps on a `snapshotUnchanged` hit (heartbeat timestamps are excluded from `configDigest`). */
+    providerCheckedAt: Schema.optionalKey(
+      Schema.Record(ProviderInstanceId, ServerProvider.fields.checkedAt),
+    ),
   }),
   Schema.Struct({
     version: Schema.Literal(1),
     type: Schema.Literal("providerStatuses"),
     payload: ProviderStatusesWirePayload,
+    configDigest: Schema.optionalKey(Schema.String),
   }),
-  ServerConfigStreamKeybindingsUpdatedEvent,
-  ServerConfigStreamSettingsUpdatedEvent,
+  Schema.Struct({
+    ...ServerConfigStreamKeybindingsUpdatedEvent.fields,
+    configDigest: Schema.optionalKey(Schema.String),
+  }),
+  Schema.Struct({
+    ...ServerConfigStreamSettingsUpdatedEvent.fields,
+    configDigest: Schema.optionalKey(Schema.String),
+  }),
   ServerConfigStreamEnvironmentThemesUpdatedEvent,
   ServerConfigStreamUsageLimitSourcesUpdatedEvent,
 ]);

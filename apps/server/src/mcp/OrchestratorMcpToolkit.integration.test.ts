@@ -3416,7 +3416,7 @@ describe("orchestrator MCP toolkit", () => {
             });
             const queuedPeerSend = yield* peerSend(
               "queued",
-              "Queued result " + "🐈".repeat(2000),
+              "Queued result " + "🐈".repeat(5000),
               "queue",
             );
             expect(queuedPeerSend.delivery).toBe("queued");
@@ -3453,7 +3453,8 @@ describe("orchestrator MCP toolkit", () => {
             const queuedReply = reports.find((m) => m.notification?.outcome === "completed")!.text;
             expect(queuedReply).toContain("Claude completed: Queued result 🐈");
             expect(queuedReply).not.toContain("\uFFFD");
-            expect(Buffer.byteLength(queuedReply)).toBeLessThanOrEqual(6144);
+            expect(queuedReply).toContain("report bytes omitted");
+            expect(Buffer.byteLength(queuedReply)).toBeLessThanOrEqual(16_384);
             // A later unrelated run on the same target has no sender to wake.
             const unrelated = yield* orchestrator.dispatch({
               type: "message.dispatch",

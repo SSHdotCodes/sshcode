@@ -287,7 +287,8 @@ const FAMILY_ID_TOKEN: Readonly<Record<string, string>> = { codex: "gpt" };
 
 /** Which harness each family runs best in, best first (Harness Leaderboard, Nov 2026). */
 const PREFERRED_HARNESSES: Readonly<Record<string, ReadonlyArray<string>>> = {
-  glm: ["pi", "kimi", "hermes"],
+  // Mistral hosts some GLM models on the API allowance its plan includes, so those start there.
+  glm: ["mistral", "pi", "kimi", "hermes"],
   deepseek: ["hermes", "pi"],
   flint: ["kimi", "hermes", "pi"],
   claude: ["claude"],
@@ -1018,6 +1019,8 @@ export function defaultModelRoute<T extends ModelRouteSource>(
       | ((
           route: ModelRoute<T>,
           candidates: ReadonlyArray<ModelRoute<T>>,
+          allRoutes?: ReadonlyArray<ModelRoute<T>>,
+          preferredInstanceId?: string | null | undefined,
         ) => ModelRoute<T> | null | undefined)
       | undefined;
   } = {},
@@ -1025,7 +1028,9 @@ export function defaultModelRoute<T extends ModelRouteSource>(
   const available = model.routes.filter((route) => input.isAvailable?.(route) ?? true);
   const candidates = available.length > 0 ? available : model.routes;
   const onAccount = (route: ModelRoute<T> | null | undefined) =>
-    route ? (input.account?.(route, candidates) ?? route) : (route ?? null);
+    route
+      ? (input.account?.(route, candidates, model.routes, input.lastUsed?.instanceId) ?? route)
+      : (route ?? null);
   const ranked = (routes: ReadonlyArray<ModelRoute<T>>) => {
     for (const harness of PREFERRED_HARNESSES[model.family] ?? []) {
       const match = routes.find((route) => HARNESS_MATCHERS[harness]?.(route.source));

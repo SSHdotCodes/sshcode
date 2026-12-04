@@ -1,9 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  connectionEncryptionText,
+  presentConnectionState,
+} from "@t3tools/client-runtime/connection";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
-import { View } from "react-native";
+import { Alert, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { environmentCatalog } from "../../connection/catalog";
@@ -22,6 +26,14 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
   const discovery = useAtomValue(relayEnvironmentDiscovery.stateValueAtom);
   const retry = useAtomCommand(environmentCatalog.retryNow, "connection retry");
   const refreshRelay = useAtomCommand(relayEnvironmentDiscovery.refresh, "relay status refresh");
+  const connectUnencrypted = useAtomCommand(
+    environmentCatalog.connectWithoutEncryption,
+    "connect without encryption",
+  );
+  const encryptAgain = useAtomCommand(
+    environmentCatalog.stopConnectingWithoutEncryption,
+    "use encryption again",
+  );
   const state = Option.getOrElse(AsyncResult.value(stateResult), () => AVAILABLE_CONNECTION_STATE);
   const discovered = discovery.environments.get(environmentId);
   const relayStatus =
@@ -33,6 +45,8 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
     : null;
   if (entry === undefined) return null;
   const details = connectionDetailsPresentation({ entry, state });
+  const presented = presentConnectionState(state);
+  const encryption = connectionEncryptionText(presented);
   return (
     <>
       <SettingsSection title="Connection details">
@@ -46,7 +60,42 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
               Next retry: {formatSettingsStatusDate(details.retryAt)}
             </Text>
           )}
+          {encryption === null ? null : (
+            <Text className="text-sm text-foreground-muted">
+              {presented.encryption === "none-chosen"
+                ? "Not encrypted, by your choice"
+                : encryption}
+            </Text>
+          )}
         </View>
+        {presented.plaintextOffer ? (
+          <SettingsActionRow
+            icon={{ ios: "lock.open", android: "lock" }}
+            label="Connect without encryption"
+            tone="danger"
+            onPress={() =>
+              Alert.alert(
+                "Connect without encryption?",
+                "The encrypted connection didn't work. Without it, the T3 Connect relay can read this connection until you turn encryption back on.",
+                [
+                  { text: "Cancel", style: "cancel" },
+                  {
+                    text: "Connect",
+                    style: "destructive",
+                    onPress: () => void connectUnencrypted(environmentId),
+                  },
+                ],
+              )
+            }
+          />
+        ) : null}
+        {presented.encryption === "none-chosen" ? (
+          <SettingsActionRow
+            icon={{ ios: "lock", android: "lock" }}
+            label="Use encryption again"
+            onPress={() => void encryptAgain(environmentId)}
+          />
+        ) : null}
       </SettingsSection>
       {doctor === null ? null : (
         <SettingsSection title="Connection doctor">

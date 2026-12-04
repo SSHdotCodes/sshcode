@@ -1,9 +1,17 @@
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ProviderInstanceId } from "@t3tools/contracts";
+import {
+  CommandId,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 
 import * as E2eDeviceStore from "../e2e/E2eDeviceStore.ts";
 import * as ProviderAdapters from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -101,4 +109,142 @@ it.effect("editing the prompt keeps the provider account the user pinned", () =>
       accountPinned: true,
     });
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "filters restricted list_scheduled_tasks once per call without per-row getThreadShell lookups",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("project-sched-perf");
+      const leftId = ThreadId.make("thread:sched-left");
+      const rightId = ThreadId.make("thread:sched-right");
+      const childId = ThreadId.make("thread:sched-left-child");
+      const grandId = ThreadId.make("thread:sched-left-grand");
+      const linkId = CommandId.make("link:sched-perf");
+
+      const left: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(leftId),
+        projectId,
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const right: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(rightId),
+        projectId,
+        threadLink: { id: linkId, memberIds: [leftId, rightId], anchorThreadId: leftId },
+      };
+      const child: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(childId),
+        projectId,
+        lineage: { rootThreadId: leftId, parentThreadId: leftId, relationshipToParent: "subagent" },
+      };
+      const grand: OrchestrationV2ThreadShell = {
+        ...liveThreadShell(grandId),
+        projectId,
+        lineage: {
+          rootThreadId: leftId,
+          parentThreadId: childId,
+          relationshipToParent: "subagent",
+        },
+      };
+      const outsiders = Array.from({ length: 20 }, (_, i) => ({
+        ...liveThreadShell(ThreadId.make(`thread:sched-outsider-${i}`)),
+        projectId,
+      }));
+      const shells = new Map<ThreadId, OrchestrationV2ThreadShell>(
+        [left, right, child, grand, ...outsiders].map((s) => [s.id, s]),
+      );
+
+      const schedules = yield* Schedules.ScheduledTaskService;
+      const upsertFor = (title: string, threadId: ThreadId | null) =>
+        schedules
+          .upsert({
+            title,
+            prompt: title,
+            projectId,
+            ...(threadId === null ? {} : { threadId }),
+            schedule: { type: "interval", everyMs: 60_000 },
+            enabled: true,
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          })
+          .pipe(Effect.map(({ task }) => task.id));
+
+      const ownId = yield* upsertFor("own", leftId);
+      const childTaskId = yield* upsertFor("child", childId);
+      const grandTaskId = yield* upsertFor("grand", grandId);
+      yield* upsertFor("peer", rightId);
+      yield* upsertFor("unbound", null);
+      for (const outsider of outsiders) {
+        yield* upsertFor(`outsider:${outsider.id}`, outsider.id);
+      }
+
+      let shellReads = 0;
+      let snapshotReads = 0;
+      const threads = Layer.mock(Threads.ThreadManagementService)({
+        getThreadRecords: (id) => {
+          const shell = shells.get(id);
+          if (!shell) return Effect.die(`missing shell ${id}`);
+          const projection = idleThreadProjection(shell);
+          return Effect.succeed({
+            ...projection,
+            thread: {
+              ...projection.thread,
+              ...(shell.threadLink === undefined ? {} : { threadLink: shell.threadLink }),
+              ...(shell.threadLinks === undefined ? {} : { threadLinks: shell.threadLinks }),
+            },
+          } as never);
+        },
+        getThreadShell: (id) =>
+          Effect.sync(() => {
+            shellReads += 1;
+            return shells.get(id) ?? null;
+          }),
+        mayHaveThreadLink: () => Effect.succeed(true),
+        getShellSnapshot: (options) =>
+          Effect.sync(() => {
+            snapshotReads += 1;
+            const rootId = options?.subagentFamilyOf
+              ? shells.get(options.subagentFamilyOf)?.lineage.rootThreadId
+              : undefined;
+            const matching = Array.from(shells.values()).filter(
+              (s) =>
+                s.lineage.relationshipToParent === "subagent" &&
+                (rootId === undefined || s.lineage.rootThreadId === rootId),
+            );
+            return {
+              schemaVersion: 1,
+              snapshotSequence: 1,
+              threads: matching,
+              archivedThreads: [],
+            };
+          }),
+      });
+
+      const callerScope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("schedule-perf-test"),
+        requestNamespace: "session:sched-left",
+        thread: {
+          threadId: leftId,
+          providerSessionId: "ps:sched-left",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+
+      const result = yield* Mcp.OrchestratorMcpService.pipe(
+        Effect.flatMap((mcp) => mcp.listScheduledTasks(callerScope, { projectId })),
+        Effect.provide(Mcp.layer.pipe(Layer.provide(threads))),
+      );
+
+      expect(result.tasks.map((t) => t.scheduledTaskId).toSorted()).toEqual(
+        [ownId, childTaskId, grandTaskId].toSorted(),
+      );
+      // 0 per-row getThreadShell lookups for the 25 tasks.
+      expect(shellReads).toBe(0);
+      expect(snapshotReads).toBe(1);
+    }).pipe(Effect.provide(layer)),
 );

@@ -90,6 +90,38 @@ describe("RPC authorization scopes", () => {
         AuthOrchestrationOperateScope,
       ]);
   });
+  it("requires access:write on both client and server when paste-invite asks to turn remoteLinks on", () => {
+    for (const required of [clientRpcRequiredScopes, RpcAuthorization.requiredScopesForRpcCall]) {
+      expect(
+        required(WS_METHODS.threadLinksRemote, { action: "paste-invite", enableRemoteLinks: true }),
+      ).toEqual([
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+        AuthFilesystemReadScope,
+        AuthAccessWriteScope,
+      ]);
+      expect(
+        required(WS_METHODS.threadLinksRemote, {
+          action: "paste-invite",
+          folderWrite: true,
+          enableRemoteLinks: true,
+        }),
+      ).toEqual([
+        AuthOrchestrationOperateScope,
+        AuthSettingsWriteScope,
+        AuthFilesystemReadScope,
+        AuthFilesystemWriteScope,
+        AuthAccessWriteScope,
+      ]);
+      // Other actions do not gain access:write from an ignored field.
+      expect(
+        required(WS_METHODS.threadLinksRemote, {
+          action: "create-invite",
+          enableRemoteLinks: true,
+        }),
+      ).toEqual([AuthOrchestrationOperateScope, AuthSettingsWriteScope, AuthFilesystemReadScope]);
+    }
+  });
   it("requires owner settings access to record Auto model feedback", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.serverRecordAutoModelFeedback)).toBe(
       AuthSettingsWriteScope,

@@ -8,9 +8,17 @@
  * rule from memory on every check (no database read), and record what they
  * issue before returning it, so enforcement never depends on deleting rows.
  *
- * Dark: the rule is active only while the `e2eSocket` server setting is on
- * (read once at start, like the socket route). Off, `current()` is always
- * `off` and nothing is recorded.
+ * The rule follows the owner's require mode and nothing else. With require
+ * mode off it refuses nothing, also when the device store cannot be read: the
+ * encrypted socket is served to every install, and a damaged key file must not
+ * lock an owner who never asked for require mode out of their own server. A
+ * locked store refuses logins only where require mode was on
+ * (`StoreState.requireWasOn`), or where the `e2eSocket` setting is `true`,
+ * the owner's explicit strict form.
+ *
+ * `e2eSocket: false` (read once at start; the socket route reads the same
+ * switch) turns the rule off with the socket: `current()` is always `off` and
+ * nothing is recorded.
  */
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -50,8 +58,9 @@ const LOCKED: RequirePolicy = {
 
 const epoch = (iso: string) => DateTime.toEpochMillis(DateTime.makeUnsafe(iso));
 
-export const policyOf = (state: Devices.StoreState): RequirePolicy => {
-  if (state.status === "locked") return LOCKED;
+/** `strict`: unreadable keys refuse logins even when require mode is not known to have been on. */
+export const policyOf = (state: Devices.StoreState, strict = false): RequirePolicy => {
+  if (state.status === "locked") return strict || state.requireWasOn ? LOCKED : OFF;
   const doc = state.document;
   if (!doc.require) return OFF;
   return {
@@ -125,7 +134,7 @@ export class E2eRequire extends Context.Service<
   }
 >()("t3/e2e/E2eRequire") {}
 
-export const make = (active: boolean) =>
+export const make = (active: boolean, strict = false) =>
   Effect.gen(function* () {
     const store = yield* Devices.E2eDeviceStore;
     let last: { readonly key: object; readonly policy: RequirePolicy } | undefined;
@@ -135,7 +144,7 @@ export const make = (active: boolean) =>
       const state = Effect.runSync(store.state);
       // Each committed write makes a new document, so the policy is rebuilt once per write.
       const key = state.status === "locked" ? state : state.document;
-      if (last?.key !== key) last = { key, policy: policyOf(state) };
+      if (last?.key !== key) last = { key, policy: policyOf(state, strict) };
       return last.policy;
     };
     return E2eRequire.of({
@@ -147,21 +156,53 @@ export const make = (active: boolean) =>
     });
   });
 
-/** Same reading as the socket route's `e2eSocketEnabled` (not imported: it would cycle). */
-const e2eSocketEnabled = Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
+/**
+ * Whether this start serves the encrypted socket and applies the require rule.
+ * On unless the `e2eSocket` setting is `false`, so the two can never disagree.
+ * Unreadable settings count as on, which is the default.
+ */
+export const e2eSocketEnabled = Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
+  settings.getSettings.pipe(
+    Effect.map((current) => current.e2eSocket !== false),
+    Effect.orElseSucceed(() => true),
+  ),
+);
+
+/**
+ * The owner wrote `e2eSocket: true`: unreadable keys refuse every login, as they did when the
+ * socket was opt-in. Absent, and when the settings cannot be read, it is not: only what the
+ * owner chose may lock them out.
+ */
+export const e2eRequireStrict = Effect.flatMap(ServerSettings.ServerSettingsService, (settings) =>
   settings.getSettings.pipe(
     Effect.map((current) => current.e2eSocket === true),
     Effect.orElseSucceed(() => false),
   ),
 );
 
-/** Active only while the `e2eSocket` setting is on at start. */
-export const layer = Layer.effect(
-  E2eRequire,
-  Effect.flatMap(e2eSocketEnabled, (active) => make(active)),
+/**
+ * Marks a descriptor on its way to a client with `e2eSession` while the socket is served, which
+ * is how a client learns its login can ride the encrypted socket (`E2eSessionLogin`). Off, the
+ * descriptor is returned untouched, as an older server sends it.
+ */
+export const sessionCapability = Effect.map(
+  e2eSocketEnabled,
+  (enabled) =>
+    <D extends { readonly capabilities: object }>(descriptor: D): D =>
+      enabled
+        ? { ...descriptor, capabilities: { ...descriptor.capabilities, e2eSession: true } }
+        : descriptor,
 );
 
-/** Tests: always active. */
+/** Active unless the `e2eSocket` setting is `false` at start; strict only when it is `true`. */
+export const layer = Layer.effect(
+  E2eRequire,
+  Effect.flatMap(Effect.all([e2eSocketEnabled, e2eRequireStrict]), ([active, strict]) =>
+    make(active, strict),
+  ),
+);
+
+/** Tests: always active, with the default (not strict) reading of unreadable keys. */
 export const layerActive = Layer.effect(E2eRequire, make(true));
 
 /** Read the rule where `E2eRequire` may be absent (tests, CLI processes): absent is off. */

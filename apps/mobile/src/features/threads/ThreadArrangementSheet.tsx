@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { useWithoutBotThreads } from "../bots/state";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomValue } from "@effect/atom-react";
@@ -472,10 +473,10 @@ export function ThreadArrangementSheet(props: { onClose: () => void }) {
                     {thread ? (
                       <>
                         <Text numberOfLines={2} className="flex-1 text-base">
-                          {thread.title}
+                          {displayThreadTitle(thread.title)}
                         </Text>
                         <DragHandle
-                          title={thread.title}
+                          title={displayThreadTitle(thread.title)}
                           disabled={
                             dropBusy ||
                             pendingOrder !== null ||

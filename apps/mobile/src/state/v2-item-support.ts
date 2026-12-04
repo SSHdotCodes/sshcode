@@ -17,12 +17,22 @@ interface ItemSupportTarget {
   readonly itemId: TurnItemId;
 }
 
+const EMPTY_V2_ITEM_SUPPORT_ATOM = Atom.make<V2ItemSupport>(EMPTY_V2_ITEM_SUPPORT).pipe(
+  Atom.withLabel("mobile-v2-item-support:empty"),
+);
+
 function supportKey(target: ItemSupportTarget): string {
-  return JSON.stringify(target);
+  return `${target.environmentId}\0${target.threadId}\0${target.itemId}`;
 }
 
 function parseSupportKey(key: string): ItemSupportTarget {
-  return JSON.parse(key) as ItemSupportTarget;
+  const first = key.indexOf("\0");
+  const second = key.indexOf("\0", first + 1);
+  return {
+    environmentId: key.slice(0, first) as EnvironmentId,
+    threadId: key.slice(first + 1, second) as ThreadId,
+    itemId: key.slice(second + 1) as TurnItemId,
+  };
 }
 
 const itemSupportAtomFamily = Atom.family((key: string) => {
@@ -39,18 +49,22 @@ const itemSupportAtomFamily = Atom.family((key: string) => {
   }).pipe(Atom.withLabel(`mobile-v2-item-support:${key}`));
 });
 
-export function useV2ItemSupport(target: {
-  readonly environmentId: EnvironmentId;
-  readonly sourceThreadId: ThreadId;
-  readonly sourceItemId: TurnItemId;
-}): V2ItemSupport {
+export function useV2ItemSupport(
+  target: {
+    readonly environmentId: EnvironmentId;
+    readonly sourceThreadId: ThreadId;
+    readonly sourceItemId: TurnItemId;
+  } | null,
+): V2ItemSupport {
   return useAtomValue(
-    itemSupportAtomFamily(
-      supportKey({
-        environmentId: target.environmentId,
-        threadId: target.sourceThreadId,
-        itemId: target.sourceItemId,
-      }),
-    ),
+    target === null
+      ? EMPTY_V2_ITEM_SUPPORT_ATOM
+      : itemSupportAtomFamily(
+          supportKey({
+            environmentId: target.environmentId,
+            threadId: target.sourceThreadId,
+            itemId: target.sourceItemId,
+          }),
+        ),
   );
 }

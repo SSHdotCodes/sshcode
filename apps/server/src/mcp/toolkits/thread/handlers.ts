@@ -13,16 +13,19 @@ import { modelSelectionCommandType } from "@t3tools/shared/model";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  allowedThreadIdsForCaller,
+  callerThreadAccess,
   dispatchFailure,
   linkOwner,
-  peerSideOf,
   refuseLinkedPeerTask,
+  refuseRestrictedCaller,
+  refuseScheduledTaskOutsideTree,
   newCommandId,
   readCaller,
   readThread,
+  LINKED_CREATE_THREAD_DENIED,
   unavailable,
 } from "../../threadAccess.ts";
-import { linksOf } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -155,13 +158,16 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const scheduler = yield* ScheduledTasks.ScheduledTaskService;
       const { tasks } = yield* scheduler.list().pipe(Effect.mapError(unavailable));
       const existing = tasks.find((task) => task.id === input.taskId);
+      const { caller, threads } = yield* check;
+      if (existing !== undefined) {
+        yield* refuseLinkedPeerTask(threads, caller, existing.threadId);
+      }
+      yield* refuseScheduledTaskOutsideTree(threads, caller, existing?.threadId ?? null);
       if (existing === undefined)
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: "The scheduled task was not found.",
         });
-      const { caller, threads } = yield* check;
-      yield* refuseLinkedPeerTask(threads, caller, existing.threadId);
       const { task } = yield* scheduler
         .runNow({ id: input.taskId })
         .pipe(Effect.mapError(unavailable));
@@ -190,16 +196,20 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         projectId === undefined
           ? result.matches
           : result.matches.filter((match) => match.projectId === projectId);
-      // A linked chat's subagents get nothing from the other side of its link.
-      const owner =
-        caller === undefined || linksOf(caller).length > 0
-          ? undefined
-          : yield* linkOwner(threads, caller);
-      if (owner === undefined) return { ...result, matches: inProject };
-      const sides = yield* Effect.forEach(inProject, (match) =>
-        peerSideOf(threads, owner, match.threadId),
-      );
-      return { ...result, matches: inProject.filter((_, index) => sides[index] === undefined) };
+      // A linked chat (and its bound descendants) only sees matches in its own tree
+      // (plus a directly linked chat's own local link peers); unshared chats see all matches.
+      const access = yield* callerThreadAccess(threads, caller);
+      if (!access.restricted || inProject.length === 0) return { ...result, matches: inProject };
+      const allowedIds = yield* allowedThreadIdsForCaller(threads, access, caller, {
+        includeLocalLinkPeers: true,
+      });
+      return {
+        ...result,
+        matches:
+          allowedIds === null
+            ? inProject
+            : inProject.filter((match) => allowedIds.has(match.threadId)),
+      };
     }),
   ),
   t3_thread_transfer: McpToolAccess.either(
@@ -224,7 +234,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       (input) =>
         Effect.gen(function* () {
           const sourcePoint = input.sourcePoint ?? { type: "latest_stable" as const };
-          const { threads, projection } = yield* readThread(input.threadId);
+          const { threads, projection, caller } = yield* readThread(input.threadId);
           const commandId = yield* newCommandId();
           if (input.action === "merge_back") {
             const targetReference = yield* required(input.targetThreadId, "targetThreadId");
@@ -243,6 +253,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               .pipe(Effect.mapError(dispatchFailure));
             return { sequence: result.sequence, targetThreadId };
           }
+          yield* refuseRestrictedCaller(threads, caller, LINKED_CREATE_THREAD_DENIED);
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const result = yield* threads
             .dispatch({

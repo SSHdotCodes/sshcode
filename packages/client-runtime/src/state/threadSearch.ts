@@ -10,6 +10,7 @@ import {
 import {
   compareThreadSearchOrder,
   makeThreadSearchContextMatcher,
+  makeThreadSearchTitleStrength,
   threadSearchFolderName,
 } from "@t3tools/shared/threadSearch";
 import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
@@ -139,13 +140,21 @@ export function mergeThreadSearchResults<T, R>(input: {
   readonly threads: ReadonlyArray<T>;
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly keyOf: (thread: T) => string;
+  readonly titleOf: (thread: T) => string;
   readonly activityAt: (thread: T) => string | null;
   readonly contextTerms: (thread: T) => ReadonlyArray<string>;
   readonly fromMatch: (match: EnvironmentThreadSearchMatch) => R;
 }): Array<T | R> {
   const matchesContext = makeThreadSearchContextMatcher(input.query);
+  const titleStrength = makeThreadSearchTitleStrength(input.query);
   const matches = new Map(input.matches.map((match) => [threadSearchMatchKey(match), match]));
-  const rows: Array<{ row: T | R; key: string; about: boolean; activityAt: string | null }> = [];
+  const rows: Array<{
+    row: T | R;
+    key: string;
+    about: boolean;
+    matchStrength: number;
+    activityAt: string | null;
+  }> = [];
   for (const thread of input.threads) {
     const key = input.keyOf(thread);
     const match = matches.get(key);
@@ -154,15 +163,23 @@ export function mergeThreadSearchResults<T, R>(input: {
       input.contextTerms(thread).some(matchesContext) ||
       (match !== undefined && isThreadSearchMatchAbout(match));
     if (about || match)
-      rows.push({ row: thread, key, about, activityAt: input.activityAt(thread) });
+      rows.push({
+        row: thread,
+        key,
+        about,
+        matchStrength:
+          match?.matchStrength ?? (about ? 1 + titleStrength(input.titleOf(thread)) : 0),
+        activityAt: input.activityAt(thread),
+      });
   }
   for (const [key, match] of matches) {
+    const about =
+      isThreadSearchMatchAbout(match) || (match.title !== undefined && matchesContext(match.title));
     rows.push({
       row: input.fromMatch(match),
       key,
-      about:
-        isThreadSearchMatchAbout(match) ||
-        (match.title !== undefined && matchesContext(match.title)),
+      about,
+      matchStrength: match.matchStrength ?? (about ? 1 + titleStrength(match.title ?? "") : 0),
       activityAt: match.activityAt ?? match.messageCreatedAt,
     });
   }
@@ -237,10 +254,12 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
           compareThreadSearchOrder(
             {
               about: isThreadSearchMatchAbout(left),
+              matchStrength: left.matchStrength,
               activityAt: left.activityAt ?? left.messageCreatedAt,
             },
             {
               about: isThreadSearchMatchAbout(right),
+              matchStrength: right.matchStrength,
               activityAt: right.activityAt ?? right.messageCreatedAt,
             },
           ) || threadSearchMatchKey(left).localeCompare(threadSearchMatchKey(right)),

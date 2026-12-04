@@ -791,6 +791,7 @@ describe("resolveNewChatModelSelection across the user's accounts", () => {
     continuation: { groupKey: "claude:home:/synthetic/.claude" },
     enabled: true,
     installed: true,
+    status: "ready",
     auth: { status: "authenticated" },
     models: [
       { slug: "fable", name: "Fable", isDefault: true, capabilities: effort },
@@ -909,7 +910,7 @@ describe("resolveNewChatModelSelection across the user's accounts", () => {
   });
 
   it("leaves out accounts the chat could not start the model on", () => {
-    const third = ProviderInstanceId.make("claudeAgent_ultra3");
+    const third = ProviderInstanceId.make("claudeAgent_extra");
     const three = [...providers, account(third, 40)] as unknown as ReadonlyArray<ServerProvider>;
     const resolve = (accepts: (provider: ServerProvider, model: string) => boolean) =>
       resolveNewChatModelSelection({

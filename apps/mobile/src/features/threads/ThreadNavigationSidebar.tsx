@@ -248,7 +248,7 @@ function ThreadNavigationSidebarPane(
         threads: threads.filter((thread) => thread.archivedAt === null),
         searchQuery: props.searchQuery,
         searchContextOf,
-        matchedThreadKeys: threadSearchMatchByKey,
+        matches: threadSearchMatchByKey,
         settlementEnvironmentIds,
         snoozeEnvironmentIds,
         queuedThreadKeys,
@@ -574,7 +574,7 @@ function ThreadNavigationSidebarPane(
               ? threadSearch.isPending
                 ? "Searching chat messages…"
                 : threadSearch.failed
-                  ? "Couldn't search thread messages"
+                  ? "Couldn't search messages"
                   : "No matching chats"
               : "No chats yet"}
       </Text>

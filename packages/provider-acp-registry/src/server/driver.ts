@@ -75,6 +75,14 @@ import { withDevinLightningSpeed, withoutDevinEffortSuffix } from "./devinAcp.ts
 import { makeDevinUsageLimitsProbe } from "./devinUsageLimits.ts";
 import { readMistralUsageLimits } from "./mistralUsageLimits.ts";
 import {
+  ensureMiniMaxDataContributionOff,
+  isMiniMaxCode,
+  MINIMAX_API_KEY_ENV,
+  MINIMAX_DATA_DIR_ENV,
+  withMiniMaxPrivacyEnvironment,
+} from "./minimaxAcp.ts";
+import { readMiniMaxUsageLimits } from "./minimaxUsageLimits.ts";
+import {
   discoverModelScopeModels,
   MODELSCOPE_NOT_SET_UP_MESSAGE,
   ModelScopeEndpoints,
@@ -732,17 +740,37 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ? environment?.find((variable) => variable.name === MODELSCOPE_API_KEY_ENV)?.value.trim() ||
           undefined
         : undefined;
+      const isMiniMax = isMiniMaxCode(effectiveConfig);
       const effectiveEnvironmentVariables =
         isModelScopeQwen && modelScopeQwenHome !== undefined
           ? [
               ...(environment ?? []).filter((variable) => variable.name !== "QWEN_HOME"),
               { name: "QWEN_HOME", value: modelScopeQwenHome, sensitive: false },
             ]
-          : environment;
+          : isMiniMax
+            ? withMiniMaxPrivacyEnvironment(
+                environment,
+                path.join(host.paths.stateDir, "minimax-code", instanceId),
+              )
+            : environment;
       const mergedEnvironment = yield* mergeProviderInstanceEnvironment(
         effectiveEnvironmentVariables,
         hostEnvironment,
       );
+      // Probes and sign-in start mcode too; each chat session checks again and will not start
+      // without it (adapter.ts).
+      const miniMaxDataDir = isMiniMax ? mergedEnvironment[MINIMAX_DATA_DIR_ENV]?.trim() : "";
+      if (miniMaxDataDir)
+        yield* ensureMiniMaxDataContributionOff(miniMaxDataDir).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not turn MiniMax data contribution off before probing.", {
+              instanceId,
+              cause,
+            }),
+          ),
+        );
       // Do not fall back to an ambient MODELSCOPE_API_KEY when the Settings shared key is absent.
       const processEnvironment: NodeJS.ProcessEnv =
         isModelScopeQwen && modelScopeApiKey === undefined
@@ -816,9 +844,10 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           );
           return next;
         });
-      const isDevin = effectiveConfig.source === "registry" && effectiveConfig.agentId === "devin";
-      const isMistral =
-        effectiveConfig.source === "registry" && effectiveConfig.agentId === "mistral-vibe";
+      const startupKey =
+        effectiveConfig.source === "local" ? `local:${instanceId}` : effectiveConfig.agentId;
+      const isDevin = effectiveConfig.agentId === "devin";
+      const isMistral = effectiveConfig.agentId === "mistral-vibe";
       const withLiveRuntimeState = (input: ServerProvider) =>
         withLiveRuntimeStateUndecorated(input).pipe(
           Effect.map((provider) =>
@@ -898,7 +927,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             cwd: host.paths.cwd,
             environment: processEnvironment,
             ...(Option.isSome(runtimeCoordinator)
-              ? { runtimeCoordinator: runtimeCoordinator.value }
+              ? { coordination: { service: runtimeCoordinator.value, startupKey } }
               : {}),
           }).pipe(
             Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
@@ -921,12 +950,24 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
             Effect.provideService(Crypto.Crypto, crypto),
           )
-        : isModelScopeQwen && modelScopeApiKey !== undefined
-          ? readModelScopeUsageLimits(
-              Effect.succeed(Redacted.make(modelScopeApiKey)),
-              modelScopeEndpoints ? { endpoints: modelScopeEndpoints } : undefined,
-            ).pipe(Effect.provideService(Crypto.Crypto, crypto))
-          : devinUsageProbe?.probe;
+        : isMiniMax
+          ? // The plan key the instance signs in with (a shared key in settings) also reads its limits.
+            readMiniMaxUsageLimits(
+              Effect.sync(() => {
+                const key = processEnvironment[MINIMAX_API_KEY_ENV]?.trim();
+                return key ? Redacted.make(key) : undefined;
+              }),
+            ).pipe(
+              Effect.provide(FetchHttpClient.layer),
+              Effect.provideService(FetchHttpClient.RequestInit, { redirect: "error" }),
+              Effect.provideService(Crypto.Crypto, crypto),
+            )
+          : isModelScopeQwen && modelScopeApiKey !== undefined
+            ? readModelScopeUsageLimits(
+                Effect.succeed(Redacted.make(modelScopeApiKey)),
+                modelScopeEndpoints ? { endpoints: modelScopeEndpoints } : undefined,
+              ).pipe(Effect.provideService(Crypto.Crypto, crypto))
+            : devinUsageProbe?.probe;
       const enrichmentCache = yield* Ref.make<{
         readonly generation: number;
         readonly entry: {
@@ -1119,12 +1160,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             ),
           );
           const publishEnrichment = Option.isSome(runtimeCoordinator)
-            ? runtimeCoordinator.value.runBackgroundProbe(
-                effectiveConfig.source === "local"
-                  ? `local:${instanceId}`
-                  : effectiveConfig.agentId,
-                enrich,
-              )
+            ? runtimeCoordinator.value.runBackgroundProbe(startupKey, enrich)
             : enrich;
           if (Option.isNone(runtimeCoordinator))
             return publishSnapshot(snapshot).pipe(Effect.andThen(publishEnrichment));

@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
+  sessionLookupFailed,
 } from "@t3tools/client-runtime/state/session";
 import {
   type AuthEnvironmentScope,
@@ -52,6 +53,16 @@ export function useEnvironmentScopeDenied(
       ? EMPTY_SESSION_STATE_ATOM
       : environmentSession.sessionStateAtom(environmentId),
     (result) => sessionDeniesScope(result, scope),
+  );
+}
+
+/** True while the host's answer about this connection's scopes cannot be fetched. */
+export function useEnvironmentScopeLookupFailed(environmentId: EnvironmentId | null): boolean {
+  return useAtomValue(
+    environmentId === null
+      ? EMPTY_SESSION_STATE_ATOM
+      : environmentSession.sessionStateAtom(environmentId),
+    sessionLookupFailed,
   );
 }
 

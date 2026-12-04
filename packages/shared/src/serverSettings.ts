@@ -466,9 +466,6 @@ function translateLegacyProjectOverridePatch(
   } as ServerSettingsPatch;
 }
 
-/** The most chats whose closed account tip is remembered, newest kept. */
-const ACCOUNT_TIP_DISMISSED_CAP = 2_000;
-
 export function applyServerSettingsPatch(
   current: ServerSettings,
   rawPatch: ServerSettingsPatch,
@@ -650,9 +647,7 @@ export function applyServerSettingsPatch(
               ...(accountTipDismissedThreads ?? []),
               ...(dismissAccountTipForThread === undefined ? [] : [dismissAccountTipForThread]),
             ]),
-            // A tip shows only on a chat nearly out of its limit, so this is far more chats
-            // than will ever close one; the cap keeps the settings file bounded all the same.
-          ].slice(-ACCOUNT_TIP_DISMISSED_CAP),
+          ],
         }),
     favorites,
     providerModelPreferences: nextModelPreferences,

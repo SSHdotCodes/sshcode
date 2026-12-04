@@ -18,6 +18,7 @@ import {
   type DraftThreadState,
   useComposerDraftStore,
 } from "../composerDraftStore";
+import { useComposerHandleContext } from "../composerHandleContext";
 import { newDraftId, newThreadId } from "../lib/utils";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import {
@@ -95,6 +96,7 @@ export function useNewThreadHandler() {
   const environmentServerConfigs = useAtomValue(environmentServerConfigsAtom);
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const router = useRouter();
+  const composerRef = useComposerHandleContext();
   const getCurrentRouteTarget = useCallback(() => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
     return resolveThreadRouteTarget(currentRouteParams);
@@ -394,6 +396,8 @@ export function useNewThreadHandler() {
             routeTargetAfterWrites?.kind === "draft" &&
             routeTargetAfterWrites.draftId === emptyStoredDraftThread.draftId
           ) {
+            // Reusing the visible draft skips the navigation that normally focuses its editor.
+            composerRef?.current?.focusAtEnd();
             return opened;
           }
           await router.navigate({
@@ -430,6 +434,7 @@ export function useNewThreadHandler() {
           interactionMode: latestActiveDraftThread.interactionMode,
           ...pickExplicitWorkspaceOptions(options),
         });
+        composerRef?.current?.focusAtEnd();
         return Promise.resolve({
           draftId: currentRouteTarget.draftId,
           threadId: latestActiveDraftThread.threadId,
@@ -510,7 +515,7 @@ export function useNewThreadHandler() {
         return { draftId, threadId };
       })();
     },
-    [environmentServerConfigs, getCurrentRouteTarget, projectGroupingSettings, router],
+    [composerRef, environmentServerConfigs, getCurrentRouteTarget, projectGroupingSettings, router],
   );
 }
 
@@ -543,14 +548,21 @@ export function useHandleNewThread() {
       ],
     });
   }, [projectOrder, projects]);
+  const firstProjectEnvironmentId = orderedProjects[0]?.environmentId ?? null;
+  const firstProjectId = orderedProjects[0]?.id ?? null;
+  const defaultProjectRef = useMemo(
+    () =>
+      firstProjectEnvironmentId && firstProjectId
+        ? scopeProjectRef(firstProjectEnvironmentId, firstProjectId)
+        : null,
+    [firstProjectEnvironmentId, firstProjectId],
+  );
   const handleNewThread = useNewThreadHandler();
 
   return {
     activeDraftThread,
     activeThread,
-    defaultProjectRef: orderedProjects[0]
-      ? scopeProjectRef(orderedProjects[0].environmentId, orderedProjects[0].id)
-      : null,
+    defaultProjectRef,
     handleNewThread,
     routeDraftId,
     routeThreadRef,

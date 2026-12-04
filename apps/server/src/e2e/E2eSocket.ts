@@ -8,6 +8,12 @@
  * SESSION (context, `ready`) → OPEN → CLOSED. Until `ready` the client may send
  * nothing after message 3; anything it sends early closes the socket.
  *
+ * AUTHORIZE accepts an enrolled device key, or, in session mode, a client whose
+ * key is unknown but whose message 3 carries the login `/ws` would accept. A
+ * session-mode socket is that login with encrypted transport: its scopes, its
+ * revocation, nothing stored. It is how clients encrypt by default; an enrolled
+ * device is what require mode needs.
+ *
  * Nothing here reads an address to grant anything: the peer address only picks
  * which half-open table (and enroll limiter) a socket counts against (§9.1).
  *
@@ -27,9 +33,11 @@ import {
   type AuthEnvironmentScope,
   type OrchestrationClientOrigin,
 } from "@t3tools/contracts";
+import { KEM_CIPHERTEXT_BYTES, KEM_PUBLIC_KEY_BYTES } from "@t3tools/shared/e2e/kem";
 import { nodeNoisePrimitives } from "@t3tools/shared/e2e/node";
 import {
   createNoiseHandshake,
+  E2E_PROTOCOL_VERSION,
   sshCodeNoisePrologue,
   type NoiseHandshake,
   type NoiseTransport,
@@ -76,7 +84,16 @@ const AWAIT_M3_MS = 10_000;
 const AUTHORIZE_MS = 10_000;
 const RECONNECT_M1_BYTES = 38;
 const ENROLL_M1_BYTES = 54;
+/**
+ * Protocol version 2, the hybrid handshake: the header gains the client's offered version, and
+ * message 1 an ML-KEM-768 key after the X25519 ephemeral. Reconnect and session sockets only;
+ * enrollment stays on version 1.
+ */
+const HYBRID_M1_BYTES = 7 + 32 + KEM_PUBLIC_KEY_BYTES;
+const MAX_M1_BYTES = Math.max(ENROLL_M1_BYTES, HYBRID_M1_BYTES);
 const MAX_M2_BYTES = 1024;
+/** Message 2 of version 2 also carries the sealed ML-KEM ciphertext. */
+const HYBRID_MAX_M2_BYTES = MAX_M2_BYTES + KEM_CIPHERTEXT_BYTES + 16;
 const MAX_M3_BYTES = 4096;
 /** The server's local memory gate (amendments A-E3.1). */
 const SOCKET_BUFFER_LIMIT = 1024 * 1024;
@@ -107,7 +124,14 @@ const nextTurn = Effect.callback<void>((resume) => {
 /** Client CONTROL messages waiting for the session's handler. */
 const MAX_PENDING_CONTROL = 64;
 const MIN_DEFLATE_BYTES = 1024;
-const MESSAGE_2_PAYLOAD = new TextEncoder().encode('{"v":1,"vmax":1}');
+/**
+ * What message 2 says, sealed under this server's static key: the version in use and the
+ * newest one this server runs. A client that could have run a newer one stops there and
+ * starts again with it, so nobody on the path can hold two capable peers on an older version.
+ */
+const message2Payload = (version: number) =>
+  new TextEncoder().encode(`{"v":${version},"vmax":${E2E_PROTOCOL_VERSION}}`);
+const MESSAGE_2_PAYLOAD = { 1: message2Payload(1), 2: message2Payload(2) } as const;
 const MAGIC = [0x54, 0x33, 0x45, 0x32] as const; // "T3E2"
 
 type CloseReason =
@@ -117,6 +141,8 @@ type CloseReason =
   | "web-origin-not-allowed"
   | "server-error"
   | "shutdown"
+  /** Session mode only: the login the socket carries was refused, revoked or expired. */
+  | "session-invalid"
   /** Channels only (S2): the view grant was ended or expired. */
   | "grant-expired";
 
@@ -128,6 +154,7 @@ const CLOSE_MESSAGES: Record<CloseReason, string> = {
   "web-origin-not-allowed": "This Mac doesn't allow web browsers from this origin.",
   "server-error": "The Mac couldn't open an encrypted session.",
   shutdown: "The Mac is shutting down.",
+  "session-invalid": "This login is no longer valid.",
   "grant-expired": "This view ended.",
 };
 
@@ -231,23 +258,52 @@ const Client = Schema.Struct({
   codeOrigin: Schema.optional(Schema.String.check(Schema.isMaxLength(255))),
 });
 export type E2eClient = typeof Client.Type;
+/**
+ * Session mode: what a client with no enrolled key sends in message 3 to carry
+ * the login it would have opened `/ws` with. Message 3 is encrypted to the key
+ * that answered message 2, which the client may be seeing for the first time,
+ * so the login's proof is made for this handshake alone (`E2eSessionLogin`).
+ */
+const SessionCredential = Schema.Struct({
+  /** The `/ws` path and query: socket ticket and client parameters. */
+  url: Schema.String.check(Schema.isMaxLength(3072)),
+  /** The upgrade's `Authorization` header, where the platform sends its access token instead. */
+  authorization: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
+  /** A DPoP proof naming the encrypted socket and this handshake's transcript hash. */
+  dpop: Schema.String.check(Schema.isMaxLength(2048)),
+});
+export type SessionCredential = typeof SessionCredential.Type;
+/** A login accepted in session mode: the session `/ws` would have run, and when it ends. */
+export interface SessionLogin {
+  readonly session: EnvironmentAuth.AuthenticatedSession;
+  /** Resolves when the login is revoked or expires. */
+  readonly invalidated: Effect.Effect<void>;
+}
 const ReconnectPayload = Schema.Struct({
-  v: Schema.Literal(1),
+  v: Schema.Literals([1, 2]),
   vmax: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   op: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   client: Client,
   channel: Schema.optional(Schema.Boolean),
+  session: Schema.optional(SessionCredential),
 });
 const decodeReconnectPayload = Schema.decodeUnknownOption(ReconnectPayload);
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
-/** In memory only, built at `ready` (§4.6). E2E contexts have no `auth_sessions` row. */
+/**
+ * In memory only, built at `ready` (§4.6). A device context has no
+ * `auth_sessions` row. A session-mode context carries a login instead of an
+ * enrolled device: `session` is set, `device` is absent, and `deviceId` and
+ * `subject` are the login's.
+ */
 export interface E2eSessionContext {
   readonly deviceId: string;
   readonly devicePublicKey: Uint8Array;
-  readonly device: Devices.Device;
+  readonly device?: Devices.Device;
+  /** Session mode: the login this socket carries, with its own scopes and revocation. */
+  readonly session?: EnvironmentAuth.AuthenticatedSession;
   readonly socketId: string;
-  readonly subject: `e2e-device:${string}`;
+  readonly subject: string;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly connectedAt: DateTime.Utc;
   readonly client: E2eClient;
@@ -261,12 +317,13 @@ export interface E2eSessionContext {
  * are never encoded on the wire, so no new method literal exists (§4.6). The
  * session id is per device, like one `auth_sessions` row shared by its sockets.
  */
-export const toRpcSession = (context: E2eSessionContext): EnvironmentAuth.AuthenticatedSession => ({
-  sessionId: AuthSessionId.make(context.subject),
-  subject: context.subject,
-  method: "bearer-access-token",
-  scopes: context.scopes,
-});
+export const toRpcSession = (context: E2eSessionContext): EnvironmentAuth.AuthenticatedSession =>
+  context.session ?? {
+    sessionId: AuthSessionId.make(context.subject),
+    subject: context.subject,
+    method: "bearer-access-token",
+    scopes: context.scopes,
+  };
 
 const isClientSurface = Schema.is(ClientSurface);
 const isClientConnectionMethod = Schema.is(ClientConnectionMethod);
@@ -373,6 +430,18 @@ export interface E2eSocketOptions<R> {
   readonly routerConfig?: InnerHttpOptions["routerConfig"];
   /** Tests only: the CONTROL ping interval on channel sockets (A-E15a.6). */
   readonly channelPingMs?: number;
+  /**
+   * Session mode: checks the login a client with no enrolled key sent inside
+   * message 3, as `/ws` checks it, so require mode, revocation and scopes
+   * apply unchanged, and checks that its proof names `handshake`, this
+   * handshake's transcript hash after message 2 (base64url). `undefined`
+   * refuses. Absent: every unknown key is `device-unknown`, as before session
+   * mode.
+   */
+  readonly authenticateSession?: (
+    credential: SessionCredential,
+    handshake: string,
+  ) => Effect.Effect<SessionLogin | undefined, never, R>;
 }
 
 type Message = Uint8Array | string;
@@ -476,7 +545,7 @@ export class WireFrames {
     if (this.ready) return this.#messageBytes <= MAX_OPEN_MESSAGE_BYTES;
     // A third data message before `ready` was sent before the client saw it (§4.4).
     if (this.dataMessages > 2) return false;
-    return this.#messageBytes <= (this.dataMessages === 1 ? ENROLL_M1_BYTES : MAX_M3_BYTES);
+    return this.#messageBytes <= (this.dataMessages === 1 ? MAX_M1_BYTES : MAX_M3_BYTES);
   }
 }
 
@@ -500,6 +569,8 @@ const originAllowed = (
 
 type Authorized =
   | { readonly kind: "refuse"; readonly reason: CloseReason }
+  /** An authenticated peer broke the version rules; the socket closes without a reason. */
+  | { readonly kind: "violation" }
   | {
       readonly kind: "main";
       readonly device: Devices.Device;
@@ -510,6 +581,13 @@ type Authorized =
       readonly device: Devices.Device;
       readonly client: E2eClient;
       readonly grant: ChannelGrant;
+    }
+  | {
+      readonly kind: "session";
+      readonly login: SessionLogin;
+      readonly client: E2eClient;
+      /** The client's static key for this one socket; it is not enrolled. */
+      readonly key: Uint8Array;
     };
 
 /** Handles one upgrade request on `GET /api/e2e/ws` until the socket closes. */
@@ -718,27 +796,48 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
 
         // --- AWAIT_M1 --------------------------------------------------------
         const m1 = yield* next(AWAIT_M1_MS);
-        if (typeof m1 === "string" || m1.length < 6 || !startsWithMagic(m1) || m1[4] !== 1) {
+        if (typeof m1 === "string" || m1.length < 6 || !startsWithMagic(m1)) {
           return closeSocket(1002);
         }
+        const version = m1[4];
         const mode = m1[5];
+        // Version 2's seventh byte is the newest version the client runs; it goes into the
+        // prologue, so changing it on the way fails the handshake.
+        const offer = version === 2 ? m1[6] : undefined;
         if (
-          !(mode === 1 && m1.length === RECONNECT_M1_BYTES) &&
-          !(mode === 2 && m1.length === ENROLL_M1_BYTES)
+          !(version === 1 && mode === 1 && m1.length === RECONNECT_M1_BYTES) &&
+          !(version === 1 && mode === 2 && m1.length === ENROLL_M1_BYTES) &&
+          !(
+            version === 2 &&
+            mode === 1 &&
+            m1.length === HYBRID_M1_BYTES &&
+            offer !== undefined &&
+            offer >= 2
+          )
         ) {
           return closeSocket(1002);
         }
-        const message1 = m1.subarray(6);
+        const message1 = m1.subarray(version === 2 ? 7 : 6);
         const sendHandshake = (prefix: number, message: Uint8Array) => {
           const bytes = new Uint8Array(1 + message.length);
           bytes[0] = prefix;
           bytes.set(message, 1);
-          return bytes.length <= MAX_M2_BYTES && writeNow(bytes);
+          return (
+            bytes.length <= (version === 2 ? HYBRID_MAX_M2_BYTES : MAX_M2_BYTES) && writeNow(bytes)
+          );
         };
+        /**
+         * Message 3 must name this handshake's version, and a client that could have run a
+         * newer one with this server never sends it: it saw `vmax` in message 2. Either way
+         * the peer is not following the protocol.
+         */
+        const versionBroken = (payload: { readonly v: number; readonly vmax: number }) =>
+          payload.v !== version || Math.min(payload.vmax, E2E_PROTOCOL_VERSION) > version;
 
-        // AUTHORIZE for reconnect and channel sockets (§4.5, A-E5.1, A-E5.2).
-        const authorizeReconnect = (key: Uint8Array, text: string) =>
-          Effect.gen(function* (): Effect.fn.Return<Authorized, never, Scope.Scope> {
+        // AUTHORIZE for reconnect and channel sockets (§4.5, A-E5.1, A-E5.2). `transcript` is
+        // the handshake hash after message 2, which a session-mode login must name.
+        const authorizeReconnect = (key: Uint8Array, text: string, transcript: string) =>
+          Effect.gen(function* (): Effect.fn.Return<Authorized, never, Scope.Scope | R> {
             const parsed = Option.getOrUndefined(decodeJson(text));
             const channel =
               typeof parsed === "object" &&
@@ -758,11 +857,26 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
               if (!decoded || decoded.op !== ORCHESTRATION_PROTOCOL_VERSION) {
                 return { kind: "refuse", reason: "protocol-incompatible" };
               }
+              if (versionBroken(decoded)) return { kind: "violation" };
               return { kind: "channel", device, client: decoded.client, grant };
             }
             const device = yield* store.findDevice(key).pipe(Effect.orElseSucceed(() => null));
             if (device === null) return { kind: "refuse", reason: "server-error" };
-            if (device === undefined) return { kind: "refuse", reason: "device-unknown" };
+            if (device === undefined) {
+              // Session mode. Only a payload that carries a login gets a different answer,
+              // and the login is checked before the version, as the key is for a device.
+              const offered = Option.getOrUndefined(decodeReconnectPayload(parsed));
+              if (!offered?.session || !options.authenticateSession) {
+                return { kind: "refuse", reason: "device-unknown" };
+              }
+              const login = yield* options.authenticateSession(offered.session, transcript);
+              if (!login) return { kind: "refuse", reason: "session-invalid" };
+              if (offered.op !== ORCHESTRATION_PROTOCOL_VERSION) {
+                return { kind: "refuse", reason: "protocol-incompatible" };
+              }
+              if (versionBroken(offered)) return { kind: "violation" };
+              return { kind: "session", login, client: offered.client, key };
+            }
             const decoded = Option.getOrUndefined(decodeReconnectPayload(parsed));
             if (!decoded) return { kind: "refuse", reason: "protocol-incompatible" };
             if (!originAllowed(device, decoded.client, origin, state.document.allowedWebOrigins)) {
@@ -771,6 +885,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
             if (decoded.op !== ORCHESTRATION_PROTOCOL_VERSION) {
               return { kind: "refuse", reason: "protocol-incompatible" };
             }
+            if (versionBroken(decoded)) return { kind: "violation" };
             return { kind: "main", device, client: decoded.client };
           });
 
@@ -779,7 +894,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         ) => Effect.Effect<
           { readonly transport: NoiseTransport; readonly authorized: Authorized } | undefined,
           never,
-          Scope.Scope
+          Scope.Scope | R
         >;
         if (mode === 2) {
           const begun = yield* enrollment
@@ -818,7 +933,8 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
             role: "responder",
             pattern: "XX",
             identity: identity.value,
-            prologue: sshCodeNoisePrologue("XX", environmentId),
+            prologue: sshCodeNoisePrologue("XX", environmentId, offer),
+            hybrid: version === 2,
           });
           yield* Effect.addFinalizer(() => Effect.sync(handshake.close));
           const message2 = yield* Effect.tryPromise(async () => {
@@ -826,11 +942,13 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
             const empty = payload.length === 0;
             payload.fill(0);
             if (!empty) throw new Error("Unexpected message 1 payload");
-            return handshake.writeMessage(MESSAGE_2_PAYLOAD);
+            return handshake.writeMessage(MESSAGE_2_PAYLOAD[version === 2 ? 2 : 1]);
           }).pipe(Effect.option);
           if (Option.isNone(message2) || !sendHandshake(2, message2.value)) {
             return closeSocket(1002);
           }
+          // What both ends of this handshake, and nobody running one of their own, hold now.
+          const transcript = Buffer.from(handshake.handshakeHash()).toString("base64url");
           finishM3 = (message3) => {
             // An interruption while the promise runs still closes what it opens.
             let abandoned = false;
@@ -863,7 +981,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                 }),
               ),
               Effect.flatMap(({ result, text }) =>
-                authorizeReconnect(result.remoteStaticKey, text).pipe(
+                authorizeReconnect(result.remoteStaticKey, text, transcript).pipe(
                   Effect.map((authorized) => ({ transport: result.transport, authorized })),
                   Effect.onInterrupt(() => Effect.sync(result.transport.close)),
                 ),
@@ -895,6 +1013,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         );
         if (!finished) return closeSocket(1002);
         const { transport, authorized } = finished;
+        if (authorized.kind === "violation") return closeSocket(1002);
         // The client sends nothing after message 3 until `ready` (§4.4); `wire`
         // drops a socket whose third data message starts before then.
         if (closed || buffered.length > 0) return closeSocket(1002);
@@ -1014,21 +1133,42 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         if (authorized.kind === "refuse") return yield* refuse(authorized.reason);
         slot.release();
 
-        const { device, client } = authorized;
-        const context: E2eSessionContext = {
-          deviceId: device.id,
-          devicePublicKey: Buffer.from(device.publicKey, "base64url"),
-          device,
-          socketId: Buffer.from(nodeNoisePrimitives.randomBytes(12)).toString("base64url"),
-          subject: `e2e-device:${device.id}`,
-          scopes:
-            authorized.kind === "channel" ? authorized.grant.scopes : AuthStandardClientScopes,
-          connectedAt: yield* DateTime.now,
-          client,
-          ...(authorized.kind === "channel"
-            ? { channelTarget: authorized.grant.channelTarget }
-            : {}),
-        };
+        const { client } = authorized;
+        // Session mode has a login and no enrolled device; every other socket has a device.
+        const login = authorized.kind === "session" ? authorized.login : undefined;
+        const device = authorized.kind === "session" ? undefined : authorized.device;
+        const socketId = Buffer.from(nodeNoisePrimitives.randomBytes(12)).toString("base64url");
+        const connectedAt = yield* DateTime.now;
+        const context: E2eSessionContext =
+          authorized.kind === "session"
+            ? {
+                deviceId: authorized.login.session.sessionId,
+                devicePublicKey: authorized.key,
+                session: authorized.login.session,
+                socketId,
+                subject: authorized.login.session.subject,
+                scopes: authorized.login.session.scopes,
+                connectedAt,
+                client,
+              }
+            : {
+                deviceId: authorized.device.id,
+                devicePublicKey: Buffer.from(authorized.device.publicKey, "base64url"),
+                device: authorized.device,
+                socketId,
+                subject: `e2e-device:${authorized.device.id}`,
+                scopes:
+                  authorized.kind === "channel"
+                    ? authorized.grant.scopes
+                    : AuthStandardClientScopes,
+                connectedAt,
+                client,
+                ...(authorized.kind === "channel"
+                  ? { channelTarget: authorized.grant.channelTarget }
+                  : {}),
+              };
+        /** Carries RPC and inner HTTP: an enrolled device's main session, or a login's. */
+        const carriesRpc = authorized.kind !== "channel";
         // Grants this session mints outlive it for a while (A-E15a.4).
         if (authorized.kind === "main") {
           yield* Effect.addFinalizer(() => grants.sessionClosed(context.socketId));
@@ -1039,14 +1179,17 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         const rpcSocket = innerRpcSocket(session, { deflate: true });
         inner = rpcSocket;
         yield* Effect.addFinalizer(() => Effect.sync(rpcSocket.end));
-        const invalidated = store.awaitInvalidation(device.id);
+        // A login ends when `/ws` would have closed it; a device when it is removed.
+        const invalidated: Effect.Effect<CloseReason> = login
+          ? Effect.as(login.invalidated, "session-invalid" as const)
+          : store.awaitInvalidation(context.deviceId);
         const invalidation: SessionInvalidation.SessionInvalidation["Service"] = {
           await: Effect.raceFirst(
             Effect.asVoid(invalidated),
             authorized.kind === "channel" ? authorized.grant.revoked : Effect.never,
           ),
         };
-        if (authorized.kind === "main" && options.router && runInner) {
+        if (carriesRpc && options.router && runInner) {
           // Handlers run in the session's scope with the server's services, and
           // stop when the session ends.
           innerHttp = makeInnerHttp({
@@ -1069,9 +1212,10 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         sendingReady = true;
         yield* control({
           t: "ready",
-          v: 1,
-          vmax: 1,
-          deviceId: device.id,
+          v: version === 2 ? 2 : 1,
+          vmax: E2E_PROTOCOL_VERSION,
+          // A login has no device id to pin; the client in session mode does not read it.
+          deviceId: device?.id ?? "session",
           require: requireState === "on",
           mixed,
         });
@@ -1080,6 +1224,23 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         if (closed || !wire.ready) return closeSocket(1002);
 
         // --- OPEN ------------------------------------------------------------
+        // The only record of which connections run encrypted, and how: a client that falls
+        // back to the plain socket leaves no line here.
+        const surface = authorized.client.surface;
+        const clientSurface = isClientSurface(surface) ? surface : "other";
+        yield* Effect.logInfo(
+          `End-to-end session opened: ${authorized.kind}, protocol version ${version}, ${clientSurface} client`,
+        );
+        // The packaged app keeps traces, not log lines: this span is the record that stays.
+        yield* Effect.void.pipe(
+          Effect.withSpan("e2e.session.opened", {
+            attributes: {
+              "e2e.login": authorized.kind,
+              "e2e.protocol_version": version,
+              "e2e.client_surface": clientSurface,
+            },
+          }),
+        );
         let pinned = false;
         // Channel liveness (A-E15a.6): a CONTROL ping every interval; the second
         // interval in a row without its pong closes the socket. WebSocket ping
@@ -1113,6 +1274,8 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                 return Effect.void;
               }
               if (message.t === "pinned") {
+                // Nothing was pinned to a login, so it can never start the require switch.
+                if (!device) return Effect.void;
                 if (message.deviceId !== device.id) {
                   return Effect.sync(() => {
                     session.close();
@@ -1125,7 +1288,9 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                   : Effect.void;
               }
               if (message.t === "channel" || message.t === "channel-end") {
-                return grants
+                // A channel socket is authorized against an enrolled device, which a login
+                // is not: refuse here instead of minting a grant nothing can open.
+                return (device ? grants : noGrants)
                   .request(context, message)
                   .pipe(Effect.flatMap((reply) => (reply ? control(reply) : Effect.void)));
               }
@@ -1143,7 +1308,7 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
                     // Close first: the notice below may wait on a slow peer (M3).
                     if (
                       change.change === "web-origin-removed" &&
-                      device.kind === "web" &&
+                      device?.kind === "web" &&
                       device.codeOrigin === change.label
                     ) {
                       yield* Deferred.succeed(originRemoved, "web-origin-not-allowed");
@@ -1169,15 +1334,14 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
           ).pipe(Effect.ignore),
         );
 
-        const work =
-          authorized.kind === "main"
-            ? options.serveRpc(context, rpcSocket.socket).pipe(
-                Effect.provideService(SessionInvalidation.SessionInvalidation, invalidation),
-                // URLs minted over RPC carry the session flag (§8.5).
-                Effect.provideService(E2eRequestSession, { session: toRpcSession(context) }),
-                Effect.as(undefined),
-              )
-            : Effect.never;
+        const work = carriesRpc
+          ? options.serveRpc(context, rpcSocket.socket).pipe(
+              Effect.provideService(SessionInvalidation.SessionInvalidation, invalidation),
+              // URLs minted over RPC carry the session flag (§8.5).
+              Effect.provideService(E2eRequestSession, { session: toRpcSession(context) }),
+              Effect.as(undefined),
+            )
+          : Effect.never;
         const outcome = yield* Effect.raceAll([
           Deferred.await(sessionClosed).pipe(Effect.as(undefined)),
           Deferred.await(gone).pipe(Effect.as(undefined)),
@@ -1199,12 +1363,15 @@ export const serveE2eSocket = <R>(options: E2eSocketOptions<R>) =>
         );
         if (closed) return;
         // A handler may see the removal first and end the RPC session; still say why.
+        // A login has no device to look up: its end arrives through `invalidated`.
         const reason =
           outcome ??
-          (yield* store.findDevice(context.devicePublicKey).pipe(
-            Effect.map((found) => (found ? undefined : ("device-removed" as const))),
-            Effect.orElseSucceed(() => "server-error" as const),
-          ));
+          (login
+            ? undefined
+            : yield* store.findDevice(context.devicePublicKey).pipe(
+                Effect.map((found) => (found ? undefined : ("device-removed" as const))),
+                Effect.orElseSucceed(() => "server-error" as const),
+              ));
         if (reason !== undefined) return yield* refuse(reason);
         closeSocket(1000);
       }).pipe(Effect.catchTags({ SocketClosed: () => Effect.void })),

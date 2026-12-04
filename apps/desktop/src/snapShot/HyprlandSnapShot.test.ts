@@ -40,7 +40,7 @@ beforeEach(async () => {
     bundle: NodePath.join(directory, "bundle"),
     dataHome: NodePath.join(directory, "user data"),
   };
-  await NodeFSP.writeFile(paths.bundle, "bundled executable");
+  await NodeFSP.writeFile(paths.bundle, "bundled executable", { mode: 0o755 });
   setup = new HyprlandCaptureSetup(paths);
   denial = false;
   metadata = window;
@@ -85,7 +85,9 @@ it("discovery neither installs a helper nor requests a screenshot", async () => 
 });
 it("installs offline at a stable executable path and probes only capabilities", async () => {
   await setup.perform("install-hyprland-helper");
-  expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(0o755);
+  expect((await NodeFSP.stat(hyprlandCaptureExecutable(paths))).mode & 0o777).toBe(
+    (await NodeFSP.stat(paths.bundle)).mode & 0o777,
+  );
   expect(await setup.state()).toMatchObject({ status: "ready", feedbackAvailable: true });
   expect(execute.mock.calls.map(([file, args]) => [file, args])).toEqual([
     [hyprlandCaptureExecutable(paths), ["check"]],

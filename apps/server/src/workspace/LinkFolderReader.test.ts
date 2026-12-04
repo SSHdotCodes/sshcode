@@ -9,6 +9,7 @@ import {
   LINK_LIMITS,
   VcsProcessExitError,
   VcsProcessOutputLimitError,
+  VcsProcessStdinWriteError,
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -400,6 +401,31 @@ describe("LinkFolderReader", () => {
               );
             }
           }),
+      );
+
+      it.effect("writes an approved file when git config exits without reading stdin", () =>
+        Effect.gen(function* () {
+          const folder = yield* makeFolder();
+          yield* gitInit(folder);
+          const reader = yield* makeReader({
+            wrapGit: (real) => ({
+              run: (input) =>
+                input.args.includes("config") && input.stdin !== undefined
+                  ? Effect.fail(
+                      new VcsProcessStdinWriteError({ ...exitBase, stdinBytes: 0, cause: "EPIPE" }),
+                    )
+                  : real.run(input),
+            }),
+          });
+          yield* reader.write({
+            folder,
+            linkId: "peer",
+            args: { path: "approved.txt", baseVersion: null, content: "approved" },
+          });
+          expect((yield* reader.read({ folder, args: { path: "approved.txt" } })).text).toBe(
+            "approved",
+          );
+        }),
       );
 
       it.effect("denies ignored files and invalidates the listing after a successful write", () =>

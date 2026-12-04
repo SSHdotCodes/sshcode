@@ -810,7 +810,7 @@ export const layer: Layer.Layer<
               return dismissed;
             }
             const occurredAt = yield* DateTime.now;
-            // A turn that failed because systemd killed the agent's scope for
+            // A turn that failed because the kernel killed the agent for
             // memory would otherwise read as a plain provider crash.
             const failure = (yield* agentScope.oomKilled(input.threadId))
               ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }

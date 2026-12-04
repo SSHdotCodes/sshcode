@@ -132,9 +132,7 @@ it("lists detected Step Code models under StepFun and picks the plan ahead of Op
     ]) {
       expect(model(name), name).toBeDefined();
     }
-    const search = document.querySelector<HTMLInputElement>(
-      'input[placeholder="Search models..."]',
-    )!;
+    const search = document.querySelector<HTMLInputElement>('input[placeholder="Search models…"]')!;
     const setQuery = (query: string) =>
       act(() => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(

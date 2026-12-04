@@ -1,3 +1,4 @@
+import * as ServerConfig from "../config.ts";
 import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import { modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 import { formatOutOfCredit } from "@t3tools/client-runtime/providerHealth";
@@ -1386,21 +1387,24 @@ describe("OrchestratorMcpService", () => {
       Effect.gen(function* () {
         const parentThreadId = ThreadId.make("thread:mcp-monitor-parent");
         const childThreadId = ThreadId.make("thread:mcp-monitor-child");
+        const parentRunId = RunId.make("run:mcp-monitor-parent");
         const taskId = NodeId.make("node:mcp-monitor");
         const now = DateTime.makeUnsafe("2026-10-03T10:00:00Z");
         let open = true;
         const parent = {
           thread: { id: parentThreadId },
-          runs: [],
+          runs: [{ id: parentRunId, status: "completed" }],
           contextTransfers: [],
           subagents: [
             {
               id: taskId,
               threadId: parentThreadId,
               childThreadId,
+              runId: parentRunId,
               origin: "app_owned",
               status: "running",
               result: null,
+              completionWake: "always",
             },
           ],
         } as unknown as OrchestrationV2ThreadProjection;
@@ -1431,6 +1435,16 @@ describe("OrchestratorMcpService", () => {
             hasOpenWork: () => kind === "monitor" && open,
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            streamStoredEventsFrom: (input) =>
+              input?.eventType === "run.updated"
+                ? Stream.fromEffect(
+                    Effect.sync(() => {
+                      open = false;
+                      return {} as never;
+                    }),
+                  )
+                : Stream.never,
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadRecords: (threadId) =>
               Effect.succeed(
@@ -1488,9 +1502,11 @@ describe("OrchestratorMcpService", () => {
           assert.isUndefined(waiting.notice);
           // A second check with nothing changed points at the wake-up instead.
           const again = yield* service.taskStatus(scope, taskId);
-          assert.include(again.notice ?? "", "No change since your check");
-          open = false;
-          const finished = yield* service.taskStatus(scope, taskId);
+          assert.equal(
+            again.notice,
+            "Unchanged; you'll be woken when it finishes or asks. Do your own work or end the turn.",
+          );
+          const finished = yield* service.taskStatus(scope, taskId, 5_000);
           assert.equal(finished.status, "completed");
           assert.isUndefined(finished.notice);
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
@@ -2553,6 +2569,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         },
       ],
       contextTransfers: [],
+      runtimeRequests: [],
       subagents,
     }) as unknown as OrchestrationV2ThreadProjection;
 
@@ -2739,6 +2756,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         siblingAdapter?: boolean;
         siblingEnabledForProject?: boolean;
         replay?: boolean;
+        failedChild?: {
+          task: { readonly childThreadId: ThreadId; readonly [key: string]: unknown };
+          runs: OrchestrationV2ThreadProjection["runs"];
+          turnItems: OrchestrationV2ThreadProjection["turnItems"];
+        };
         extraSibling?: boolean;
         balanceAccounts?: boolean;
         parentSelection?: ModelSelection;
@@ -2787,8 +2809,20 @@ describe("OrchestratorMcpService provider resolution", () => {
           getThreadRecords: (id) =>
             Effect.succeed(
               id === parentThreadId
-                ? parentProjection(task ? [task] : [], selection)
-                : { ...childProjection, thread: { ...parentProjection([], selection).thread, id } },
+                ? parentProjection(
+                    [
+                      ...(task ? [task] : []),
+                      ...(input.failedChild ? [input.failedChild.task] : []),
+                    ],
+                    selection,
+                  )
+                : {
+                    ...childProjection,
+                    ...(input.failedChild && id === input.failedChild.task.childThreadId
+                      ? { runs: input.failedChild.runs, turnItems: input.failedChild.turnItems }
+                      : {}),
+                    thread: { ...parentProjection([], selection).thread, id },
+                  },
             ),
           dispatch: (command) =>
             Effect.sync(() => {
@@ -2831,6 +2865,63 @@ describe("OrchestratorMcpService provider resolution", () => {
         layer: layerOrchestratorService.pipe(Layer.provide(dependencies)),
       };
     };
+
+    it.effect("refuses a repeat spawn after a child hits its account quota at startup", () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const runId = RunId.make("run:quota-rejection");
+        const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+        const { layer, commands } = harness({
+          failedChild: {
+            task: {
+              id: NodeId.make("node:quota-rejection"),
+              childThreadId: ThreadId.make("thread:quota-rejection"),
+              origin: "app_owned",
+              providerInstanceId: codexInstanceId,
+              status: "failed",
+              completedAt: now,
+            },
+            runs: [
+              {
+                id: runId,
+                ordinal: 1,
+                status: "failed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                providerInstanceId: codexInstanceId,
+                modelSelection: { instanceId: codexInstanceId, model },
+              },
+            ] as unknown as OrchestrationV2ThreadProjection["runs"],
+            turnItems: [
+              {
+                type: "error",
+                status: "failed",
+                runId,
+                failure: { class: "usage_limit", resetAt },
+              },
+            ] as unknown as OrchestrationV2ThreadProjection["turnItems"],
+          },
+        });
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(layer),
+        );
+        const spawn = (providerInstanceId: ProviderInstanceId) =>
+          service.delegateTask(scope, { task: "Review.", target: { providerInstanceId, model } });
+        const rejected = yield* spawn(codexInstanceId).pipe(Effect.result);
+        assert.equal(rejected._tag, "Failure");
+        if (rejected._tag === "Failure") {
+          assert.equal(rejected.failure.code, "account_unavailable");
+          assert.include(rejected.failure.message, resetAt);
+          assert.include(rejected.failure.message, "another provider instance");
+        }
+        assert.lengthOf(commands, 0);
+        assert.equal((yield* spawn(peerId)).providerInstanceId, peerId);
+        yield* TestClock.adjust("2 minutes");
+        assert.equal((yield* spawn(codexInstanceId)).providerInstanceId, codexInstanceId);
+        assert.lengthOf(commands, 2);
+      }),
+    );
 
     it.effect("preserves and resolves retry keys containing an unpaired surrogate", () =>
       Effect.gen(function* () {
@@ -4163,7 +4254,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect.each(["steer", "promoted_queued_to_steer", "unrelated thread"])(
+  it.effect.each(["steer", "promoted_queued_to_steer", "unrelated thread", "server restart"])(
     "thread waits return current state on a caller %s",
     (intent) =>
       Effect.gen(function* () {
@@ -4171,8 +4262,11 @@ describe("OrchestratorMcpService provider resolution", () => {
         const started = yield* Deferred.make<void>();
         const completed = yield* Deferred.make<void>();
         const notified = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
-        const unrelated = intent === "unrelated thread";
+        const restart = intent === "server restart";
+        const unrelated = intent === "unrelated thread" || restart;
+        const firstSend = yield* Deferred.make<ThreadManagementService.ThreadManagementSendInput>();
         let waits = 0;
+        let sends = 0;
         const commands: OrchestrationV2ServerCommand[] = [];
         const task = {
           id: taskId,
@@ -4191,6 +4285,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            hasReceipt: () => Effect.succeed(false),
             mayHaveThreadLink: () => Effect.succeed(false),
             getThreadEventSequence: () => Effect.succeed(0),
             getThreadShell: (id) =>
@@ -4215,7 +4310,21 @@ describe("OrchestratorMcpService provider resolution", () => {
                   } as unknown as ThreadManagementService.ThreadManagementWaitResult),
                 );
               }),
-            sendToThread: (input) => Deferred.succeed(notified, input).pipe(Effect.as({} as never)),
+            sendToThread: (input) =>
+              Effect.suspend(() => {
+                if (restart && ++sends === 1) {
+                  return Deferred.succeed(firstSend, input).pipe(
+                    Effect.andThen(
+                      new ThreadManagementService.ThreadManagementProjectionLoadError({
+                        projectId: input.projectId,
+                        threadId: input.threadId,
+                        cause: "fixture transient failure",
+                      }),
+                    ),
+                  );
+                }
+                return Deferred.succeed(notified, input).pipe(Effect.as({} as never));
+              }),
             dispatch: (command) =>
               Effect.sync(() => {
                 commands.push(command);
@@ -4229,7 +4338,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         );
-        yield* Effect.gen(function* () {
+        const runWait = Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const waiting = yield* service
             .waitForThread(scope, { threadId: childThreadId })
@@ -4252,15 +4361,16 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(result.status, "running");
           assert.isFalse(result.timedOut);
           assert.include(result.notice ?? "", "Read the user's new message now.");
-          if (unrelated) {
+          if (unrelated && !restart) {
             yield* Deferred.succeed(completed, undefined);
             const notification = yield* Deferred.await(notified);
             assert.equal(notification.threadId, parentThreadId);
-            assert.equal(notification.mode, "steer");
+            assert.equal(notification.mode, "auto");
             assert.include(notification.text, "completed");
             assert.equal(commands.length, 0);
             return;
           }
+          if (restart) return;
           assert.isTrue(
             commands.some(
               (command) =>
@@ -4269,29 +4379,54 @@ describe("OrchestratorMcpService provider resolution", () => {
                 command.completionWake === "always",
             ),
           );
-        }).pipe(
-          Effect.provide(
-            layerOrchestratorService.pipe(
-              Layer.updateService(Crypto.Crypto, (crypto) =>
-                unrelated
-                  ? {
-                      ...crypto,
-                      randomUUIDv4: () =>
-                        Effect.fail(
-                          PlatformError.systemError({
-                            _tag: "Unknown",
-                            module: "Crypto",
-                            method: "randomUUIDv4",
-                          }),
-                        ),
-                    }
-                  : crypto,
-              ),
-              Layer.provide(dependencies),
-            ),
+        });
+        const baseLayer = restart
+          ? layerOrchestratorService.pipe(
+              Layer.provide(OrchestratorMcpService.layerThreadCompletionWatchStore),
+            )
+          : layerOrchestratorService;
+        const layer = baseLayer.pipe(
+          Layer.updateService(Crypto.Crypto, (crypto) =>
+            unrelated
+              ? {
+                  ...crypto,
+                  randomUUIDv4: () =>
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "Unknown",
+                        module: "Crypto",
+                        method: "randomUUIDv4",
+                      }),
+                    ),
+                }
+              : crypto,
           ),
+          Layer.provide(dependencies),
         );
-      }),
+        yield* runWait.pipe(Effect.provide(layer), Effect.scoped);
+        if (restart) {
+          yield* Effect.gen(function* () {
+            yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* Deferred.succeed(completed, undefined);
+            const first = yield* Deferred.await(firstSend).pipe(
+              Effect.timeout("1 second"),
+              TestClock.withLive,
+            );
+            yield* TestClock.adjust("5 seconds");
+            const notification = yield* Deferred.await(notified);
+            assert.equal(notification.threadId, parentThreadId);
+            assert.equal(notification.commandId, first.commandId);
+            assert.equal(notification.messageId, first.messageId);
+            assert.include(notification.text, "completed");
+          }).pipe(Effect.provide(layer), Effect.scoped);
+        }
+      }).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "thread-wait-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
   );
 
   it.effect.each([
@@ -6152,42 +6287,74 @@ describe("OrchestratorMcpService provider resolution", () => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect("returns the durable request id from ask_user", () => {
-    const commands: OrchestrationV2ServerCommand[] = [];
-    const dependencies = Layer.mergeAll(
-      NodeServices.layer,
-      Layer.mock(ThreadManagementService.ThreadManagementService)({
-        mayHaveThreadLink: () => Effect.succeed(false),
-        getThreadRecords: () => Effect.succeed(parentProjection([])),
-        dispatch: (command) =>
-          Effect.sync(() => {
-            commands.push(command);
-            return {} as never;
-          }),
-      }),
-      ServerSettings.layerTest(),
-      providerRegistryLayer([]),
-      adapterRegistryLayer([]),
-      Layer.mock(ProjectService.ProjectService)({}),
-      Layer.mock(SecretRequests.SecretRequests)({}),
-      Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-    );
-    return Effect.gen(function* () {
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      const result = yield* service.askUser(scope, {
-        questions: [{ question: "Which target?" }],
-        clientRequestId: "ask-id",
-      });
-      const command = commands[0];
-      assert.equal(command?.type, "user_question.ask");
-      if (command?.type === "user_question.ask") {
-        assert.equal(result.requestId, command.requestId);
-        assert.equal(result.status, "asked");
-        assert.isUndefined(command.conditionalQuestions);
-        assert.isFalse("conditionalQuestions" in command);
-      }
-    }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
-  });
+  it.effect(
+    "returns a short durable card id and preserves ask_user retries across upgrades",
+    () => {
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const legacyId = RuntimeRequestId.make(
+        `runtime-request:ask-user:${encodeURIComponent(parentThreadId)}:legacy`,
+      );
+      const projection = parentProjection([]);
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          mayHaveThreadLink: () => Effect.succeed(false),
+          getThreadRecords: () =>
+            Effect.succeed({
+              ...projection,
+              runtimeRequests: [
+                {
+                  id: legacyId,
+                  kind: "user_input" as const,
+                  status: "resolved" as const,
+                  nodeId: NodeId.make("old-question"),
+                  providerTurnId: null,
+                  nativeRequestRef: null,
+                  responseCapability: { type: "message" as const },
+                  createdAt: DateTime.makeUnsafe(0),
+                  resolvedAt: DateTime.makeUnsafe(1),
+                },
+              ],
+            }),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              commands.push(command);
+              return {} as never;
+            }),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      return Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const result = yield* service.askUser(scope, {
+          questions: [{ question: "Which target?" }],
+          clientRequestId: "ask-id",
+        });
+        assert.isAtMost(result.requestId.length, 25);
+        const ask = (clientRequestId: string) =>
+          service.askUser(scope, {
+            questions: [{ question: "Which target?" }],
+            clientRequestId,
+          });
+        assert.equal((yield* ask("ask-id")).requestId, result.requestId);
+        assert.notEqual((yield* ask("another")).requestId, result.requestId);
+        assert.equal((yield* ask("legacy")).requestId, legacyId);
+        const command = commands[0];
+        assert.equal(command?.type, "user_question.ask");
+        if (command?.type === "user_question.ask") {
+          assert.equal(result.requestId, command.requestId);
+          assert.equal(result.status, "asked");
+          assert.isUndefined(command.conditionalQuestions);
+          assert.isFalse("conditionalQuestions" in command);
+        }
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    },
+  );
 
   it.effect(
     "rejects invalid ask_user when conditions and steps valid ones without sending when on the card",

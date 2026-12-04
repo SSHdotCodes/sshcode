@@ -40,6 +40,15 @@ export const CHAT_TIMELINE_ANCHOR_OFFSET = 24;
 
 export type TimelineScrollMode = "following-end" | "anchoring-new-turn" | "free-scrolling";
 
+export function shouldFollowTimelineInsetGrowth(input: {
+  readonly previousInset: number;
+  readonly nextInset: number;
+  readonly mode: TimelineScrollMode;
+  readonly atEnd: boolean;
+}): boolean {
+  return input.nextInset > input.previousInset && input.atEnd && input.mode !== "free-scrolling";
+}
+
 export interface TimelineListMeasurementState {
   readonly data: readonly unknown[];
   readonly scroll: number;

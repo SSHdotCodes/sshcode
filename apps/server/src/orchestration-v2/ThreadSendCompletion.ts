@@ -86,12 +86,14 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
   });
   const report = subagentResultForRun(result, run);
   const summary = `Thread ${threadId} run ${run.ordinal} ${run.status}`;
-  const text = clipCompletionWake(
+  const text =
     report.messageId === null && report.turnItemId === null
       ? summary
-      : `${summary}\n${report.text}`,
-    () => "\n… Read the target thread for the rest.",
-  );
+      : clipCompletionWake(
+          `${summary}\n`,
+          report.text,
+          () => `t3_thread_read({threadId:${JSON.stringify(threadId)}})`,
+        );
   yield* threads.dispatch({
     type: "message.dispatch",
     commandId,

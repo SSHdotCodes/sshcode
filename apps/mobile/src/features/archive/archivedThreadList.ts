@@ -1,3 +1,4 @@
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import type { ArchivedSnapshotEntry } from "@t3tools/client-runtime/state/threads";
 import {
   scopeProject,
@@ -82,7 +83,7 @@ export function buildArchivedThreadGroups(input: {
             Order.Struct({ timestamp: timestampOrder, title: Order.String, id: Order.String }),
             (thread: EnvironmentThreadShell) => ({
               timestamp: archiveTimestamp(thread),
-              title: thread.title,
+              title: displayThreadTitle(thread.title),
               id: thread.id,
             }),
           ),

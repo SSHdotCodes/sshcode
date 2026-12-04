@@ -497,6 +497,9 @@ export function layerWithRegistry<Error>(
         dispatch: orchestrator.dispatch,
         getThreadRecords: orchestrator.getThreadRecords,
         getThreadShell: orchestrator.getThreadShell,
+        ...(orchestrator.getThreadLineageNode === undefined
+          ? {}
+          : { getThreadLineageNode: orchestrator.getThreadLineageNode }),
         getThreadProjection: orchestrator.getThreadProjection,
         recoverDelegatedTask: orchestrator.recoverDelegatedTask,
         delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,

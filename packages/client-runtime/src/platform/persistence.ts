@@ -3,6 +3,7 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadDetailSnapshot,
   type ServerConfig,
+  type ShellDecorationCursor,
   type ThreadId,
   type VcsListRefsResult,
 } from "@t3tools/contracts";
@@ -97,6 +98,20 @@ export interface ShellPreviewCounts {
 
 export interface EnvironmentShellPreview extends OrchestrationV2ShellSnapshot {
   readonly previewCounts?: ShellPreviewCounts;
+}
+
+/**
+ * Tiny synchronous sync-cursor record read at boot so `subscribeServerConfig`, `subscribeShell`,
+ * and `subscribeThread` can pipeline on `openingSession` before full SQLite caches finish decoding.
+ */
+export interface BootSyncCursor {
+  readonly shellSequence?: number;
+  readonly decorationCursor?: ShellDecorationCursor;
+  readonly idleSubagentsOmitted?: boolean;
+  readonly idleAppOwnedSubagentsOmitted?: boolean;
+  readonly knownProjectIdentities?: string;
+  readonly serverConfigDigest?: string;
+  readonly threads?: Readonly<Record<string, number>>;
 }
 
 export class EnvironmentCacheStore extends Context.Service<
@@ -201,6 +216,19 @@ export class EnvironmentCacheStore extends Context.Service<
     ) => Effect.Effect<void, ConnectionPersistenceError>;
   }
 >()("@t3tools/client-runtime/platform/persistence/EnvironmentCacheStore") {}
+
+export class BootSyncCursorStore extends Context.Reference<{
+  readonly readSync: (environmentId: EnvironmentId) => BootSyncCursor | undefined;
+  readonly save: (
+    environmentId: EnvironmentId,
+    patch: Partial<BootSyncCursor>,
+  ) => Effect.Effect<void>;
+}>("@t3tools/client-runtime/platform/persistence/BootSyncCursorStore", {
+  defaultValue: () => ({
+    readSync: () => undefined,
+    save: () => Effect.void,
+  }),
+}) {}
 
 export class EnvironmentOwnedDataCleanup extends Context.Reference<{
   readonly clear: (environmentId: EnvironmentId) => Effect.Effect<void>;

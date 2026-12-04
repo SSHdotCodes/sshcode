@@ -1,4 +1,5 @@
 import { serverEnvironment } from "../state/server";
+import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import {
   parseThreadLinkActionId,
   supportsRemoteThreadLinks,
@@ -17,7 +18,7 @@ import {
   settlePromise,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { canSnooze, effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import {
   AuthOrchestrationOperateScope,
   type ScopedThreadRef,
@@ -200,7 +201,6 @@ export function useThreadActionMenu(input: {
           isSettled: supports.settlement && thread.settledOverride === "settled",
           autoSettleEnabled: thread.autoSettleDisabledAt == null,
           isSnoozed: supports.snooze && effectiveSnoozed(thread, { now: now.toISOString() }),
-          canSnoozeNow: canSnooze(thread, { now: now.toISOString() }),
           isRegeneratingTitle,
           isRunning: !threadRuntimeCanArchive(thread.runtime),
           supports,
@@ -218,13 +218,14 @@ export function useThreadActionMenu(input: {
             : [];
         const terminalItem = {
           id: "open-terminal" as const,
-          label: terminalHandoff.unavailableReason
-            ? `Open in Terminal · ${terminalHandoff.unavailableReason}`
-            : "Open in Terminal",
-          disabled:
-            !terminalHandoff.allowed ||
-            terminalHandoff.unavailableReason !== null ||
-            terminalHandoff.status?.phase !== "here",
+          label: "Open in Terminal",
+          ...(!terminalHandoff.allowed
+            ? { disabled: true, sublabel: "This connection cannot move chats to Terminal." }
+            : terminalHandoff.unavailableReason !== null
+              ? { disabled: true, sublabel: terminalHandoff.unavailableReason }
+              : terminalHandoff.status?.phase !== "here"
+                ? { disabled: true, sublabel: "Wait for the chat to return to SSHCode." }
+                : {}),
         };
         const capabilities = serverConfigs.get(threadRef.environmentId)?.environment.capabilities;
         const supportsLink = capabilities?.threadLinks === true;
@@ -437,7 +438,7 @@ export function useThreadActionMenu(input: {
           case "archive": {
             if (confirmThreadArchive) {
               const confirmed = await settlePromise(() =>
-                api.dialogs.confirm(`Archive chat "${thread.title}"?`),
+                api.dialogs.confirm(`Archive chat "${displayThreadTitle(thread.title)}"?`),
               );
               if (confirmed._tag === "Failure" || !confirmed.value) return;
             }
@@ -460,7 +461,7 @@ export function useThreadActionMenu(input: {
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
                   [
-                    `Delete chat "${thread.title}"?`,
+                    `Delete chat "${displayThreadTitle(thread.title)}"?`,
                     "This permanently clears conversation history for this chat.",
                   ].join("\n"),
                   { variant: "destructive" },

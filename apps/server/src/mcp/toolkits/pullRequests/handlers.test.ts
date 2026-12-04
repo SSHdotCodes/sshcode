@@ -1,7 +1,9 @@
+import { testThreadLink } from "../../McpToolAccess.testkit.ts";
 import {
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   type OrchestrationV2ServerCommand as OrchestrationCommand,
   PullRequestOperationError,
@@ -20,6 +22,7 @@ import * as Stream from "effect/Stream";
 import type { Tool } from "effect/ai";
 
 import * as Orchestrator from "../../../orchestration-v2/Orchestrator.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import {
   type PullRequestTestThread,
   v2PullRequestThread,
@@ -731,6 +734,180 @@ describe("pull request guide tools", () => {
       });
       expect(result).toMatchObject({ number: 3, guide: null, run: null, stale: false });
     }),
+  );
+
+  it.effect(
+    "refuses list_thread_pull_requests on another thread when the calling thread cannot be loaded",
+    () =>
+      Effect.gen(function* () {
+        const otherThreadId = ThreadId.make("thread-private-other");
+        const otherThread = { ...makeThread([makeLink(77)]), id: otherThreadId };
+        const project = makeProject();
+
+        const runWithCallerLookup = (
+          callerLookup: ThreadManagementService.ThreadManagementService["Service"]["getThreadShell"],
+        ) =>
+          Effect.gen(function* () {
+            const deps = Layer.mergeAll(
+              Layer.mock(ProjectService.ProjectService)({
+                getShell: () => Effect.succeed(Option.some(project)),
+                listShells: () => Effect.succeed([project]),
+              }),
+              Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({
+                get: () => Effect.succeed(NO_GUIDE),
+                generate: () => Effect.die("unused"),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                getThreadShell: (id) =>
+                  Effect.succeed(id === otherThreadId ? v2PullRequestThread(otherThread) : null),
+                dispatch: () => Effect.die("unused"),
+              }),
+              Layer.succeed(Crypto.Crypto, testCrypto),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: callerLookup,
+                mayHaveThreadLink: () => Effect.succeed(false),
+              }),
+            );
+            const toolkit = yield* PullRequestsToolkit.pipe(
+              Effect.provide(
+                McpToolAccess.HandlersLayer.layer(PullRequestsHandlers.layer).pipe(
+                  Layer.provide(deps),
+                ),
+              ),
+            );
+            return yield* toolkit
+              .handle("list_thread_pull_requests", { threadId: otherThreadId })
+              .pipe(
+                Stream.unwrap,
+                Stream.runCollect,
+                Effect.map((chunk) => chunk.at(-1)!.result),
+                Effect.provideService(
+                  McpInvocationContext.McpInvocationContext,
+                  invocation(["pull-requests"]),
+                ),
+                Effect.provide(deps),
+              );
+          });
+
+        const missingError = yield* runWithCallerLookup(() => Effect.succeed(null)).pipe(
+          Effect.flip,
+        );
+        expect(missingError).toMatchObject({
+          _tag: "OrchestratorMcpFailure",
+          code: "thread_not_found",
+        });
+
+        const failedError = yield* runWithCallerLookup(() =>
+          Effect.fail(
+            new Orchestrator.OrchestratorProjectionError({
+              threadId: THREAD_ID,
+              cause: new Error("caller lookup failed"),
+            }),
+          ),
+        ).pipe(Effect.flip);
+        expect(failedError).toMatchObject({ _tag: "PullRequestListFailedError" });
+      }),
+  );
+
+  it.effect(
+    "does not let a shared chat read or write pull request guides through another project's checkout",
+    () =>
+      Effect.gen(function* () {
+        const ownProject = makeProject();
+        const otherProject = {
+          ...makeProject({
+            canonicalKey: "github.com/owner/private-repo",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "git@github.com:owner/private-repo.git",
+            },
+            provider: "github",
+            displayName: "owner/private-repo",
+            owner: "owner",
+            name: "private-repo",
+          }),
+          id: ProjectId.make("project-private"),
+        };
+        const callerShell = {
+          ...v2PullRequestThread(makeThread([])),
+          activeRunId: RunId.make("run:pr-shared"),
+          threadLink: testThreadLink(THREAD_ID),
+          status: "running" as const,
+        };
+        let guideGenerates = 0;
+        const deps = Layer.mergeAll(
+          Layer.mock(ProjectService.ProjectService)({
+            getShell: () => Effect.succeed(Option.some(ownProject)),
+            listShells: () => Effect.succeed([ownProject, otherProject]),
+          }),
+          Layer.mock(PullRequestReviewGuideService.PullRequestReviewGuideService)({
+            get: () => Effect.succeed(NO_GUIDE),
+            generate: () =>
+              Effect.sync(() => {
+                guideGenerates += 1;
+                return {
+                  ...NO_GUIDE,
+                  run: {
+                    _tag: "Running" as const,
+                    headSha: "head-1",
+                    startedAt: "2026-10-11T00:00:00.000Z",
+                  },
+                  started: true,
+                };
+              }),
+          }),
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadShell: (id) => Effect.succeed(id === THREAD_ID ? callerShell : null),
+            dispatch: () => Effect.die("unused"),
+          }),
+          Layer.succeed(Crypto.Crypto, testCrypto),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(id === THREAD_ID ? callerShell : null),
+            mayHaveThreadLink: () => Effect.succeed(false),
+          }),
+        );
+        const toolkit = yield* PullRequestsToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(PullRequestsHandlers.layer).pipe(Layer.provide(deps)),
+          ),
+        );
+        const readOther = yield* toolkit
+          .handle("read_pull_request_guide", { repository: "owner/private-repo", number: 9 })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              invocation(["pull-requests"]),
+            ),
+            Effect.provide(deps),
+            Effect.flip,
+          );
+        expect(readOther).toMatchObject({ _tag: "PullRequestProjectNotFoundError" });
+
+        const writeOther = yield* toolkit
+          .handle("write_pull_request_guides", {
+            pullRequests: [{ repository: "owner/private-repo", number: 9 }],
+          })
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map(
+              (chunk) =>
+                chunk.at(-1)!.result as Tool.Success<
+                  (typeof PullRequestsToolkit.tools)["write_pull_request_guides"]
+                >,
+            ),
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              invocation(["pull-requests"]),
+            ),
+            Effect.provide(deps),
+          );
+        expect(writeOther.guides[0]?.outcome).toBe("failed");
+        expect(guideGenerates).toBe(0);
+      }),
   );
 });
 

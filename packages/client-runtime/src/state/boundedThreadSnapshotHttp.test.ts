@@ -240,6 +240,37 @@ describe("boundedThreadSnapshotLoader", () => {
     );
   });
 
+  it.effect(
+    "gives up on a snapshot request nothing answers, so the socket can load the chat",
+    () => {
+      // A request that never gets an answer (12-03: one waiting for an encrypted session that
+      // was no longer registered) must not hold the chat on "Loading messages…".
+      const requested = Promise.withResolvers<void>();
+      let cancelled = false;
+      const fetchFn: typeof fetch = (_input, init) => {
+        init?.signal?.addEventListener("abort", () => {
+          cancelled = true;
+        });
+        requested.resolve();
+        return new Promise<Response>(() => {});
+      };
+      return Effect.gen(function* () {
+        const loader = yield* ThreadSnapshotLoader.ThreadSnapshotLoader;
+        const pending = yield* loader.load(PREPARED, THREAD_ID).pipe(Effect.forkChild);
+        yield* Effect.promise(() => requested.promise);
+        yield* TestClock.adjust("19 seconds");
+        expect(pending.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        expect(yield* Fiber.join(pending)).toEqual({ _tag: "unavailable" });
+        expect(cancelled).toBe(true);
+      }).pipe(
+        Effect.provide(
+          Layer.provide(BoundedThreadSnapshotHttp.layer, RpcHttp.layerRemoteHttpClient(fetchFn)),
+        ),
+      );
+    },
+  );
+
   it.effect("falls back to full HTTP snapshot when bounded returns a plain route 404", () => {
     const fetchFn = ((input: RequestInfo | URL) => {
       const url = String(input);

@@ -19,6 +19,35 @@ export function subagentCardDetail(detail: string | null): string | null {
   );
 }
 
+export function subagentInlineExpansionKey(activityId: string): string {
+  return `subagent-details:${activityId}`;
+}
+
+export function subagentInlineDetails(
+  agent: Pick<
+    OrchestrationV2Subagent,
+    "origin" | "childThreadId" | "prompt" | "status" | "progress" | "result"
+  >,
+) {
+  if (agent.origin !== "provider_native" || agent.childThreadId !== null) return null;
+  const settled =
+    agent.status === "completed" ||
+    agent.status === "failed" ||
+    agent.status === "interrupted" ||
+    agent.status === "cancelled";
+  const prompt = agent.prompt.trim() || null;
+  const result = agent.result?.trim();
+  const progress = agent.progress?.trim();
+  const output = (settled ? result || progress : progress || result) || null;
+  if (prompt === null && output === null) return null;
+  return {
+    prompt,
+    output,
+    label: agent.status === "failed" ? "Error" : settled ? "Result" : "Latest output",
+    empty: settled ? "It left no output." : "Nothing yet.",
+  };
+}
+
 /** A group's wall time spans its first launch to its last completion. */
 export function subagentCardElapsed(
   agents: ReadonlyArray<Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">>,

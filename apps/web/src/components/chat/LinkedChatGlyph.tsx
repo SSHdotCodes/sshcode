@@ -9,7 +9,7 @@ import {
   threadLinkEntries,
 } from "@t3tools/client-runtime/thread-links";
 import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
-import { useLinkedThreadShell, useServerConfigs } from "~/state/entities";
+import { useLinkedThreadShell, useServerConfig } from "~/state/entities";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function LinkedChatGlyph({ thread }: { readonly thread: EnvironmentThreadShell }) {
@@ -18,10 +18,8 @@ export function LinkedChatGlyph({ thread }: { readonly thread: EnvironmentThread
     peerId === undefined ? null : { environmentId: thread.environmentId, threadId: peerId },
   );
   const privateLabel = usePrivacyLabel();
-  const configs = useServerConfigs();
-  const remoteSupported = supportsRemoteThreadLinks(
-    configs.get(thread.environmentId)?.environment.capabilities ?? {},
-  );
+  const config = useServerConfig(thread.environmentId);
+  const remoteSupported = supportsRemoteThreadLinks(config?.environment.capabilities ?? {});
   const allEntries = threadLinkEntries(thread);
   const entries = remoteSupported
     ? allEntries

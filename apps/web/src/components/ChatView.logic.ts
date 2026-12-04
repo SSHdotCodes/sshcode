@@ -28,6 +28,10 @@ import {
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import {
+  isSingleRowReplacement,
+  visibleTurnItemsRevision,
+} from "@t3tools/client-runtime/state/orchestration-v2-projection";
 import * as DateTime from "effect/DateTime";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
@@ -1336,6 +1340,41 @@ export function deriveCommittedServerUserMessageIds(
   );
 }
 
+type VisibleTurnItems = ReadonlyArray<OrchestrationV2ProjectedTurnItem>;
+type VisibleUserItem = Extract<OrchestrationV2ProjectedTurnItem["item"], { type: "user_message" }>;
+
+interface VisibleUserItemsProjection {
+  readonly visibleTurnItems: VisibleTurnItems;
+  readonly items: ReadonlyArray<VisibleUserItem>;
+  readonly messageCount: number;
+}
+
+/** Assistant chunks leave user counts and pending attachment handoffs alone. */
+export function projectVisibleUserItems(
+  { visibleTurnItems }: { readonly visibleTurnItems: VisibleTurnItems },
+  previous: VisibleUserItemsProjection | null,
+): VisibleUserItemsProjection {
+  if (previous !== null) {
+    const revision = visibleTurnItemsRevision(visibleTurnItems);
+    if (
+      revision.index !== null &&
+      isSingleRowReplacement(visibleTurnItemsRevision(previous.visibleTurnItems), revision) &&
+      previous.visibleTurnItems[revision.index]?.item.type !== "user_message" &&
+      visibleTurnItems[revision.index]?.item.type !== "user_message"
+    ) {
+      return { ...previous, visibleTurnItems };
+    }
+  }
+  const items = visibleTurnItems.flatMap(({ item }) =>
+    item.type === "user_message" ? [item] : [],
+  );
+  return {
+    visibleTurnItems,
+    items,
+    messageCount: new Set(items.map((item) => item.messageId)).size,
+  };
+}
+
 /**
  * The server checks the full history, but the first page of an
  * agent-started thread or a long turn can hold no user message.
@@ -1457,6 +1496,7 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   phase: SessionPhase;
   latestRun: Thread["latestRun"] | null;
   latestUserMessageId?: ChatMessage["id"] | null;
+  serverUserItems?: ReadonlyArray<{ readonly messageId: MessageId }>;
   runtime: Thread["runtime"] | null;
   hasPendingApproval: boolean;
   hasPendingUserInput: boolean;
@@ -1465,8 +1505,12 @@ export function hasServerAcknowledgedLocalDispatch(input: {
   if (!input.localDispatch) {
     return false;
   }
-  if (input.localDispatch.messageId !== undefined) {
-    return input.localDispatch.messageId === input.latestUserMessageId;
+  const messageId = input.localDispatch.messageId;
+  if (messageId !== undefined) {
+    return (
+      messageId === input.latestUserMessageId ||
+      input.serverUserItems?.some((item) => item.messageId === messageId) === true
+    );
   }
   if (input.hasPendingApproval || input.hasPendingUserInput || Boolean(input.threadError)) {
     return true;

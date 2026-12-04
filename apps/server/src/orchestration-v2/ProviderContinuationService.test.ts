@@ -446,23 +446,64 @@ describe("ProviderContinuationService", () => {
     });
   });
 
+  it.effect("shares one backed-off retry across 70 offers of the same delivery", () =>
+    Effect.gen(function* () {
+      const attempts = yield* Ref.make(0);
+      const dispatched = yield* Queue.unbounded<string>();
+      const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: () => Effect.succeed(delegatedProjection()),
+        dispatch: (command) => {
+          if (command.type !== "message.dispatch" || command.delegatedCompletion === undefined) {
+            return Queue.offer(dispatched, "unrelated").pipe(Effect.as({} as never));
+          }
+          return Ref.getAndUpdate(attempts, (count) => count + 1).pipe(
+            Effect.flatMap((attempt) =>
+              attempt === 0
+                ? Effect.fail(new Error("simulated transient dispatch failure") as never)
+                : Queue.offer(dispatched, "completion").pipe(Effect.as({} as never)),
+            ),
+          );
+        },
+      });
+      const layerWorker = ProviderContinuationService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(IdAllocator.layer, ProviderContinuationRequests.layer, layerThreads),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const completion = {
+          ...request(),
+          delivery: "message_text" as const,
+          delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+        };
+        for (let i = 0; i < 70; i += 1) yield* requests.offer(completion);
+        yield* requests.offer(request());
+        assert.equal(yield* Queue.take(dispatched), "unrelated");
+        assert.equal(yield* Ref.get(attempts), 1);
+
+        yield* TestClock.adjust("100 millis");
+        assert.equal(yield* Queue.take(dispatched), "completion");
+        assert.equal(yield* Ref.get(attempts), 2);
+      }).pipe(
+        Effect.provide(Layer.merge(ProviderContinuationRequests.layer, layerWorker)),
+        Effect.scoped,
+      );
+    }),
+  );
+
   it.effect("resets delegated completion retry backoff after archive or deletion", () => {
     return Effect.gen(function* () {
       for (const barrier of ["archivedAt", "deletedAt"] as const) {
         const attempts = yield* Ref.make(0);
-        const blockedProjectionReads = yield* Ref.make(0);
         const blockedRequestDropped = yield* Deferred.make<void>();
         const state = yield* Ref.make<"open" | "blocked" | "disposed">("open");
         const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
           getThreadRecords: () =>
             Effect.gen(function* () {
               const currentState = yield* Ref.get(state);
-              if (currentState === "blocked") {
-                const reads = yield* Ref.updateAndGet(blockedProjectionReads, (count) => count + 1);
-                if (reads === 2) {
-                  yield* Deferred.succeed(blockedRequestDropped, undefined);
-                }
-              }
+              if (currentState === "blocked")
+                yield* Deferred.succeed(blockedRequestDropped, undefined);
               return {
                 ...delegatedProjection(currentState === "disposed" ? "disposed" : "open"),
                 thread: {

@@ -62,6 +62,7 @@ import {
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as WarmWorktreePool from "./project/WarmWorktreePool.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { databaseStoragePreview, reclaimDatabaseSpace } from "./storageDatabase.ts";
@@ -242,6 +243,9 @@ export const readChatTempStates = Effect.gen(function* () {
   const live = new Set<string>();
   const checked = new Map<string, boolean>();
   for (const link of links) {
+    // A shared session stays up while any chat on the instance runs, so it says nothing about
+    // this chat. Those adapters lease each chat's folder while it is loaded instead.
+    if (IdAllocator.isSharedProviderSession(link.sessionId)) continue;
     let active = checked.get(link.sessionId);
     if (active === undefined) {
       active = yield* sessions.isLive(ProviderSessionId.make(link.sessionId));

@@ -23,6 +23,7 @@ const state = vi.hoisted(() => ({
   live: true,
   completedAt: null as string | null,
   archivedAt: null as string | null,
+  snoozedUntil: null as string | null,
   input: false,
   inputRequestId: "request-1",
   approval: false,
@@ -103,6 +104,7 @@ function mockThreadShell() {
     latestRunStartedAt: SHELL_NOW,
     latestRunCompletedAt: state.completedAt ? DateTime.makeUnsafe(state.completedAt) : undefined,
     archivedAt: state.archivedAt ? DateTime.makeUnsafe(state.archivedAt) : null,
+    snoozedUntil: state.snoozedUntil ? DateTime.makeUnsafe(state.snoozedUntil) : null,
     settledOverride: null,
     settledAt: null,
     lastVisitedAt: null,
@@ -246,6 +248,7 @@ beforeEach(() => {
     live: true,
     completedAt: null,
     archivedAt: null,
+    snoozedUntil: null,
     input: false,
     inputRequestId: "request-1",
     approval: false,
@@ -394,7 +397,7 @@ describe("thread notifications", () => {
     expect(state.notification).not.toHaveBeenCalled();
   });
 
-  it.each(["active", "blurred", "hidden", "archived", "disabled"])(
+  it.each(["active", "blurred", "hidden", "archived", "snoozed", "disabled"])(
     "does not show a completion toast for %s threads",
     async (condition) => {
       await render();
@@ -402,6 +405,7 @@ describe("thread notifications", () => {
       if (condition === "blurred") state.focused = false;
       if (condition === "hidden") state.visible = "hidden";
       if (condition === "archived") state.archivedAt = "2026-09-13T09:00:00.000Z";
+      if (condition === "snoozed") state.snoozedUntil = "2099-01-01T00:00:00.000Z";
       if (condition === "disabled") state.inApp = false;
       await complete();
       expect(state.add).not.toHaveBeenCalled();

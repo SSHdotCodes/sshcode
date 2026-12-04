@@ -21,6 +21,7 @@ import { resolveUsageAccess } from "@t3tools/client-runtime/state/usage-access";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useCallback, useMemo, useState } from "react";
+import { shallow } from "zustand/vanilla/shallow";
 
 import { mergeUsage, type EnvironmentUsage, type MergedUsage } from "@t3tools/shared/usageMerge";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -37,6 +38,16 @@ export interface EnvironmentUsageStatus {
   readonly error: string | null;
   readonly summary: UsageSummary | null;
   readonly needsCursorKeychainAccess: boolean;
+}
+
+export function reuseUsageStatuses(
+  previous: readonly EnvironmentUsageStatus[] | undefined,
+  next: readonly EnvironmentUsageStatus[],
+): readonly EnvironmentUsageStatus[] {
+  return previous?.length === next.length &&
+    next.every((status, index) => shallow(status, previous[index]))
+    ? previous
+    : next;
 }
 
 /**
@@ -88,7 +99,11 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
         ),
       });
     }
-    return statuses;
+    // Provider quota readings can refresh without changing usage or its status.
+    return reuseUsageStatuses(
+      Option.getOrUndefined(get.self<readonly EnvironmentUsageStatus[]>()),
+      statuses,
+    );
   }).pipe(Atom.withLabel(`web-usage:window:${windowKey}`)),
 );
 

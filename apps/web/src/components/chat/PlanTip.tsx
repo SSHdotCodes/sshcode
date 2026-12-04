@@ -1,20 +1,37 @@
+import { useAtomValue } from "@effect/atom-react";
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover";
-import { memo, useEffect, useLayoutEffect, useMemo, useState, type RefObject } from "react";
+import {
+  memo,
+  startTransition,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useOptimistic,
+  useState,
+  type RefObject,
+} from "react";
 import { XIcon } from "lucide-react";
-import { ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { ProviderInstanceId, type ServerProvider, type ServerSettings } from "@t3tools/contracts";
 import { betterPlanTip, type PlanTip as PlanTipData } from "@t3tools/shared/planTip";
 import {
+  chatAccountTipState,
   nextPlanTipDisplay,
   planTipCopy,
   planTipKey,
   runningChatAccountTip,
+  type AccountTipThread,
   type PlanTipDisplay,
 } from "@t3tools/client-runtime/plan-tip";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 
 import { Button, InlineButton } from "../ui/button";
+import { toastManager } from "../ui/toast";
 import { useComposerMenuProps } from "./composerEventScope";
 import { observeResize } from "../../lib/observeResize";
 import { useNowMinute } from "../../hooks/useNowMinute";
+import { serverEnvironment } from "../../state/server";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
 
 const shownPairs = new Set<string>();
 
@@ -44,30 +61,32 @@ export const PlanTip = memo(function PlanTip(props: {
   anchor: HTMLButtonElement | null;
   surfaceRef: RefObject<HTMLElement | null>;
   blocked: boolean;
-  /**
-   * Set for a chat that already runs. Its tip appears only when the chat's account is nearly
-   * out and another has room, stays until closed, and closing is remembered for the chat.
-   */
-  running?:
-    | {
-        readonly dismissed: boolean;
-        readonly onDismiss: () => void;
-        /** Leaves out accounts this chat could not run its model on. */
-        readonly accepts?: (provider: ServerProvider, model: string) => boolean;
-      }
-    | undefined;
+  /** Existing chats use a durable, per-chat dismissal. Draft tips are temporary. */
+  thread?: AccountTipThread | undefined;
+  settings?: ServerSettings | undefined;
   onSelect: (instanceId: ProviderInstanceId, model: string) => void;
 }) {
-  const running = props.running;
+  const { thread, settings } = props;
+  const [closingChat, setClosingChat] = useOptimistic<string | null>(null);
+  const dismissAccountTip = useAtomCommand(threadEnvironment.updateMetadata, "dismiss account tip");
+  const dismissLegacyTip = useAtomCommand(serverEnvironment.updateSettings, "dismiss account tip");
+  const config = useAtomValue(serverEnvironment.configValueAtom(thread?.environmentId ?? null));
+  const capabilities = config?.environment.capabilities;
+  const supportsMetadata = capabilities?.threadAccountTipDismissal;
+  const running = useMemo(
+    () => (thread === undefined ? null : chatAccountTipState(thread, settings)),
+    [settings, thread],
+  );
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const tip = useMemo(
     () => (running ? null : betterPlanTip(props.providers, props.selection, { now })),
     [now, props.providers, props.selection, running],
   );
   const accepts = running?.accepts;
+  const dismissed = running?.dismissed === true || closingChat === props.chatKey;
   const runningTip = useMemo(
     () =>
-      running && !running.dismissed
+      running && !dismissed
         ? runningChatAccountTip(
             props.providers,
             props.selection,
@@ -75,7 +94,7 @@ export const PlanTip = memo(function PlanTip(props: {
             accepts ? (provider) => accepts(provider, props.selection.model) : undefined,
           )
         : null,
-    [accepts, now, props.providers, props.selection, running],
+    [accepts, dismissed, now, props.providers, props.selection, running],
   );
   const [sideOffset, setSideOffset] = useState<number | null>(null);
   const floatingLayerProps = useComposerMenuProps();
@@ -112,8 +131,26 @@ export const PlanTip = memo(function PlanTip(props: {
         : null;
   if (copy === null || !props.anchor || sideOffset === null) return null;
   const close = () => {
-    if (runningTip !== null) running?.onDismiss();
-    else dismiss();
+    if (thread === undefined) {
+      dismiss();
+      return;
+    }
+    startTransition(async () => {
+      setClosingChat(props.chatKey);
+      const result =
+        supportsMetadata === true
+          ? await dismissAccountTip({
+              environmentId: thread.environmentId,
+              input: { threadId: thread.id, accountTipDismissed: true },
+            })
+          : await dismissLegacyTip({
+              environmentId: thread.environmentId,
+              input: { patch: { dismissAccountTipForThread: thread.id } },
+            });
+      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+        toastManager.add({ type: "error", title: "Couldn't dismiss the tip" });
+      }
+    });
   };
   return (
     <PopoverPrimitive.Root open modal={false}>

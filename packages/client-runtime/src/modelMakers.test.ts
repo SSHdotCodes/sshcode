@@ -167,14 +167,14 @@ describe("groupModelsByMaker", () => {
   });
 
   it("merges one model reached through several harnesses and gateways", () => {
-    // Best first: GLM's harness ranking (Pi, Kimi Code, Hermes), then the rest.
+    // Best first: GLM's harness ranking (Mistral Vibe, Pi, Kimi Code, Hermes), then the rest.
     expect(labels(model("zai", "GLM-5.3 Flash"))).toEqual([
+      "Mistral Vibe",
       "Pi · OpenRouter",
       "Home · Pi",
       "Kimi Code · OpenRouter",
       "Hermes · OpenRouter",
       "Hermes · OpenCode Go",
-      "Mistral Vibe",
       "OpenCode · OpenRouter",
       "Home · blackwell-glm",
     ]);
@@ -382,7 +382,7 @@ describe("defaultModelRoute", () => {
   });
 
   it("follows the family's harness ranking", () => {
-    expect(defaultModelRoute(glm)?.label).toBe("Pi · OpenRouter");
+    expect(defaultModelRoute(glm)?.label).toBe("Mistral Vibe");
     expect(defaultModelRoute(model("deepseek", "DeepSeek V4.1 Flash"))?.label).toBe(
       "Hermes · OpenRouter",
     );
@@ -823,6 +823,21 @@ describe("Devin's catalog, as it lists it live (Nov 2026)", () => {
       "acpRegistry_kimi",
       "acpRegistry_devin",
     ]);
+  });
+
+  it("starts GLM 5.4 on Mistral Vibe, its three real routes shown as one model", () => {
+    const [glm, ...rest] = groupModelsByMaker([
+      source("pi_open_models", "openrouter-open/z-ai/glm-5.4", "GLM 5.4 · OpenRouter"),
+      source("opencode", "openrouter/z-ai/glm-5.4", "GLM-5.4"),
+      source("acpRegistry_mistral_vibe", "glm-5-4", "GLM 5.4 (Mistral Hosted)"),
+    ]).flatMap((group) => group.models);
+    expect(rest).toEqual([]);
+    expect(glm!.routes.map((route) => route.source.instanceId)).toEqual([
+      "acpRegistry_mistral_vibe",
+      "pi_open_models",
+      "opencode",
+    ]);
+    expect(defaultModelRoute(glm!)?.source.instanceId).toBe("acpRegistry_mistral_vibe");
   });
 
   it("never makes Devin the default over a route already there", () => {

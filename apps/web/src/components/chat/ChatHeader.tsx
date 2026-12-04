@@ -778,7 +778,7 @@ export const ChatHeader = memo(function ChatHeader({
                   </WorkspaceBreadcrumbText>
                   {collapseParentTitle ? (
                     <span aria-hidden data-parent-breadcrumb-ellipsis>
-                      ...
+                      …
                     </span>
                   ) : null}
                 </TooltipTrigger>

@@ -14,7 +14,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as DirectEndpoints from "./DirectEndpoints.ts";
-import { resolveBoundEndpoints } from "./DirectEndpoints.ts";
+import { parseConfiguredEndpoints, resolveBoundEndpoints } from "./DirectEndpoints.ts";
 
 const INTERFACES: ReturnType<typeof NodeOS.networkInterfaces> = {
   lo0: [
@@ -391,5 +391,94 @@ describe("DirectEndpoints Tailscale Serve", () => {
         expect(yield* service.resolve()).toEqual([]);
       }).pipe(Effect.provide(layer));
     },
+  );
+});
+
+describe("T3CODE_DIRECT_ENDPOINTS", () => {
+  const tower = { kind: "tailnet", httpBaseUrl: "http://100.64.0.42:3774/" } as const;
+
+  it("keeps http(s) origins on private IPv4 addresses and counts the rest", () => {
+    expect(
+      parseConfiguredEndpoints(
+        JSON.stringify([
+          tower,
+          { kind: "lan", httpBaseUrl: "https://192.168.1.10:8443" },
+          { ...tower },
+          // A public address would carry the credential across the internet.
+          { kind: "lan", httpBaseUrl: "http://203.0.113.20:3774/" },
+          // A name can resolve to another machine on each client's network.
+          { kind: "tailnet", httpBaseUrl: "http://tower.tail1234.ts.net:3774/" },
+          { kind: "lan", httpBaseUrl: "http://127.0.0.1:3774/" },
+          { kind: "lan", httpBaseUrl: "http://[fd7a:115c:a1e0::1]:3774/" },
+          { kind: "tailnet", httpBaseUrl: "ftp://100.64.0.42/" },
+          { kind: "tailnet", httpBaseUrl: "http://user:pass@100.64.0.42:3774/" },
+          { kind: "tailnet", httpBaseUrl: "http://100.64.0.42:3774/elsewhere" },
+          { kind: "relay", httpBaseUrl: "http://100.64.0.42:3774/" },
+          { httpBaseUrl: "http://100.64.0.42:3774/" },
+          "http://100.64.0.42:3774/",
+          null,
+        ]),
+      ),
+    ).toEqual({
+      endpoints: [tower, { kind: "lan", httpBaseUrl: "https://192.168.1.10:8443/" }],
+      rejected: 11,
+    });
+    expect(parseConfiguredEndpoints("[]")).toEqual({ endpoints: [], rejected: 0 });
+  });
+
+  it("is ignored when it is not a JSON array", () => {
+    expect(parseConfiguredEndpoints("[{kind:tailnet}]")).toBeNull();
+    expect(parseConfiguredEndpoints(JSON.stringify(tower))).toBeNull();
+  });
+
+  /** Bound to every interface with Serve on: without the variable both would be searched. */
+  const resolveNamed = (directEndpoints: string | undefined) => {
+    let spawns = 0;
+    return Effect.flatMap(DirectEndpoints.DirectEndpoints, (service) => service.resolve()).pipe(
+      Effect.map((endpoints) => ({ endpoints, spawns })),
+      Effect.provide(
+        DirectEndpoints.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.effect(
+                ServerConfig.ServerConfig,
+                Effect.map(ServerConfig.ServerConfig, (config) => ({
+                  ...config,
+                  host: "0.0.0.0",
+                  port: 3774,
+                  tailscaleServeEnabled: true,
+                  ...(directEndpoints === undefined ? {} : { directEndpoints }),
+                })),
+              ).pipe(
+                Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-direct-" })),
+                Layer.provide(NodeServices.layer),
+              ),
+              layerTailscaleUpCounting(() => spawns++),
+              layerServeProbe(502),
+            ),
+          ),
+        ),
+      ),
+    );
+  };
+
+  effectIt.effect("replaces what the server would find itself, without looking", () =>
+    Effect.gen(function* () {
+      expect(
+        yield* resolveNamed(
+          JSON.stringify([tower, { kind: "lan", httpBaseUrl: "http://8.8.8.8:3774/" }]),
+        ),
+      ).toEqual({ endpoints: [tower], spawns: 0 });
+      // An empty list is still a list: this server has no direct address.
+      expect(yield* resolveNamed("[]")).toEqual({ endpoints: [], spawns: 0 });
+    }),
+  );
+
+  effectIt.effect("changes nothing when unset, blank or unreadable", () =>
+    Effect.gen(function* () {
+      for (const value of [undefined, "  ", "not json"]) {
+        expect((yield* resolveNamed(value)).spawns).toBe(1);
+      }
+    }),
   );
 });

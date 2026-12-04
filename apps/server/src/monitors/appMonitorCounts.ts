@@ -1,25 +1,52 @@
-/**
- * How many of the app's own monitors each chat has running. They run outside
- * the transcript, so the monitor service keeps this current and a thread shell
- * reads it without asking the service: a chat that only waits on its monitors
- * still counts as long-running work.
- */
+import type { MonitorInfo } from "@t3tools/contracts";
 import { announceBoxChange } from "../sessionBoxes/boxNamerCache.ts";
 
-let counts: ReadonlyMap<string, number> = new Map();
+type MonitorSummary = Pick<
+  MonitorInfo,
+  "monitorId" | "description" | "lastEventAt" | "lastEventSummary"
+> & {
+  readonly threadId: string;
+};
 
-export const appMonitorCount = (threadId: string): number => counts.get(threadId) ?? 0;
+function monitorTask(info: MonitorSummary) {
+  return {
+    kind: "monitor" as const,
+    taskId: `app-monitor:${info.monitorId}`,
+    description: info.description,
+    lastEventAt: info.lastEventAt,
+    lastEventSummary: info.lastEventSummary,
+  };
+}
 
-/** The chats with a monitor running now. */
-export const appMonitorThreadIds = (): ReadonlyArray<string> => [...counts.keys()];
+let byThread = new Map<string, Array<ReturnType<typeof monitorTask>>>();
+export const appMonitorTasks = (threadId: string) => byThread.get(threadId) ?? [];
+export const appMonitorCount = (threadId: string) => appMonitorTasks(threadId).length;
+export const appMonitorThreadIds = (): ReadonlyArray<string> => [...byThread.keys()];
 
-/** Replaces the counts: one thread id per running monitor. Chats whose count moved are re-sent. */
-export function publishAppMonitors(threadIds: ReadonlyArray<string>): void {
-  const next = new Map<string, number>();
-  for (const id of threadIds) next.set(id, (next.get(id) ?? 0) + 1);
-  const previous = counts;
-  counts = next;
-  for (const id of new Set([...previous.keys(), ...next.keys()])) {
-    if (previous.get(id) !== next.get(id)) announceBoxChange(id);
+/** Output is streamed separately. Only roster changes and notifications invalidate chat rows. */
+export function publishAppMonitors(monitors: ReadonlyArray<MonitorSummary>): void {
+  const previous = byThread;
+  byThread = new Map();
+  for (const monitor of monitors) {
+    const tasks = byThread.get(monitor.threadId) ?? [];
+    tasks.push(monitorTask(monitor));
+    byThread.set(monitor.threadId, tasks);
+  }
+  for (const id of new Set([...previous.keys(), ...byThread.keys()])) {
+    const before = previous.get(id);
+    const after = byThread.get(id);
+    if (
+      before?.length !== after?.length ||
+      after?.some((task, i) => {
+        const prior = before?.[i];
+        return (
+          task.taskId !== prior?.taskId ||
+          task.description !== prior.description ||
+          task.lastEventAt !== prior.lastEventAt ||
+          task.lastEventSummary !== prior.lastEventSummary
+        );
+      })
+    )
+      announceBoxChange(id);
   }
 }

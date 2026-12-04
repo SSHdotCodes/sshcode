@@ -1,7 +1,6 @@
 import { CommandId, type OrchestrationV2ThreadProjection, type ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -40,7 +39,7 @@ function currentDelegatedCompletionDelivery(
   return delivery;
 }
 
-function delegatedCompletionRetryKey(
+function delegatedCompletionKey(
   request: ProviderContinuationRequests.ProviderContinuationRequest,
   completion: NonNullable<
     ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
@@ -61,24 +60,8 @@ export const layer = Layer.effectDiscard(
     const ids = yield* IdAllocator.IdAllocatorV2;
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
-    const retryAttempts = yield* Ref.make(new Map<string, number>());
     const threadLocks = yield* KeyedLock.make<ThreadId>();
-
-    const clearRetryAttempt = (key: string) =>
-      Ref.update(retryAttempts, (current) => {
-        if (!current.has(key)) return current;
-        const updated = new Map(current);
-        updated.delete(key);
-        return updated;
-      });
-
-    const nextRetryDelay = (key: string) =>
-      Ref.modify(retryAttempts, (current) => {
-        const attempt = current.get(key) ?? 0;
-        const updated = new Map(current);
-        updated.set(key, attempt + 1);
-        return [Math.min(100 * 2 ** Math.min(attempt, 6), 5_000), updated] as const;
-      });
+    const inFlight = new Map<string, { offeredAgain: boolean }>();
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
@@ -97,11 +80,6 @@ export const layer = Layer.effectDiscard(
             threadId: request.threadId,
             providerThreadId: request.providerThreadId,
           });
-          if (request.delegatedCompletion !== undefined) {
-            yield* clearRetryAttempt(
-              delegatedCompletionRetryKey(request, request.delegatedCompletion),
-            );
-          }
           // No continuation turn will start to clear the adapter's sticky offer.
           if (request.clearIfCurrent !== undefined) {
             yield* request.clearIfCurrent();
@@ -113,15 +91,11 @@ export const layer = Layer.effectDiscard(
           return;
         }
         if (request.delegatedCompletion !== undefined) {
-          const retryKey = delegatedCompletionRetryKey(request, request.delegatedCompletion);
           const delivery = currentDelegatedCompletionDelivery(
             projection,
             request.delegatedCompletion,
           );
-          if (delivery === undefined) {
-            yield* clearRetryAttempt(retryKey);
-            return;
-          }
+          if (delivery === undefined) return;
           const commandId = yield* ids.allocate.command({
             fixtureName: "delegated-completion",
             commandName: "dispatch",
@@ -195,7 +169,6 @@ export const layer = Layer.effectDiscard(
                   ),
               }),
             );
-          yield* clearRetryAttempt(retryKey);
           return;
         }
         // The ordinal is display metadata only: allocate.message appends a
@@ -266,56 +239,61 @@ export const layer = Layer.effectDiscard(
 
     yield* requests.take.pipe(
       Effect.flatMap((request) =>
-        dispatchContinuation(request).pipe(
-          Effect.catchCause((cause) =>
-            Effect.gen(function* () {
-              yield* Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
-                threadId: request.threadId,
-                providerThreadId: request.providerThreadId,
-                cause,
-              });
-              if (request.delegatedCompletion !== undefined) {
-                const completion = request.delegatedCompletion;
-                const retryKey = delegatedCompletionRetryKey(request, completion);
-                const retryDelay = yield* nextRetryDelay(retryKey);
-                yield* Effect.gen(function* () {
-                  yield* Effect.sleep(`${retryDelay} millis`);
-                  const projection = yield* threads.getThreadRecords(
-                    request.threadId,
-                    ["messages", "runs", "providerTurns"],
-                    {
-                      messageIds:
-                        request.delegatedCompletion === undefined
-                          ? []
-                          : [request.delegatedCompletion.messageId],
-                    },
-                  );
-                  if (currentDelegatedCompletionDelivery(projection, completion) !== undefined) {
-                    yield* requests.offer(request);
-                  } else {
-                    yield* clearRetryAttempt(retryKey);
-                  }
-                }).pipe(
-                  Effect.catchCause((retryCause) =>
-                    Effect.logWarning("orchestration-v2.provider-continuation.retry-check-failed", {
-                      threadId: request.threadId,
-                      providerThreadId: request.providerThreadId,
-                      cause: retryCause,
-                    }).pipe(Effect.andThen(requests.offer(request))),
-                  ),
-                  Effect.forkScoped,
-                );
-              } else if (request.clearIfCurrent !== undefined) {
-                // Nothing retries this wake, so the source's offer latch must not hold later ones back.
-                yield* request.clearIfCurrent();
+        Effect.gen(function* () {
+          const completion = request.delegatedCompletion;
+          const key =
+            completion === undefined ? undefined : delegatedCompletionKey(request, completion);
+          // Siblings can all offer the same persisted delivery before its message commits.
+          // Keep one worker for that delivery, including while it backs off after a failure.
+          const delivery = { offeredAgain: false };
+          if (key !== undefined) {
+            const existing = inFlight.get(key);
+            if (existing !== undefined) {
+              existing.offeredAgain = true;
+              return;
+            }
+            inFlight.set(key, delivery);
+          }
+          const attempt = threadLocks
+            .withLock(request.threadId, dispatchContinuation(request))
+            .pipe(
+              Effect.as(true),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
+                  threadId: request.threadId,
+                  providerThreadId: request.providerThreadId,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            );
+          yield* Effect.gen(function* () {
+            let retryDelay = 100;
+            while (true) {
+              delivery.offeredAgain = false;
+              if (yield* attempt) {
+                // A new offer may have become valid after the in-flight read.
+                if (delivery.offeredAgain) continue;
+                return;
               }
-            }),
-          ),
-          // A dispatch can wait on its parent's lock, so only its own thread's later requests queue behind it.
-          (handled) => threadLocks.withLock(request.threadId, handled),
-          // Starting immediately joins the thread's lock queue before the next take, keeping per-thread order.
-          Effect.forkScoped({ startImmediately: true }),
-        ),
+              if (key === undefined) {
+                // A plain wake has no retry, so release its source's offer latch.
+                if (request.clearIfCurrent !== undefined) yield* request.clearIfCurrent();
+                return;
+              }
+              // Recheck the persisted delivery on the next attempt, without holding the lock.
+              yield* Effect.sleep(retryDelay);
+              retryDelay = Math.min(retryDelay * 2, 5_000);
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (key !== undefined) inFlight.delete(key);
+              }),
+            ),
+            // Join the thread's lock queue before taking the next request.
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        }),
       ),
       Effect.forever,
       Effect.forkScoped,

@@ -80,16 +80,10 @@ describe("desktop preload bundle verifier", () => {
     );
   });
 
-  it("accepts Electron sandbox module aliases", () => {
-    assert.doesNotThrow(() =>
-      verifyPreloadBundle(`
-        ${validPreload}
-        require("electron/common");
-        require("electron/renderer");
-        require("node:events");
-        require("node:timers");
-        require("node:url");
-      `),
+  it("rejects sandbox modules other than electron, even in an untaken branch", () => {
+    assert.throws(
+      () => verifyPreloadBundle(validPreload + '\nif (false) require("node:events");'),
+      /unsupported sandbox imports: node:events/,
     );
   });
 

@@ -1154,7 +1154,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
       <View className="flex-1 bg-screen">
         <EmptyState
           title="Chat unavailable"
-          detail="This terminal route needs an active chat and workspace."
+          detail="Open a chat with a folder to use the terminal."
         />
       </View>
     );
@@ -1165,7 +1165,7 @@ export function ThreadTerminalRouteScreen(props: ThreadTerminalRouteScreenProps)
       <View className="flex-1 bg-screen">
         <EmptyState
           title="Terminal unavailable"
-          detail="This chat does not have a workspace root yet, so there is nowhere to open a shell."
+          detail="This chat has no folder yet, so there is nowhere to open a terminal."
         />
       </View>
     );

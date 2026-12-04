@@ -35,6 +35,7 @@ import {
 import * as ServerConfig from "../config.ts";
 import { gitCommandDuration } from "../observability/Metrics.ts";
 import {
+  classifyGitFailure,
   makeGitVcsDriverCore,
   parseGitCheckoutProgressLine,
   splitNullSeparatedGitStdoutPaths,
@@ -905,6 +906,19 @@ it.effect("invalidates cached metadata after interrupted worktree creation", () 
     }),
   ).pipe(Effect.provide(layerTest)),
 );
+
+describe("classifyGitFailure", () => {
+  it("reads a .git file whose gitdir is gone as not a repository in old and new git wording", () => {
+    assert.equal(
+      classifyGitFailure("fatal: not a git repository: /work/topic/../missing/worktrees/topic\n"),
+      "not_a_repository",
+    );
+    assert.equal(
+      classifyGitFailure("fatal: gitfile does not point to a valid repository: /work/topic/.git\n"),
+      "not_a_repository",
+    );
+  });
+});
 
 describe("pull output beyond the output cap", () => {
   // A fast-forward that prints over 1 MB takes thousands of files, so the real pull's output is

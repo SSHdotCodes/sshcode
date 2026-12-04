@@ -253,12 +253,16 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
         Effect.map((snapshot) => snapshot.models.map((model) => model.slug)),
       );
       assert.notInclude(yield* slugs, "test/added");
+      // The file check and the refresh it starts do real file and process I/O, which the test
+      // clock doesn't wait for: give each step real time to finish.
+      const settle = Effect.sleep("50 millis").pipe(TestClock.withLive);
       yield* TestClock.adjust("30 seconds");
+      // The check that just ran must read the old file, or it records the new one as unchanged.
+      yield* settle;
       models.push({ provider: "test", id: "added" });
       yield* fs.writeFileString(file, JSON.stringify({ providers: { test: { models: [] } } }));
       yield* TestClock.adjust("30 seconds");
-      for (let i = 0; i < 200 && !(yield* slugs).includes("test/added"); i++)
-        yield* Effect.yieldNow;
+      for (let i = 0; i < 60 && !(yield* slugs).includes("test/added"); i++) yield* settle;
       assert.include(yield* slugs, "test/added");
     }).pipe(Effect.scoped),
   );

@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -99,6 +100,34 @@ describe("MCP app asset responses", () => {
       yield* fs.writeFileString(file, "x".repeat(MCP_APP_MAX_HTML_BYTES + 128 * 1024 + 1));
       const response = yield* assetFileResponse({ path: file, renderIntent: "mcp-app" });
       expect(response.status).toBe(413);
+    }).pipe(Effect.provide(layerFileResponse)),
+  );
+});
+
+describe("asset revalidation", () => {
+  it.effect("does not answer 304 after a same-size rewrite that restores mtime", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-etag-" });
+      const file = path.join(directory, "style.css");
+      yield* fs.writeFileString(file, "body{color:red}");
+      const request = (ifNoneMatch?: string) =>
+        assetFileResponse({ path: file, mimeType: "text/css" }, undefined, undefined, "GET", {
+          ifNoneMatch,
+        }).pipe(Effect.map(HttpServerResponse.toWeb));
+      const first = yield* request();
+      const etag = first.headers.get("etag");
+      expect(etag).not.toBeNull();
+      expect((yield* request(etag ?? undefined)).status).toBe(304);
+
+      const mtime = Option.getOrThrow((yield* fs.stat(file)).mtime);
+      yield* fs.writeFileString(file, "body{color:blu}");
+      yield* fs.utimes(file, mtime, mtime);
+      const changed = yield* request(etag ?? undefined);
+      expect(changed.status).toBe(200);
+      expect(changed.headers.get("etag")).not.toBe(etag);
+      expect(yield* Effect.promise(() => changed.text())).toBe("body{color:blu}");
     }).pipe(Effect.provide(layerFileResponse)),
   );
 });

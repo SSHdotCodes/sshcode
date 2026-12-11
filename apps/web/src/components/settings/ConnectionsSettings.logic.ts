@@ -6,6 +6,7 @@ import {
   type DesktopBridge,
   type DesktopWslState,
 } from "@t3tools/contracts";
+import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
 
 /**
  * Operating terminals without being able to list them leaves a client
@@ -106,4 +107,46 @@ export async function applyWslEnableSelection(input: {
     await bridge.setWslDistro(nextDistro);
   }
   return await bridge.setWslBackendEnabled(true);
+}
+
+/**
+ * Status word for a row subtitle: "Reconnecting: <reason>" instead of the
+ * long-form sentence, since the row has one line and the full text is one
+ * hover away.
+ */
+export function savedBackendStatus(
+  environment: Pick<EnvironmentPresentation, "entry" | "connection">,
+): {
+  readonly text: string;
+  readonly tone: "muted" | "error";
+} {
+  if (!environment.entry.enabled && environment.connection.phase !== "unsupported")
+    return { text: "Off", tone: "muted" };
+  const { connection } = environment;
+  switch (connection.phase) {
+    case "connected":
+      // Another route answered with a different identity: connected, but say so.
+      return connection.identityWarning === undefined
+        ? { text: "Connected", tone: "muted" }
+        : { text: `Connected: ${connection.identityWarning}`, tone: "error" };
+    case "connecting":
+      return { text: "Connecting", tone: "muted" };
+    case "reconnecting":
+      return {
+        text: connection.error ? `Reconnecting: ${connection.error}` : "Reconnecting",
+        tone: "error",
+      };
+    // Not a failure: the machine is fine, this build just cannot talk to it.
+    case "unsupported":
+      return { text: "Client not supported", tone: "muted" };
+    case "error":
+      return {
+        text: connection.error ? `Connection failed: ${connection.error}` : "Connection failed",
+        tone: "error",
+      };
+    case "offline":
+      return { text: "Offline", tone: "muted" };
+    case "available":
+      return { text: "Not connected", tone: "muted" };
+  }
 }

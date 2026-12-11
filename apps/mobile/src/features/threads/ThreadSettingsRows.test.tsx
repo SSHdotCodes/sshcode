@@ -98,14 +98,14 @@ describe("iPhone model rows", () => {
     expect(row.parentElement?.className).toContain("bg-secondary");
   });
 
-  it("gives long names two lines and moves badges out of the title line", () => {
+  it("lets long names wrap and moves badges out of the title line", () => {
     const title = [...container.querySelectorAll("span")].find(
       (span) => span.textContent === option.label,
     )!;
     const badge = [...container.querySelectorAll("span")].find(
       (span) => span.textContent === "Default",
     )!;
-    expect(title.dataset.lines).toBe("2");
+    expect(title.dataset.lines).toBeUndefined();
     expect(title.parentElement).toBe(badge.parentElement?.parentElement?.parentElement);
     expect(badge.parentElement?.parentElement?.className).toContain("flex-wrap");
     expect(container.querySelector('[role="radio"]')?.getAttribute("aria-label")).toContain(

@@ -245,9 +245,12 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
       const baseDir = yield* fileSystem.makeTempDirectoryScoped();
       const config = yield* makeServerConfig(baseDir);
       yield* fileSystem.makeDirectory(config.stateDir, { recursive: true });
-      let stalled = true;
+      let stalled = false;
       yield* Effect.gen(function* () {
         const environment = yield* ServerEnvironment.ServerEnvironment;
+        // Complete host discovery before advancing the clock for publishing.
+        yield* environment.getDescriptor;
+        stalled = true;
         const pending = yield* environment.getDescriptor.pipe(Effect.forkChild);
         yield* TestClock.adjust("1 second");
         expect(pending.pollUnsafe()).toBeDefined();

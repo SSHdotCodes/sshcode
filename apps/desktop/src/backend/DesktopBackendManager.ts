@@ -303,6 +303,10 @@ export interface BackendInstanceSpec {
   // between "fired onReady" and "currentConfig already advanced".
   readonly onReady?: (httpBaseUrl: URL) => Effect.Effect<void>;
   readonly onShutdown?: () => Effect.Effect<void>;
+  // Fired when this instance's bootstrap-visible state changes (config resolved,
+  // ready, shutdown, stop, or preflight exhaustion) so main can push a wakeup to
+  // renderers instead of having them poll getLocalEnvironmentBootstraps over sendSync.
+  readonly onTopologyChange?: () => Effect.Effect<void>;
   // Fired once when a fatal or bounded preflight failure has exhausted its
   // retries. Returns true when the callback changed configuration and the
   // manager should resolve once more; false stops the failed instance.
@@ -702,6 +706,10 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   const { logWarning: logInstanceWarning, logError: logInstanceError } =
     DesktopObservability.makeComponentLogger(`desktop-backend-instance:${spec.id}`);
 
+  const notifyTopologyChange = Effect.suspend(() => spec.onTopologyChange?.() ?? Effect.void).pipe(
+    Effect.ignore,
+  );
+
   const updateActiveRun = (runId: number, f: (run: ActiveBackendRun) => ActiveBackendRun) =>
     Ref.update(state, withActiveRun(runId, f));
 
@@ -779,6 +787,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           config: Option.some(config.value),
           preflightFailureAttempt: resetFatalPreflightCounter ? 0 : latest.preflightFailureAttempt,
         }));
+        yield* notifyTopologyChange;
 
         const preflightFailure = config.value.preflightFailure;
         if (Option.isSome(preflightFailure)) {
@@ -813,6 +822,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               desiredRunning: false,
               ready: false,
             }));
+            yield* notifyTopologyChange;
             return;
           }
           if (attempt === attemptLimit) {
@@ -835,6 +845,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 desiredRunning: false,
                 ready: false,
               }));
+              yield* notifyTopologyChange;
             }
             return;
           }
@@ -940,6 +951,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 if (wasReady) {
                   yield* spec.onShutdown?.() ?? Effect.void;
                 }
+                yield* notifyTopologyChange;
               }
 
               if (isCurrentRun && nextState.desiredRunning) {
@@ -997,6 +1009,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             }
 
             yield* spec.onReady?.(config.value.httpBaseUrl) ?? Effect.void;
+            yield* notifyTopologyChange;
             if (
               config.value.runningDistro !== undefined &&
               config.value.wslRuntimeId !== undefined
@@ -1077,6 +1090,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 ] as const;
               }),
             ),
+            Effect.tap(() => notifyTopologyChange),
             Effect.flatMap((shouldRestart) => (shouldRestart ? start : Effect.void)),
             Effect.catchCause((cause) =>
               logInstanceError("desktop backend restart fiber failed", {
@@ -1094,6 +1108,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               }
             : latest,
         );
+        yield* notifyTopologyChange;
       }),
     });
   });
@@ -1129,6 +1144,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     if (notifyShutdown) {
       yield* (spec.onShutdown?.() ?? Effect.void).pipe(Effect.ignore);
     }
+    yield* notifyTopologyChange;
     yield* Option.match(restartFiber, {
       onNone: () => Effect.void,
       onSome: (fiber) => Fiber.interrupt(fiber).pipe(Effect.asVoid),

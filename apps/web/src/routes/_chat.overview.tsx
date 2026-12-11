@@ -1,25 +1,44 @@
 import {
-  OVERVIEW_SUGGESTIONS,
+  overviewModelCandidates,
   overviewAskModel,
   type OverviewEntry,
 } from "@t3tools/client-runtime/overview";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import {
+  formatOverviewTime,
+  overviewDigestByEnvironment,
+  overviewSections,
+} from "@t3tools/client-runtime/overview-digest";
+import type { NeedsYouRow } from "@t3tools/client-runtime/needsYou";
+import { RefreshCwIcon } from "lucide-react";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type ModelSelection,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import { createFileRoute } from "@tanstack/react-router";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { OverviewComposer } from "../components/OverviewComposer";
 import ChatMarkdown from "../components/ChatMarkdown";
 import { HarnessMascot } from "../components/HarnessMascot";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
+import { OverviewActionCard } from "../components/overview/OverviewActionCard";
 import { NeedsYouList } from "../components/overview/NeedsYouList";
+import {
+  OverviewDigestSection,
+  OverviewStuckChat,
+} from "../components/overview/OverviewDigestSections";
 import { Button } from "../components/ui/button";
 import { SidebarInset } from "../components/ui/sidebar";
 import { isElectron } from "../env";
 import { cn } from "../lib/utils";
-import { useNowMinute } from "../hooks/useNowMinute";
+import { useNowMinuteMs } from "../hooks/useNowMinute";
 import { useOverview, useOverviewEnabled } from "../hooks/useOverview";
-import { useServerConfigs } from "../state/entities";
+import { useOverviewBriefing, useOverviewLook } from "../hooks/useOverviewBriefing";
+import { useEnvironmentShellLoaded, useServerConfigs, useThreadShells } from "../state/entities";
 import { usePrimaryEnvironmentId } from "../state/environments";
+import { useEnvironmentScope } from "../state/session";
 
 const OVERVIEW_DRIVER = "claudeAgent";
 
@@ -70,62 +89,181 @@ function OverviewMessage({
         plainValues
         isStreaming={entry.streaming}
       />
+      {threadRef && !entry.streaming && entry.actions?.length ? (
+        <div className="mt-2 flex flex-col gap-2">
+          {entry.actions.map((offer) => (
+            <OverviewActionCard
+              key={offer.id}
+              offer={offer}
+              environmentId={threadRef.environmentId}
+            />
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
 
 function OverviewConversation({
+  briefingAvailable,
   environmentId,
-  overview,
+  selection,
+  fallback,
   unavailable,
 }: {
   environmentId: EnvironmentId;
-  overview: ReturnType<typeof useOverview>;
+  briefingAvailable: boolean;
+  selection: ModelSelection | null;
+  fallback: ModelSelection | undefined;
   /** Why the ask box cannot run; the list above still works. */
   unavailable: string | null;
 }) {
+  const mayOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canAsk = selection !== null && mayOperate;
+  const overview = useOverview(environmentId, canAsk ? selection : null, fallback);
   const { threadId, entries, working, error, failure, send } = overview;
   const threadRef = threadId === null ? undefined : { environmentId, threadId };
   const scroller = useRef<HTMLDivElement>(null);
-  const [waitingCount, setWaitingCount] = useState(0);
+  const now = useNowMinuteMs();
+  const since = useOverviewLook();
+  const shells = useThreadShells();
+  const shellsReady = useEnvironmentShellLoaded(environmentId);
+  const [attention, setAttention] = useState<{ rows: ReadonlyArray<NeedsYouRow>; ready: boolean }>({
+    rows: [],
+    ready: false,
+  });
+  const onRowsChange = useCallback((rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => {
+    setAttention({ rows, ready });
+  }, []);
+  const digest = useMemo(
+    () => overviewDigestByEnvironment(shells, attention.rows, since ?? now, now),
+    [attention.rows, now, shells, since],
+  );
+  const sections = overviewSections(digest, attention.rows.length);
+  const canBrief = mayOperate && briefingAvailable;
+  const briefing = useOverviewBriefing(environmentId, since, canBrief);
   const last = entries.at(-1);
-  const answering = working && !(last?.role === "assistant" && last.streaming);
+  const answering =
+    working && !overview.briefingWorking && !(last?.role === "assistant" && last.streaming);
+  const followAnswer = useRef(false);
 
-  // Follow the conversation as questions and answers arrive.
+  // Open at the briefing. Follow the conversation after the user sends a question.
   useEffect(() => {
     const element = scroller.current;
-    if (element && (entries.length > 0 || answering)) element.scrollTop = element.scrollHeight;
+    if (element && followAnswer.current && (entries.at(-1)?.text || answering)) {
+      element.scrollTop = element.scrollHeight;
+    }
   }, [entries, answering]);
 
   return (
     <>
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 py-8">
-          <NeedsYouList onCountChange={setWaitingCount} />
-          {entries.length === 0 && waitingCount === 0 && unavailable === null ? (
-            <div className="flex flex-col items-center gap-3 pt-8 text-center">
-              <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={56} />
-              <p className="max-w-sm text-sm text-muted-foreground">
-                Ask what your chats are up to. I only look; I never change anything.
-              </p>
-              <div className="mt-1 flex flex-wrap justify-center gap-2">
-                {OVERVIEW_SUGGESTIONS.map((suggestion) => (
-                  <Button
-                    key={suggestion}
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void send(suggestion)}
+      <div
+        ref={scroller}
+        className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both"
+        onWheel={() => {
+          followAnswer.current = false;
+        }}
+      >
+        <div className="mx-auto flex w-full max-w-2xl flex-col gap-6 px-6 pb-8 pt-2">
+          {since !== null && shellsReady && attention.ready && sections.some((s) => s.count > 0) ? (
+            <nav
+              aria-label="Chat activity"
+              className="flex items-stretch divide-x divide-border/70 rounded-xl border border-border/70 bg-card/50 py-2"
+            >
+              {sections.map(({ key, label, count }) => (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={!count}
+                  onClick={() => {
+                    followAnswer.current = false;
+                    scroller.current
+                      ?.querySelector<HTMLElement>(`[data-overview-section="${key}"]`)
+                      ?.scrollIntoView({ block: "start" });
+                  }}
+                  className="group flex flex-1 flex-col items-start gap-0.5 px-4 py-1 text-left enabled:hover:bg-accent/60 disabled:opacity-50"
+                >
+                  <span
+                    className={cn(
+                      "text-xl font-semibold tabular-nums",
+                      count > 0 && key === "needs" && "text-warning-foreground",
+                      count > 0 && key === "working" && "text-info-foreground",
+                    )}
                   >
-                    {suggestion}
-                  </Button>
-                ))}
-              </div>
+                    {count}
+                  </span>
+                  <span className="text-xs text-muted-foreground group-enabled:group-hover:text-foreground">
+                    {label}
+                  </span>
+                </button>
+              ))}
+            </nav>
+          ) : null}
+          {canBrief ? (
+            // The briefing's state and its refresh share one line, so a failed or first
+            // read never leaves the button alone on a row of its own.
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              {briefing.reading ? (
+                <div role="status">
+                  <Shimmer>Reading your chats…</Shimmer>
+                </div>
+              ) : briefing.failed ? (
+                <p role="status">Couldn't write the briefing.</p>
+              ) : briefing.generatedAt !== null ? (
+                <span>Updated {formatOverviewTime(briefing.generatedAt)}</span>
+              ) : null}
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Brief me again"
+                title="Brief me again"
+                disabled={briefing.reading}
+                onClick={briefing.refresh}
+              >
+                <RefreshCwIcon />
+              </Button>
             </div>
-          ) : (
-            entries.map((entry) => (
-              <OverviewMessage key={entry.id} entry={entry} threadRef={threadRef} />
-            ))
-          )}
+          ) : null}
+          {canBrief && !briefing.reading && !briefing.failed && briefing.text ? (
+            <section aria-label="Briefing" className="text-sm">
+              <ChatMarkdown
+                text={briefing.text}
+                cwd={undefined}
+                environmentId={environmentId}
+                threadRef={threadRef}
+                lineBreaks
+                plainValues
+                parseRawHtml={false}
+              />
+            </section>
+          ) : null}
+          <NeedsYouList
+            onRowsChange={onRowsChange}
+            stuckRows={digest.stuck.map((row) => (
+              <OverviewStuckChat
+                key={`${row.environmentId}:${row.shell.id}:${row.kind}`}
+                row={row}
+              />
+            ))}
+          />
+          <div data-overview-section="working" className="scroll-mt-4 empty:hidden">
+            <OverviewDigestSection title="Working" rows={digest.working} now={now} />
+          </div>
+          <div data-overview-section="finished" className="scroll-mt-4 empty:hidden">
+            <OverviewDigestSection title="Finished" rows={digest.finished} now={now} />
+          </div>
+          {since !== null &&
+          shellsReady &&
+          attention.ready &&
+          attention.rows.length === 0 &&
+          digest.stuck.length === 0 &&
+          digest.finished.length === 0 &&
+          digest.working.length === 0 ? (
+            <p className="text-sm text-muted-foreground">All quiet.</p>
+          ) : null}
+          {entries.map((entry) => (
+            <OverviewMessage key={entry.id} entry={entry} threadRef={threadRef} />
+          ))}
           {answering ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <HarnessMascot driver={OVERVIEW_DRIVER} state="working" size={24} />
@@ -151,8 +289,12 @@ function OverviewConversation({
           <OverviewComposer
             key={environmentId}
             environmentId={environmentId}
-            onSend={(text, context) => void send(text, context)}
-            autoFocus={unavailable === null && entries.length > 0}
+            onSend={(text, context) => {
+              followAnswer.current = true;
+              void send(text, context);
+            }}
+            autoFocus={canAsk && entries.length > 0}
+            busy={working || !canAsk}
           />
         </div>
       </div>
@@ -164,14 +306,16 @@ function OverviewPage() {
   const environmentId = usePrimaryEnvironmentId();
   const [enabled, setEnabled] = useOverviewEnabled();
   const configs = useServerConfigs();
-  const providers = environmentId === null ? null : (configs.get(environmentId)?.providers ?? null);
-  const nowMinute = useNowMinute();
+  const config = environmentId === null ? undefined : configs.get(environmentId);
+  const providers = config?.providers ?? null;
+  const balanceAccounts = config?.settings.balanceAccounts ?? false;
+  const now = useNowMinuteMs();
   const askModel = useMemo(
-    () => overviewAskModel(providers, Date.parse(`${nowMinute}:00.000Z`)),
-    [providers, nowMinute],
+    () => overviewAskModel(providers, now, balanceAccounts),
+    [providers, now, balanceAccounts],
   );
+
   const selection = askModel !== null && "selection" in askModel ? askModel.selection : null;
-  const overview = useOverview(enabled ? environmentId : null, selection);
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden">
       <WorkspacePageHeader electron={isElectron}>
@@ -193,8 +337,13 @@ function OverviewPage() {
         </div>
       ) : (
         <OverviewConversation
+          key={environmentId}
           environmentId={environmentId}
-          overview={overview}
+          briefingAvailable={
+            providers !== null && overviewModelCandidates(providers, now, "briefing").length > 0
+          }
+          selection={selection}
+          fallback={askModel !== null && "selection" in askModel ? askModel.fallback : undefined}
           unavailable={askModel !== null && "unavailable" in askModel ? askModel.unavailable : null}
         />
       )}

@@ -77,7 +77,7 @@ export function make(
   let activityIndexed = false;
   /** Chats whose first subagent was looked up since startup; each is looked up once. */
   const firstSubagentChecked = new Set<string>();
-  const subagentListeners = new Set<() => void>();
+  const subagentListeners = new Set<(threadId: string) => void>();
   // Settings > Agents "None" turns subagents off in every chat, as if each chat's own switch
   // were off; the chat keeps its own choice for when the level changes back. A live session
   // learns a flip the way it learns the chat's switch: one line on its next message. Flips
@@ -142,8 +142,8 @@ export function make(
     return off;
   }
 
-  function notifySubagents() {
-    for (const listener of subagentListeners) listener();
+  function notifySubagents(threadId: string) {
+    for (const listener of subagentListeners) listener(threadId);
   }
 
   function instantMs(value: string | null): number | null {
@@ -244,7 +244,7 @@ export function make(
     );
   }
 
-  function subscribeSubagentsChanged(listener: () => void): () => void {
+  function subscribeSubagentsChanged(listener: (threadId: string) => void): () => void {
     subagentListeners.add(listener);
     return () => subagentListeners.delete(listener);
   }
@@ -396,7 +396,7 @@ export function make(
     record.notice = record.notice !== true;
     touch();
     announce([threadId]);
-    notifySubagents();
+    notifySubagents(threadId);
   }
 
   /** Loads the saved record at startup and writes it as it changes. */

@@ -203,6 +203,7 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   });
   const processes = new Set<OwnedProcess>();
   let savedSignIn: Fiber.Fiber<void> | undefined;
+  let pendingSavedSignIn: Effect.Effect<void> | undefined;
   let activeFlow: AuthFlow | undefined;
   let operation: "idle" | "auth" | "logout" | "cancel" | "closed" = "idle";
 
@@ -235,17 +236,40 @@ export const makeAntigravityAuth = Effect.fn("makeAntigravityAuth")(function* <
   const confirmSavedSignIn: AntigravityAuth["confirmSavedSignIn"] = (task) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
-        if (operation !== "idle" || processes.size > 0 || savedSignIn) return;
-        const fiber = yield* task.pipe(
+        if (operation !== "idle" || processes.size > 0) return;
+        const check = task.pipe(
           Effect.scoped,
           Effect.timeoutOption("90 seconds"),
           Effect.ignore,
+        );
+        if (savedSignIn) {
+          // A refresh during cleanup can observe a new file. Coalesce such refreshes into
+          // one trailing check, whose version guard still skips an unchanged file.
+          pendingSavedSignIn = check;
+          return;
+        }
+        const fiber = yield* Effect.gen(function* () {
+          let next = check;
+          for (;;) {
+            yield* next;
+            if (operation !== "idle" || processes.size > 0 || pendingSavedSignIn === undefined) {
+              savedSignIn = undefined;
+              pendingSavedSignIn = undefined;
+              return;
+            }
+            next = pendingSavedSignIn;
+            pendingSavedSignIn = undefined;
+          }
+        }).pipe(
           Effect.interruptible,
           Effect.forkIn(instanceScope),
         );
         savedSignIn = fiber;
         fiber.addObserver(() => {
-          if (savedSignIn === fiber) savedSignIn = undefined;
+          if (savedSignIn === fiber) {
+            savedSignIn = undefined;
+            pendingSavedSignIn = undefined;
+          }
         });
       }),
     );

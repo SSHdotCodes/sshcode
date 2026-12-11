@@ -1,0 +1,581 @@
+import { useAtomValue } from "@effect/atom-react";
+import {
+  suggestMcpServerName,
+  type AgentMcpServers,
+  type EnvironmentId,
+  type McpServerConfig,
+  type McpServerProjectOverride,
+  type McpServerTransport,
+  type ProjectId,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts";
+import { TriangleAlertIcon } from "lucide-react";
+import { useState } from "react";
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Button } from "../ui/button";
+import { Input } from "../ui/input";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
+import { Textarea } from "../ui/textarea";
+import { useSettingsScope } from "./SettingsScopeContext";
+import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { mcpFormText, readMcpForm } from "./mcpServerForm";
+
+/** Where an edit lands: the environment's list, or one project's own entries. */
+type Target = { readonly kind: "environment" } | { readonly kind: "project"; projectId: ProjectId };
+
+interface Editor {
+  readonly target: Target;
+  readonly original?: string;
+  readonly name: string;
+  readonly text: string;
+  readonly enabled: boolean;
+  readonly notice?: string;
+}
+
+const PROJECT_SWITCH_LABELS = {
+  default: "Same as everywhere",
+  on: "On",
+  off: "Off",
+} as const;
+
+const EXAMPLE = '{\n  "command": "my-mcp-server",\n  "args": [],\n  "env": {}\n}';
+
+function transportSummary(transport: McpServerTransport): string {
+  return transport.type === "stdio"
+    ? [transport.command, ...transport.args].join(" ")
+    : transport.url;
+}
+
+/** One environment's settings writes, shared by the MCP and skill-default sections. */
+function useEnvironmentSettingsSave(environmentId: EnvironmentId) {
+  const update = useAtomCommand(serverEnvironment.updateSettings, {
+    label: "MCP server settings",
+    reportFailure: false,
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const save = async (patch: ServerSettingsPatch): Promise<boolean> => {
+    if (busy) return false;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await update({ environmentId, input: { patch } });
+      if (result._tag === "Success") return true;
+      setError("This computer could not save the change.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { save, busy, error, setError };
+}
+
+function ServerEditor({
+  editor,
+  busy,
+  error,
+  onChange,
+  onSubmit,
+  onCancel,
+  onRemove,
+}: {
+  readonly editor: Editor;
+  readonly busy: boolean;
+  readonly error: string;
+  readonly onChange: (editor: Editor) => void;
+  readonly onSubmit: () => void;
+  readonly onCancel: () => void;
+  readonly onRemove?: (() => void) | undefined;
+}) {
+  return (
+    <div className="space-y-3 px-3 py-3 sm:px-4">
+      <label className="block space-y-1.5">
+        <span className="text-xs font-medium text-muted-foreground">Name</span>
+        <Input
+          aria-label="Server name"
+          placeholder="github"
+          value={editor.name}
+          onChange={(event) => onChange({ ...editor, name: event.target.value })}
+        />
+      </label>
+      {editor.notice ? (
+        <p className="flex items-start gap-1.5 text-xs text-warning-foreground">
+          <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
+          Left out of the import, so fill these in: {editor.notice}.
+        </p>
+      ) : null}
+      <label className="block space-y-1.5">
+        <span className="text-xs font-medium text-muted-foreground">Configuration</span>
+        <Textarea
+          aria-label="Server configuration"
+          rows={8}
+          value={editor.text}
+          onChange={(event) => onChange({ ...editor, text: event.target.value })}
+        />
+      </label>
+      <p className="text-xs text-muted-foreground">
+        A command server uses command, args and env. A URL server uses url, headers and, for a
+        registered OAuth app, oauth. Write keys as {"${ENV_VAR}"} or {"{{SAVED_KEY}}"}.
+      </p>
+      {error ? (
+        <p role="alert" className="text-xs text-destructive-foreground">
+          {error}
+        </p>
+      ) : null}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex gap-2">
+          <Button size="sm" disabled={busy} onClick={onSubmit}>
+            Save
+          </Button>
+          <Button size="sm" variant="outline" disabled={busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
+        {onRemove ? (
+          <Button size="sm" variant="destructive-outline" disabled={busy} onClick={onRemove}>
+            Remove server
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** MCP servers agents get next to SSHCode's own tools, for the environment and the selected project. */
+export function McpServersSettings({ environmentId }: { environmentId: EnvironmentId }) {
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const canManage = useAtomValue(serverEnvironment.agentMcpServers.permissionAtom(environmentId));
+  const { scope } = useSettingsScope();
+  const projects =
+    scope.kind === "project" || scope.kind === "checkout"
+      ? scope.members.filter((member) => member.environmentId === environmentId)
+      : [];
+  const [editor, setEditor] = useState<Editor | null>(null);
+  const [imports, setImports] = useState<AgentMcpServers | null | "loading">(null);
+  const { save, busy, error, setError } = useEnvironmentSettingsSave(environmentId);
+  const readAgents = useAtomCommand(serverEnvironment.agentMcpServers, {
+    label: "Read agent configs",
+    reportFailure: false,
+  });
+
+  const servers = settings?.mcpServers ?? {};
+  const issues = settings?.mcpServerIssues ?? [];
+  const projectEntries = (projectId: ProjectId) =>
+    settings?.projectSettingsOverrides?.[projectId]?.mcpServers ?? {};
+  const edit = (value: Editor | null) => {
+    setEditor(value);
+    setError("");
+  };
+
+  async function toggleImports() {
+    if (imports !== null) {
+      setImports(null);
+      return;
+    }
+    setImports("loading");
+    setError("");
+    const result = await readAgents({ environmentId, input: {} });
+    if (result._tag === "Success") setImports(result.value);
+    else {
+      setImports(null);
+      setError("Could not read your agents' settings.");
+    }
+  }
+
+  const writeProject = (projectId: ProjectId, next: Record<string, McpServerProjectOverride>) =>
+    save({ projectSettingsOverrides: { [projectId]: { mcpServers: next } } });
+
+  async function submit() {
+    if (!editor) return;
+    let config: McpServerConfig;
+    try {
+      config = readMcpForm(editor.name, editor.text, editor.enabled);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Check the configuration.");
+      return;
+    }
+    const renamed = editor.original !== undefined && editor.name !== editor.original;
+    if (editor.target.kind === "environment") {
+      if (editor.name !== editor.original && Object.hasOwn(servers, editor.name)) {
+        setError("A server with this name already exists.");
+        return;
+      }
+      const saved = await save({
+        mcpServers: {
+          ...(renamed ? { [editor.original!]: null } : {}),
+          [editor.name]: config,
+        },
+      });
+      if (saved) edit(null);
+      return;
+    }
+    const projectId = editor.target.projectId;
+    const own = { ...projectEntries(projectId) };
+    if (editor.name !== editor.original && Object.hasOwn(own, editor.name)) {
+      setError("This project already has a server with this name.");
+      return;
+    }
+    if (renamed) delete own[editor.original!];
+    own[editor.name] = config;
+    if (await writeProject(projectId, own)) edit(null);
+  }
+
+  async function remove() {
+    if (!editor?.original) return;
+    if (editor.target.kind === "environment") {
+      if (await save({ mcpServers: { [editor.original]: null } })) edit(null);
+      return;
+    }
+    const { [editor.original]: _removed, ...rest } = projectEntries(editor.target.projectId);
+    if (await writeProject(editor.target.projectId, rest)) edit(null);
+  }
+
+  const editorFor = (target: Target, name?: string) =>
+    editor &&
+    editor.target.kind === target.kind &&
+    (target.kind === "environment" ||
+      (editor.target.kind === "project" && editor.target.projectId === target.projectId)) &&
+    editor.original === name ? (
+      <ServerEditor
+        editor={editor}
+        busy={busy}
+        error={error}
+        onChange={setEditor}
+        onSubmit={() => void submit()}
+        onCancel={() => edit(null)}
+        onRemove={name === undefined ? undefined : () => void remove()}
+      />
+    ) : null;
+
+  const serverNames = Object.keys(servers);
+  const hasEnvironmentContent = serverNames.length > 0 || issues.some((issue) => !issue.projectId);
+
+  return (
+    <>
+      <SettingsSection
+        title="MCP servers"
+        headerAction={
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={!canManage || busy}
+              onClick={() => void toggleImports()}
+            >
+              {imports === null ? "Import" : "Hide import"}
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={!canManage || !settings || busy}
+              onClick={() =>
+                edit({ target: { kind: "environment" }, name: "", text: EXAMPLE, enabled: true })
+              }
+            >
+              Add server
+            </Button>
+          </div>
+        }
+      >
+        {!hasEnvironmentContent && editor?.target.kind !== "environment" && imports === null ? (
+          <SettingsRow
+            title="No servers yet"
+            description="Add a command or URL server, or import the ones your other agents use."
+          />
+        ) : null}
+        {serverNames.map((name) => {
+          const server = servers[name]!;
+          return (
+            <div key={name}>
+              <SettingsRow
+                title={name}
+                description={
+                  <span className="font-mono text-2xs">{transportSummary(server.transport)}</span>
+                }
+                control={
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="xs"
+                      variant="ghost-muted"
+                      disabled={!canManage || busy}
+                      onClick={() =>
+                        edit({
+                          target: { kind: "environment" },
+                          original: name,
+                          name,
+                          enabled: server.enabled,
+                          text: mcpFormText(server.transport),
+                        })
+                      }
+                    >
+                      Edit
+                    </Button>
+                    <Switch
+                      aria-label={`Give agents ${name}`}
+                      checked={server.enabled}
+                      disabled={!canManage || busy}
+                      onCheckedChange={(enabled) =>
+                        void save({ mcpServers: { [name]: { ...server, enabled } } })
+                      }
+                    />
+                  </div>
+                }
+              />
+              {editorFor({ kind: "environment" }, name)}
+            </div>
+          );
+        })}
+        {issues
+          .filter((issue) => !issue.projectId)
+          .map((issue) => (
+            <SettingsRow
+              key={`issue:${issue.name}`}
+              title={
+                <span className="flex items-center gap-1.5">
+                  <TriangleAlertIcon className="size-3.5 text-warning" />
+                  {issue.name}
+                </span>
+              }
+              description={`Not loaded: ${issue.reason} Fix it in this computer's settings.json.`}
+            />
+          ))}
+        {editorFor({ kind: "environment" })}
+        {imports === "loading" ? (
+          <SettingsRow title="Reading your agents' settings…" />
+        ) : imports !== null && imports.servers.length === 0 ? (
+          <SettingsRow
+            title="Nothing to import"
+            description="None of your other agents has an MCP server set up."
+          />
+        ) : imports !== null ? (
+          imports.servers.map((found) => (
+            <SettingsRow
+              key={JSON.stringify([found.name, found.transport, found.unsupported])}
+              title={found.name}
+              description={`From ${[...new Set(found.sources.map((source) => source.agent))].join(", ")}`}
+              control={
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={!found.transport || busy}
+                  onClick={() =>
+                    found.transport &&
+                    edit({
+                      target: { kind: "environment" },
+                      name: suggestMcpServerName(found.name, new Set(serverNames)),
+                      text: mcpFormText(found.transport),
+                      enabled: !found.sources.every((source) => source.disabled),
+                      notice: [...found.valuesToEnter, ...found.dropped].join(", "),
+                    })
+                  }
+                >
+                  {found.unsupported ? "Not supported" : "Review"}
+                </Button>
+              }
+            />
+          ))
+        ) : null}
+        {error && editor === null ? (
+          <p role="alert" className="px-3 py-2 text-xs text-destructive-foreground sm:px-4">
+            {error}
+          </p>
+        ) : null}
+        <SettingsRow
+          title="Agents that load them"
+          description="All but Claude RC Terminal, outside OpenCode servers and older Pi versions. Some ACP agents load command servers only."
+        />
+      </SettingsSection>
+      {projects.map((project) => {
+        const projectId = project.id;
+        const own = projectEntries(projectId);
+        const ownNames = Object.keys(own).filter((name) => own[name]?.transport !== undefined);
+        const target: Target = { kind: "project", projectId };
+        return (
+          <SettingsSection
+            key={`${project.environmentId}:${projectId}`}
+            title={`MCP servers for ${project.title}${project.environmentLabel ? ` on ${project.environmentLabel}` : ""}`}
+            headerAction={
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={!canManage || !settings || busy}
+                onClick={() => edit({ target, name: "", text: EXAMPLE, enabled: true })}
+              >
+                Add for this project
+              </Button>
+            }
+          >
+            {serverNames.map((name) => {
+              const entry = own[name];
+              const value: keyof typeof PROJECT_SWITCH_LABELS =
+                entry === undefined || entry.transport !== undefined
+                  ? "default"
+                  : entry.enabled
+                    ? "on"
+                    : "off";
+              return (
+                <SettingsRow
+                  key={name}
+                  title={name}
+                  description={
+                    entry?.transport !== undefined
+                      ? "Replaced by this project's own server below."
+                      : `Everywhere else: ${servers[name]!.enabled ? "on" : "off"}`
+                  }
+                  control={
+                    <Select
+                      value={value}
+                      disabled={!canManage || busy || entry?.transport !== undefined}
+                      onValueChange={(next) => {
+                        const { [name]: _old, ...rest } = own;
+                        void writeProject(
+                          projectId,
+                          next === "default"
+                            ? rest
+                            : { ...rest, [name]: { enabled: next === "on" } },
+                        );
+                      }}
+                    >
+                      <SelectTrigger size="sm" aria-label={`${name} in this project`}>
+                        <SelectValue>{PROJECT_SWITCH_LABELS[value]}</SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup>
+                        {(["default", "on", "off"] as const).map((option) => (
+                          <SelectItem key={option} value={option}>
+                            {PROJECT_SWITCH_LABELS[option]}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
+                  }
+                />
+              );
+            })}
+            {ownNames.map((name) => {
+              const entry = own[name]!;
+              return (
+                <div key={`own:${name}`}>
+                  <SettingsRow
+                    title={name}
+                    description={
+                      <span className="font-mono text-2xs">
+                        {transportSummary(entry.transport!)}
+                      </span>
+                    }
+                    control={
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="xs"
+                          variant="ghost-muted"
+                          disabled={!canManage || busy}
+                          onClick={() =>
+                            edit({
+                              target,
+                              original: name,
+                              name,
+                              enabled: entry.enabled,
+                              text: mcpFormText(entry.transport!),
+                            })
+                          }
+                        >
+                          Edit
+                        </Button>
+                        <Switch
+                          aria-label={`Give agents ${name} in this project`}
+                          checked={entry.enabled}
+                          disabled={!canManage || busy}
+                          onCheckedChange={(enabled) =>
+                            void writeProject(projectId, { ...own, [name]: { ...entry, enabled } })
+                          }
+                        />
+                      </div>
+                    }
+                  />
+                  {editorFor(target, name)}
+                </div>
+              );
+            })}
+            {issues
+              .filter((issue) => issue.projectId === projectId)
+              .map((issue) => (
+                <SettingsRow
+                  key={`issue:${issue.name}`}
+                  title={
+                    <span className="flex items-center gap-1.5">
+                      <TriangleAlertIcon className="size-3.5 text-warning" />
+                      {issue.name}
+                    </span>
+                  }
+                  description={`Not loaded: ${issue.reason}`}
+                />
+              ))}
+            {serverNames.length === 0 && ownNames.length === 0 ? (
+              <SettingsRow
+                title="No servers for this project"
+                description="Servers added here load only in this project's chats."
+              />
+            ) : null}
+            {editorFor(target)}
+          </SettingsSection>
+        );
+      })}
+    </>
+  );
+}
+
+/** Which installed skills agents start with on this computer. */
+export function SkillDefaultsSettings({ environmentId }: { environmentId: EnvironmentId }) {
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const canSetDefaults = useAtomValue(
+    serverEnvironment.updateSettings.permissionAtom(environmentId),
+  );
+  const skills = useEnvironmentQuery(serverEnvironment.toolsList({ environmentId, input: {} }));
+  const { save, busy, error } = useEnvironmentSettingsSave(environmentId);
+  const list = skills.data?.skills ?? [];
+  return (
+    <SettingsSection title="Skill defaults">
+      {skills.error ? (
+        <SettingsRow title="Could not load skills" />
+      ) : !skills.data ? (
+        <SettingsRow title="Loading skills…" />
+      ) : list.length === 0 ? (
+        <SettingsRow
+          title="No skills found"
+          description="Skills you add above, or install for an agent, show up here."
+        />
+      ) : (
+        list.map((skill) => (
+          <SettingsRow
+            key={skill.name}
+            title={skill.name}
+            control={
+              <Switch
+                aria-label={`Start agents with ${skill.name}`}
+                checked={skill.settingsEnabled}
+                disabled={busy || !canSetDefaults || !settings}
+                onCheckedChange={(enabled) => {
+                  const others = (settings?.disabledSkills ?? []).filter(
+                    (name) => name.toLowerCase() !== skill.name.toLowerCase(),
+                  );
+                  void save({ disabledSkills: enabled ? others : [...others, skill.name] });
+                }}
+              />
+            }
+          />
+        ))
+      )}
+      {error ? (
+        <p role="alert" className="px-3 py-2 text-xs text-destructive-foreground sm:px-4">
+          {error}
+        </p>
+      ) : null}
+      <SettingsRow
+        title="Agents that use these"
+        description="Claude Code, Codex and OpenCode. Each chat can still turn a skill on or off."
+      />
+    </SettingsSection>
+  );
+}

@@ -1,0 +1,126 @@
+diff --git a/ios/header/RNSHeaderCoordinator.mm b/ios/header/RNSHeaderCoordinator.mm
+--- a/ios/header/RNSHeaderCoordinator.mm	2026-12-06 04:17:25
++++ b/ios/header/RNSHeaderCoordinator.mm	2026-12-06 04:17:41
+@@ -597,7 +597,7 @@
+   UISearchController *searchController = searchBar.controller;
+   if (navItem.searchController != searchController) {
+     // Dismiss the old presentation before releasing or replacing its controller.
+-    navItem.searchController.active = NO;
++    [RNSSearchBar deactivateSearchController:navItem.searchController];
+     navItem.searchController = searchController;
+   }
+ 
+diff --git a/ios/legacy/RNSSearchBar.h b/ios/legacy/RNSSearchBar.h
+--- a/ios/legacy/RNSSearchBar.h	2026-12-06 04:17:25
++++ b/ios/legacy/RNSSearchBar.h	2026-12-06 04:17:41
+@@ -22,9 +22,9 @@
+ 
+ @interface RNSSearchBar :
+ #if defined(__cplusplus)
+-    RCTViewComponentView <UISearchBarDelegate, RCTRNSSearchBarViewProtocol>
++    RCTViewComponentView <UISearchBarDelegate, UISearchControllerDelegate, RCTRNSSearchBarViewProtocol>
+ #else
+-    UIView <UISearchBarDelegate>
++    UIView <UISearchBarDelegate, UISearchControllerDelegate>
+ #endif
+ 
+ @property (nonatomic, weak, nullable) id<RNSSearchBarNavigationItemDelegate> navigationItemDelegate;
+@@ -34,6 +34,10 @@
+ @property (nonatomic) BOOL allowToolbarIntegration;
+ 
+ @property (nonatomic, retain) UISearchController *controller;
++
++/// Ends a search from code (a screen covering this one, a replaced bar) without telling JS the
++/// user cancelled it, so the query a screen keeps for its return is not cleared.
+++ (void)deactivateSearchController:(nullable UISearchController *)controller;
+ 
+ #if RNS_IPHONE_OS_VERSION_AVAILABLE(16_0) && !TARGET_OS_TV
+ - (UINavigationItemSearchBarPlacement)placementAsUINavigationItemSearchBarPlacement API_AVAILABLE(ios(16.0))
+diff --git a/ios/legacy/RNSSearchBar.mm b/ios/legacy/RNSSearchBar.mm
+--- a/ios/legacy/RNSSearchBar.mm	2026-12-06 04:17:25
++++ b/ios/legacy/RNSSearchBar.mm	2026-12-06 04:17:41
+@@ -22,6 +22,9 @@
+   // default behavior after setting explicit value for the prop.
+   BOOL _isObscureBackgroundSet;
+   BOOL _isHideNavigationBarSet;
++
++  // Set while the search ends from code, or after Cancel already told JS.
++  BOOL _skipsDismissCancelEvent;
+ }
+ 
+ @synthesize controller = _controller;
+@@ -46,6 +49,7 @@
+ #endif
+ 
+   _controller.searchBar.delegate = self;
++  _controller.delegate = self;
+ 
+   _isObscureBackgroundSet = NO;
+   _isHideNavigationBarSet = NO;
+@@ -288,6 +292,43 @@
+ 
+   [self emitOnCancelButtonPressEvent];
+   [self emitOnChangeTextEventWithText:_controller.searchBar.text];
++  // The dismissal that follows Cancel must not report it a second time.
++  _skipsDismissCancelEvent = _controller.isActive;
++}
++
++// The close button of an integrated search field (iOS 26+) dismisses the search controller
++// without calling searchBarCancelButtonClicked: and leaves the text in place, so JS kept
++// filtering by a query the user could no longer see. Treat that dismissal as Cancel.
++- (void)willDismissSearchController:(UISearchController *)searchController
++{
++  if (_skipsDismissCancelEvent) {
++    return;
++  }
++  _controller.searchBar.text = @"";
++  [self hideCancelButton];
++  [self emitOnCancelButtonPressEvent];
++  [self emitOnChangeTextEventWithText:_controller.searchBar.text];
++}
++
++- (void)didDismissSearchController:(UISearchController *)searchController
++{
++  _skipsDismissCancelEvent = NO;
++}
++
+++ (void)deactivateSearchController:(nullable UISearchController *)controller
++{
++  if (controller == nil || !controller.isActive) {
++    return;
++  }
++  id delegate = controller.delegate;
++  RNSSearchBar *searchBar = [delegate isKindOfClass:[RNSSearchBar class]] ? (RNSSearchBar *)delegate : nil;
++  if (searchBar != nil) {
++    searchBar->_skipsDismissCancelEvent = YES;
++  }
++  controller.active = NO;
++  if (searchBar != nil) {
++    searchBar->_skipsDismissCancelEvent = NO;
++  }
+ }
+ #endif // !TARGET_OS_TV
+ 
+diff --git a/ios/stack/screen/RNSStackScreenController.mm b/ios/stack/screen/RNSStackScreenController.mm
+--- a/ios/stack/screen/RNSStackScreenController.mm	2026-12-06 04:17:25
++++ b/ios/stack/screen/RNSStackScreenController.mm	2026-12-06 04:17:55
+@@ -3,6 +3,7 @@
+ #import "RNSContainerItemSupport.h"
+ #import "RNSHeaderCoordinator.h"
+ #import "RNSLog.h"
++#import "RNSSearchBar.h"
+ #import "RNSStackHostComponentView.h"
+ #import "RNSStackNavigationController.h"
+ #import "RNSStackScreenComponentEventEmitter.h"
+@@ -75,10 +76,7 @@
+ {
+   [super viewWillDisappear:animated];
+ #if !TARGET_OS_TV
+-  UISearchController *searchController = self.navigationItem.searchController;
+-  if (searchController.isActive) {
+-    searchController.active = NO;
+-  }
++  [RNSSearchBar deactivateSearchController:self.navigationItem.searchController];
+ #endif // !TARGET_OS_TV
+   [[self reactEventEmitter] emitOnWillDisappear];
+ }

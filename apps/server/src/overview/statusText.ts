@@ -117,12 +117,26 @@ function threadBlock(
   subagents: ReadonlyArray<Thread>,
   now: number,
 ): ReadonlyArray<string> {
+  const etaAt = thread.liveProgress?.etaAt;
+  const quietFor = Math.floor((now - millis(thread.updatedAt)) / MINUTE);
+  const work = thread.longRunningWork;
+  const hasBackground =
+    (thread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+    (work !== undefined &&
+      work.monitorCount + work.backgroundTaskCount + work.runningSubagentCount > 0) ||
+    subagents.some(isLive);
   const ask = needsYou(thread);
   const head = [
     `- "${oneLine(thread.title, 80)}" (id ${thread.id})`,
     thread.modelSelection.model,
     ...(ask === null ? [] : [ask]),
     stateOf(thread),
+    ...(isLive(thread) && etaAt !== undefined && etaAt > now
+      ? [`agent expects to finish around ${DateTime.formatIso(DateTime.makeUnsafe(etaAt))}`]
+      : []),
+    ...(isLive(thread) && ask === null && !hasBackground && quietFor >= 30
+      ? [`no new output for ${quietFor} min`]
+      : []),
     ...((thread.pendingBackgroundTasks ?? []).length > 0
       ? [`${thread.pendingBackgroundTasks?.length} background tasks still running`]
       : []),

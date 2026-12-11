@@ -22,7 +22,7 @@ import {
   type ScrollViewInstance,
 } from "react-native";
 import ImageViewing from "react-native-image-viewing";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { MediaActionsSource } from "../lib/mediaActionsSource";
 import { useMediaActions, type MobileMediaActionId } from "../state/mediaActions";
@@ -85,7 +85,10 @@ function ImageViewerHeader(props: { readonly imageIndex: number }) {
   const position =
     viewer.items.length > 1 ? `${props.imageIndex + 1} of ${viewer.items.length}` : null;
   return (
-    <View className="bg-black/60" style={{ paddingTop: insets.top }}>
+    <SafeAreaView
+      edges={["left", "right"]}
+      style={{ backgroundColor: "rgba(0,0,0,0.6)", paddingTop: insets.top }}
+    >
       <View className="min-h-12 flex-row items-center gap-1 px-1.5">
         <Pressable
           accessibilityRole="button"
@@ -123,7 +126,7 @@ function ImageViewerHeader(props: { readonly imageIndex: number }) {
           {viewer.historyStatus}
         </AppText>
       ) : null}
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -159,7 +162,10 @@ function ImageViewerToolbar() {
   const showInChat = viewer.items[viewer.index]?.onShowInChat;
   if (!share && !save && !copy && !viewer.markupAvailable && !showInChat) return null;
   return (
-    <View className="bg-black/60" style={{ paddingBottom: Math.max(insets.bottom, 12) }}>
+    <SafeAreaView
+      edges={["left", "right"]}
+      style={{ backgroundColor: "rgba(0,0,0,0.6)", paddingBottom: Math.max(insets.bottom, 12) }}
+    >
       <View className="flex-row flex-wrap items-center justify-center gap-1 pt-2">
         {showInChat ? (
           <ImageViewerToolbarButton icon="text.bubble" label="Show in chat" onPress={showInChat} />
@@ -204,7 +210,7 @@ function ImageViewerToolbar() {
           />
         ) : null}
       </View>
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -369,7 +375,10 @@ function MixedMediaPager(props: {
             )
           }
           renderItem={({ item, index }) => (
-            <View style={{ width, height, justifyContent: "center" }}>
+            <SafeAreaView
+              edges={item.kind === "video" ? ["left", "right"] : []}
+              style={{ width, height, justifyContent: "center" }}
+            >
               {item.kind === "video" ? (
                 index === props.index ? (
                   <MediaVideoPlayer
@@ -385,7 +394,7 @@ function MixedMediaPager(props: {
               ) : (
                 <MixedImagePage item={item} width={width} height={height} />
               )}
-            </View>
+            </SafeAreaView>
           )}
         />
         <View style={{ position: "absolute", top: 0, left: 0, right: 0 }}>

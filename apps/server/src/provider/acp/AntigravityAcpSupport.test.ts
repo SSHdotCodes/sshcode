@@ -1,3 +1,4 @@
+import { antigravityGlobalMcpServers } from "./AntigravityAcpSupport.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -890,4 +891,19 @@ describe("Antigravity client identity", () => {
     if (name === "t3-code")
       expect(antigravityClientInfo(version)).toMatchObject({ title: "SSHCode" });
   });
+});
+
+it("keeps global HTTP and stdio servers on the first session without shadowing SSHCode or broadening native-only rules", () => {
+  const servers = antigravityGlobalMcpServers(
+    JSON.stringify({
+      mcpServers: {
+        docs: { serverUrl: "https://fixture.invalid/mcp" },
+        local: { command: "test-mcp", args: ["--fixture"] },
+        skipped: { command: "restricted", disabledTools: ["write"] },
+        disabled: { command: "disabled", disabled: true },
+        "t3-code": { command: "override" },
+      },
+    }),
+  );
+  expect(servers.map((s) => s.name)).toEqual(["docs", "local"]);
 });

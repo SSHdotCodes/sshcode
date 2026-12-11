@@ -5,6 +5,9 @@ import { expect, it, vi } from "vite-plus/test";
 
 vi.mock("@expo/ui/community/datetime-picker", () => ({ DateTimePicker: () => null }));
 vi.mock("../../lib/uuid", () => ({ uuidv4: () => "schedule-message" }));
+vi.mock("../../native/NativeSheetContent", () => ({
+  NativeSheetContent: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,

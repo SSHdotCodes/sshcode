@@ -104,7 +104,23 @@ const REASONING_EFFORT_LABELS: Readonly<Record<string, string>> = {
   xhigh: "Extra High",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
+
+/**
+ * Efforts the pickers draw as stops on one depth scale. Anything else (Persistent, or a level
+ * Codex adds later) is a row of its own, so it keeps the catalog's line on what it does.
+ */
+const RANKED_REASONING_EFFORTS: ReadonlySet<string> = new Set([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
 
 const DEFAULT_SERVICE_TIER_ID = "default";
 
@@ -114,7 +130,10 @@ const SERVICE_TIER_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 function reasoningEffortLabel(reasoningEffort: string): string {
-  return REASONING_EFFORT_LABELS[reasoningEffort] ?? reasoningEffort;
+  return (
+    REASONING_EFFORT_LABELS[reasoningEffort] ??
+    reasoningEffort.charAt(0).toUpperCase() + reasoningEffort.slice(1)
+  );
 }
 
 function codexAccountAuthLabel(
@@ -173,18 +192,15 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
 export function mapCodexModelCapabilities(
   model: CodexSchema.V2ModelListResponse__Model,
 ): ModelCapabilities {
-  const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
-    reasoningEffort ===
-    (codexModelFamily(model.model) === "gpt-6-astra" ? "medium" : model.defaultReasoningEffort)
-      ? {
-          id: reasoningEffort,
-          label: reasoningEffortLabel(reasoningEffort),
-          isDefault: true,
-        }
-      : {
-          id: reasoningEffort,
-          label: reasoningEffortLabel(reasoningEffort),
-        },
+  const defaultEffort =
+    codexModelFamily(model.model) === "gpt-6-astra" ? "medium" : model.defaultReasoningEffort;
+  const reasoningOptions = model.supportedReasoningEfforts.map(
+    ({ reasoningEffort, description }) => ({
+      id: reasoningEffort,
+      label: reasoningEffortLabel(reasoningEffort),
+      ...(description && !RANKED_REASONING_EFFORTS.has(reasoningEffort) ? { description } : {}),
+      ...(reasoningEffort === defaultEffort ? { isDefault: true } : {}),
+    }),
   );
   const defaultReasoning = reasoningOptions.find((option) => option.isDefault)?.id;
   const serviceTiers =

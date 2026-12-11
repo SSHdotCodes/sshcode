@@ -24,6 +24,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -31,6 +32,7 @@ import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as GitManager from "../git/GitManager.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
@@ -617,6 +619,10 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
   });
 
   const layerDependencies = Layer.mergeAll(
+    Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+      namedProjectsRoot: "/workspace/projects",
+      scratchRoot: Effect.succeed(Option.some("/workspace/scratch")),
+    }),
     Layer.mock(ProjectStore.ProjectStoreV2)({
       listShells: () => Ref.get(snapshots).pipe(Effect.map((snapshot) => snapshot.projects)),
     }),
@@ -1060,12 +1066,20 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 branch: "feature/live",
                 worktreePath: "/workspace/project-root/.worktrees/live",
               }),
+              makeThread("removed-scratch-worktree", {
+                projectId: LINKED_PROJECT_ID,
+                branch: "feature/scratch",
+                worktreePath: "/workspace/removed",
+              }),
               makeThread("deleted-worktree", {
                 branch: "feature/deleted",
                 worktreePath: "/workspace/project-root/.worktrees/deleted",
               }),
             ],
-            [makeProject(PROJECT_ID, "/workspace/project-root")],
+            [
+              makeProject(PROJECT_ID, "/workspace/project-root"),
+              makeProject(LINKED_PROJECT_ID, "/workspace/scratch"),
+            ],
           ),
           existingWorktreePaths: ["/workspace/project-root/.worktrees/live"],
           settings: {
@@ -1348,6 +1362,64 @@ describe("ThreadSettlementServiceV2 single-thread sweeps", () => {
           yield* Queue.take(fixture.snapshotReads);
           yield* service.drain;
           assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), [finished.id]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("backs off idle periodic sweeps and resets cadence when activity resumes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const idleThread = makeThread("idle-thread", {
+          latestUserMessageAt: DateTime.makeUnsafe(NOW),
+          updatedAt: DateTime.makeUnsafe(NOW),
+        });
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([idleThread]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          yield* Ref.set(fixture.candidateReads, []);
+
+          // First idle sweep backs off to 2 minutes, so 1 minute later no sweep runs.
+          yield* TestClock.adjust("1 minute");
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), []);
+
+          // At 2 minutes the backed-off sweep runs, then backs off to 5 minutes.
+          yield* TestClock.adjust("1 minute");
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), [undefined]);
+
+          yield* Ref.set(fixture.candidateReads, []);
+          yield* TestClock.adjust("4 minutes");
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), []);
+
+          // New domain activity resets idle backoff back to the 1-minute cadence.
+          yield* fixture.publishEvent({
+            type: "provider-session.detached",
+            id: EventId.make("event:wake"),
+            threadId: idleThread.id,
+            occurredAt: DateTime.makeUnsafe(NOW),
+            payload: {
+              providerSessionId: ProviderSessionId.make("provider-session:idle"),
+              detachedAt: DateTime.makeUnsafe(NOW),
+            },
+          });
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+          yield* Ref.set(fixture.candidateReads, []);
+
+          yield* TestClock.adjust("1 minute");
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+          assert.deepStrictEqual(yield* Ref.get(fixture.candidateReads), [undefined]);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

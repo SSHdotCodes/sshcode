@@ -350,15 +350,7 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
-/**
- * `projectSettingsOverrides` entries otherwise replace whole (see the field's
- * doc comment in contracts), but `providerInstances` was added after clients
- * already round-trip a project's entry on every edit. A client built before
- * that addition sends an entry that never mentions the key, and a whole
- * replace would silently wipe it. When an incoming entry omits the key, keep
- * what is stored; a client that means to clear every provider override for
- * the project says so explicitly with `providerInstances: {}`.
- */
+/** Older clients replace whole project entries without knowing about the provider, MCP and skill maps. */
 function mergeProjectSettingsOverridesPatch(
   current: Readonly<Record<string, ProjectSettingsOverrides>>,
   patch: Readonly<Record<string, ProjectSettingsOverrides | null>>,
@@ -369,12 +361,14 @@ function mergeProjectSettingsOverridesPatch(
       next.delete(projectId);
       continue;
     }
-    const storedProviderInstances = current[projectId]?.providerInstances;
+    const stored = current[projectId];
     next.set(projectId, {
+      ...(stored?.providerInstances !== undefined && {
+        providerInstances: stored.providerInstances,
+      }),
+      ...(stored?.mcpServers !== undefined && { mcpServers: stored.mcpServers }),
+      ...(stored?.disabledSkills !== undefined && { disabledSkills: stored.disabledSkills }),
       ...entry,
-      ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
-        ? {}
-        : { providerInstances: storedProviderInstances }),
     });
   }
   return Object.fromEntries(next);
@@ -494,6 +488,7 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usagePlanPrices: usagePlanPricesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     // Whole-object replacement. Decoding defaults make a partial policy look
@@ -756,6 +751,12 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
+    // Each server is replaced whole: deepMerge would mix a stdio and an http
+    // transport, or keep a variable the client removed.
+    ...(mcpServersPatch !== undefined
+      ? { mcpServers: mergeSettingsEntries(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(patch.disabledSkills !== undefined ? { disabledSkills: patch.disabledSkills } : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),

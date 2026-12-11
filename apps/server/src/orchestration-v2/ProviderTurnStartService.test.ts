@@ -140,7 +140,7 @@ it("does not commit running state when inherited background routing cannot be re
               ),
             });
           },
-          getRuntimeRecoveryProjection: () => {
+          getInheritedBackgroundTurnItems: () => {
             projectionReadCount += 1;
             return Effect.fail(
               new ProjectionStore.ProjectionStoreReadError({
@@ -202,6 +202,7 @@ it("does not commit running state when inherited background routing cannot be re
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly overview?: boolean;
   readonly chatControls?: ChatControls.ChatControls["Service"];
   readonly worktreePath?: string;
   readonly fileSystem?: FileSystem.FileSystem;
@@ -224,7 +225,9 @@ function makeLocalCommandHarness(input: {
   readonly missedHistoryReadFailure?: boolean;
 }) {
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
-  const threadId = ThreadId.make("thread-native-account-command");
+  const threadId = ThreadId.make(
+    input.overview ? "overview-fresh-question" : "thread-native-account-command",
+  );
   const runId = RunId.make("run-native-account-command");
   const rootNodeId = NodeId.make("root-native-account-command");
   const attemptId = RunAttemptId.make("attempt-native-account-command");
@@ -259,7 +262,13 @@ function makeLocalCommandHarness(input: {
     providerSessionId,
     appThreadId: threadId,
     ownerNodeId: null,
-    nativeThreadRef: null,
+    nativeThreadRef: input.overview
+      ? {
+          driver: ProviderDriverKind.make("codex"),
+          nativeId: "old-conversation",
+          strength: "strong",
+        }
+      : null,
     nativeConversationHeadRef: null,
     status: "not_loaded",
     firstRunOrdinal: 2,
@@ -457,52 +466,68 @@ function makeLocalCommandHarness(input: {
       ),
     ensureThread: () => Effect.succeed(providerThread),
   };
-  const open = vi.fn(() =>
-    input.interruptOpen === true
-      ? Effect.interrupt
-      : "historyReadFailureAfterFallback" in input
-        ? Effect.succeed(resumeFallbackSession as never)
-        : "ensureThreadFailure" in input
-          ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
-          : "openFailure" in input
-            ? Effect.sync(() => {
-                if (input.interruptRunBeforeOpenFailure === true) interruptRun();
-              }).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    Schema.is(ProviderWorkspaceMissingError)(input.openFailure)
-                      ? input.openFailure
-                      : new ProviderSessionManager.ProviderSessionOpenError({
-                          instanceId: newInstanceId,
-                          providerSessionId,
-                          cause: input.openFailure,
-                        }),
+  const release = vi.fn(() => Effect.void);
+  const ensureFreshThread = vi.fn((_input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
+    Effect.succeed({
+      ...providerThread,
+      nativeThreadRef: {
+        driver: providerThread.driver,
+        nativeId: "fresh-conversation",
+        strength: "strong" as const,
+      },
+    }),
+  );
+  const open = vi.fn(
+    (_input?: Parameters<ProviderSessionManager.ProviderSessionManagerV2["Service"]["open"]>[0]) =>
+      input.interruptOpen === true
+        ? Effect.interrupt
+        : "historyReadFailureAfterFallback" in input
+          ? Effect.succeed(resumeFallbackSession as never)
+          : "ensureThreadFailure" in input
+            ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
+            : "openFailure" in input
+              ? Effect.sync(() => {
+                  if (input.interruptRunBeforeOpenFailure === true) interruptRun();
+                }).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      Schema.is(ProviderWorkspaceMissingError)(input.openFailure)
+                        ? input.openFailure
+                        : new ProviderSessionManager.ProviderSessionOpenError({
+                            instanceId: newInstanceId,
+                            providerSessionId,
+                            cause: input.openFailure,
+                          }),
+                    ),
                   ),
-                ),
-              )
-            : input.failReadsAfterRunning === true || input.missedHistoryReadFailure === true
-              ? Effect.succeed({
-                  driver: providerThread.driver,
-                  providerSession: {
-                    id: providerSessionId,
+                )
+              : input.overview ||
+                  input.failReadsAfterRunning === true ||
+                  input.missedHistoryReadFailure === true
+                ? Effect.succeed({
                     driver: providerThread.driver,
-                    providerInstanceId: newInstanceId,
-                    status: "ready",
-                    cwd: "/tmp/native-account-command",
-                    model: null,
-                    capabilities: CodexProviderCapabilitiesV2,
-                    createdAt: now,
-                    updatedAt: now,
-                    lastError: null,
-                  },
-                  ensureThread: () => Effect.succeed(providerThread),
-                } as never)
-              : Effect.die("A local command must not open a native session."),
+                    providerSession: {
+                      id: providerSessionId,
+                      driver: providerThread.driver,
+                      providerInstanceId: newInstanceId,
+                      status: "ready",
+                      cwd: "/tmp/native-account-command",
+                      model: null,
+                      capabilities: CodexProviderCapabilitiesV2,
+                      createdAt: now,
+                      updatedAt: now,
+                      lastError: null,
+                    },
+                    ensureThread: input.overview
+                      ? ensureFreshThread
+                      : () => Effect.succeed(providerThread),
+                  } as never)
+                : Effect.die("A local command must not open a native session."),
   );
   const startRootRun = vi.fn<
     (input: RunExecutionService.RunExecutionServiceV2StartRootRunInput) => Effect.Effect<void>
   >(() =>
-    input.failReadsAfterRunning === true
+    input.overview || input.failReadsAfterRunning === true
       ? Effect.void
       : Effect.die("A local command must not start a native turn."),
   );
@@ -598,7 +623,7 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getThreadRecords,
           getTurnStartContext,
-          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+          getInheritedBackgroundTurnItems: () => Effect.succeed([]),
           getRunAttemptState: (_threadId, runId) =>
             failReadIfRunning.pipe(
               Effect.map(() => projection.runs.find((run) => run.id === runId)),
@@ -611,7 +636,7 @@ function makeLocalCommandHarness(input: {
               }),
             ),
         }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open }),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open, release }),
         Layer.mock(ProviderAuthService.ProviderAuthService)({ tryHandlePromptCommand }),
         Layer.mock(RunExecutionService.RunExecutionServiceV2)({ startRootRun }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({
@@ -630,6 +655,8 @@ function makeLocalCommandHarness(input: {
     resolveRuntimePolicy,
     createWorktree,
     open,
+    release,
+    ensureFreshThread,
     writeIfRunCurrent,
     startRootRun,
     tryHandlePromptCommand,
@@ -650,6 +677,25 @@ function makeLocalCommandHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect("starts an Overview question without the native session or its full history", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "Why did the build fail?", overview: true });
+    yield* harness.start;
+    expect(harness.release).toHaveBeenCalledTimes(1);
+    expect(harness.open.mock.calls[0]?.[0]).not.toHaveProperty("initialNativeThreadId");
+    expect(
+      harness.ensureFreshThread.mock.calls[0]?.[0].existingProviderThread?.nativeThreadRef,
+    ).toBeNull();
+    const invocation = harness.startRootRun.mock.calls[0]?.[0];
+    expect(invocation).toMatchObject({
+      nativeThreadHasTurns: false,
+      providerThread: { nativeThreadRef: { nativeId: "fresh-conversation" } },
+      message: { text: "Why did the build fail?" },
+    });
+    expect(invocation).not.toHaveProperty("recoveryHistory");
+  }),
+);
 
 effectIt.effect.each(["cleanup-first", "startup-first"])(
   "coordinates provider startup with %s",

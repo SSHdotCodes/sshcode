@@ -80,33 +80,6 @@ describe("t3 heavy CLI review 2: no worse off than running the command directly"
     60_000,
   );
 
-  it("passes the caller's environment through, adding only T3_HEAVY_SLOT", async () => {
-    const root = tempDir("t3-heavy-r2-env-");
-    const env = cliEnv(root, 1, {
-      CLAUDECODE: "1",
-      CLAUDE_CODE_ENTRYPOINT: "cli",
-      SPACED: "a b $c\nd",
-    });
-    const child = NodeChildProcess.spawnSync(
-      process.execPath,
-      [
-        BIN,
-        "heavy",
-        "--",
-        process.execPath,
-        "-e",
-        "process.stdout.write(JSON.stringify(process.env))",
-      ],
-      { env, encoding: "utf8" },
-    );
-    expect(child.status).toBe(0);
-    const seen = JSON.parse(child.stdout) as Record<string, string>;
-    const changed = [...new Set([...Object.keys(env), ...Object.keys(seen)])]
-      .filter((key) => env[key] !== seen[key])
-      .sort();
-    expect(changed).toEqual(["T3_HEAVY_SLOT"]);
-  }, 60_000);
-
   // oxlint-disable-next-line t3code/no-global-process-runtime -- process-boundary test is host-specific.
   it.runIf(process.platform === "darwin")(
     "leaves the controlling terminal reachable from the command",

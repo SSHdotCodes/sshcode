@@ -51,7 +51,52 @@ const turnItem = (
   },
 });
 
+const toolItem = (id: string): ProviderAdapter.ProviderAdapterV2Event =>
+  ({
+    type: "turn_item.updated",
+    driver: ProviderDriverKind.make("codex"),
+    turnItem: { id: TurnItemId.make(id), type: "dynamic_tool", status: "running" },
+  }) as unknown as ProviderAdapter.ProviderAdapterV2Event;
+
 describe("V2 assistant streaming", () => {
+  it("releases held text before the tool call that follows it", () => {
+    // The text of a message that stays open across its tool calls used to be stored only
+    // when the next message started, so it took its place after those tool calls.
+    const filter = makeAssistantStreamingFilter("paragraph");
+    const held = turnItem("Let me read the module.");
+    expect(filter(held, 0)).toBeNull();
+    expect(filter.releaseBefore(toolItem("tool-1"), 5)).toEqual([held]);
+    // Released once: the tool's progress and the next tool have nothing more to release.
+    expect(filter.releaseBefore(toolItem("tool-1"), 6)).toEqual([]);
+    expect(filter.releaseBefore(toolItem("tool-2"), 7)).toEqual([]);
+    const final = turnItem("Let me read the module.", false);
+    expect(filter(final, 500)).toBe(final);
+  });
+
+  it("releases only the part of a message that was not delivered yet", () => {
+    const filter = makeAssistantStreamingFilter("paragraph");
+    expect(filter(turnItem("First\n\nSec"), 0)).toMatchObject({ turnItem: { text: "First\n\n" } });
+    expect(filter.releaseBefore(toolItem("tool-1"), 5)).toMatchObject([
+      { turnItem: { text: "First\n\nSec" } },
+    ]);
+    // Later text never steps back to the last paragraph boundary.
+    expect(filter(turnItem("First\n\nSecond"), 500)).toBeNull();
+    expect(filter(turnItem("First\n\nSecond\n\nThi"), 1000)).toMatchObject({
+      turnItem: { text: "First\n\nSecond\n\n" },
+    });
+  });
+
+  it("releases nothing for fully delivered text, other text items, or turn mode", () => {
+    const filter = makeAssistantStreamingFilter("paragraph");
+    expect(filter(turnItem("Done.\n\n"), 0)).toMatchObject({ turnItem: { text: "Done.\n\n" } });
+    expect(filter.releaseBefore(toolItem("tool-1"), 5)).toEqual([]);
+    expect(filter(turnItem("Done.\n\nMore"), 500)).toBeNull();
+    expect(filter.releaseBefore(turnItem("thinking", true, "reasoning"), 505)).toEqual([]);
+    const whole = makeAssistantStreamingFilter("turn");
+    expect(whole(turnItem("partial"), 0)).toBeNull();
+    expect(whole.releaseBefore(toolItem("tool-1"), 5)).toEqual([]);
+  });
+
   it("delivers completed paragraphs, coalesces rapid updates, and flushes final text", () => {
     const filter = makeAssistantStreamingFilter("paragraph");
     expect(filter(message("First"), 0)).toBeNull();

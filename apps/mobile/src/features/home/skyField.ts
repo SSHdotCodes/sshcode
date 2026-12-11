@@ -109,10 +109,11 @@ export function skyLayers(
   tones: ReadonlyArray<SkyTone>,
   fadeTop = 0,
   gap?: number,
+  includeRipple = true,
 ): SkyLayers {
   const glowCanvas = new DitherCanvas(SKY_SLICES, gap);
   const rimCanvas = new DitherCanvas(SKY_SLICES, gap);
-  const rippleCanvas = new DitherCanvas(RIPPLE_STEPS, gap);
+  const rippleCanvas = includeRipple ? new DitherCanvas(RIPPLE_STEPS, gap) : null;
   if (tones.length > 0) {
     const { columns, rows, fog, arc, sorted } = skyGrid(width, height);
     // Cut the arcs so each harness covers its share of the fog, the largest nearest the sun.
@@ -145,24 +146,26 @@ export function skyLayers(
       (column, row) => Math.max(0, (densityAt(column, row) - 0.55) * 1.7),
       (column, row) => toneAt(column, row).rim,
     );
-    // The ripple: RIPPLE_STEPS thin rings around the sun, inside the fog.
-    const first = sorted[0] ?? 0;
-    const last = sorted[sorted.length - 1] ?? 1;
-    const band = (last - first) / RIPPLE_STEPS;
-    const rippleTop = MOSAIC_LEVELS * MOSAIC_STEPS;
-    if (band > 0) {
-      for (let row = 0; row < rows; row++) {
-        for (let column = 0; column < columns; column++) {
-          const index = row * columns + column;
-          const density = densityAt(column, row);
-          if (density <= 0.08) continue;
-          const position = (arc[index]! - first) / band;
-          const step = Math.min(RIPPLE_STEPS - 1, Math.floor(position));
-          // A ring a third of its band wide, as full as the fog it crosses.
-          if (step < 0 || position - step > 0.34) continue;
-          const shade = mosaicShade(0.25 + 0.6 * density, column, row, MOSAIC_LEVELS);
-          if (shade === 0) continue;
-          rippleCanvas.dotAt(column, row, step, toneAt(column, row).rim, shade / rippleTop);
+    if (rippleCanvas !== null) {
+      // The ripple: RIPPLE_STEPS thin rings around the sun, inside the fog.
+      const first = sorted[0] ?? 0;
+      const last = sorted[sorted.length - 1] ?? 1;
+      const band = (last - first) / RIPPLE_STEPS;
+      const rippleTop = MOSAIC_LEVELS * MOSAIC_STEPS;
+      if (band > 0) {
+        for (let row = 0; row < rows; row++) {
+          for (let column = 0; column < columns; column++) {
+            const index = row * columns + column;
+            const density = densityAt(column, row);
+            if (density <= 0.08) continue;
+            const position = (arc[index]! - first) / band;
+            const step = Math.min(RIPPLE_STEPS - 1, Math.floor(position));
+            // A ring a third of its band wide, as full as the fog it crosses.
+            if (step < 0 || position - step > 0.34) continue;
+            const shade = mosaicShade(0.25 + 0.6 * density, column, row, MOSAIC_LEVELS);
+            if (shade === 0) continue;
+            rippleCanvas.dotAt(column, row, step, toneAt(column, row).rim, shade / rippleTop);
+          }
         }
       }
     }
@@ -170,6 +173,6 @@ export function skyLayers(
   return {
     glow: glowCanvas.layers(),
     rim: rimCanvas.layers(),
-    ripple: rippleCanvas.layers(),
+    ripple: rippleCanvas ? rippleCanvas.layers() : [],
   };
 }

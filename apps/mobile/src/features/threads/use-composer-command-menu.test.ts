@@ -2,14 +2,26 @@ import type { ModelOption } from "../../lib/modelOptions";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   EnvironmentId,
+  ProjectId,
+  ThreadId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type OrchestrationThreadSearchMatch,
   type ServerProvider,
 } from "@t3tools/contracts";
+import * as drafts from "../../state/use-composer-drafts";
 import { act, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 const refreshProviders = vi.hoisted(() => vi.fn());
+const searchState = vi.hoisted(() => ({
+  environments: [] as Array<{
+    environmentId: EnvironmentId;
+    connection: { phase: string };
+    label: string;
+  }>,
+  matches: [] as Array<OrchestrationThreadSearchMatch & { environmentId: EnvironmentId }>,
+}));
 vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
 vi.mock("expo-sqlite/kv-store", () => ({
   default: { getItemSync: () => null, setItemSync: () => {} },
@@ -18,7 +30,12 @@ vi.mock("expo-sqlite/kv-store", () => ({
 vi.mock("../../state/queries", () => ({
   useComposerPathSearch: () => ({ entries: [], isPending: false }),
   useComposerPullRequestSearch: () => ({ entries: [], isPending: false, error: null }),
-  useThreadSearch: () => ({ matches: [], isPending: false }),
+  useThreadSearch: (environmentIds: readonly EnvironmentId[], query: string) => ({
+    matches: query
+      ? searchState.matches.filter(({ environmentId }) => environmentIds.includes(environmentId))
+      : [],
+    isPending: false,
+  }),
 }));
 vi.mock("../../state/use-composer-drafts", () => ({
   appendComposerDraftAttachments: vi.fn(),
@@ -29,8 +46,8 @@ vi.mock("../../state/use-composer-drafts", () => ({
 vi.mock("../../state/orchestration", () => ({
   orchestrationEnvironment: { threadTranscript: Symbol("threadTranscript") },
 }));
-vi.mock("../../state/use-remote-environment-registry", () => ({
-  useSavedRemoteConnections: () => ({ savedConnectionsById: {} }),
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({ environments: searchState.environments }),
 }));
 vi.mock("./threadTranscriptAttachment", () => ({
   threadTranscriptComposerAttachment: vi.fn(),
@@ -810,4 +827,139 @@ it("ranks slash commands and skills by recent use on empty query and equal-rank 
   expect(
     rankSlashMenuItems(items.slice(2), "comp", ["skill:compose"]).map((item) => item.id),
   ).toEqual(["skill:compose", "pcmd:compact"]);
+});
+
+describe("mentioning a chat on the other computer", () => {
+  let root: Root;
+  const mac = EnvironmentId.make("mac");
+  const tower = EnvironmentId.make("tower");
+  let select: ((item: never) => void) | null = null;
+  let items: ReturnType<typeof useComposerCommandMenu>["items"] = [];
+
+  function Probe({
+    draftMessage = "@Where",
+    environmentId = mac,
+  }: {
+    readonly draftMessage?: string;
+    readonly environmentId?: EnvironmentId;
+  }) {
+    const {
+      items: suggestions,
+      onSelect,
+      onSelectionChange,
+    } = useComposerCommandMenu({
+      sharedSkills: null,
+      draftMessage,
+      ownerKey: "draft-owner",
+      environmentId,
+      threadShells: [],
+      projectCwd: null,
+      selectedProviderStatus: null,
+      hasThread: true,
+      hasCompactableConversation: false,
+      onChangeDraftMessage: () => {},
+    });
+    useEffect(() => {
+      select = onSelect as never;
+      items = suggestions;
+    }, [onSelect, suggestions]);
+    const cursor = draftMessage.length;
+    useEffect(() => {
+      onSelectionChange({ start: cursor, end: cursor });
+    }, [cursor, onSelectionChange]);
+    return null;
+  }
+
+  beforeEach(() => {
+    refreshProviders.mockReset();
+    refreshProviders.mockResolvedValue({ _tag: "Failure", cause: null });
+    vi.mocked(drafts.getComposerDraftSnapshot).mockReturnValue({} as never);
+    vi.mocked(drafts.setComposerDraftContext).mockReset();
+    const document = { nodeType: 9, addEventListener() {}, removeEventListener() {} };
+    const container = {
+      nodeType: 1,
+      tagName: "DIV",
+      namespaceURI: "http://www.w3.org/1999/xhtml",
+      ownerDocument: document,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    vi.stubGlobal("document", document);
+    vi.stubGlobal("window", { document, HTMLIFrameElement: EventTarget });
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    root = createRoot(container as unknown as HTMLElement);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    searchState.environments = [];
+    searchState.matches = [];
+    vi.unstubAllGlobals();
+  });
+
+  it("finds a keyword hit on the connected Mac from a Tower draft and requests a transcript", async () => {
+    const source = ThreadId.make("archived-redaction");
+    const offline = EnvironmentId.make("offline");
+    searchState.environments = [
+      { environmentId: mac, connection: { phase: "connected" }, label: "Mac Studio" },
+      { environmentId: tower, connection: { phase: "connected" }, label: "Tower" },
+      { environmentId: offline, connection: { phase: "disconnected" }, label: "Offline Mac" },
+    ];
+    const hit = {
+      threadId: source,
+      projectId: ProjectId.make("project"),
+      source: "assistant" as const,
+      messageCreatedAt: null,
+      title: "Build Prompt Based Image Redaction App",
+      snippet: "Published at blur.example.dev",
+      archived: true,
+      literal: true,
+      matchStrength: 1,
+    };
+    searchState.matches = [
+      { ...hit, environmentId: mac },
+      { ...hit, environmentId: offline },
+    ];
+    await act(async () =>
+      root.render(
+        createElement(Probe, {
+          environmentId: tower,
+          draftMessage: "@[blur example.dev]",
+        }),
+      ),
+    );
+    expect(items).toMatchObject([
+      { thread: { environmentId: mac, threadId: source }, description: "Mac Studio" },
+    ]);
+    await act(async () => select?.(items[0] as never));
+    expect(drafts.setComposerDraftContext).not.toHaveBeenCalled();
+    expect(refreshProviders).toHaveBeenCalledWith({
+      environmentId: mac,
+      input: { threadId: source },
+    });
+  });
+
+  it("subscribes to live thread shells only while an @ mention trigger is active", () => {
+    function LazyShellProbe({ draftMessage }: { readonly draftMessage: string }) {
+      useComposerCommandMenu({
+        draftMessage,
+        ownerKey: "lazy-shell-owner",
+        environmentId: mac,
+        sharedSkills: null,
+        projectCwd: "/repo",
+        selectedProviderStatus: null,
+        hasThread: true,
+        hasCompactableConversation: false,
+        onChangeDraftMessage: vi.fn(),
+      });
+      return null;
+    }
+    threadShellsEnabledCalls.length = 0;
+    act(() => root.render(createElement(LazyShellProbe, { draftMessage: "ordinary reply text" })));
+    expect(threadShellsEnabledCalls.at(-1)).toBe(false);
+    act(() => root.render(createElement(LazyShellProbe, { draftMessage: "see @agent" })));
+    expect(threadShellsEnabledCalls.at(-1)).toBe(true);
+  });
 });

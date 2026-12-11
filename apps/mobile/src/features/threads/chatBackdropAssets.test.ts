@@ -268,3 +268,29 @@ describe("chat backdrop masks", () => {
     }
   });
 });
+
+describe("the header-band smoke", () => {
+  // React Native's runtime blur crashed on these gray+alpha masks (iPhone 369), so the
+  // blurred copies are baked by the generator and nothing on the phone blurs them.
+  it("is baked: smooth, same size and weight as the smoke, never blurred at runtime", () => {
+    for (const layer of ["cloud", "core"] as const) {
+      const sharp = readMask(`new-chat-smoke-mobile-${layer}`);
+      const blurred = readMask(`new-chat-smoke-mobile-${layer}-blur`);
+      expect([blurred.width, blurred.height]).toEqual([sharp.width, sharp.height]);
+      let steepest = 0;
+      for (let y = 0; y < blurred.height; y++) {
+        for (let x = 1; x < blurred.width; x++) {
+          const at = y * blurred.width + x;
+          steepest = Math.max(steepest, Math.abs(blurred.alpha[at]! - blurred.alpha[at - 1]!));
+        }
+      }
+      // A tile edge jumps by a whole shade; the blur leaves only gentle slopes.
+      expect(steepest, layer).toBeLessThan(24);
+      const mean = (alpha: Uint8Array) =>
+        alpha.reduce((sum, value) => sum + value, 0) / alpha.length;
+      expect(Math.abs(mean(blurred.alpha) - mean(sharp.alpha)), layer).toBeLessThan(3);
+    }
+    const backdrop = NodeFS.readFileSync(new URL("./NewChatBackdrop.tsx", import.meta.url), "utf8");
+    expect(backdrop).not.toMatch(/blurRadius/);
+  });
+});

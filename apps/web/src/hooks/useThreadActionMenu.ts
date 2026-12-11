@@ -11,7 +11,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { teamBoardHasHistory, teamBoardPill } from "@t3tools/client-runtime/state/team-board";
 import { openTeamBoardHistory, teamBoardEnvironment } from "../state/teamBoard";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { requestCustomSnooze } from "../components/CustomSnoozeDialog";
+import { requestCustomSnooze } from "../components/customSnoozeDialogStore";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -97,6 +97,8 @@ export function useThreadActionMenu(input: {
   readonly onOpenLinkedChat?: ((linkId?: string) => void) | undefined;
   readonly onUnlinkChat?: ((linkId?: string) => void) | undefined;
   readonly onLinkSettings?: ((linkId: string) => void) | undefined;
+  /** Opens the chat's look dialog; the item shows only when this is given and allowed. */
+  readonly onChangeLook?: (() => void) | undefined;
 }) {
   const {
     threadRef,
@@ -106,6 +108,7 @@ export function useThreadActionMenu(input: {
     onOpenLinkedChat,
     onUnlinkChat,
     onLinkSettings,
+    onChangeLook,
   } = input;
   const [uiMode] = useUiMode();
   const terminalHandoff = useTerminalHandoff(threadRef);
@@ -259,6 +262,13 @@ export function useThreadActionMenu(input: {
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
+              // The same first item as the sidebar row's menu.
+              ...(onChangeLook !== undefined &&
+              appAtomRegistry.get(
+                threadEnvironment.setAppearance.permissionAtom(threadRef.environmentId),
+              )
+                ? [{ id: "change-look", label: "Change look…", icon: "palette" }]
+                : []),
               ...linkItems,
               ...(terminalHandoff.showAction ? [terminalItem] : []),
               // The live board while one is open, otherwise past pushes, read-only.
@@ -294,6 +304,10 @@ export function useThreadActionMenu(input: {
           if (linkAction.action === "link-chat") return onLinkChat?.();
           if (linkAction.action === "unlink") return onUnlinkChat?.(linkAction.linkId || undefined);
           return onLinkSettings?.(linkAction.linkId);
+        }
+        if (clicked.value === "change-look") {
+          onChangeLook?.();
+          return;
         }
         if (clicked.value === "team-board") {
           openTeamBoardHistory(threadRef);
@@ -505,6 +519,7 @@ export function useThreadActionMenu(input: {
       onOpenLinkedChat,
       onUnlinkChat,
       onLinkSettings,
+      onChangeLook,
       pinThread,
       projectCwd,
       privateLabel,

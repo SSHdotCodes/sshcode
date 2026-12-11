@@ -25,6 +25,13 @@ const harness = vi.hoisted(() => ({
   splitView: false,
   isPad: false,
   nativeColumns: false,
+  windowWidth: 390,
+  safeAreaRight: 0,
+  botEntries: [] as Array<{
+    environmentId: string;
+    bot: { id: string; name: string };
+  }>,
+  linkedTitleProps: [] as Array<{ maxWidth?: number }>,
   renderedRightItems: [] as Array<ReadonlyArray<Record<string, unknown>>>,
   navigatedRoutes: [] as string[],
   threadShell: null as null | {
@@ -62,10 +69,13 @@ vi.mock("../../native/useOpenPullRequest", () => ({ useOpenPullRequest: () => ()
 
 vi.mock("../../state/session", () => ({ useEnvironmentScope: () => true }));
 vi.mock("../discord/useUiMode", () => ({ useUiMode: () => ["default", () => {}] }));
+vi.mock("react-native-safe-area-context", () => ({
+  useSafeAreaInsets: () => ({ top: 0, right: harness.safeAreaRight, bottom: 34, left: 0 }),
+}));
 vi.mock("react-native", () => ({
   Alert: { alert: () => {} },
   Linking: {},
-  useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+  useWindowDimensions: () => ({ width: harness.windowWidth, height: 844, scale: 3, fontScale: 1 }),
   Platform: {
     OS: "ios",
     get isPad() {
@@ -97,9 +107,9 @@ vi.mock("../computer-use/useComputerUseStatus", () => ({
 vi.mock("../../state/entities", () => ({
   useThreadShell: () => harness.threadShell,
 }));
-// Bots are off in these chats.
+// Bots are off unless a test populates harness.botEntries.
 vi.mock("../bots/state", () => ({
-  useBotEntries: () => [],
+  useBotEntries: () => harness.botEntries,
   useBotForThread: () => null,
   useParkedBotForThread: () => null,
   useBotRuntime: () => undefined,
@@ -133,7 +143,12 @@ vi.mock("./useThreadHeaderLink", () => ({
     openThread: (peer: { id: string }) => harness.openedPeers.push(peer.id),
   }),
 }));
-vi.mock("./LinkedChatHeaderTitle", () => ({ LinkedChatHeaderTitle: () => null }));
+vi.mock("./LinkedChatHeaderTitle", () => ({
+  LinkedChatHeaderTitle: (props: { maxWidth?: number }) => {
+    harness.linkedTitleProps.push(props);
+    return null;
+  },
+}));
 
 import { ThreadHeader } from "./ThreadHeader";
 
@@ -169,6 +184,8 @@ function Header(props: {
   readonly onMergeBack?: () => void;
   readonly usesNativeHeaderGlass?: boolean;
   readonly onArchiveChat?: () => void;
+  readonly onOpenMedia?: () => void;
+  readonly onFindInChat?: () => void;
 }) {
   return (
     <ThreadHeader
@@ -176,6 +193,8 @@ function Header(props: {
       subtitle=""
       usesNativeHeaderGlass={props.usesNativeHeaderGlass ?? true}
       onArchiveChat={props.onArchiveChat}
+      onOpenMedia={props.onOpenMedia}
+      onFindInChat={props.onFindInChat}
       sideChat={{ label: "Open side chat", onOpen: () => {} }}
       gitControls={{
         environmentId: "environment-1",
@@ -227,6 +246,10 @@ afterEach(() => {
   harness.splitView = false;
   harness.isPad = false;
   harness.nativeColumns = false;
+  harness.windowWidth = 390;
+  harness.safeAreaRight = 0;
+  harness.botEntries = [];
+  harness.linkedTitleProps = [];
   harness.setOptionsCalls = 0;
   harness.renderedRightItems = [];
   harness.navigatedRoutes = [];
@@ -403,4 +426,59 @@ describe("ThreadHeader", () => {
       );
     },
   );
+
+  it("merges Send to bot into the single More menu instead of emitting two ellipsis buttons", () => {
+    harness.botEntries = [{ environmentId: "environment-1", bot: { id: "bot-1", name: "Scout" } }];
+    render(<Header gitStatus={status([])} onArchiveChat={() => {}} />);
+    const rightItems = harness.renderedRightItems.at(-1) ?? [];
+    const ellipsisItems = rightItems.filter(
+      (item) => (item.icon as { name?: string } | undefined)?.name === "ellipsis.circle",
+    );
+    expect(ellipsisItems).toHaveLength(1);
+    const moreMenu = ellipsisItems[0] as {
+      identifier: string;
+      menu: { items: Array<{ label: string; onPress: () => void }> };
+    };
+    expect(moreMenu.identifier).toBe("thread-right-more");
+    expect(moreMenu.menu.items.map((item) => item.label)).toEqual(["Send to Scout…", "Archive"]);
+  });
+
+  it("folds Media and Find in chat into More and subtracts right strip from custom title width on folded Duo", () => {
+    harness.nativeColumns = true;
+    harness.splitView = false;
+    harness.windowWidth = 466;
+    harness.safeAreaRight = 84;
+    harness.linkPeer = { id: "thread-2", title: "API work" };
+    const onOpenMedia = vi.fn();
+    const onFindInChat = vi.fn();
+    render(
+      <Header
+        gitStatus={status([])}
+        onArchiveChat={() => {}}
+        onOpenMedia={onOpenMedia}
+        onFindInChat={onFindInChat}
+      />,
+    );
+    const rightItems = harness.renderedRightItems.at(-1) ?? [];
+    const ids = rightItems.map((item) => item.identifier);
+    expect(ids).not.toContain("thread-media");
+    expect(ids).not.toContain("thread-find");
+    expect(ids).toContain("thread-right-side-chat");
+    expect(ids).toContain("thread-right-more");
+    const more = rightItems.find((item) => item.identifier === "thread-right-more") as {
+      menu: { items: Array<{ label: string; onPress: () => void }> };
+    };
+    expect(more.menu.items.map((item) => item.label)).toContain("Find in chat");
+    expect(more.menu.items.map((item) => item.label)).toContain("Media");
+    act(() => more.menu.items.find((item) => item.label === "Find in chat")?.onPress());
+    act(() => more.menu.items.find((item) => item.label === "Media")?.onPress());
+    expect(onFindInChat).toHaveBeenCalledOnce();
+    expect(onOpenMedia).toHaveBeenCalledOnce();
+
+    // Custom header title maxWidth must subtract the 84 pt right strip (382 - 200 = 182, not 266).
+    const renderTitle = harness.lastOptions.headerTitle as (() => React.ReactElement) | undefined;
+    expect(typeof renderTitle).toBe("function");
+    const titleEl = renderTitle!();
+    expect((titleEl.props as { maxWidth?: number }).maxWidth).toBe(182);
+  });
 });

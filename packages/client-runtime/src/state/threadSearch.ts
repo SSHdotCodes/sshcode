@@ -152,11 +152,13 @@ export function mergeThreadSearchResults<T, R>(input: {
     row: T | R;
     key: string;
     about: boolean;
+    literal: boolean;
     matchStrength: number;
     activityAt: string | null;
   }> = [];
   for (const thread of input.threads) {
     const key = input.keyOf(thread);
+    const title = input.titleOf(thread);
     const match = matches.get(key);
     matches.delete(key);
     const about =
@@ -167,19 +169,24 @@ export function mergeThreadSearchResults<T, R>(input: {
         row: thread,
         key,
         about,
-        matchStrength:
-          match?.matchStrength ?? (about ? 1 + titleStrength(input.titleOf(thread)) : 0),
+        literal: match?.literal === true || matchesContext(title),
+        matchStrength: about
+          ? Math.max(match?.matchStrength ?? 0, 1 + titleStrength(title))
+          : (match?.matchStrength ?? 1),
         activityAt: input.activityAt(thread),
       });
   }
   for (const [key, match] of matches) {
-    const about =
-      isThreadSearchMatchAbout(match) || (match.title !== undefined && matchesContext(match.title));
+    const titleMatches = match.title !== undefined && matchesContext(match.title);
+    const about = isThreadSearchMatchAbout(match) || titleMatches;
     rows.push({
       row: input.fromMatch(match),
       key,
       about,
-      matchStrength: match.matchStrength ?? (about ? 1 + titleStrength(match.title ?? "") : 0),
+      literal: match.literal === true || titleMatches,
+      matchStrength: about
+        ? Math.max(match.matchStrength ?? 0, 1 + titleStrength(match.title ?? ""))
+        : (match.matchStrength ?? 1),
       activityAt: match.activityAt ?? match.messageCreatedAt,
     });
   }
@@ -254,11 +261,13 @@ export function createThreadSearchResultsAtomFamily<E>(options: {
           compareThreadSearchOrder(
             {
               about: isThreadSearchMatchAbout(left),
+              literal: left.literal,
               matchStrength: left.matchStrength,
               activityAt: left.activityAt ?? left.messageCreatedAt,
             },
             {
               about: isThreadSearchMatchAbout(right),
+              literal: right.literal,
               matchStrength: right.matchStrength,
               activityAt: right.activityAt ?? right.messageCreatedAt,
             },

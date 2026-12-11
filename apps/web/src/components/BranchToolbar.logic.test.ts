@@ -1,29 +1,21 @@
-import { EnvironmentId, type VcsRef } from "@t3tools/contracts";
+import { type VcsRef } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   dedupeRemoteBranchesWithLocalMatches,
   deriveLocalBranchNameFromRemoteRef,
-  resolveEnvironmentOptionLabel,
   resolveBranchSelectionTarget,
-  resolveCurrentWorkspaceLabel,
   resolveDraftEnvModeAfterBranchChange,
   resolveEffectiveEnvMode,
-  resolveEnvModeLabel,
   resolveBranchTriggerLabel,
   resolveBranchToolbarPrBranch,
   resolveBranchToolbarValue,
-  resolveLockedWorkspaceLabel,
   resolveLocalCheckoutBranchMismatch,
-  resolvePreviousWorktreeLabel,
   resolvePreviousWorktreeSeed,
   sanitizeNewRefName,
   shouldIncludeBranchPickerItem,
   shouldShowComposerContextStrip,
   shouldShowEnvironmentIndicator,
 } from "./BranchToolbar.logic";
-
-const localEnvironmentId = EnvironmentId.make("environment-local");
-const remoteEnvironmentId = EnvironmentId.make("environment-remote");
 
 describe("resolvePreviousWorktreeSeed", () => {
   it("picks the most recently updated worktree thread", () => {
@@ -96,17 +88,6 @@ describe("resolvePreviousWorktreeSeed", () => {
         currentWorktreePath: null,
       }),
     ).toEqual({ branch: "t3/live", worktreePath: "/repo/.t3/worktrees/live" });
-  });
-});
-
-describe("resolvePreviousWorktreeLabel", () => {
-  it("includes the branch when known", () => {
-    expect(resolvePreviousWorktreeLabel({ branch: "t3/fix-thing", worktreePath: "/wt" })).toBe(
-      "Previous worktree (t3/fix-thing)",
-    );
-    expect(resolvePreviousWorktreeLabel({ branch: null, worktreePath: "/wt" })).toBe(
-      "Previous worktree",
-    );
   });
 });
 
@@ -350,41 +331,6 @@ describe("resolveLocalCheckoutBranchMismatch", () => {
   });
 });
 
-describe("resolveEnvironmentOptionLabel", () => {
-  it("prefers the primary environment's machine label", () => {
-    expect(
-      resolveEnvironmentOptionLabel({
-        isPrimary: true,
-        environmentId: localEnvironmentId,
-        runtimeLabel: "Julius's Mac mini",
-        savedLabel: "Local environment",
-      }),
-    ).toBe("Julius's Mac mini");
-  });
-
-  it("falls back to 'This device' for generic primary labels", () => {
-    expect(
-      resolveEnvironmentOptionLabel({
-        isPrimary: true,
-        environmentId: localEnvironmentId,
-        runtimeLabel: "Local environment",
-        savedLabel: "Local",
-      }),
-    ).toBe("This device");
-  });
-
-  it("keeps configured labels for non-primary environments", () => {
-    expect(
-      resolveEnvironmentOptionLabel({
-        isPrimary: false,
-        environmentId: remoteEnvironmentId,
-        runtimeLabel: null,
-        savedLabel: "Build box",
-      }),
-    ).toBe("Build box");
-  });
-});
-
 describe("shouldShowEnvironmentIndicator", () => {
   it("shows the indicator whenever multiple environments are pickable", () => {
     expect(
@@ -531,39 +477,6 @@ describe("resolveEffectiveEnvMode", () => {
         draftThreadEnvMode: undefined,
       }),
     ).toBe("local");
-  });
-});
-
-describe("resolveEnvModeLabel", () => {
-  it("uses explicit workspace labels", () => {
-    expect(resolveEnvModeLabel("local")).toBe("Current checkout");
-    expect(resolveEnvModeLabel("worktree")).toBe("New worktree");
-  });
-});
-
-describe("resolveCurrentWorkspaceLabel", () => {
-  it("describes the main repo checkout when no worktree path is active", () => {
-    expect(resolveCurrentWorkspaceLabel(null)).toBe("Current checkout");
-  });
-
-  it("describes the active checkout as a worktree when one is attached", () => {
-    expect(resolveCurrentWorkspaceLabel("/repo/.t3/worktrees/feature-a")).toBe("Current worktree");
-  });
-});
-
-describe("resolveLockedWorkspaceLabel", () => {
-  it("uses a shorter label for the main repo checkout", () => {
-    expect(resolveLockedWorkspaceLabel(null, "local")).toBe("Local checkout");
-  });
-
-  it("uses a shorter label for an attached worktree", () => {
-    expect(resolveLockedWorkspaceLabel("/repo/.t3/worktrees/feature-a", "worktree")).toBe(
-      "Worktree",
-    );
-  });
-
-  it("describes a worktree that is still being created as a new worktree", () => {
-    expect(resolveLockedWorkspaceLabel(null, "worktree")).toBe("New worktree");
   });
 });
 

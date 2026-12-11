@@ -142,7 +142,7 @@ export function diagnoseConnectionRoute(input: {
       return {
         ...base,
         reason: "vpn-unreachable",
-        summary: "Your Mac’s VPN address is unreachable",
+        summary: `Your Mac’s ${base.label === "Tailscale" ? "Tailscale" : "VPN"} address is unreachable`,
         nextStep:
           "Your Mac may be asleep, either device may be off the VPN, or its port may be blocked. Check both devices, or try another route.",
       };

@@ -2,7 +2,7 @@ import { useIsFocused } from "@react-navigation/native";
 import { videoMimeType } from "@t3tools/shared/video";
 import { useEffect, useRef, useState } from "react";
 import { Keyboard, Modal, Pressable, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppActivityIndicator } from "./AppActivityIndicator";
 import { loadLocalAttachmentPreview } from "../lib/localAttachmentPreview";
@@ -145,9 +145,14 @@ function OpenVideoPreviewModal(props: {
       statusBarTranslucent
       navigationBarTranslucent
     >
-      <View
-        className="flex-1 bg-black"
-        style={{ paddingTop: insets.top, paddingBottom: insets.bottom }}
+      <SafeAreaView
+        edges={["left", "right"]}
+        style={{
+          flex: 1,
+          backgroundColor: "black",
+          paddingTop: insets.top,
+          paddingBottom: insets.bottom,
+        }}
       >
         <View className="min-h-14 flex-row items-center gap-3 pl-4 pr-2">
           <AppText className="flex-1 font-t3-medium text-base text-white" numberOfLines={2}>
@@ -197,7 +202,7 @@ function OpenVideoPreviewModal(props: {
             {mediaActions.sharing ? "Opening share sheet…" : "Save or share video"}
           </AppText>
         </Pressable>
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }

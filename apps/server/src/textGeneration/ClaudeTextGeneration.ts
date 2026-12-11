@@ -64,12 +64,21 @@ const CLAUDE_INVESTIGATION_DENIED = ["Bash(git * --output*)", "Bash(git * -o *)"
  * Schema for the wrapper JSON returned by `claude -p --output-format json`.
  * Verbose mode wraps the result in an array of conversation messages.
  */
+const ClaudeUsage = Schema.Struct({
+  input_tokens: Schema.Number,
+  output_tokens: Schema.Number,
+  cache_read_input_tokens: Schema.optionalKey(Schema.Number),
+  cache_creation_input_tokens: Schema.optionalKey(Schema.Number),
+});
+const decodeClaudeUsage = Schema.decodeUnknownOption(ClaudeUsage);
 const ClaudeOutputEnvelope = Schema.Struct({
   structured_output: Schema.Unknown,
+  usage: Schema.optionalKey(Schema.Unknown),
 });
 const ClaudeOutputMessage = Schema.Struct({
   type: Schema.String,
   structured_output: Schema.optionalKey(Schema.Unknown),
+  usage: Schema.optionalKey(Schema.Unknown),
 });
 const isClaudeOutputEnvelope = Schema.is(ClaudeOutputEnvelope);
 
@@ -153,7 +162,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     outputSchema: outputSchemaJson,
     modelSelection,
     investigate,
-  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
+  }: TextGenerationOperations.Request<S, TextGenerationOperations.Operation>): Effect.fn.Return<
     S["Type"],
     TextGenerationError,
     S["DecodingServices"]
@@ -205,9 +214,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     );
 
     const runClaudeCommand = Effect.fn("runClaudeJson.runClaudeCommand")(function* () {
+      const briefing = operation === "generateOverviewBriefing";
       // Titles need only the supplied prompt, not configuration from the checkout.
       const workingDirectory =
-        operation === "generateThreadTitle" || operation === "generateChatTabs"
+        briefing || operation === "generateThreadTitle" || operation === "generateChatTabs"
           ? yield* fileSystem
               .makeTempDirectoryScoped({ prefix: "t3code-claude-title-" })
               .pipe(
@@ -217,7 +227,17 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
               )
           : cwd;
       const managedMcpConfig = yield* hasClaudeManagedMcpConfig();
-      const runEnvironment = yield* launchEnvironment(claudeEnvironment);
+      if (briefing && managedMcpConfig)
+        return yield* new TextGenerationError({
+          operation,
+          detail: "The managed Claude profile does not support an isolated tool-free summary.",
+        });
+      const environment = yield* launchEnvironment(claudeEnvironment);
+      // Structured JSON output (and any thinking tokens) regularly exceed 300 tokens
+      // even for a 30-word briefing; 1500 still bounds runaway output without aborting.
+      const runEnvironment = briefing
+        ? { ...environment, CLAUDE_CODE_MAX_OUTPUT_TOKENS: "1500" }
+        : environment;
       const spawnCommand = yield* resolveSpawnCommand(
         claudeSettings.binaryPath || "claude",
         [
@@ -226,6 +246,17 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "json",
           "--json-schema",
           jsonSchemaStr,
+          ...(briefing
+            ? [
+                "--system-prompt",
+                TextGenerationOperations.OVERVIEW_BRIEFING_INSTRUCTIONS,
+                "--max-turns",
+                "1",
+                "--no-session-persistence",
+                "--setting-sources",
+                "",
+              ]
+            : []),
           "--model",
           resolveClaudeCatalogApiModelId(catalog, resolvedModelSelection),
           ...(cliEffort ? ["--effort", cliEffort] : []),
@@ -331,6 +362,19 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       ? output
       : output.findLast((message) => message.type === "result");
 
+    const usage =
+      operation === "generateOverviewBriefing"
+        ? Option.getOrUndefined(decodeClaudeUsage(envelope?.usage))
+        : undefined;
+    if (usage !== undefined) {
+      yield* Effect.logInfo("overview.summary.tokens", {
+        input:
+          usage.input_tokens +
+          (usage.cache_read_input_tokens ?? 0) +
+          (usage.cache_creation_input_tokens ?? 0),
+        output: usage.output_tokens,
+      });
+    }
     const decodeOutput = Schema.decodeEffect(outputSchemaJson);
     return yield* decodeOutput(envelope?.structured_output).pipe(
       Effect.catchTags({
@@ -346,5 +390,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     );
   });
 
-  return TextGenerationOperations.fromRunner("ClaudeTextGeneration", runClaudeJson);
+  return {
+    ...TextGenerationOperations.fromRunner("ClaudeTextGeneration", runClaudeJson),
+    generateOverviewBriefing: TextGenerationOperations.overviewBriefing(runClaudeJson),
+  };
 });

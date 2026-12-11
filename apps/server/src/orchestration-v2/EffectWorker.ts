@@ -8,6 +8,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -124,6 +125,7 @@ export const layerExecutor: Layer.Layer<
     const threadLaunch = yield* Effect.serviceOption(ThreadLaunchService.ThreadLaunchService);
     const handoffBriefs = yield* Effect.serviceOption(HandoffBriefService.HandoffBriefService);
     const teamBoard = Option.getOrUndefined(yield* Effect.serviceOption(TeamBoard.TeamBoard));
+    const fileSystem = Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem));
     return OrchestrationEffectExecutorV2.of({
       execute: (effect, options) => {
         const willRetry = options?.willRetry ?? false;
@@ -152,6 +154,7 @@ export const layerExecutor: Layer.Layer<
               effect.threadId,
               effect.commandId,
               effect.request,
+              fileSystem,
             ).pipe(
               Effect.mapError(
                 (cause) =>
@@ -449,7 +452,9 @@ export const layerExecutor: Layer.Layer<
                         type: queued ? "queue_after_active" : "start_immediately",
                       },
                       ...(error.steeringDeclined
-                        ? { declinedSteerTurnId: effect.request.providerTurnId }
+                        ? error.steerRefused
+                          ? { refusedSteerTurnId: effect.request.providerTurnId }
+                          : { declinedSteerTurnId: effect.request.providerTurnId }
                         : {}),
                       createdBy: message.createdBy,
                       creationSource: message.creationSource,

@@ -1,7 +1,4 @@
-import {
-  isSingleRowReplacement,
-  visibleTurnItemsRevision,
-} from "./state/orchestrationV2Projection.ts";
+import { visibleTurnItemsRevision } from "./state/orchestrationV2Projection.ts";
 import type {
   AssetResource,
   ChatImageOriginal,
@@ -287,10 +284,24 @@ function mediaRowIdentity(row: MediaProjection["visibleTurnItems"][number]) {
   };
 }
 
+let nextObjectId = 1;
+const objectIds = new WeakMap<object, number>();
+
+function objectId(value: object): number {
+  let id = objectIds.get(value);
+  if (id === undefined) {
+    id = nextObjectId++;
+    objectIds.set(value, id);
+  }
+  return id;
+}
+
 interface MediaPresenceSummary {
-  readonly version: ReturnType<typeof visibleTurnItemsRevision>;
+  readonly revisionId: number;
+  readonly originRevisionId: number;
+  readonly index: number | null;
   readonly identities: ReadonlyMap<number, ReturnType<typeof mediaRowIdentity>>;
-  readonly messages: MediaProjection["messages"];
+  readonly messagesId: number;
   readonly workspaceRoot: MediaOptions["workspaceRoot"];
   readonly firstMediaIndex: number;
   readonly complete: boolean;
@@ -298,11 +309,26 @@ interface MediaPresenceSummary {
 }
 const presenceSummaries = new WeakMap<object, MediaPresenceSummary>();
 
+function isSingleRowReplacementSummary(
+  previous: Pick<MediaPresenceSummary, "revisionId" | "originRevisionId" | "index">,
+  next: ReturnType<typeof visibleTurnItemsRevision>,
+): boolean {
+  if (next.index === null) return false;
+  const nextOriginId = objectId(next.originRevision);
+  return (
+    (next.previousRevision !== null &&
+      objectIds.get(next.previousRevision) === previous.revisionId) ||
+    nextOriginId === previous.revisionId ||
+    (next.index === previous.index && nextOriginId === previous.originRevisionId)
+  );
+}
+
 /** A chunk updates one presence bit; gallery occurrences are assembled only on demand. */
 export function threadHasMedia(projection: MediaProjection, options: MediaOptions = {}): boolean {
   const version = visibleTurnItemsRevision(projection.visibleTurnItems);
+  const messagesId = objectId(projection.messages);
   const cached = presenceSummaries.get(version.revision);
-  if (cached?.messages === projection.messages && cached.workspaceRoot === options.workspaceRoot)
+  if (cached?.messagesId === messagesId && cached.workspaceRoot === options.workspaceRoot)
     return cached.firstMediaIndex >= 0;
   const previous =
     (version.previousRevision && presenceSummaries.get(version.previousRevision)) ||
@@ -313,9 +339,9 @@ export function threadHasMedia(projection: MediaProjection, options: MediaOption
   let complete = previous?.complete ?? false;
   if (
     previous &&
-    previous.messages === projection.messages &&
+    previous.messagesId === messagesId &&
     previous.workspaceRoot === options.workspaceRoot &&
-    isSingleRowReplacement(previous.version, version) &&
+    isSingleRowReplacementSummary(previous, version) &&
     version.index !== null
   ) {
     const index = version.index;
@@ -368,11 +394,13 @@ export function threadHasMedia(projection: MediaProjection, options: MediaOption
       [...seen].map((index) => [index, mediaRowIdentity(projection.visibleTurnItems[index]!)]),
     );
   }
-  // Store only identity fields, never old row arrays or revision chains.
+  // Store only primitive IDs and row identities, never revision tokens or messages arrays.
   presenceSummaries.set(version.revision, {
-    version: { ...version, previousRevision: null },
+    revisionId: objectId(version.revision),
+    originRevisionId: objectId(version.originRevision),
+    index: version.index,
     identities: identities!,
-    messages: projection.messages,
+    messagesId,
     workspaceRoot: options.workspaceRoot,
     firstMediaIndex,
     complete,

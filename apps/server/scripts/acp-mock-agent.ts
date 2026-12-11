@@ -2,7 +2,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
@@ -20,6 +22,23 @@ import { QA_MODELS, qaConfigOptions } from "./qaFixture.ts";
 import { beginAcpMockPrompt } from "./acpMockCancellationState.ts";
 
 const hangCloseSession = process.env.T3_ACP_HANG_CLOSE_SESSION === "1";
+const decodeQaMcpCall = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      name: Schema.String,
+      arguments: Schema.Record(Schema.String, Schema.Json),
+    }),
+  ),
+);
+const decodeQaEdit = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      path: Schema.String,
+      content: Schema.String,
+      commit: Schema.optional(Schema.Boolean),
+    }),
+  ),
+);
 const qaFixture = Boolean(process.env.T3CODE_QA_SANDBOX) && process.env.T3CODE_QA_FIXTURE === "1";
 const requestLogPath = process.env.T3_ACP_REQUEST_LOG_PATH;
 if (process.env.T3_ACP_ENV_LOG_PATH) {
@@ -219,6 +238,25 @@ function promptIdFromRequestMeta(
 }
 
 /** QA fixtures react to a word anywhere in the prompt; SSHCode adds context around the typed text. */
+/** "qa:markdown": a table and a Markdown fence, for checking how replies render and copy. */
+const QA_MARKDOWN_REPLY = [
+  "Here is a summary table and a draft README.",
+  "",
+  "| Machine | Chats | Status |",
+  "| :-- | --: | :-: |",
+  "| Mac | 12 | Online |",
+  "| Tower | 7 | Asleep |",
+  "",
+  "```md",
+  "# Release notes",
+  "",
+  "- **Row details** you can turn off",
+  "- Recent searches",
+  "",
+  "> Saved on this device.",
+  "```",
+].join("\n");
+
 function promptMentions(prompt: AcpSchema.PromptRequest["prompt"], word: string): boolean {
   return prompt.some(
     (part) => part.type === "text" && typeof part.text === "string" && part.text.includes(word),
@@ -601,6 +639,21 @@ function modelState(): AcpCompat.SessionModelState {
 const program = Effect.gen(function* () {
   const agent = yield* EffectAcpAgent.AcpAgent;
   let qaMcpServerId: string | undefined;
+  let sessionCwd = process.cwd();
+  const captureQaSession = (request: {
+    readonly cwd?: string;
+    readonly mcpServers?: ReadonlyArray<unknown>;
+  }) => {
+    if (typeof request.cwd === "string" && request.cwd.length > 0) sessionCwd = request.cwd;
+    const server = request.mcpServers?.find(
+      (candidate): candidate is { readonly serverId: string } =>
+        typeof candidate === "object" &&
+        candidate !== null &&
+        "serverId" in candidate &&
+        typeof candidate.serverId === "string",
+    );
+    if (qaFixture && server !== undefined) qaMcpServerId = server.serverId;
+  };
   const resumeRelease = yield* Deferred.make<void>();
   const nativeCancelRequested = yield* Deferred.make<void>();
   const nativeCancelRelease = yield* Deferred.make<void>();
@@ -724,9 +777,7 @@ const program = Effect.gen(function* () {
 
   yield* agent.handleCreateSession((request) =>
     Effect.gen(function* () {
-      const server = request.mcpServers?.find((server) => "serverId" in server);
-      if (qaFixture && server && "serverId" in server && typeof server.serverId === "string")
-        qaMcpServerId = server.serverId;
+      captureQaSession(request);
       yield* requireAuthentication();
       if (newSessionErrorData !== undefined) {
         return yield* AcpError.AcpRequestError.internalError("Internal error", newSessionErrorData);
@@ -777,6 +828,7 @@ const program = Effect.gen(function* () {
 
   yield* agent.handleResumeSession((request) =>
     Effect.gen(function* () {
+      captureQaSession(request);
       yield* requireAuthentication();
       if (replayChunks !== undefined) emitLoadReplayNotifications(request.sessionId);
       yield* agent.client.sessionUpdate({
@@ -833,6 +885,7 @@ const program = Effect.gen(function* () {
 
   yield* agent.handleLoadSession((request) =>
     Effect.gen(function* () {
+      captureQaSession(request);
       const requestedSessionId = String(request.sessionId ?? sessionId);
       sessionsLoading.add(requestedSessionId);
       if (loadedCommandNames !== undefined) {
@@ -1830,6 +1883,116 @@ const program = Effect.gen(function* () {
 
       if (failPrompt || promptCount === failPromptOrdinal) {
         return yield* AcpError.AcpRequestError.internalError("Mock prompt failure");
+      }
+
+      // QA two-computer test directives: check qa:mcp FIRST so nested directives inside
+      // delegate_task arguments (like qa:hold, qa:edit, qa:ask) never trigger on the lead.
+      if (qaFixture && promptMentions(request.prompt, "qa:mcp")) {
+        if (qaMcpServerId === undefined)
+          return yield* AcpError.AcpRequestError.internalError("QA MCP server unavailable");
+        const rawCall = promptArgument(request.prompt, "qa:mcp");
+        const parsed = yield* decodeQaMcpCall(rawCall).pipe(
+          Effect.mapError((error) => AcpError.AcpRequestError.invalidParams(String(error))),
+        );
+        const { connectionId } = yield* agent.client.connectMcp({ serverId: qaMcpServerId });
+        yield* agent.client.messageMcp({
+          connectionId,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "qa-mcp-call", version: "1" },
+          },
+        });
+        yield* agent.client.notifyMcp({ connectionId, method: "notifications/initialized" });
+        const outcome = yield* agent.client
+          .messageMcp({
+            connectionId,
+            method: "tools/call",
+            params: { name: parsed.name, arguments: parsed.arguments },
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: (toolResult) => ({ ok: true as const, result: toolResult }),
+              onFailure: (error) => ({
+                ok: false as const,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            }),
+          );
+        yield* agent.client.disconnectMcp({ connectionId }).pipe(Effect.ignore);
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `QA_MCP_RESULT: ${encodeJson(outcome)}`,
+            },
+          },
+        });
+        return yield* finishPrompt(requestedSessionId, "end_turn");
+      }
+
+      if (qaFixture && promptMentions(request.prompt, "qa:hold")) {
+        const gatePath = promptArgument(request.prompt, "qa:hold").split(/\s+/u, 1)[0] ?? "";
+        if (gatePath.length > 0) {
+          const deadline = (yield* Clock.currentTimeMillis) + 300_000;
+          while ((yield* Clock.currentTimeMillis) < deadline) {
+            if (cancelledSessions.has(requestedSessionId)) {
+              cancelledSessions.delete(requestedSessionId);
+              return yield* finishPrompt(requestedSessionId, "cancelled");
+            }
+            if (NodeFS.existsSync(gatePath)) break;
+            yield* Effect.sleep("100 millis");
+          }
+        }
+      }
+
+      if (qaFixture && promptMentions(request.prompt, "qa:edit")) {
+        const rawEdit = promptArgument(request.prompt, "qa:edit");
+        const parsed = yield* decodeQaEdit(rawEdit).pipe(
+          Effect.mapError((error) => AcpError.AcpRequestError.invalidParams(String(error))),
+        );
+        const rootDir = NodePath.resolve(sessionCwd);
+        const targetPath = NodePath.resolve(rootDir, parsed.path);
+        const relative = NodePath.relative(rootDir, targetPath);
+        if (relative.startsWith("..") || NodePath.isAbsolute(relative)) {
+          return yield* AcpError.AcpRequestError.invalidParams(
+            "qa:edit path must stay inside session cwd",
+          );
+        }
+        NodeFS.mkdirSync(NodePath.dirname(targetPath), { recursive: true });
+        NodeFS.writeFileSync(targetPath, parsed.content, "utf8");
+        let committed = false;
+        if (parsed.commit !== false) {
+          NodeChildProcess.execFileSync("git", ["add", "--", relative], { cwd: rootDir });
+          NodeChildProcess.execFileSync(
+            "git",
+            [
+              "-c",
+              "user.name=QA Fixture",
+              "-c",
+              "user.email=qa@invalid",
+              "commit",
+              "-m",
+              `QA edit ${relative}`,
+            ],
+            { cwd: rootDir },
+          );
+          committed = true;
+        }
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: `QA_EDIT_DONE: ${encodeJson({ path: relative, cwd: rootDir, committed })}`,
+            },
+          },
+        });
+        return yield* finishPrompt(requestedSessionId, "end_turn");
       }
 
       // QA: "qa:secret", "qa:ask" and "qa:delegate" call the app's own tools the way a real
@@ -3959,7 +4122,9 @@ const program = Effect.gen(function* () {
       const reply =
         promptResponseText ??
         (qaFixture
-          ? "QA sandbox ready. This is a canned reply from the local fixture."
+          ? promptMentions(request.prompt, "qa:markdown")
+            ? QA_MARKDOWN_REPLY
+            : "QA sandbox ready. This is a canned reply from the local fixture."
           : "hello from mock");
       if (process.env.T3_ACP_RECITE_INSTRUCTIONS === "1") {
         const firstBlock = request.prompt.find((block) => block.type === "text");
@@ -4138,7 +4303,21 @@ const program = Effect.gen(function* () {
     method === "_test/exit" ? Effect.sync(() => process.exit(19)) : Effect.void,
   );
 
-  return yield* Effect.never;
+  // Exit once stdin closes (e.g. parent test runner or QA sandbox exits) instead of
+  // hanging forever on Effect.never as a PPID-1 orphan.
+  return yield* Effect.callback<void>((resume) => {
+    const done = () => resume(Effect.void);
+    if (process.stdin.readableEnded || process.stdin.destroyed) {
+      done();
+      return;
+    }
+    process.stdin.once("end", done);
+    process.stdin.once("close", done);
+    return Effect.sync(() => {
+      process.stdin.off("end", done);
+      process.stdin.off("close", done);
+    });
+  });
 }).pipe(
   Effect.provide(
     EffectAcpAgent.layerStdio(

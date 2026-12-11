@@ -532,6 +532,28 @@ testOnly(
     }).pipe(Effect.provide(layer)),
 );
 
+testOnly("retires a spare based on a commit left behind by a rewound branch", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool();
+    const base = yield* f.commit(f.repo);
+    yield* f.write(f.repo, "README.md", "abandoned");
+    yield* f.runGit(f.repo, ["commit", "-qam", "source only"]);
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    const [slot] = yield* f.slots();
+    assert.isDefined(slot);
+
+    yield* f.runGit(f.repo, ["reset", "--hard", base]);
+    yield* pool.maintain;
+    assert.isFalse(yield* f.fs.exists(slot!));
+    const claim = yield* pool.claim(f.userRequest("after-rewind"));
+    assert.isTrue(claim?.setupReady);
+    assert.equal(yield* f.commit(claim!.path), base);
+    yield* claim!.publish;
+  }).pipe(Effect.provide(layer)),
+);
+
 testOnly("allows tracked dependency fixtures but rejects tracked root dependencies", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
@@ -579,12 +601,12 @@ testOnly("retires a spare when the repository is no longer eligible for setup re
   }).pipe(Effect.provide(layer)),
 );
 
-testOnly("refills only after ninety quiet seconds from a foreground release or claim", () =>
+testOnly("refills five seconds from a foreground release or claim", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
     const pool = yield* f.makePool();
     yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
-    yield* TestClock.adjust("89 seconds");
+    yield* TestClock.adjust("4 seconds");
     yield* pool.tick;
     assert.deepEqual(yield* f.slots(), []);
     yield* Effect.gen(function* () {
@@ -593,7 +615,7 @@ testOnly("refills only after ninety quiet seconds from a foreground release or c
       yield* pool.tick;
       assert.deepEqual(yield* f.slots(), []);
     }).pipe(Effect.scoped);
-    yield* TestClock.adjust("89 seconds");
+    yield* TestClock.adjust("4 seconds");
     yield* pool.tick;
     assert.deepEqual(yield* f.slots(), []);
     yield* TestClock.adjust("1 second");
@@ -601,7 +623,7 @@ testOnly("refills only after ninety quiet seconds from a foreground release or c
     const claim = yield* pool.claim(f.userRequest("claim-after-quiet"));
     assert.isTrue(claim?.setupReady);
     yield* claim!.publish;
-    yield* TestClock.adjust("89 seconds");
+    yield* TestClock.adjust("4 seconds");
     yield* pool.tick;
     assert.deepEqual(yield* f.slots(), []);
     yield* TestClock.adjust("1 second");
@@ -656,7 +678,7 @@ testOnly(
         assert.deepEqual(yield* f.slots(), [partial]);
       }).pipe(Effect.scoped);
       yield* f.fs.remove(f.path.join(f.repo, "hold-prepare"));
-      yield* TestClock.adjust("89 seconds");
+      yield* TestClock.adjust("4 seconds");
       yield* pool.tick;
       assert.deepEqual(yield* f.slots(), [partial]);
       yield* TestClock.adjust("1 second");
@@ -666,6 +688,218 @@ testOnly(
       assert.isTrue(claim?.setupReady);
       yield* claim!.publish;
     }).pipe(Effect.provide(layer)),
+);
+
+for (const externalModules of [false, true]) {
+  testOnly(
+    externalModules
+      ? "preserves node_modules added before an interrupted refill ran setup"
+      : "retires a checkout interrupted by foreground admission without leaving a worktree",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        const checkoutStarted = yield* Deferred.make<string>();
+        const finishCheckout = yield* Deferred.make<void>();
+        let setting = 1;
+        const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+          ...f.git,
+          execute: (input) => {
+            const index = input.args.indexOf("worktree");
+            const slot = input.args.at(-2);
+            if (index < 0 || input.args[index + 1] !== "add" || slot === undefined) {
+              return f.git.execute(input);
+            }
+            return Effect.gen(function* () {
+              // Git has registered the detached worktree and written some files, but
+              // has yet to finish the checkout and write the index.
+              const result = yield* f.git.execute({
+                ...input,
+                args: [
+                  ...input.args.slice(0, index + 2),
+                  "--no-checkout",
+                  ...input.args.slice(index + 2),
+                ],
+              });
+              yield* f.write(slot, "README.md", "original").pipe(Effect.orDie);
+              yield* Deferred.succeed(checkoutStarted, slot);
+              yield* Deferred.await(finishCheckout);
+              yield* f.runGit(slot, ["reset", "--hard", "HEAD"]).pipe(Effect.orDie);
+              return result;
+            });
+          },
+        });
+        const pool = yield* f
+          .makePool("1", undefined, { setting: () => setting, env: undefined })
+          .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+        yield* TestClock.adjust("5 seconds");
+        const refill = yield* pool.tick.pipe(Effect.forkChild);
+        const slot = yield* Deferred.await(checkoutStarted);
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* pool.reserveForegroundSetup;
+            if (externalModules) {
+              yield* f.fs.makeDirectory(f.path.join(slot, "node_modules"));
+              yield* f.write(slot, "node_modules/draft", "external draft");
+            }
+            yield* Deferred.succeed(finishCheckout, undefined);
+            yield* Fiber.join(refill);
+            assert.isFalse(yield* f.fs.exists(f.path.join(f.repo, "installs")));
+            assert.isNull(yield* pool.claim(f.userRequest("before-retirement")));
+          }),
+        );
+        setting = 0;
+        yield* pool.maintain;
+        assert.deepEqual(
+          {
+            directory: yield* f.fs.exists(slot),
+            registration: (yield* f.registered(f.repo)).includes(slot),
+            record: (yield* f.slots()).includes(slot),
+          },
+          { directory: externalModules, registration: externalModules, record: false },
+        );
+        if (externalModules) {
+          assert.equal(yield* f.read(slot, "node_modules/draft"), "external draft");
+        }
+      }).pipe(Effect.provide(layer)),
+  );
+}
+
+testOnly("finishes retirement of a prepared spare when a foreground start arrives", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const removalStarted = yield* Deferred.make<void>();
+    const finishRemoval = yield* Deferred.make<void>();
+    let setting = 1;
+    let slot: string | undefined;
+    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) => {
+        const retiring = slot;
+        if (
+          retiring === undefined ||
+          !input.args.includes("remove") ||
+          input.args.at(-1) !== retiring
+        ) {
+          return f.git.execute(input);
+        }
+        return Effect.gen(function* () {
+          // Git has started deleting the worktree. Once its command is allowed
+          // to finish, it also removes the registration.
+          const link = yield* f.read(retiring, ".git").pipe(Effect.orDie);
+          yield* f.fs.remove(f.path.join(retiring, ".git")).pipe(Effect.orDie);
+          yield* Deferred.succeed(removalStarted, undefined);
+          yield* Deferred.await(finishRemoval);
+          yield* f.write(retiring, ".git", link).pipe(Effect.orDie);
+          return yield* f.git.execute(input);
+        });
+      },
+    });
+    const pool = yield* f
+      .makePool("1", undefined, { setting: () => setting, env: undefined })
+      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* pool.maintain;
+    const [prepared] = yield* f.slots();
+    assert.isDefined(prepared);
+    slot = prepared;
+    setting = 0;
+    const removal = yield* pool.tick.pipe(Effect.forkChild);
+    yield* Deferred.await(removalStarted);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* pool.reserveForegroundSetup;
+        const claim = yield* pool.claim(f.userRequest("during-retirement"));
+        yield* Deferred.succeed(finishRemoval, undefined);
+        yield* Fiber.join(removal);
+        assert.isNull(claim);
+      }),
+    );
+    yield* pool.maintain;
+    assert.isFalse(yield* f.fs.exists(prepared!));
+    assert.notInclude(yield* f.registered(f.repo), prepared!);
+    assert.deepEqual(yield* f.slots(), []);
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("disk pressure can still stop a spare checkout in progress", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const checkoutStarted = yield* Deferred.make<void>();
+    const checkoutStopped = yield* Deferred.make<void>();
+    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) =>
+        input.args.includes("worktree") && input.args.includes("add")
+          ? Deferred.succeed(checkoutStarted, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() =>
+                Deferred.succeed(checkoutStopped, undefined).pipe(Effect.asVoid),
+              ),
+            )
+          : f.git.execute(input),
+    });
+    const pool = yield* f
+      .makePool()
+      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* TestClock.adjust("5 seconds");
+    const refill = yield* pool.tick.pipe(Effect.forkChild);
+    yield* Deferred.await(checkoutStarted);
+    f.setFree(19_999_999_999);
+    yield* TestClock.adjust("5 seconds");
+    yield* Fiber.join(refill);
+    assert.isTrue(yield* Deferred.isDone(checkoutStopped));
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("finishes cleaning setup output when foreground admission interrupts a refill", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    yield* f.write(
+      f.repo,
+      "setup.mjs",
+      setupScript + '\nif (phase === "prepare") fs.writeFileSync("configured", "setup output");\n',
+    );
+    yield* f.runGit(f.repo, ["commit", "-qam", "generate ignored output during preparation"]);
+    const cleanStarted = yield* Deferred.make<string>();
+    const finishClean = yield* Deferred.make<void>();
+    let setting = 1;
+    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
+      ...f.git,
+      execute: (input) =>
+        input.args[0] === "clean"
+          ? Deferred.succeed(cleanStarted, input.cwd).pipe(
+              Effect.andThen(Deferred.await(finishClean)),
+              Effect.andThen(f.git.execute(input)),
+            )
+          : f.git.execute(input),
+    });
+    const pool = yield* f
+      .makePool("1", undefined, { setting: () => setting, env: undefined })
+      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* TestClock.adjust("5 seconds");
+    const refill = yield* pool.tick.pipe(Effect.forkChild);
+    const slot = yield* Deferred.await(cleanStarted);
+    const output = yield* f.read(slot, "configured").pipe(Effect.option);
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* pool.reserveForegroundSetup;
+        const claim = yield* pool.claim(f.userRequest("during-setup-cleanup"));
+        yield* Deferred.succeed(finishClean, undefined);
+        yield* Fiber.join(refill);
+        assert.isNull(claim);
+      }),
+    );
+    assert.deepEqual(output, Option.some("setup output"));
+    setting = 0;
+    yield* pool.maintain;
+    assert.isFalse(yield* f.fs.exists(slot));
+    assert.notInclude(yield* f.registered(f.repo), slot);
+    assert.deepEqual(yield* f.slots(), []);
+  }).pipe(Effect.provide(layer)),
 );
 
 testOnly("caps each repository and defers preparation for foreground setups and low disk", () =>
@@ -958,6 +1192,107 @@ testOnly("retires ready spares oldest first while free space is under ten gigaby
   }).pipe(Effect.provide(layer)),
 );
 
+testOnly("opts a clone-backed repository into two spares and preserves the low-disk reserve", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const gib = 1024 ** 3;
+    yield* f.write(
+      f.repo,
+      "t3.json",
+      JSON.stringify({
+        worktreeSetupCache: { inputs: ["**/pnpm-lock.yaml", "setup.mjs"], copyOnWrite: true },
+        scripts: [{ name: "Setup", command: nodeCommand, runOnWorktreeCreate: true }],
+      }),
+    );
+    yield* f.write(
+      f.repo,
+      "setup.mjs",
+      setupScript +
+        '\nfs.appendFileSync(path.join(root, "clone-only"), process.env.T3CODE_WORKTREE_SETUP_CLONE_ONLY ?? "no");\n',
+    );
+    yield* f.runGit(f.repo, ["commit", "-qam", "allow clone-only preparation"]);
+    const pool = yield* f
+      .makePool("1", undefined, { setting: () => undefined, env: undefined })
+      .pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    f.setFree(8 * gib - 1);
+    yield* pool.maintain;
+    assert.deepEqual(yield* f.slots(), []);
+    f.setFree(8 * gib);
+    yield* pool.maintain;
+    yield* pool.maintain;
+    yield* pool.maintain;
+    assert.lengthOf(yield* f.slots(), 2);
+    assert.equal(yield* f.read(f.repo, "clone-only"), "11");
+    f.setFree(7 * gib - 1);
+    yield* pool.maintain;
+    assert.deepEqual(yield* f.slots(), []);
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly(
+  "clone-backed spares expand after staggered starts go quiet and persist the cap",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* fixture;
+      yield* f.write(
+        f.repo,
+        "t3.json",
+        JSON.stringify({
+          worktreeSetupCache: { inputs: ["**/pnpm-lock.yaml", "setup.mjs"], copyOnWrite: true },
+          scripts: [{ name: "Setup", command: nodeCommand, runOnWorktreeCreate: true }],
+        }),
+      );
+      yield* f.runGit(f.repo, ["commit", "-qam", "allow clone-backed preparation"]);
+      let setting: number | undefined;
+      const makePool = f
+        .makePool("1", undefined, { setting: () => setting, env: undefined })
+        .pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+      yield* Effect.gen(function* () {
+        const pool = yield* makePool;
+        const misses = yield* Effect.forEach(
+          [0, 19_100, 52_600, 20_000, 20_000, 1_000, 1_000, 1_000],
+          (gap, index) =>
+            TestClock.adjust(`${gap} millis`).pipe(
+              Effect.andThen(pool.claim(f.userRequest(`burst-${index}`))),
+            ),
+        );
+        assert.isTrue(misses.every((lease) => lease === null));
+        yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      }).pipe(Effect.scoped);
+
+      const pool = yield* makePool;
+      f.setFree(8 * 1024 ** 3 - 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* pool.tick;
+      assert.deepEqual(yield* f.slots(), []);
+      f.setFree(20 * 1024 ** 3);
+      for (let pass = 0; pass < 7; pass++) yield* pool.tick;
+      assert.lengthOf(yield* f.slots(), 2);
+
+      yield* TestClock.adjust("49 seconds");
+      yield* pool.tick;
+      assert.lengthOf(yield* f.slots(), 2);
+
+      yield* TestClock.adjust("1 second");
+      for (let pass = 0; pass < 7; pass++) yield* pool.tick;
+      assert.lengthOf(yield* f.slots(), 6);
+
+      // A new wave can use the spares prepared during the quiet interval.
+      yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+      yield* pool.tick;
+      assert.lengthOf(yield* f.slots(), 6);
+
+      yield* TestClock.adjust("30 minutes");
+      yield* pool.tick;
+      assert.lengthOf(yield* f.slots(), 2);
+
+      setting = 1;
+      yield* pool.maintain;
+      assert.lengthOf(yield* f.slots(), 1);
+    }).pipe(Effect.provide(layer)),
+);
+
 testOnly("a linked project file is not mistaken for a checkout without setup", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
@@ -973,10 +1308,11 @@ testOnly("a linked project file is not mistaken for a checkout without setup", (
   }).pipe(Effect.provide(layer)),
 );
 
-testOnly("does not offer a spare whose retirement was interrupted mid-removal", () =>
+testOnly("does not offer a spare while its retirement is in progress", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
     const removeStarted = yield* Deferred.make<void>();
+    const finishRemove = yield* Deferred.make<void>();
     const wrappedGit = GitVcsDriver.GitVcsDriver.of({
       ...f.git,
       execute: (input) => {
@@ -987,7 +1323,8 @@ testOnly("does not offer a spare whose retirement was interrupted mid-removal", 
             .pipe(
               Effect.orDie,
               Effect.andThen(Deferred.succeed(removeStarted, undefined)),
-              Effect.andThen(Effect.never),
+              Effect.andThen(Deferred.await(finishRemove)),
+              Effect.andThen(f.git.execute(input)),
             );
         }
         return f.git.execute(input);
@@ -1008,15 +1345,17 @@ testOnly("does not offer a spare whose retirement was interrupted mid-removal", 
 
     yield* Effect.gen(function* () {
       yield* pool.reserveForegroundSetup;
-      yield* Fiber.join(retiring);
-      assert.isFalse(yield* f.fs.exists(f.path.join(slot!, "node_modules", "pkg", "version")));
+      const partial = yield* f.fs.exists(f.path.join(slot!, "node_modules", "pkg", "version"));
       const lease = yield* pool.claim(f.userRequest("after-interrupted-retire"));
+      yield* Deferred.succeed(finishRemove, undefined);
+      yield* Fiber.join(retiring);
+      assert.isFalse(partial);
       if (lease !== null) {
         yield* lease.abandon;
       }
       assert.isFalse(
         lease?.setupReady === true,
-        "an interrupted retirement must not leave a half-deleted spare claimable as setupReady",
+        "retirement in progress must not leave a half-deleted spare claimable as setupReady",
       );
     }).pipe(Effect.scoped);
   }).pipe(Effect.provide(layer)),
@@ -1309,49 +1648,28 @@ testOnly(
 testOnly("keeps and forgets a spare whose Git removal stopped after .git was unlinked", () =>
   Effect.gen(function* () {
     const f = yield* fixture;
-    let interceptRemove = true;
-    const removeStarted = yield* Deferred.make<void>();
-    const wrappedGit = GitVcsDriver.GitVcsDriver.of({
-      ...f.git,
-      execute: (input) => {
-        if (interceptRemove && input.args.includes("worktree") && input.args.includes("remove")) {
-          const targetSlot = input.args.at(-1)!;
-          // On macOS APFS, .git sorts before node_modules and is unlinked near the start of removal.
-          return f.fs
-            .remove(f.path.join(targetSlot, ".git"))
-            .pipe(
-              Effect.orDie,
-              Effect.andThen(Deferred.succeed(removeStarted, undefined)),
-              Effect.andThen(Effect.never),
-            );
-        }
-        return f.git.execute(input);
-      },
-    });
-    const pool = yield* f
-      .makePool()
-      .pipe(Effect.provideService(GitVcsDriver.GitVcsDriver, wrappedGit));
+    const pool = yield* f.makePool();
     yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
     yield* pool.maintain;
     const [slot] = yield* f.slots();
     assert.isDefined(slot);
 
-    f.setFree(9_000_000_000);
-    yield* TestClock.adjust("90 seconds");
-    const retiring = yield* pool.tick.pipe(Effect.forkChild);
-    yield* Deferred.await(removeStarted);
-
-    yield* Effect.gen(function* () {
-      yield* pool.reserveForegroundSetup;
-      yield* Fiber.join(retiring);
-    }).pipe(Effect.scoped);
-
+    // A checkout left by an earlier server or a machine shutdown may already
+    // have lost its Git link while its retirement record is still on disk.
+    const worktreesDir = f.path.dirname(f.poolRoot);
+    const record = recycledWorktreeRecordName(slot!, worktreesDir, f.path)!;
+    yield* f.write(
+      f.poolRoot,
+      record,
+      JSON.stringify({ ...JSON.parse(yield* f.read(f.poolRoot, record)), removing: 1 }),
+    );
+    yield* f.fs.remove(f.path.join(slot!, ".git"));
     assert.isFalse(yield* f.fs.exists(f.path.join(slot!, ".git")));
     assert.isTrue(yield* f.fs.exists(f.path.join(slot!, "node_modules")));
 
     // The next pass cannot remove it through Git (no `.git`), so it keeps the folder for the
     // user and forgets the record rather than deleting files itself.
-    interceptRemove = false;
+    f.setFree(9_000_000_000);
     yield* pool.maintain;
     yield* pool.maintain;
     assert.isTrue(yield* f.fs.exists(f.path.join(slot!, "node_modules")));
@@ -1367,15 +1685,15 @@ testOnly("does not delete a concurrently created branch when claim fails before 
       ...f.git,
       execute: (input) => {
         const bIndex = input.args.indexOf("-b");
-        if (
-          raceBranch !== null &&
-          input.args.includes("checkout") &&
-          bIndex >= 0 &&
-          input.args[bIndex + 1] === raceBranch
-        ) {
+        const attachesBranch =
+          input.args.includes("update-ref") &&
+          input.stdin?.includes(`create refs/heads/${raceBranch} `) === true;
+        const checksOutBranch =
+          input.args.includes("checkout") && bIndex >= 0 && input.args[bIndex + 1] === raceBranch;
+        if (raceBranch !== null && (attachesBranch || checksOutBranch)) {
           const branchName = raceBranch;
           raceBranch = null;
-          // Simulate another caller creating the branch after show-ref and before checkout -b.
+          // Simulate another caller creating the branch after show-ref.
           return f.git
             .execute({
               operation: "WarmWorktreePool.test.raceBranch",
@@ -2582,7 +2900,7 @@ testOnly(
               !injected &&
               input.cwd === targetSlot &&
               input.args[0] === "status" &&
-              input.args.includes("--ignored")
+              input.args.some((arg) => arg.startsWith("--ignored"))
                 ? Effect.gen(function* () {
                     injected = true;
                     terminalOpen = true;
@@ -2682,5 +3000,35 @@ testOnly("a failed install's setup output is cleaned so its spare can still be r
     yield* pool.maintain;
     assert.isFalse(yield* f.fs.exists(slot!));
     assert.deepEqual(yield* f.slots(), []);
+  }).pipe(Effect.provide(layer)),
+);
+
+testOnly("backs off idle awaitDemand polling to 10 minutes while still waking on new demand", () =>
+  Effect.gen(function* () {
+    const f = yield* fixture;
+    const pool = yield* f.makePool("1");
+    // Drain initial refill quiet period and run an empty maintenance pass.
+    yield* TestClock.adjust("95 seconds");
+    yield* pool.maintain;
+
+    const waiting = yield* pool.awaitDemand.pipe(Effect.forkChild);
+    yield* TestClock.adjust("5 minutes");
+    assert.isUndefined(waiting.pollUnsafe());
+
+    // New worktree demand wakes the idle wait immediately.
+    yield* pool.noteWorktreeStart({ cwd: f.repo, projectId });
+    yield* TestClock.adjust("1 millis");
+    assert.isDefined(waiting.pollUnsafe());
+    yield* Fiber.join(waiting);
+
+    // Without new demand, idle awaitDemand still wakes at the 10-minute mark.
+    yield* TestClock.adjust("95 seconds");
+    yield* pool.maintain;
+    const periodic = yield* pool.awaitDemand.pipe(Effect.forkChild);
+    yield* TestClock.adjust("9 minutes");
+    assert.isUndefined(periodic.pollUnsafe());
+    yield* TestClock.adjust("1 minute");
+    assert.isDefined(periodic.pollUnsafe());
+    yield* Fiber.join(periodic);
   }).pipe(Effect.provide(layer)),
 );

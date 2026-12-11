@@ -539,14 +539,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const [searchQuery, setSearchQuery] = useState("");
   // Asks every provider for its current models, so a new release shows up now.
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, "Refresh models");
-  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshingEnvironments, setRefreshingEnvironments] = useState<readonly EnvironmentId[]>(
+    [],
+  );
+  const refreshingModels =
+    props.environmentId !== null && refreshingEnvironments.includes(props.environmentId);
   const [modelManagerOpen, setModelManagerOpen] = useState(false);
   const refreshModels = useCallback(() => {
     const environmentId = props.environmentId;
     if (environmentId === null || refreshingModels) return;
-    setRefreshingModels(true);
-    void refreshProviders({ environmentId, input: { refreshModels: true } }).finally(() =>
-      setRefreshingModels(false),
+    setRefreshingEnvironments((current) => [...current, environmentId]);
+    void refreshProviders({
+      environmentId,
+      input: { refreshModels: true, catalogOnly: true, omitProviders: true },
+    }).finally(() =>
+      setRefreshingEnvironments((current) => current.filter((id) => id !== environmentId)),
     );
   }, [props.environmentId, refreshProviders, refreshingModels]);
   const [showTopScrollFade, setShowTopScrollFade] = useState(false);

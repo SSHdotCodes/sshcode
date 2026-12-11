@@ -23,6 +23,12 @@ describe("messagePreviewLine", () => {
     expect(messagePreviewLine("  \n\n")).toBeNull();
   });
 
+  it("reads table rows as their cells", () => {
+    expect(
+      messagePreviewLine("Summary.\n\n| Machine | Chats |\n| --- | ---: |\n| Mac | 12 |"),
+    ).toBe("Summary. Machine · Chats Mac · 12");
+  });
+
   it("keeps identifiers with single underscores and stars intact", () => {
     expect(messagePreviewLine("Renamed my_var and 2 * 3.")).toBe("Renamed my_var and 2 * 3.");
   });

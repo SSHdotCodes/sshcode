@@ -39,7 +39,13 @@ const MAX_REDIRECTS = 3;
 /** Following the redirect here, rather than in `fetch`, is what keeps the token on GitHub. */
 const MANUAL_REDIRECT: RequestInit = { redirect: "manual" };
 /** Passed through so a seek in a long video costs one upstream range request, not a full download. */
-const FORWARDED_REQUEST_HEADERS = ["range", "if-range"] as const;
+const FORWARDED_REQUEST_HEADERS = [
+  "range",
+  "if-range",
+  "if-none-match",
+  "if-modified-since",
+] as const;
+const FORWARDED_304_RESPONSE_HEADERS = ["etag", "last-modified"] as const;
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "content-length",
@@ -96,7 +102,7 @@ const fetchFollowingRedirects = Effect.fn("GitHubMediaFetch.fetchFollowingRedire
       )
       .pipe(Effect.provideService(FetchHttpClient.RequestInit, MANUAL_REDIRECT));
     const location = response.headers.location;
-    if (response.status < 300 || response.status >= 400) return response;
+    if (response.status === 304 || response.status < 300 || response.status >= 400) return response;
     // A chain this long is not GitHub answering with bytes, and its body is not the media.
     if (!location || hop >= MAX_REDIRECTS) return null;
     const next = URL.parse(location, target);
@@ -133,6 +139,13 @@ export const githubMediaResponse = Effect.fn("GitHubMediaFetch.githubMediaRespon
     "x-content-type-options": "nosniff",
   };
   if (response === null) return HttpServerResponse.empty({ status: 502, headers });
+  if (response.status === 304) {
+    for (const name of FORWARDED_304_RESPONSE_HEADERS) {
+      const value = response.headers[name];
+      if (value !== undefined) headers[name] = value;
+    }
+    return HttpServerResponse.empty({ status: 304, headers });
+  }
   // An upstream refusal is the client's answer, not this server's fault; only a broken hop is.
   // It carries none of the upstream entity headers: a `content-length` with no body behind it
   // holds the connection open until the browser gives up on it.

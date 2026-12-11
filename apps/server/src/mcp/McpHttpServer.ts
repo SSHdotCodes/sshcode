@@ -48,6 +48,7 @@ import {
   OrchestratorMcpFailure,
   PreviewAutomationError,
   type PreviewAutomationSnapshot,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
@@ -92,7 +93,7 @@ import * as LocalFiles from "../assets/LocalFileAttachments.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
-import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
+import { EnvironmentToolkit, McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ProjectListToolkit, ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
@@ -1296,6 +1297,11 @@ export const layerEnvironmentToolkit = toolkitRegistration(
   EnvironmentHandlers.layer,
 ).pipe(Layer.provide(ThreadCommandExecutor.layer));
 
+export const layerMcpServerManagementToolkit = toolkitRegistration(
+  McpServerManagementToolkit,
+  EnvironmentHandlers.layerMcpServers,
+).pipe(Layer.provide(ThreadCommandExecutor.layer));
+
 const layerProjectRegistration = toolkitRegistration(ProjectToolkit, ProjectHandlers.layer);
 export const layerProjectListToolkit = toolkitRegistration(
   ProjectListToolkit,
@@ -1378,6 +1384,7 @@ export const layerAllTools = Layer.mergeAll(
   layerAttachmentToolkit,
   layerProjectRegistration,
   layerEnvironmentToolkit,
+  layerMcpServerManagementToolkit,
   layerPreviewControlsRegistration,
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,
@@ -1404,6 +1411,7 @@ export const layerAgentTools = Layer.mergeAll(
   layerModelPreferencesToolkit,
   layerProgressToolkit,
   layerPendingRequestToolkit,
+  layerMcpServerManagementToolkit,
   layerProjectListToolkit,
   layerDeviceToolkit,
   layerComputerToolkit,
@@ -1465,19 +1473,30 @@ const layerAgentToolListNotifications = Layer.effectDiscard(
       Stream.runForEach(() => publishListChanged),
       Effect.forkScoped,
     );
-    // A per-chat switch hides tools for that session. Waking every session is
-    // cheap: each one filters the list by its own thread.
-    const subagentChanges = yield* Queue.sliding<void>(1);
+    // A per-chat switch hides tools for that thread only, so wake only that
+    // thread's idle GET listeners while still publishing on Effect's open-POST
+    // notification path (covering sessions without a live GET listener, dead
+    // listeners, or sessions evicted from the live-listener map).
+    const subagentChanges = yield* Queue.unbounded<ThreadId>();
     const chatControls = Option.getOrElse(
       yield* Effect.serviceOption(ChatControls.ChatControls),
       () => ChatControls.make().store,
     );
-    const stopSubagents = chatControls.subscribeSubagentsChanged(() => {
-      Queue.offerUnsafe(subagentChanges, undefined);
+    const stopSubagents = chatControls.subscribeSubagentsChanged((threadId) => {
+      Queue.offerUnsafe(subagentChanges, threadId as ThreadId);
     });
     yield* Effect.addFinalizer(() => Effect.sync(stopSubagents));
+    const publishSubagentToggle = (threadIds: ReadonlyArray<ThreadId>) =>
+      server.notifications["notifications/tools/list_changed"]({}).pipe(
+        Effect.ignoreCause({ log: true }),
+        Effect.andThen(live.publishToolsListChangedFor(threadIds)),
+      );
     yield* Queue.take(subagentChanges).pipe(
-      Effect.andThen(() => publishListChanged),
+      Effect.flatMap((first) =>
+        Queue.clear(subagentChanges).pipe(
+          Effect.flatMap((rest) => publishSubagentToggle([first, ...rest])),
+        ),
+      ),
       Effect.forever,
       Effect.forkScoped,
     );

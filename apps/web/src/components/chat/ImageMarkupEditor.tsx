@@ -73,6 +73,7 @@ export function ImageMarkupEditor(props: {
   source: MediaActionSource;
   onCancel: () => void;
   onClose: () => void;
+  onReplace: (item: ExpandedImageItem) => void;
 }) {
   const composer = useContext(ImageMarkupContext);
   const [replacingDraft] = useState(() => composer?.isDraft(props.item) ?? false);
@@ -175,8 +176,10 @@ export function ImageMarkupEditor(props: {
     setBusy(true);
     setError(null);
     try {
-      await composer.attach(file, props.item, replace);
-      props.onClose();
+      const attached = await composer.attach(file, props.item, replace);
+      if (!mounted.current) return;
+      if (replace) props.onReplace(attached);
+      else props.onClose();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not attach image.");
     } finally {
@@ -184,7 +187,7 @@ export function ImageMarkupEditor(props: {
     }
   };
   const done = async () => {
-    if (!image || busy || active.current) return;
+    if (!image || busy || active.current || history.present.length === 0) return;
     setBusy(true);
     setError(null);
     try {
@@ -224,7 +227,10 @@ export function ImageMarkupEditor(props: {
       className="flex max-h-full w-[var(--media-width)] max-w-full flex-col items-center gap-3 text-white"
       onKeyDown={(event) => {
         if (event.target instanceof HTMLInputElement || busy || active.current || result) return;
-        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        if (event.key === "Enter" && event.target === stage.current) {
+          event.preventDefault();
+          void done();
+        } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
           event.preventDefault();
           if (event.shiftKey) redo();
           else undo();
@@ -303,7 +309,21 @@ export function ImageMarkupEditor(props: {
                   aria-label={COLOR_LABELS[index]}
                   aria-pressed={color === entry}
                   disabled={busy}
-                  onClick={() => setColor(entry)}
+                  onPointerDown={(event) => {
+                    if (editing) event.preventDefault();
+                  }}
+                  onClick={() => {
+                    setColor(entry);
+                    if (editing) {
+                      setEditing({ ...editing, color: entry });
+                    } else if (selected) {
+                      const label = history.present.find(
+                        (item): item is MarkupText => item.tool === "text" && item.id === selected,
+                      );
+                      if (label)
+                        setHistory((value) => changeMarkupText(value, { ...label, color: entry }));
+                    }
+                  }}
                   className="flex size-8 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-white"
                   style={{ outline: color === entry ? "2px solid white" : undefined }}
                 >
@@ -366,7 +386,11 @@ export function ImageMarkupEditor(props: {
             <Button variant="overlay" size="sm" disabled={busy} onClick={props.onCancel}>
               Cancel
             </Button>
-            <Button size="sm" disabled={busy || !image || !!drawing} onClick={() => void done()}>
+            <Button
+              size="sm"
+              disabled={busy || !image || !!drawing || (!editing && !history.present.length)}
+              onClick={() => void done()}
+            >
               {busy ? "Preparing…" : "Done"}
             </Button>
           </>
@@ -595,6 +619,7 @@ export function ImageMarkupEditor(props: {
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
                   event.preventDefault();
+                  event.stopPropagation();
                   stage.current?.focus({ preventScroll: true });
                 }}
               />

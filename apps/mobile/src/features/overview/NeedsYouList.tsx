@@ -15,6 +15,7 @@ import {
   withoutResolved,
   type NeedsYouAction,
   type NeedsYouEnvironment,
+  type NeedsYouKind,
   type NeedsYouRow,
 } from "@t3tools/client-runtime/needsYou";
 import { supportsRemoteThreadLinks } from "@t3tools/client-runtime/thread-links";
@@ -37,7 +38,7 @@ import {
 import * as Haptics from "expo-haptics";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, useWindowDimensions, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
@@ -56,12 +57,22 @@ import { RequestActionButton } from "../threads/RequestActionButton";
 type EnvironmentSources = Pick<
   NeedsYouEnvironment,
   "items" | "scheduledTasks" | "outsideAgentSignIns"
->;
+> & { readonly ready: boolean };
 
 const NO_TASKS: ReadonlyArray<ScheduledTask> = [];
 const NO_SIGN_INS: ReadonlyArray<OutsideAgentSignIn> = [];
 const NO_PROVIDERS: ReadonlyArray<ServerProvider> = [];
 const EMPTY_SHELLS: ReadonlyArray<EnvironmentThreadShell> = [];
+/** Rows about one moment in a chat; an old one means the chat moved on or was left. */
+const CHAT_MOMENT_KINDS: ReadonlySet<NeedsYouKind> = new Set([
+  "approval",
+  "question",
+  "secret",
+  "plan",
+  "failed",
+  "restart-stopped",
+  "monitor-died",
+]);
 const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
 
 /** Reads what one environment's server knows and reports it up; renders nothing. */
@@ -105,9 +116,10 @@ function NeedsYouSource(props: {
   const outsideAgentSignIns = outside.data?.enabled ? outside.data.pending : NO_SIGN_INS;
   // A server that predates the list fails the request; the rest still shows.
   const items: ReadonlyArray<NeedsYouItem> | null = query.data?.items ?? null;
+  const ready = query.isSuccess || query.error !== null;
   useEffect(() => {
-    onChange(environmentId, { items, scheduledTasks, outsideAgentSignIns });
-  }, [environmentId, items, onChange, outsideAgentSignIns, scheduledTasks]);
+    onChange(environmentId, { items, scheduledTasks, outsideAgentSignIns, ready });
+  }, [environmentId, items, onChange, outsideAgentSignIns, ready, scheduledTasks]);
   return null;
 }
 
@@ -138,64 +150,92 @@ function resetLabel(resetsAt: number, now: number): string {
  * Overview's list of everything that waits on the person, across every
  * connected machine, with buttons that resolve each one in place.
  */
-export function NeedsYouList(props: { readonly onCountChange?: (count: number) => void }) {
+export function NeedsYouList(props: {
+  readonly embedded?: boolean;
+  readonly onRowsChange: (rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => void;
+  readonly stuckRows: ReadonlyArray<ReactNode>;
+  /** The home's quick view shows a few rows and leaves the rest to Overview. */
+  readonly limit?: number;
+  readonly onMore?: () => void;
+  /** Hides chat moments (questions, approvals, stops) that have waited longer than this. */
+  readonly maxAgeMs?: number;
+  /** Two-line details, for the home's quick view. */
+  readonly compact?: boolean;
+}) {
   const navigation = useNavigation();
   const { environments } = useWorkspaceState();
-  const environmentIds = environments
-    .filter((environment) => environment.connectionState === "connected")
-    .map((environment) => environment.environmentId);
+  const environmentIds = useMemo(
+    () =>
+      environments
+        .filter((environment) => environment.connectionState === "connected")
+        .map((environment) => environment.environmentId),
+    [environments],
+  );
   const shells = useThreadShells();
   const configs = useServerConfigs();
   const now = useMinuteClock();
   const [sources, setSources] = useState<ReadonlyMap<EnvironmentId, EnvironmentSources>>(
     () => new Map(),
   );
-  const onSourceChange = (environmentId: EnvironmentId, next: EnvironmentSources) => {
+  const onSourceChange = useCallback((environmentId: EnvironmentId, next: EnvironmentSources) => {
     setSources((current) => {
       const previous = current.get(environmentId);
       if (
         previous?.items === next.items &&
+        previous.ready === next.ready &&
         previous.scheduledTasks === next.scheduledTasks &&
         previous.outsideAgentSignIns === next.outsideAgentSignIns
       )
         return current;
       return new Map(current).set(environmentId, next);
     });
-  };
-  const shellsByEnvironment = new Map<EnvironmentId, EnvironmentThreadShell[]>();
-  for (const shell of shells) {
-    const list = shellsByEnvironment.get(shell.environmentId);
-    if (list) list.push(shell);
-    else shellsByEnvironment.set(shell.environmentId, [shell]);
-  }
+  }, []);
+  const shellsByEnvironment = useMemo(() => {
+    const grouped = new Map<EnvironmentId, EnvironmentThreadShell[]>();
+    for (const shell of shells) {
+      const list = grouped.get(shell.environmentId);
+      if (list) list.push(shell);
+      else grouped.set(shell.environmentId, [shell]);
+    }
+    return grouped;
+  }, [shells]);
   const [resolved, setResolved] = useState<ReadonlySet<string>>(() => new Set());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
   const [reviewing, setReviewing] = useState<EnvironmentId | null>(null);
 
-  const rows = withoutResolved(
-    buildNeedsYouRows(
-      environmentIds.map((environmentId) => {
-        const source = sources.get(environmentId);
-        return {
-          environmentId,
-          includePausedLinks: true,
-          includeRemoteLinks: supportsRemoteThreadLinks(
-            configs.get(environmentId)?.environment.capabilities ?? {},
-          ),
-          shells: shellsByEnvironment.get(environmentId) ?? EMPTY_SHELLS,
-          items: source?.items ?? null,
-          providers: configs.get(environmentId)?.providers ?? NO_PROVIDERS,
-          scheduledTasks: source?.scheduledTasks ?? NO_TASKS,
-          outsideAgentSignIns: source?.outsideAgentSignIns ?? NO_SIGN_INS,
-        };
-      }),
-      now,
-    ),
-    resolved,
+  const { maxAgeMs } = props;
+  const rows = useMemo(
+    () =>
+      withoutResolved(
+        buildNeedsYouRows(
+          environmentIds.map((environmentId) => {
+            const source = sources.get(environmentId);
+            return {
+              environmentId,
+              includePausedLinks: true,
+              includeRemoteLinks: supportsRemoteThreadLinks(
+                configs.get(environmentId)?.environment.capabilities ?? {},
+              ),
+              shells: shellsByEnvironment.get(environmentId) ?? EMPTY_SHELLS,
+              items: source?.items ?? null,
+              providers: configs.get(environmentId)?.providers ?? NO_PROVIDERS,
+              scheduledTasks: source?.scheduledTasks ?? NO_TASKS,
+              outsideAgentSignIns: source?.outsideAgentSignIns ?? NO_SIGN_INS,
+            };
+          }),
+          now,
+        ),
+        resolved,
+      ).filter(
+        (row) =>
+          maxAgeMs === undefined || !CHAT_MOMENT_KINDS.has(row.kind) || now - row.since <= maxAgeMs,
+      ),
+    [environmentIds, configs, now, resolved, shellsByEnvironment, sources, maxAgeMs],
   );
-  const { onCountChange } = props;
-  useEffect(() => onCountChange?.(rows.length), [onCountChange, rows.length]);
+  const { onRowsChange } = props;
+  const ready = environmentIds.every((id) => sources.get(id)?.ready === true);
+  useEffect(() => onRowsChange(rows, ready), [onRowsChange, ready, rows]);
 
   const respondToApproval = useAtomCommand(threadEnvironment.respondToApproval, COMMAND_OPTIONS);
   const respondToUserInput = useAtomCommand(threadEnvironment.respondToUserInput, COMMAND_OPTIONS);
@@ -205,7 +245,7 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
   const changeRemoteLink = useAtomCommand(serverEnvironment.threadLinksRemote, COMMAND_OPTIONS);
 
   const openSettings = (screen: "SettingsScheduledTasks" | "SettingsProviderAccounts") => {
-    navigation.goBack();
+    if (!props.embedded && !props.compact) navigation.goBack();
     navigation.navigate("SettingsSheet", {
       screen: "SettingsContent",
       params: { screen, initial: false },
@@ -213,7 +253,7 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
   };
   const open = (row: NeedsYouRow) => {
     if (row.openThreadId !== null) {
-      navigation.goBack();
+      if (!props.embedded && !props.compact) navigation.goBack();
       navigation.navigate("Thread", {
         environmentId: String(row.environmentId),
         threadId: String(row.openThreadId),
@@ -331,7 +371,7 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
   const outsideCommand = useAtomCommand(serverEnvironment.outsideAgentsCommand, COMMAND_OPTIONS);
 
   return (
-    <View className="gap-2.5">
+    <>
       {environmentIds.map((environmentId) => (
         <NeedsYouSource
           key={environmentId}
@@ -340,15 +380,18 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
           onChange={onSourceChange}
         />
       ))}
-      {rows.length === 0 ? (
-        <Text className="py-2 text-center text-sm text-foreground-muted">Nothing needs you.</Text>
-      ) : (
-        <>
-          <Text accessibilityRole="header" className="text-base font-t3-bold text-foreground">
-            Needs you <Text className="text-foreground-muted">{rows.length}</Text>
-          </Text>
+      {rows.length + props.stuckRows.length > 0 ? (
+        <View className="gap-2.5">
+          <View className="flex-row items-baseline justify-between">
+            <Text accessibilityRole="header" className="text-sm font-t3-bold text-foreground">
+              Needs you
+            </Text>
+            <Text className="text-sm tabular-nums text-foreground-muted">
+              {rows.length + props.stuckRows.length}
+            </Text>
+          </View>
           <View className="overflow-hidden rounded-[20px] border border-border bg-card-alt">
-            {rows.map((row, index) => (
+            {(props.limit === undefined ? rows : rows.slice(0, props.limit)).map((row, index) => (
               <NeedsYouRowView
                 key={row.key}
                 row={row}
@@ -365,12 +408,29 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
                 }
                 error={errors.get(row.key) ?? null}
                 busy={busy.has(row.key)}
+                compact={props.compact === true}
                 onAction={act}
               />
             ))}
+            {props.limit === undefined
+              ? props.stuckRows
+              : props.stuckRows.slice(0, Math.max(0, props.limit - rows.length))}
+            {props.limit !== undefined &&
+            rows.length + props.stuckRows.length > props.limit &&
+            props.onMore ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={props.onMore}
+                className="border-t border-border px-4 py-3 active:opacity-60"
+              >
+                <Text className="text-sm text-foreground-muted">
+                  {rows.length + props.stuckRows.length - props.limit} more
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
-        </>
-      )}
+        </View>
+      ) : null}
       {reviewing !== null && reviewingSignIns.length > 0 ? (
         <OutsideAgentSheet
           pending={reviewingSignIns}
@@ -381,7 +441,7 @@ export function NeedsYouList(props: { readonly onCountChange?: (count: number) =
           }}
         />
       ) : null}
-    </View>
+    </>
   );
 }
 
@@ -392,6 +452,7 @@ function NeedsYouRowView(props: {
   readonly driver: string | null;
   readonly error: string | null;
   readonly busy: boolean;
+  readonly compact: boolean;
   readonly onAction: (row: NeedsYouRow, action: NeedsYouAction) => Promise<void> | void;
 }) {
   const { row, now, driver, error, busy, onAction } = props;
@@ -438,7 +499,10 @@ function NeedsYouRowView(props: {
               <Text className="shrink-0 text-xs text-foreground-muted">{waited}</Text>
             )}
           </View>
-          <Text numberOfLines={6} className="text-sm leading-normal text-foreground-secondary">
+          <Text
+            numberOfLines={props.compact ? 2 : 6}
+            className="text-sm leading-normal text-foreground-secondary"
+          >
             {needsYouDetailText(row)}
             {row.resetsAt !== null ? ` · ${resetLabel(row.resetsAt, now)}` : ""}
           </Text>

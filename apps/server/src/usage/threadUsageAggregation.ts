@@ -207,6 +207,15 @@ export function aggregateThreadUsage(input: {
       if (eventKey) seen.add(eventKey);
       const owned = ownerOf(sessionKey);
       const chain = owned ? ancestors(owned.owner) : noAncestors;
+      const belongsToChat = chain.has(input.threadId);
+      const inWeeklyAccount =
+        inAccount &&
+        input.weeklyStartMs !== null &&
+        input.weeklyEndMs !== null &&
+        raw.timestampMs >= input.weeklyStartMs &&
+        raw.timestampMs < input.weeklyEndMs;
+      if (!belongsToChat && !inWeeklyAccount) continue;
+
       const alias = input.modelAliases?.get(raw.model);
       let record = raw;
       if (alias !== undefined) {
@@ -214,7 +223,7 @@ export function aggregateThreadUsage(input: {
         record = { ...aliased, model: alias };
       }
       const priced = priceUsage(input.rates, record, input.priceOverrides);
-      if (chain.has(input.threadId)) {
+      if (belongsToChat) {
         add(allTime, record, priced.costUsd, priced.costSource === "unpriced");
         if (date.format(new Date(record.timestampMs)) === todayKey)
           add(today, record, priced.costUsd, priced.costSource === "unpriced");
@@ -227,18 +236,12 @@ export function aggregateThreadUsage(input: {
           models.set(record.model, model);
         }
       }
-      if (
-        input.weeklyStartMs !== null &&
-        input.weeklyEndMs !== null &&
-        record.timestampMs >= input.weeklyStartMs &&
-        record.timestampMs < input.weeklyEndMs &&
-        inAccount
-      ) {
+      if (inWeeklyAccount) {
         weeklyTotal += priced.costUsd;
-        if (chain.has(input.threadId)) ownWeekly += priced.costUsd;
+        if (belongsToChat) ownWeekly += priced.costUsd;
         if (owned) {
           // One top-level chat owns descendant cost in the ranking.
-          const root = chain.has(input.threadId) ? input.threadId : [...chain].at(-1)!;
+          const root = belongsToChat ? input.threadId : [...chain].at(-1)!;
           weekly.set(root, (weekly.get(root) ?? 0) + priced.costUsd);
         }
       }

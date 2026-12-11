@@ -2814,6 +2814,42 @@ describe("held timeline capacity", () => {
     expect(peekRememberedThreadTimeline("b")).toHaveLength(10_000);
     expect(peekRememberedThreadTimeline("c")).toHaveLength(20_000);
   });
+
+  it("evicts older timelines when character payload exceeds budget even with few entries", () => {
+    const heavyPayload = "x".repeat(2_500_000);
+    rememberReadyThreadTimeline({
+      threadKey: "heavy:a",
+      entries: [{ kind: "message", message: { text: heavyPayload } }],
+    });
+    rememberReadyThreadTimeline({
+      threadKey: "heavy:b",
+      entries: [{ kind: "message", message: { text: heavyPayload } }],
+    });
+    rememberReadyThreadTimeline({
+      threadKey: "heavy:c",
+      entries: [{ kind: "message", message: { text: heavyPayload } }],
+    });
+    expect(peekRememberedThreadTimeline("heavy:a")).toBeNull();
+    expect(peekRememberedThreadTimeline("heavy:b")).toHaveLength(1);
+    expect(peekRememberedThreadTimeline("heavy:c")).toHaveLength(1);
+  });
+
+  it("prunes stale non-active remembered timelines after the idle TTL", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-06T00:00:00Z"));
+      rememberReadyThreadTimeline({ threadKey: "idle:a", entries: ["a1"] });
+      vi.advanceTimersByTime(4 * 60_000);
+      rememberReadyThreadTimeline({ threadKey: "idle:b", entries: ["b1"] });
+      vi.advanceTimersByTime(2 * 60_000);
+      rememberReadyThreadTimeline({ threadKey: "idle:c", entries: ["c1"] });
+      expect(peekRememberedThreadTimeline("idle:a")).toBeNull();
+      expect(peekRememberedThreadTimeline("idle:b")).toEqual(["b1"]);
+      expect(peekRememberedThreadTimeline("idle:c")).toEqual(["c1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("completeQueuedEditSave", () => {

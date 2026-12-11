@@ -61,6 +61,8 @@ function makeSourceThread(): OrchestrationV2AppThread {
     snoozedUntil,
     snoozedAt,
     accountTipDismissed: true,
+    appearance: { picture: { kind: "topic" } },
+    detectedPicture: { assetId: "source-only", mimeType: "image/png", color: null },
     deletedAt: null,
   };
 }
@@ -154,6 +156,8 @@ it.effect("keeps a fork awake when its source thread is snoozed", () =>
     assert.isNull(result.targetThread.snoozedUntil);
     assert.isNull(result.targetThread.snoozedAt);
     assert.isUndefined(result.targetThread.accountTipDismissed);
+    assert.isUndefined(result.targetThread.appearance);
+    assert.isUndefined(result.targetThread.detectedPicture);
     assert.equal(result.targetThread.projectId, sourceThread.projectId);
     assert.equal(result.targetThread.providerInstanceId, sourceThread.providerInstanceId);
     assert.deepEqual(result.targetThread.modelSelection, sourceThread.modelSelection);

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { parse, SvgAst, type JsxAST, type XmlAST } from "react-native-svg";
 
@@ -102,37 +103,39 @@ export function MermaidDiagramView(props: {
         </View>
       </Pressable>
       <Modal visible={expanded} onRequestClose={() => setExpanded(false)} animationType="fade">
-        <View style={{ flex: 1, backgroundColor: props.backgroundColor, paddingTop: 56 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close diagram"
-            onPress={() => setExpanded(false)}
-            style={{ padding: 16, alignSelf: "flex-end" }}
-          >
-            <Text style={{ color: props.foregroundColor, fontSize: 18 }}>Close</Text>
-          </Pressable>
-          <ScrollView
-            horizontal
-            contentContainerStyle={{ flexGrow: 1 }}
-            maximumZoomScale={4}
-            minimumZoomScale={1}
-          >
+        <SafeAreaProvider style={{ flex: 1, backgroundColor: props.backgroundColor }}>
+          <SafeAreaView style={{ flex: 1 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close diagram"
+              onPress={() => setExpanded(false)}
+              style={{ padding: 16, alignSelf: "flex-end" }}
+            >
+              <Text style={{ color: props.foregroundColor, fontSize: 18 }}>Close</Text>
+            </Pressable>
             <ScrollView
-              contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}
+              horizontal
+              contentContainerStyle={{ flexGrow: 1 }}
               maximumZoomScale={4}
               minimumZoomScale={1}
             >
-              <SvgAst
-                ast={diagram.ast}
-                override={{
-                  width: Math.max(diagram.width, 320),
-                  height: (Math.max(diagram.width, 320) * diagram.height) / diagram.width,
-                  accessible: false,
-                }}
-              />
+              <ScrollView
+                contentContainerStyle={{ flexGrow: 1, justifyContent: "center" }}
+                maximumZoomScale={4}
+                minimumZoomScale={1}
+              >
+                <SvgAst
+                  ast={diagram.ast}
+                  override={{
+                    width: Math.max(diagram.width, 320),
+                    height: (Math.max(diagram.width, 320) * diagram.height) / diagram.width,
+                    accessible: false,
+                  }}
+                />
+              </ScrollView>
             </ScrollView>
-          </ScrollView>
-        </View>
+          </SafeAreaView>
+        </SafeAreaProvider>
       </Modal>
     </>
   );

@@ -178,6 +178,31 @@ function socketRequest(
   );
 }
 
+/**
+ * Orphaned `llama-server` processes for this state directory's `box-namer.sock` left behind
+ * by a server that died without closing its child scope: exact command match on this server's
+ * socket path, re-parented to pid 1. Never matches a living server's child or another stateDir.
+ */
+export function orphanedBoxNamerPids(psOutput: string, socketPath: string): ReadonlyArray<number> {
+  const hostFlag = ` --host ${socketPath}`;
+  const pids: number[] = [];
+  for (const line of psOutput.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(.*?)\s*$/.exec(line);
+    if (!match) continue;
+    const [, pidText, parentText, command] = match;
+    if (parentText !== "1" || !command) continue;
+    const binary = command.split(/\s+/, 1)[0] ?? "";
+    if (!/(?:^|\/)llama-server$/.test(binary)) continue;
+    const flagIndex = command.indexOf(hostFlag);
+    if (flagIndex === -1) continue;
+    const after = command[flagIndex + hostFlag.length];
+    if (after !== undefined && after !== " ") continue;
+    const pid = Number(pidText);
+    if (Number.isSafeInteger(pid) && pid > 1) pids.push(pid);
+  }
+  return pids;
+}
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
@@ -186,6 +211,35 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const env = yield* HostProcess.Environment;
   if ((yield* HostProcess.Platform) !== "darwin") return;
+
+  const socketPath = path.join(config.stateDir, "box-namer.sock");
+  const reapOrphanedServers = Effect.gen(function* () {
+    const psOutput = yield* spawner
+      .string(
+        ChildProcess.make("/bin/ps", ["-axww", "-o", "pid=,ppid=,command="], {
+          stdin: "ignore",
+          stderr: "ignore",
+        }),
+      )
+      .pipe(
+        Effect.timeout("5 seconds"),
+        Effect.orElseSucceed(() => ""),
+      );
+    const pids = orphanedBoxNamerPids(psOutput, socketPath);
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      yield* Effect.sync(() => {
+        try {
+          process.kill(pid, "SIGTERM");
+        } catch {
+          // Already exited.
+        }
+      });
+    }
+    yield* Effect.logInfo("Box namer stopped orphaned llama-server.", { count: pids.length });
+    yield* Effect.sleep("250 millis");
+  }).pipe(Effect.ignore);
+  yield* reapOrphanedServers;
 
   // Renames are remembered whether or not the model is installed yet.
   const byHandPath = path.join(config.stateDir, TITLES_BY_HAND_FILE);
@@ -321,7 +375,8 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         if (running !== null && running.model === model) return running.socket;
         if (running !== null) yield* stopServer;
-        const socket = path.join(config.stateDir, "box-namer.sock");
+        const socket = socketPath;
+        yield* reapOrphanedServers;
         yield* fs.remove(socket).pipe(Effect.ignore);
         const scope = yield* Scope.make();
         yield* spawner
@@ -343,7 +398,12 @@ const make = Effect.gen(function* () {
                 "4",
                 "--log-disable",
               ],
-              { stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+              {
+                stdin: "ignore",
+                stdout: "ignore",
+                stderr: "ignore",
+                forceKillAfter: "2 seconds",
+              },
             ),
           )
           .pipe(Scope.provide(scope));

@@ -1,35 +1,26 @@
-import type {
-  DesktopBridge,
-  DesktopUpdateActionResult,
-  DesktopUpdateState,
-} from "@t3tools/contracts";
+import type { DesktopUpdateState } from "@t3tools/contracts";
 import { TriangleAlertIcon } from "lucide-react";
 import { type ComponentProps, useCallback, useEffect, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { isElectron } from "../../env";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
-import { ensureLocalApi } from "../../localApi";
 import { useDesktopUpdateState } from "../../state/desktopUpdate";
+import {
+  downloadLocalUpdate,
+  installLocalUpdate,
+  performDesktopUpdateAction,
+} from "../desktopUpdate.actions";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import {
   canCheckForUpdate,
   getArm64IntelBuildWarningDescription,
-  getDesktopUpdateActionError,
   getDesktopUpdateButtonTooltip,
-  getDesktopUpdateCheckError,
   getDesktopUpdateDownloadedVersion,
-  getDesktopUpdateInstallConfirmationMessage,
-  installDesktopUpdate,
   isDesktopUpdateButtonDisabled,
   resolveDesktopUpdateButtonAction,
   shouldShowArm64IntelBuildWarning,
-  shouldToastDesktopUpdateActionResult,
 } from "../desktopUpdate.logic";
-import {
-  showDesktopUpdateDownloadedToast,
-  showDesktopUpdateWaitingToast,
-} from "../desktopUpdate.toast";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { SidebarMenuItem } from "../ui/sidebar";
@@ -49,7 +40,7 @@ import {
   saveUpdateEverythingResult,
   useUpdateEverythingRun,
 } from "./updateEverythingRun";
-import { type ReportLocalUpdateError, useUpdateEverything } from "./useUpdateEverything";
+import { useUpdateEverything } from "./useUpdateEverything";
 
 type SidebarUpdatePopoverChangeDetails = Parameters<
   NonNullable<ComponentProps<typeof Popover>["onOpenChange"]>
@@ -140,71 +131,6 @@ function SidebarUpdateArchitectureWarningContent() {
   );
 }
 
-const toastUpdateError: ReportLocalUpdateError = (title, description) => {
-  toastManager.add(stackedThreadToast({ type: "error", title, description }));
-};
-
-/** Downloads this app's update. Resolves true when it is ready to install;
-    failures go to `reportError` (a toast by default) and resolve false. */
-async function downloadLocalUpdate(
-  bridge: DesktopBridge,
-  {
-    notifyDownloaded,
-    reportError = toastUpdateError,
-  }: { readonly notifyDownloaded: boolean; readonly reportError?: ReportLocalUpdateError },
-): Promise<boolean> {
-  try {
-    const result = await bridge.downloadUpdate();
-    if (result.completed && notifyDownloaded) {
-      showDesktopUpdateDownloadedToast(bridge, result.state);
-    }
-    const actionError = shouldToastDesktopUpdateActionResult(result)
-      ? getDesktopUpdateActionError(result)
-      : null;
-    if (actionError) reportError("Could not download update", actionError);
-    return result.completed;
-  } catch (error) {
-    reportError(
-      "Could not start update download",
-      error instanceof Error ? error.message : "An unexpected error occurred.",
-    );
-    return false;
-  }
-}
-
-/** Installs this app's downloaded update, which relaunches the app. Resolves
-    true when the relaunch, or the wait for working chats before it, is under
-    way. Failures go to `reportError` (a toast by default). A refused install
-    (the download is not marked ready yet) leaves the restart to the user. */
-async function installLocalUpdate(
-  bridge: DesktopBridge,
-  reportError: ReportLocalUpdateError = toastUpdateError,
-  install: () => Promise<DesktopUpdateActionResult> = () => bridge.installUpdate(),
-): Promise<boolean> {
-  try {
-    const result = await install();
-    if (!result.accepted) {
-      showDesktopUpdateDownloadedToast(bridge, result.state);
-      return false;
-    }
-    const actionError = shouldToastDesktopUpdateActionResult(result)
-      ? getDesktopUpdateActionError(result)
-      : null;
-    if (!actionError) {
-      showDesktopUpdateWaitingToast(bridge, result.state);
-      return true;
-    }
-    reportError("Could not install update", actionError);
-    return false;
-  } catch (error) {
-    reportError(
-      "Could not install update",
-      error instanceof Error ? error.message : "An unexpected error occurred.",
-    );
-    return false;
-  }
-}
-
 /**
  * The sidebar update button. With only a local app update it downloads, then
  * installs. When other machines' servers or any providers are behind, one
@@ -290,7 +216,7 @@ function SidebarUpdateControl() {
     }
   }, [releaseNotesPopoverHandle, releaseNotesTriggerId, showReleaseNotesPopover]);
 
-  const handleAction = useCallback(async () => {
+  const handleAction = useCallback(() => {
     const bridge = window.desktopBridge;
     if (isInteractionDisabled) return;
 
@@ -302,69 +228,13 @@ function SidebarUpdateControl() {
     if (!bridge || !state) return;
     setIsActionPending(true);
 
-    if (action === "download") {
-      void downloadLocalUpdate(bridge, { notifyDownloaded: true }).finally(() =>
-        setIsActionPending(false),
-      );
-      return;
-    }
-
-    if (action === "install") {
-      let confirmed = false;
-      try {
-        confirmed = await ensureLocalApi().dialogs.confirm(
-          getDesktopUpdateInstallConfirmationMessage(state, {
-            waitsForIdle: bridge.installUpdateWhenIdle !== undefined,
-          }),
-        );
-      } catch (error) {
-        setIsActionPending(false);
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not confirm update",
-            description: error instanceof Error ? error.message : "Update confirmation failed.",
-          }),
-        );
-        return;
-      }
-      if (!confirmed) {
-        setIsActionPending(false);
-        return;
-      }
-      void installLocalUpdate(bridge, toastUpdateError, () =>
-        installDesktopUpdate(bridge, state),
-      ).finally(() => setIsActionPending(false));
-      return;
-    }
-
-    if (!prefersReducedMotion) {
+    if (action === "none" && !prefersReducedMotion) {
       setIsCheckAnimationLatched(true);
       setCheckAnimationKey((key) => key + 1);
     }
-    void bridge
-      .checkForUpdate()
-      .then((result) => {
-        const checkError = getDesktopUpdateCheckError(result);
-        if (!checkError) return;
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not check for updates",
-            description: checkError,
-          }),
-        );
-      })
-      .catch((error) => {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: "Could not check for updates",
-            description: error instanceof Error ? error.message : "Update check failed.",
-          }),
-        );
-      })
-      .finally(() => setIsActionPending(false));
+    void performDesktopUpdateAction({ bridge, state, action }).finally(() =>
+      setIsActionPending(false),
+    );
   }, [action, isInteractionDisabled, prefersReducedMotion, runsEverything, state]);
 
   const runEverything = useCallback(async () => {

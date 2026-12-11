@@ -152,6 +152,19 @@ describe("thread list environment projection", () => {
     },
   );
 
+  it("keeps list state stable when a host without reorder support reconnects", () => {
+    const h = harness();
+    try {
+      const before = h.read();
+      h.registry.set(h.connected, [ID]);
+      h.registry.set(h.connected, [ID, OTHER_ID]);
+      expect(h.notifications().list).toBe(0);
+      expect(h.read()).toBe(before);
+    } finally {
+      h.registry.dispose();
+    }
+  });
+
   it("keeps navigation stable while freshness, catalog and workspace updates reach full-config consumers", () => {
     const h = harness();
     try {

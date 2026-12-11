@@ -21,11 +21,14 @@ const unavailable = (message: string) =>
     ),
   );
 
+const SEND_ACK_DEADLINE = "60 seconds";
+const sendTimedOut = () => unavailable("did not confirm the message within 60 seconds.");
+
 export const withSendTimeout = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.timeoutOrElse({
-      duration: "60 seconds",
-      orElse: () => unavailable("did not confirm the message within 60 seconds."),
+      duration: SEND_ACK_DEADLINE,
+      orElse: sendTimedOut,
     }),
   );
 
@@ -38,7 +41,8 @@ export const awaitSendSession = Effect.fn("EnvironmentRpc.awaitSendSession")(fun
   if (Option.isSome(session) && session.value !== previous) return session.value;
   const state = yield* SubscriptionRef.get(supervisor.state);
   if (!state.desired || state.phase === "blocked") return yield* unavailable("is not connected.");
-  if (state.phase === "backoff" && !previous) yield* supervisor.retryNow;
+  if ((state.phase === "backoff" || state.phase === "offline") && !previous)
+    yield* supervisor.retryNow;
   const next = yield* Effect.raceFirst(
     SubscriptionRef.changes(supervisor.session).pipe(
       Stream.filter(Option.isSome),
@@ -70,9 +74,30 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
 >(operation: Effect.Effect<A, E, R>) {
   const supervisor = yield* EnvironmentSupervisor;
   let session = yield* awaitSendSession();
+  let replayedMissingReceipt = false;
   for (let resends = 0; ; resends++) {
-    const exit = yield* Effect.exit(withSendTimeout(operation));
-    if (Exit.isSuccess(exit)) return exit.value;
+    const exit = yield* Effect.exit(operation.pipe(Effect.timeoutOption(SEND_ACK_DEADLINE)));
+    if (Exit.isSuccess(exit)) {
+      if (Option.isSome(exit.value)) return exit.value.value;
+      if (replayedMissingReceipt) {
+        return yield* unavailable("did not confirm the message after retrying.");
+      }
+      if (resends >= 2) return yield* sendTimedOut();
+      // Heartbeats and other RPCs may still work when only this reply went missing.
+      // Retry the same command once, even if the supervisor keeps this session, or
+      // wait for an in-progress reconnect if the socket dropped while awaiting ack.
+      const current = yield* SubscriptionRef.get(supervisor.session);
+      if (Option.isNone(current)) {
+        const replacement = yield* awaitSendSession(session).pipe(Effect.option);
+        if (Option.isNone(replacement)) return yield* sendTimedOut();
+        replayedMissingReceipt = true;
+        session = replacement.value;
+        continue;
+      }
+      replayedMissingReceipt = true;
+      session = current.value;
+      continue;
+    }
     const current = yield* SubscriptionRef.get(supervisor.session);
     const lost =
       Cause.hasInterruptsOnly(exit.cause) ||
@@ -82,24 +107,36 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
           (isRpcClientError(reason.error) ||
             (isUnavailable(reason.error) && Option.getOrUndefined(current) !== session)),
       );
-    if (!lost || resends >= 2) return yield* exit;
+    if (!lost || resends >= 2) return yield* Effect.failCause(exit.cause);
     // A protocol error can leave this very socket live. A successful probe makes
-    // the original error actionable immediately. A close proceeds to reconnect.
+    // the original error actionable immediately. A failed probe proves the socket
+    // is dead, so wait for the replacement session instead of re-sending on it.
     if (Option.getOrUndefined(current) === session) {
-      const healthy = yield* Effect.raceFirst(
+      const probeResult = yield* Effect.raceFirst(
         session.probe.pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
+          Effect.as("healthy" as const),
+          Effect.orElseSucceed(() => "failed" as const),
         ),
         SubscriptionRef.changes(supervisor.session).pipe(
           Stream.filter((candidate) => Option.getOrUndefined(candidate) !== session),
           Stream.runHead,
-          Effect.as(false),
+          Effect.as("replaced" as const),
         ),
-      ).pipe(Effect.timeoutOrElse({ duration: "3 seconds", orElse: () => Effect.succeed(false) }));
+      ).pipe(
+        Effect.timeoutOrElse({
+          duration: "3 seconds",
+          orElse: () => Effect.succeed("timeout" as const),
+        }),
+      );
       if (Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session)) === session) {
-        if (healthy) return yield* exit;
+        if (probeResult === "healthy") return yield* Effect.failCause(exit.cause);
         yield* supervisor.retryNow;
+        if (probeResult === "failed") {
+          const replacement = yield* awaitSendSession(session).pipe(Effect.option);
+          if (Option.isNone(replacement)) return yield* Effect.failCause(exit.cause);
+          session = replacement.value;
+          continue;
+        }
         // The supervisor can confirm this slow socket and keep it. Reuse the
         // exact identified payload on whichever session it currently publishes.
         session = yield* awaitSendSession();
@@ -108,7 +145,7 @@ export const sendWithSocketRecovery = Effect.fn("EnvironmentRpc.sendWithSocketRe
     }
     // Preserve the request failure when the user elects to disconnect.
     const replacement = yield* awaitSendSession(session).pipe(Effect.option);
-    if (Option.isNone(replacement)) return yield* exit;
+    if (Option.isNone(replacement)) return yield* Effect.failCause(exit.cause);
     session = replacement.value;
   }
 });

@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+import { mcpServerVariableRecord } from "@t3tools/contracts";
 import { PI_FLAVOR, STEP_CODE_FLAVOR, stepCodeQuietEnvironment, type PiFlavor } from "./flavor.ts";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
@@ -9,6 +11,7 @@ import {
   PI_T3_MCP_EXTENSION_SOURCE,
   T3_MCP_BEARER_ENV,
   T3_MCP_URL_ENV,
+  T3_PI_USER_MCP_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
   T3_SUBAGENTS_OFF_ENV,
@@ -88,6 +91,7 @@ const PI_ARGUMENTS_WITHOUT_VALUES = new Set([
   "-nc",
   "--no-extensions",
   "-ne",
+  "--no-mcp",
   "--no-prompt-templates",
   "-np",
   "--no-skills",
@@ -285,7 +289,42 @@ export const materializePiT3McpExtension = Effect.fn("materializePiT3McpExtensio
   return dest;
 });
 
+const encodeMcpFile = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+export const writePiMcpFile = Effect.fn(function* (session: McpProviderSessionConfig | undefined) {
+  const userServers = (session?.tools?.servers ?? []).map(({ name, transport }) => [
+    name,
+    transport.type === "stdio"
+      ? {
+          command: transport.command,
+          args: transport.args,
+          env: mcpServerVariableRecord(transport.env),
+        }
+      : {
+          url: transport.url,
+          headers: mcpServerVariableRecord(transport.headers),
+          ...(transport.oauth === undefined
+            ? {}
+            : {
+                oauth: {
+                  clientId: transport.oauth.clientId,
+                  clientSecret: transport.oauth.clientSecret?.value,
+                },
+              }),
+        },
+  ]);
+  if (!userServers.length) return undefined;
+  const fs = yield* FileSystem.FileSystem;
+  const directory = yield* fs.makeTempDirectoryScoped({ prefix: "sshcode-pi-mcp-" });
+  const path = `${directory}/servers.json`;
+  yield* fs.writeFileString(path, encodeMcpFile(Object.fromEntries(userServers)), {
+    flag: "wx",
+    mode: 0o600,
+  });
+  return path;
+});
+
 export function buildPiRpcLaunch(input: {
+  readonly userMcpFile?: string | undefined;
   readonly launchArgs: ReadonlyArray<string>;
   readonly flavor?: PiFlavor;
   readonly environment: NodeJS.ProcessEnv;
@@ -358,6 +397,8 @@ export function buildPiRpcLaunch(input: {
   // These values belong to the current T3 session. Never let a Pi child reuse
   // credentials inherited from the server or a parent provider process.
   delete environment[T3_MCP_URL_ENV];
+  delete environment.SSHC_APP_SESSION_MCP;
+  delete environment[T3_PI_USER_MCP_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
   delete environment[T3_SUBAGENTS_OFF_ENV];
@@ -395,6 +436,7 @@ export function buildPiRpcLaunch(input: {
             ),
           }
         : {}),
+      ...(hasT3Mcp && input.userMcpFile ? { [T3_PI_USER_MCP_ENV]: input.userMcpFile } : {}),
       ...(hasT3Mcp && input.isSubagent ? { [T3_PI_SUBAGENT_ENV]: "1" } : {}),
       ...(input.subagentsOff === true ? { [T3_SUBAGENTS_OFF_ENV]: "1" } : {}),
       ...(hasT3Mcp && input.instructions ? { [T3_PI_INSTRUCTIONS_ENV]: input.instructions } : {}),

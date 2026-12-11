@@ -271,15 +271,19 @@ export function formatUpdateAge(atMs: number, nowMs: number): string {
 // Made on first use, so it follows the viewer's time zone at that moment.
 let localClock: Intl.DateTimeFormat | undefined;
 
+export function formatLocalClockTime(at: number): string {
+  localClock ??= new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
+  // Newer ICU puts a narrow no-break space before AM/PM.
+  return localClock.format(at).replace(/\s/gu, " ");
+}
+
 /**
  * A finish time on the viewer's local 12-hour clock, "6:45 PM". Far-off finishes round to five
  * minutes, since they are estimates.
  */
 export function formatFinishClock(finishAt: number, nowMs: number): string {
   const step = finishAt - nowMs > 15 * MINUTE ? 5 * MINUTE : MINUTE;
-  localClock ??= new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit" });
-  // Newer ICU puts a narrow no-break space before AM/PM.
-  return localClock.format(Math.round(finishAt / step) * step).replace(/\s/gu, " ");
+  return formatLocalClockTime(Math.round(finishAt / step) * step);
 }
 
 export interface LiveProgressCardStage {

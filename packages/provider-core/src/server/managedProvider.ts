@@ -144,6 +144,43 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const settingsRef = yield* Ref.make(initialSettings);
   const enrichmentFiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
   const scope = yield* Effect.scope;
+  const signInFileSystem =
+    input.signInFiles !== undefined
+      ? Option.getOrUndefined(yield* Effect.serviceOption(FileSystem.FileSystem))
+      : undefined;
+  const signInFingerprintsRef =
+    input.signInFiles !== undefined && signInFileSystem !== undefined
+      ? yield* Ref.make<ReadonlyArray<SignInFileFingerprint> | null>(null)
+      : undefined;
+  const readSignInFilePaths =
+    input.signInFiles !== undefined ? signInFilePathsEffect(input.signInFiles) : undefined;
+  const readSignInFingerprints =
+    signInFileSystem !== undefined && readSignInFilePaths !== undefined
+      ? readSignInFilePaths.pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>)),
+          Effect.flatMap((paths) => {
+            const uniquePaths = [...new Set(paths)].sort();
+            return Effect.all(
+              uniquePaths.map((path) => signInFileFingerprint(signInFileSystem, path)),
+              { concurrency: "unbounded" },
+            );
+          }),
+        )
+      : undefined;
+  // Re-baseline after a probe or usage read so a provider CLI that rewrites or
+  // touches its own auth file (e.g., refreshing a token during `muse usage`) does
+  // not trigger the 30-second sign-in watcher in a self-feeding loop.
+  const rebaselineSignInFiles = (enabled: boolean): Effect.Effect<void> => {
+    if (signInFingerprintsRef === undefined || readSignInFingerprints === undefined) {
+      return Effect.void;
+    }
+    if (!enabled) {
+      return Ref.set(signInFingerprintsRef, null);
+    }
+    return readSignInFingerprints.pipe(
+      Effect.flatMap((next) => Ref.set(signInFingerprintsRef, next)),
+    );
+  };
 
   const publishEnrichedSnapshot = Effect.fn("publishEnrichedSnapshot")(function* (
     generation: number,
@@ -186,6 +223,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     const usageLimits = input.checkUsageLimits?.pipe(
       Effect.flatMap((probed) =>
         Effect.gen(function* () {
+          yield* rebaselineSignInFiles((yield* Ref.get(snapshotStateRef)).snapshot.enabled);
           const next = yield* Ref.modify(snapshotStateRef, (state) => {
             if (state.enrichmentGeneration !== generation) return [null, state] as const;
             const limits = resolveUsageLimitsAfterProbe({
@@ -246,6 +284,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     }
 
     const probedSnapshot = yield* input.checkProvider;
+    yield* rebaselineSignInFiles(probedSnapshot.enabled);
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
       (state) => {
@@ -357,41 +396,28 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     return yield* applySnapshot(nextSettings, { forceRefresh: true });
   });
 
-  if (input.signInFiles !== undefined) {
-    const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
-    if (Option.isSome(fileSystemOption)) {
-      const fileSystem = fileSystemOption.value;
-      const fingerprintsRef = yield* Ref.make<ReadonlyArray<SignInFileFingerprint> | null>(null);
-      const readSignInFilePaths = signInFilePathsEffect(input.signInFiles);
-      const pollSignInFiles = Effect.gen(function* () {
-        const enabled = (yield* Ref.get(snapshotStateRef)).snapshot.enabled;
-        if (!enabled) {
-          yield* Ref.set(fingerprintsRef, null);
-          return;
-        }
-        const paths = yield* readSignInFilePaths.pipe(
-          Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>)),
-        );
-        const uniquePaths = [...new Set(paths)].sort();
-        const next = yield* Effect.all(
-          uniquePaths.map((path) => signInFileFingerprint(fileSystem, path)),
-          { concurrency: "unbounded" },
-        );
-        const previous = yield* Ref.getAndSet(fingerprintsRef, next);
-        const samePaths =
-          previous !== null &&
-          previous.length === next.length &&
-          previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
-        if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
-          yield* refreshSnapshot().pipe(Effect.ignoreCause({ log: true }));
-        }
-      });
-      yield* Stream.fromEffectSchedule(pollSignInFiles, Schedule.spaced("30 seconds")).pipe(
-        Stream.runDrain,
-        Effect.ignoreCause({ log: true }),
-        Effect.forkScoped,
-      );
-    }
+  if (signInFingerprintsRef !== undefined && readSignInFingerprints !== undefined) {
+    const pollSignInFiles = Effect.gen(function* () {
+      const enabled = (yield* Ref.get(snapshotStateRef)).snapshot.enabled;
+      if (!enabled) {
+        yield* Ref.set(signInFingerprintsRef, null);
+        return;
+      }
+      const next = yield* readSignInFingerprints;
+      const previous = yield* Ref.getAndSet(signInFingerprintsRef, next);
+      const samePaths =
+        previous !== null &&
+        previous.length === next.length &&
+        previous.every((fingerprint, index) => fingerprint.path === next[index]?.path);
+      if (previous !== null && samePaths && !sameSignInFileFingerprints(previous, next)) {
+        yield* refreshSnapshot().pipe(Effect.ignoreCause({ log: true }));
+      }
+    });
+    yield* Stream.fromEffectSchedule(pollSignInFiles, Schedule.spaced("30 seconds")).pipe(
+      Stream.runDrain,
+      Effect.ignoreCause({ log: true }),
+      Effect.forkScoped,
+    );
   }
 
   const periodicRefresh = Effect.gen(function* () {

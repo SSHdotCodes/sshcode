@@ -12,14 +12,17 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as GitManager from "../git/GitManager.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -36,7 +39,18 @@ export interface SettlementPullRequest {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const MINUTE_MS = 60 * 1_000;
+const PERIODIC_SETTLEMENT_BACKOFF_MINUTES = [1, 2, 5, 10, 15] as const;
 export const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+
+/**
+ * Delay before the next periodic full settlement sweep after `idleSweeps`
+ * consecutive sweeps settled nothing with no intervening thread/merge activity.
+ */
+export function nextPeriodicSettlementDelayMs(idleSweeps: number): number {
+  const index = Math.max(0, Math.min(idleSweeps, PERIODIC_SETTLEMENT_BACKOFF_MINUTES.length - 1));
+  return PERIODIC_SETTLEMENT_BACKOFF_MINUTES[index]! * MINUTE_MS;
+}
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -284,6 +298,7 @@ export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
+  const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const git = yield* GitManager.GitManager;
   const pullRequests = yield* PullRequestService.PullRequestService;
@@ -294,6 +309,7 @@ export const make = Effect.gen(function* () {
   // Settling a settled thread re-emits thread.settled with the same settledAt,
   // so this keeps the settle action to one run per settlement.
   const settleActionRunAt = new Map<ThreadId, number>();
+  let totalSettled = 0;
 
   const sweep = Effect.fn("ThreadSettlementServiceV2.sweep")(function* (
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
@@ -339,6 +355,7 @@ export const make = Effect.gen(function* () {
           snapshotAt: thread.updatedAt,
           settledAt,
         });
+        totalSettled += 1;
         return null;
       },
       (effect, thread) =>
@@ -381,6 +398,8 @@ export const make = Effect.gen(function* () {
           thread.linkedPullRequest != null ||
           thread.branchPullRequest != null,
       );
+    if (lookupCandidates.length === 0) return;
+    const scratchRoot = Option.getOrUndefined(yield* managedFolders.scratchRoot);
     // Use the same cwd as the sidebar so both paths share GitManager's PR cache.
     const lookupCwdByThreadId = new Map<string, string>();
     yield* Effect.forEach(
@@ -392,12 +411,9 @@ export const make = Effect.gen(function* () {
           const worktreeExists =
             thread.worktreePath !== null &&
             (yield* fileSystem.exists(thread.worktreePath).pipe(Effect.orElseSucceed(() => false)));
-          lookupCwdByThreadId.set(
-            thread.id,
-            worktreeExists && thread.worktreePath !== null
-              ? thread.worktreePath
-              : project.workspaceRoot,
-          );
+          const cwd = worktreeExists ? thread.worktreePath : project.workspaceRoot;
+          // Scratch contains independent workspaces. Its root cannot answer for a removed checkout.
+          if (cwd !== null && cwd !== scratchRoot) lookupCwdByThreadId.set(thread.id, cwd);
         }),
       { concurrency: 8, discard: true },
     );
@@ -516,6 +532,7 @@ export const make = Effect.gen(function* () {
       if (thread.branch === null) return null;
       const cwd = lookupCwdByThreadId.get(thread.id);
       if (cwd === undefined) {
+        if (projects.has(thread.projectId)) return null;
         return yield* Effect.die(new Error("thread project not found"));
       }
       return yield* git.branchPullRequest({ cwd, branch: thread.branch });
@@ -648,11 +665,37 @@ export const make = Effect.gen(function* () {
     const events = orchestrator.streamDomainEvents;
     const initialSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     let lastSettlementSettings = autoSettlementSettingsKey(initialSettings);
+    let idlePeriodicSweeps = 0;
+    let sleepingBackedOff = false;
+    const periodicWake = yield* Queue.sliding<void>(1);
+    const noteActivity = Effect.sync(() => {
+      idlePeriodicSweeps = 0;
+      if (sleepingBackedOff) {
+        Queue.offerUnsafe(periodicWake, undefined);
+      }
+    });
     yield* forkParkedChore(
-      Effect.gen(function* () {
-        yield* worker.enqueue(undefined);
-        yield* worker.drain;
-      }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
+      Effect.forever(
+        Effect.gen(function* () {
+          const settledBefore = totalSettled;
+          yield* worker.enqueue(undefined);
+          yield* worker.drain;
+          idlePeriodicSweeps = totalSettled > settledBefore ? 0 : idlePeriodicSweeps + 1;
+          const waitMs = nextPeriodicSettlementDelayMs(idlePeriodicSweeps);
+          sleepingBackedOff = waitMs > MINUTE_MS;
+          const woken = yield* Queue.take(periodicWake).pipe(
+            Effect.timeoutOption(Duration.millis(waitMs)),
+            Effect.ensuring(
+              Effect.sync(() => {
+                sleepingBackedOff = false;
+              }),
+            ),
+          );
+          if (Option.isSome(woken)) {
+            yield* Effect.sleep(Duration.millis(nextPeriodicSettlementDelayMs(0)));
+          }
+        }),
+      ),
     );
     yield* forkParked(
       Stream.runForEach(settingsChanges, (settings) => {
@@ -661,12 +704,18 @@ export const make = Effect.gen(function* () {
           return Effect.void;
         }
         lastSettlementSettings = key;
-        return worker.enqueue(undefined);
+        return noteActivity.pipe(Effect.andThen(worker.enqueue(undefined)));
       }),
     );
-    yield* forkParked(Stream.runForEach(mergedPullRequests, (event) => runSweep(event)));
     yield* forkParked(
-      Stream.runForEach(events, processEvent).pipe(
+      Stream.runForEach(mergedPullRequests, (event) =>
+        noteActivity.pipe(Effect.andThen(runSweep(event))),
+      ),
+    );
+    yield* forkParked(
+      Stream.runForEach(events, (event) =>
+        noteActivity.pipe(Effect.andThen(processEvent(event))),
+      ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Thread settlement event stream failed", { cause }),
         ),

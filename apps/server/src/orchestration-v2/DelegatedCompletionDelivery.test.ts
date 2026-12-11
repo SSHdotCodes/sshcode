@@ -1565,6 +1565,720 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
+    it.effect(
+      "merges cross-run completion wakes queued behind a live lead turn and on recovery with zero delay",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:zero-delay-merge");
+          const projectId = ProjectId.make("project:zero-delay-merge");
+          const run1Id = RunId.make("run:zero-delay-merge:1");
+          const run2Id = RunId.make("run:zero-delay-merge:2");
+          const activeRunId = RunId.make("run:zero-delay-merge:active");
+          const task1Id = NodeId.make("task:zero-delay-merge:1");
+          const task2Id = NodeId.make("task:zero-delay-merge:2");
+          const rootNodeId = NodeId.make("node:zero-delay-merge:root");
+          const remoteEnv = EnvironmentId.make("env:tower");
+
+          yield* seedParentWithTerminalTask({
+            threadId,
+            projectId,
+            runId: run1Id,
+            rootNodeId,
+            taskId: NodeId.make("task:zero-delay-merge:seed"),
+            deliveryState: "acknowledged",
+            now,
+          });
+          const seeded = yield* orchestrator.getThreadProjection(threadId);
+          const providerThreadId = seeded.runs[0]!.providerThreadId!;
+
+          // Seed a second completed spawning run plus a live active lead run (starting, non-steerable).
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId,
+                  runId: run2Id,
+                  ordinal: 2,
+                  status: "completed",
+                  now,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId,
+                    runId: run2Id,
+                    ordinal: 2,
+                    status: "completed",
+                    now,
+                  }).payload,
+                  providerThreadId,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId,
+                  runId: activeRunId,
+                  ordinal: 3,
+                  status: "starting",
+                  now,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId,
+                    runId: activeRunId,
+                    ordinal: 3,
+                    status: "starting",
+                    now,
+                  }).payload,
+                  providerThreadId,
+                },
+              },
+            ],
+          });
+
+          const seedSubagent = seeded.subagents[0]!;
+          const syncRemote = (
+            taskId: NodeId,
+            parentRunId: RunId,
+            status: "running" | "completed",
+          ) =>
+            orchestrator.dispatch({
+              type: "delegated_task.remote.sync",
+              commandId: CommandId.make(`cmd:zero-delay:${taskId}:${status}`),
+              threadId,
+              task: {
+                ...seedSubagent,
+                id: taskId,
+                threadId,
+                runId: parentRunId,
+                parentNodeId: rootNodeId,
+                childThreadId: ThreadId.make(`child:${taskId}`),
+                origin: "app_owned",
+                completionDelivery: undefined,
+                completionWake: "always",
+                remote: { environmentId: remoteEnv },
+                title: `Task ${taskId}`,
+                prompt: "work",
+                status,
+                result: status === "completed" ? `Done ${taskId}` : null,
+                startedAt: now,
+                completedAt: status === "completed" ? now : null,
+                updatedAt: now,
+              },
+            });
+
+          yield* syncRemote(task1Id, run1Id, "running");
+          yield* syncRemote(task2Id, run2Id, "running");
+
+          // 1. Task 1 completes while lead turn is starting -> immediately offered and queued as Q1.
+          yield* syncRemote(task1Id, run1Id, "completed");
+          const offer1 = yield* requests.take;
+          assert.equal(offer1.threadId, threadId);
+          assert.equal(offer1.delegatedCompletion?.parentRunId, run1Id);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:dispatch:${offer1.delegatedCompletion!.messageId}`),
+            threadId,
+            messageId: offer1.delegatedCompletion!.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId: offer1.delegatedCompletion!.parentRunId,
+              generation: offer1.delegatedCompletion!.generation,
+              taskIds: [task1Id],
+            },
+          });
+
+          // 2. Task 2 (from a DIFFERENT parentRunId!) completes while Q1 is already queued.
+          //    It is offered immediately (zero delay) and folds into Q1 instead of queueing Q2.
+          yield* syncRemote(task2Id, run2Id, "completed");
+          const offer2 = yield* requests.take;
+          assert.equal(offer2.threadId, threadId);
+          assert.equal(offer2.delegatedCompletion?.parentRunId, run2Id);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:dispatch:${offer2.delegatedCompletion!.messageId}`),
+            threadId,
+            messageId: offer2.delegatedCompletion!.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              parentRunId: offer2.delegatedCompletion!.parentRunId,
+              generation: offer2.delegatedCompletion!.generation,
+              taskIds: [task2Id],
+            },
+          });
+
+          const afterMerge = yield* orchestrator.getThreadProjection(threadId);
+          const queuedRuns = afterMerge.runs.filter((run) => run.status === "queued");
+          assert.lengthOf(queuedRuns, 1, "expected a single merged queued wake run, not two");
+          const queuedMsg = afterMerge.messages.find(
+            (msg) => msg.id === queuedRuns[0]!.userMessageId,
+          );
+          assert.deepEqual(queuedMsg?.delegatedCompletion?.taskIds, [task1Id, task2Id]);
+          assert.include(queuedMsg?.text ?? "", `Done ${task1Id}`);
+          assert.include(queuedMsg?.text ?? "", `Done ${task2Id}`);
+          assert.isNull(
+            afterMerge.runs.find((run) => run.id === run2Id)?.delegatedCompletion?.delivery,
+          );
+
+          // Accepting the merged wake acknowledges both cross-run tasks without losing either.
+          yield* orchestrator.dispatch({
+            type: "notification.delivery.accept",
+            commandId: CommandId.make("cmd:zero-delay:accept"),
+            threadId,
+            messageId: queuedMsg!.id,
+          });
+          const accepted = yield* orchestrator.getThreadProjection(threadId);
+          for (const [id, expectedRunId] of [
+            [task1Id, run1Id],
+            [task2Id, run2Id],
+          ] as const) {
+            const row = accepted.subagents.find((s) => s.id === id);
+            assert.equal(row?.completionDelivery?.state, "acknowledged");
+            assert.equal(row?.runId, expectedRunId);
+          }
+
+          // 3. Recovery / offerDelegatedCompletionDeliveries merges multiple already-open
+          //    unmaterialized cross-run deliveries into ONE continuation offer with zero delay.
+          const recoveryThreadId = ThreadId.make("thread:zero-delay-recovery-merge");
+          const recRun1 = RunId.make("run:zero-delay-recovery:1");
+          const recRun2 = RunId.make("run:zero-delay-recovery:2");
+          const recTask1 = NodeId.make("task:zero-delay-recovery:1");
+          const recTask2 = NodeId.make("task:zero-delay-recovery:2");
+          yield* seedParentWithTerminalTask({
+            threadId: recoveryThreadId,
+            projectId: ProjectId.make("project:zero-delay-recovery"),
+            runId: recRun1,
+            rootNodeId: NodeId.make("node:zero-delay-recovery:1"),
+            taskId: recTask1,
+            deliveryState: "claimed",
+            deliveryTaskIds: [recTask1],
+            completionWake: "always",
+            now,
+          });
+          const recSeeded = yield* orchestrator.getThreadProjection(recoveryThreadId);
+          const recProviderThreadId = recSeeded.runs[0]!.providerThreadId!;
+          const recMsg2 = MessageId.make("message:zero-delay-recovery:2");
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId: recoveryThreadId,
+                  runId: recRun2,
+                  ordinal: 2,
+                  status: "completed",
+                  now,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: recoveryThreadId,
+                    runId: recRun2,
+                    ordinal: 2,
+                    status: "completed",
+                    now,
+                  }).payload,
+                  providerThreadId: recProviderThreadId,
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 2,
+                    delivery: {
+                      generation: 1,
+                      messageId: recMsg2,
+                      taskIds: [recTask2],
+                    },
+                  },
+                },
+              },
+              {
+                id: EventId.make("event:zero-delay-recovery:subagent-2"),
+                type: "subagent.updated",
+                threadId: recoveryThreadId,
+                runId: recRun2,
+                nodeId: recTask2,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                occurredAt: now,
+                payload: {
+                  ...recSeeded.subagents[0]!,
+                  id: recTask2,
+                  threadId: recoveryThreadId,
+                  runId: recRun2,
+                  parentNodeId: NodeId.make("node:zero-delay-recovery:1"),
+                  childThreadId: ThreadId.make("child:zero-delay-recovery:2"),
+                  origin: "app_owned",
+                  completionWake: "always",
+                  completionDelivery: { state: "claimed", observedByRunId: null },
+                  title: "Rec task 2",
+                  prompt: "work",
+                  status: "completed",
+                  result: "Done rec 2",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          yield* orchestrator.recoverDelegatedTasks;
+          const recOffer = yield* requests.take;
+          assert.equal(recOffer.threadId, recoveryThreadId);
+          assert.equal(recOffer.delegatedCompletion?.parentRunId, recRun1);
+          const recAfter = yield* orchestrator.getThreadProjection(recoveryThreadId);
+          assert.deepEqual(
+            recAfter.runs.find((r) => r.id === recRun1)?.delegatedCompletion?.delivery?.taskIds,
+            [recTask1, recTask2],
+          );
+          assert.isNull(recAfter.runs.find((r) => r.id === recRun2)?.delegatedCompletion?.delivery);
+          // Settle the recovered delivery so it does not leak into later tests on the shared layer.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:zero-delay-recovery:deliver"),
+            threadId: recoveryThreadId,
+            messageId: recOffer.delegatedCompletion!.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: {
+              ...recOffer.delegatedCompletion!,
+              taskIds: [],
+            },
+          });
+          yield* orchestrator.dispatch({
+            type: "notification.delivery.accept",
+            commandId: CommandId.make("cmd:zero-delay-recovery:accept"),
+            threadId: recoveryThreadId,
+            messageId: recOffer.delegatedCompletion!.messageId,
+          });
+        }),
+    );
+
+    it.effect(
+      "merges idle windows across provider threads and preserves steer classes and retired queue slots",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          const baseNow = yield* DateTime.now;
+          const remoteEnv = EnvironmentId.make("env:r6-a");
+
+          // 1. Cross-provider-thread idle window merges into ONE owner at 18 s.
+          const ptThreadId = ThreadId.make("thread:r6:cross-pt-window");
+          const ptRun1 = RunId.make("run:r6:pt:1");
+          const ptRun2 = RunId.make("run:r6:pt:2");
+          const ptRoot = NodeId.make("node:r6:pt:root");
+          yield* seedParentWithTerminalTask({
+            threadId: ptThreadId,
+            projectId: ProjectId.make("project:r6:pt"),
+            runId: ptRun1,
+            rootNodeId: ptRoot,
+            taskId: NodeId.make("task:r6:pt:seed"),
+            deliveryState: "acknowledged",
+            now: baseNow,
+          });
+          const ptSeeded = yield* orchestrator.getThreadProjection(ptThreadId);
+          const p1 = ptSeeded.runs[0]!.providerThreadId!;
+          const p2 = ProviderThreadId.make("provider-thread:r6:pt:second");
+          const p1Row = ptSeeded.providerThreads.find((r) => r.id === p1)!;
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId: ptThreadId,
+                  runId: ptRun1,
+                  ordinal: 1,
+                  status: "completed",
+                  now: baseNow,
+                }),
+                payload: { ...ptSeeded.runs[0]!, status: "completed", completedAt: baseNow },
+              },
+              {
+                id: EventId.make("event:r6:pt:p2"),
+                type: "provider-thread.updated",
+                threadId: ptThreadId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                occurredAt: baseNow,
+                payload: {
+                  ...p1Row,
+                  id: p2,
+                  nativeThreadRef: {
+                    driver: ProviderDriverKind.make("codex"),
+                    nativeId: "native:r6:pt:second",
+                    strength: "strong",
+                  },
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: ptThreadId,
+                  runId: ptRun2,
+                  ordinal: 2,
+                  status: "completed",
+                  now: baseNow,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: ptThreadId,
+                    runId: ptRun2,
+                    ordinal: 2,
+                    status: "completed",
+                    now: baseNow,
+                  }).payload,
+                  providerThreadId: p2,
+                },
+              },
+            ],
+          });
+
+          const ptOffers =
+            yield* Queue.unbounded<
+              NonNullable<
+                ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+              >
+            >();
+          const slotOffers =
+            yield* Queue.unbounded<
+              NonNullable<
+                ProviderContinuationRequests.ProviderContinuationRequest["delegatedCompletion"]
+              >
+            >();
+          const slotThreadId = ThreadId.make("thread:r6:retired-slot");
+          yield* requests.take.pipe(
+            Effect.tap(({ threadId: offerTid, delegatedCompletion }) => {
+              if (delegatedCompletion === undefined) return Effect.void;
+              if (offerTid === ptThreadId) return Queue.offer(ptOffers, delegatedCompletion);
+              if (offerTid === slotThreadId) return Queue.offer(slotOffers, delegatedCompletion);
+              return Effect.void;
+            }),
+            Effect.forever,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          const syncPt = (id: NodeId, runId: RunId, status: "running" | "completed") =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              yield* orchestrator.dispatch({
+                type: "delegated_task.remote.sync",
+                commandId: CommandId.make(`cmd:r6:pt:${id}:${status}`),
+                threadId: ptThreadId,
+                task: {
+                  ...ptSeeded.subagents[0]!,
+                  id,
+                  threadId: ptThreadId,
+                  runId,
+                  parentNodeId: ptRoot,
+                  childThreadId: ThreadId.make(`child:${id}`),
+                  origin: "app_owned",
+                  completionDelivery: undefined,
+                  completionWake: "always",
+                  remote: { environmentId: remoteEnv },
+                  title: `PT ${id}`,
+                  prompt: "work",
+                  status,
+                  result: status === "running" ? null : `Done ${id}`,
+                  startedAt: now,
+                  completedAt: status === "running" ? null : now,
+                  updatedAt: now,
+                },
+              });
+            });
+
+          const ptKeeper = NodeId.make("task:r6:pt:keeper");
+          const ptA = NodeId.make("task:r6:pt:a");
+          const ptB = NodeId.make("task:r6:pt:b");
+          yield* syncPt(ptKeeper, ptRun1, "running");
+          yield* syncPt(ptA, ptRun1, "running");
+          yield* syncPt(ptB, ptRun2, "running");
+          yield* TestClock.adjust("1 second");
+          yield* syncPt(ptA, ptRun1, "completed");
+          yield* TestClock.adjust("2 seconds");
+          yield* syncPt(ptB, ptRun2, "completed");
+          yield* TestClock.adjust("15 seconds");
+          assert.lengthOf(yield* Queue.clear(ptOffers), 1);
+          const ptAfter = yield* orchestrator.getThreadProjection(ptThreadId);
+          assert.deepEqual(
+            ptAfter.runs.find((r) => r.id === ptRun1)?.delegatedCompletion?.delivery?.taskIds,
+            [ptA, ptB],
+          );
+          assert.isNull(ptAfter.runs.find((r) => r.id === ptRun2)?.delegatedCompletion?.delivery);
+
+          // 2. Same-steer-class folding + retired queue slot preservation.
+          const slotRun1 = RunId.make("run:r6:slot:1");
+          const slotRun2 = RunId.make("run:r6:slot:2");
+          const slotRun3 = RunId.make("run:r6:slot:3");
+          const slotActive = RunId.make("run:r6:slot:active");
+          const slotRoot = NodeId.make("node:r6:slot:root");
+          const slotNow = yield* DateTime.now;
+          yield* seedParentWithTerminalTask({
+            threadId: slotThreadId,
+            projectId: ProjectId.make("project:r6:slot"),
+            runId: slotRun1,
+            rootNodeId: slotRoot,
+            taskId: NodeId.make("task:r6:slot:seed"),
+            deliveryState: "acknowledged",
+            now: slotNow,
+          });
+          const slotSeeded = yield* orchestrator.getThreadProjection(slotThreadId);
+          const slotP1 = slotSeeded.runs[0]!.providerThreadId!;
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: slotRun1,
+                  ordinal: 1,
+                  status: "completed",
+                  now: slotNow,
+                }),
+                payload: { ...slotSeeded.runs[0]!, status: "completed", completedAt: slotNow },
+              },
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: slotRun2,
+                  ordinal: 2,
+                  status: "completed",
+                  now: slotNow,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: slotThreadId,
+                    runId: slotRun2,
+                    ordinal: 2,
+                    status: "completed",
+                    now: slotNow,
+                  }).payload,
+                  providerThreadId: slotP1,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: slotRun3,
+                  ordinal: 3,
+                  status: "completed",
+                  now: slotNow,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: slotThreadId,
+                    runId: slotRun3,
+                    ordinal: 3,
+                    status: "completed",
+                    now: slotNow,
+                  }).payload,
+                  providerThreadId: slotP1,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: slotActive,
+                  ordinal: 4,
+                  status: "starting",
+                  now: slotNow,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: slotThreadId,
+                    runId: slotActive,
+                    ordinal: 4,
+                    status: "starting",
+                    now: slotNow,
+                  }).payload,
+                  providerThreadId: slotP1,
+                },
+              },
+            ],
+          });
+
+          const syncSlot = (
+            id: NodeId,
+            runId: RunId,
+            status: "running" | "completed",
+            wake: "always" | "settled_only",
+          ) =>
+            Effect.gen(function* () {
+              const now = yield* DateTime.now;
+              yield* orchestrator.dispatch({
+                type: "delegated_task.remote.sync",
+                commandId: CommandId.make(`cmd:r6:slot:${id}:${status}`),
+                threadId: slotThreadId,
+                task: {
+                  ...slotSeeded.subagents[0]!,
+                  id,
+                  threadId: slotThreadId,
+                  runId,
+                  parentNodeId: slotRoot,
+                  childThreadId: ThreadId.make(`child:${id}`),
+                  origin: "app_owned",
+                  completionDelivery: undefined,
+                  completionWake: wake,
+                  remote: { environmentId: remoteEnv },
+                  title: `Slot ${id}`,
+                  prompt: "work",
+                  status,
+                  result: status === "running" ? null : `Done ${id}`,
+                  startedAt: now,
+                  completedAt: status === "running" ? null : now,
+                  updatedAt: now,
+                },
+              });
+            });
+
+          const s1 = NodeId.make("task:r6:slot:s1");
+          const s2a = NodeId.make("task:r6:slot:s2a");
+          const s2b = NodeId.make("task:r6:slot:s2b");
+          const s3Settled = NodeId.make("task:r6:slot:s3-settled");
+          yield* syncSlot(s1, slotRun1, "running", "always");
+          yield* syncSlot(s2a, slotRun2, "running", "always");
+          yield* syncSlot(s2b, slotRun2, "running", "always");
+          yield* syncSlot(s3Settled, slotRun3, "running", "settled_only");
+
+          yield* syncSlot(s1, slotRun1, "completed", "always");
+          const o1 = yield* Queue.take(slotOffers);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:r6:slot:deliver:${o1.messageId}`),
+            threadId: slotThreadId,
+            messageId: o1.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: { ...o1, taskIds: [] },
+          });
+
+          yield* TestClock.adjust("2 seconds");
+          yield* syncSlot(s3Settled, slotRun3, "completed", "settled_only");
+          const o3 = yield* Queue.take(slotOffers);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:r6:slot:deliver:${o3.messageId}`),
+            threadId: slotThreadId,
+            messageId: o3.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: { ...o3, taskIds: [] },
+          });
+          assert.lengthOf(
+            (yield* orchestrator.getThreadProjection(slotThreadId)).runs.filter(
+              (r) => r.status === "queued",
+            ),
+            2,
+          );
+
+          yield* TestClock.adjust("3 seconds");
+          const foldTimeMs = DateTime.toEpochMillis(yield* DateTime.now);
+          yield* syncSlot(s2a, slotRun2, "completed", "always");
+          const o2a = yield* Queue.take(slotOffers);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:r6:slot:deliver:${o2a.messageId}`),
+            threadId: slotThreadId,
+            messageId: o2a.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: { ...o2a, taskIds: [] },
+          });
+          const afterFold = yield* orchestrator.getThreadProjection(slotThreadId);
+          const q1Run = afterFold.runs.find((r) => r.userMessageId === o1.messageId)!;
+          const startQ1At = yield* DateTime.now;
+          const activeRow = afterFold.runs.find((r) => r.id === slotActive)!;
+          yield* sink.write({
+            events: [
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: slotActive,
+                  ordinal: activeRow.ordinal,
+                  status: "completed",
+                  now: startQ1At,
+                }),
+                payload: { ...activeRow, status: "completed", completedAt: startQ1At },
+              },
+              {
+                ...runEvent({
+                  threadId: slotThreadId,
+                  runId: q1Run.id,
+                  ordinal: q1Run.ordinal,
+                  status: "running",
+                  now: startQ1At,
+                }),
+                payload: { ...q1Run, status: "running", startedAt: startQ1At },
+              },
+            ],
+          });
+
+          yield* TestClock.adjust("10 seconds");
+          const userMsgId = MessageId.make("message:r6:slot:user");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("cmd:r6:slot:user"),
+            threadId: slotThreadId,
+            messageId: userMsgId,
+            text: "User follow-up",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          yield* TestClock.adjust("4 seconds");
+          yield* syncSlot(s2b, slotRun2, "completed", "always");
+          const o2b = yield* Queue.take(slotOffers);
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`cmd:r6:slot:deliver:${o2b.messageId}`),
+            threadId: slotThreadId,
+            messageId: o2b.messageId,
+            text: "",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            delegatedCompletion: { ...o2b, taskIds: [] },
+          });
+          const afterS2b = yield* orchestrator.getThreadProjection(slotThreadId);
+          const s2bRun = afterS2b.runs.find((r) => r.userMessageId === o2b.messageId)!;
+          const userRun = afterS2b.runs.find((r) => r.userMessageId === userMsgId)!;
+          assert.isAtMost(DateTime.toEpochMillis(s2bRun.requestedAt), foldTimeMs);
+          assert.isBelow(
+            DateTime.toEpochMillis(s2bRun.requestedAt),
+            DateTime.toEpochMillis(userRun.requestedAt),
+          );
+
+          for (const id of [ptThreadId, slotThreadId]) {
+            yield* orchestrator.dispatch({
+              type: "thread.archive",
+              commandId: CommandId.make(`cmd:r6:a:archive:${id}`),
+              threadId: id,
+            });
+          }
+        }),
+    );
+
     it.effect("recovers a reserved delivery without loading conversation history", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;

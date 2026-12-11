@@ -7,16 +7,19 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * Use available space, not device or orientation labels, to choose the shell.
+ * Use the window's space and size class, not device or orientation labels, to choose the shell.
  *
- * The height floor deliberately keeps every current iPhone in the compact shell
- * when it rotates to landscape, while still allowing iPad and foldable-sized
- * windows to adopt the persistent sidebar as they resize.
+ * On iOS a regular-width window splits once the sidebar and a chat column both fit: iPad, a
+ * wide multitasking window, and the unfolded iPhone Duo in either orientation. A compact
+ * window keeps one column, as UIKit's own split does. Without native metrics (Android, or a
+ * client that predates the observer) the width floor stands in for the size class. The height
+ * floor keeps a large iPhone in landscape, which UIKit calls regular, in the compact shell.
  */
 export const SPLIT_LAYOUT_MIN_WIDTH = 720;
 export const SPLIT_LAYOUT_MIN_HEIGHT = 600;
 
 export const SPLIT_SIDEBAR_MIN_WIDTH = 280;
+const SPLIT_CONTENT_MIN_WIDTH = 320;
 const SPLIT_SIDEBAR_DEFAULT_MAX_WIDTH = 380;
 
 export const AUXILIARY_PANE_MIN_CONTENT_WIDTH = 960;
@@ -96,18 +99,13 @@ export function deriveLayout(input: {
 }): Layout {
   const { width, height } = input;
   const metrics = input.nativeMetrics;
-  const usableWidth = width - (metrics?.safeArea.left ?? 0) - (metrics?.safeArea.right ?? 0);
-  // UIKit's size class supports the shorter Duo inner display. Geometry remains
-  // a floor so a narrow multitasking window cannot squeeze both columns.
-  const hasDuoGeometry =
-    metrics &&
-    (metrics.verticalBarEdge !== "none" ||
-      metrics.reservedRegions.some((region) => region.kind === "division"));
-  const wideEnoughForSplit = hasDuoGeometry
-    ? metrics.horizontalSizeClass === "regular" &&
-      usableWidth >= SPLIT_SIDEBAR_MIN_WIDTH + 320 &&
-      height >= 400
-    : width >= SPLIT_LAYOUT_MIN_WIDTH && height >= SPLIT_LAYOUT_MIN_HEIGHT;
+  const wideEnoughForSplit =
+    height >= SPLIT_LAYOUT_MIN_HEIGHT &&
+    (metrics
+      ? metrics.horizontalSizeClass === "regular" &&
+        width - metrics.safeArea.left - metrics.safeArea.right >=
+          SPLIT_SIDEBAR_MIN_WIDTH + SPLIT_CONTENT_MIN_WIDTH
+      : width >= SPLIT_LAYOUT_MIN_WIDTH);
 
   if (!wideEnoughForSplit) {
     return {
@@ -123,7 +121,7 @@ export function deriveLayout(input: {
       region.kind === "division" &&
       region.height >= height / 2 &&
       region.x - metrics.safeArea.left >= SPLIT_SIDEBAR_MIN_WIDTH &&
-      width - region.x - region.width - metrics.safeArea.right >= 320,
+      width - region.x - region.width - metrics.safeArea.right >= SPLIT_CONTENT_MIN_WIDTH,
   );
   return {
     variant: "split",

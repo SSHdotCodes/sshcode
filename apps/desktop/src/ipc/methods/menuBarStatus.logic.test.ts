@@ -23,42 +23,6 @@ const status = (patch: Partial<MenuBarStatus> = {}): MenuBarStatus => ({
 });
 
 describe("menu bar status", () => {
-  it("shows a quiet line when nothing is happening", () => {
-    expect(menuBarEntries(status(), "SSHCode")).toEqual([
-      { kind: "note", label: "No chats need you" },
-      { kind: "separator" },
-      { kind: "open-app", label: "Open SSHCode" },
-    ]);
-    expect(menuBarTitle(status())).toBe("");
-    expect(menuBarTooltip(status(), "SSHCode")).toBe("SSHCode: no chats need you");
-  });
-
-  it("lists chats that need the user before chats still working, then limits", () => {
-    const entries = menuBarEntries(
-      status({
-        needsYou: [chat(1, "Fix the login bug")],
-        needsYouCount: 1,
-        working: [chat(2, "Port the sweep")],
-        workingCount: 1,
-        limits: ["Claude · Weekly: 74% used"],
-      }),
-      "SSHCode",
-    );
-    expect(entries.map((entry) => ("label" in entry ? entry.label : "-"))).toEqual([
-      "Needs you",
-      "Fix the login bug",
-      "-",
-      "Working",
-      "Port the sweep",
-      "-",
-      "Limits",
-      "Claude · Weekly: 74% used",
-      "-",
-      "Open SSHCode",
-    ]);
-    expect(entries[1]).toMatchObject({ kind: "chat", chat: { threadId: "thread-1" } });
-  });
-
   it("counts every chat even when the list is cut short", () => {
     const many = Array.from({ length: 12 }, (_, index) => chat(index));
     const value = status({ needsYou: many, needsYouCount: 15 });

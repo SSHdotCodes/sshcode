@@ -92,6 +92,21 @@ export class LinkRuntimeError extends Schema.TaggedError<LinkRuntimeError>()("Li
   message: Schema.String,
 }) {}
 
+/** The host share's revocation reason for a terminal frame or incompatible peer. */
+export function peerShareEndReason(reason: LinkEndedReason | undefined) {
+  switch (reason) {
+    case "remote-encryption-required":
+      return "encryption";
+    case "remote-unlinked":
+    case "remote-declined":
+    case "remote-ended":
+    case "version-mismatch":
+      return "unlinked";
+    default:
+      return undefined;
+  }
+}
+
 /** Named seam for slice L5 (orchestration delivery, held cards, facts updates, lifecycle rows). */
 export interface LinkMessageSeam {
   readonly onMessage: (
@@ -479,13 +494,15 @@ export const makeLinkRuntime = (
         }
         yield* failPendingFileOps(linkId);
         yield* deleteCredential(linkId);
+        const hook = hostEndHooks.get(linkId);
+        // Revoke the host's credential before saving or publishing the ended link.
+        if (hook) yield* hook(reason).pipe(Effect.catchCause(() => Effect.void));
         const nowMs = yield* Clock.currentTimeMillis;
         // Ended before the socket closes, so whoever sees the close (or ends it again) finds it
         // ended, and the host revokes the invitation first (M1).
         const updated = yield* mutateLink(linkId, (existing) =>
           compactEndedLink(existing, reason, nowMs),
         ).pipe(Effect.catchCause(() => Effect.succeed(undefined)));
-        const hook = hostEndHooks.get(linkId);
         // Nothing is kept for an ended link but its compacted record, which refuses a new socket
         // until the store prunes it; older ended records leave the cache too (L2).
         hostEndHooks.delete(linkId);
@@ -499,9 +516,9 @@ export const makeLinkRuntime = (
             nowMs - (cached.endedAt ?? cached.lastSeenAt) >= ENDED_LINK_RETENTION_MS
           )
             linksCache.delete(id);
-        if (updated && hook) yield* hook(reason).pipe(Effect.catchCause(() => Effect.void));
-        if (handle) {
-          yield* handle
+        const endingHandle = registry.get(linkId);
+        if (endingHandle) {
+          yield* endingHandle
             .close(opts.closeCode ?? 1000, "Link ended")
             .pipe(Effect.catchCause(() => Effect.void));
         }

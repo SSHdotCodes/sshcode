@@ -18,6 +18,8 @@ import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -47,12 +49,26 @@ import * as ProjectService from "./ProjectService.ts";
 import * as ProjectSetupScriptRunner from "./ProjectSetupScriptRunner.ts";
 
 const MAX_IDLE_MS = Duration.toMillis(Duration.hours(24));
-const REFILL_QUIET_MS = Duration.toMillis(Duration.seconds(90));
+const BURST_WINDOW_MS = Duration.toMillis(Duration.minutes(2));
+const BURST_RETENTION_MS = Duration.toMillis(Duration.minutes(30));
+const MAX_ADAPTIVE_SPARES = 6;
+const MAX_TRACKED_BURST = MAX_ADAPTIVE_SPARES - 1;
+// Coalesce a burst of starts before spending disk I/O on the next spare.
+const REFILL_QUIET_MS = Duration.toMillis(Duration.seconds(5));
+const GROWTH_QUIET_MS = Duration.toMillis(Duration.seconds(55));
+const RETRY_POLL_MS = Duration.toMillis(Duration.minutes(1));
+const IDLE_POLL_MS = Duration.toMillis(Duration.minutes(10));
 const MIN_FREE_BYTES = 20_000_000_000;
 /** Below this, ready spares give their space back, oldest first. */
 const RETIRE_FREE_BYTES = 10_000_000_000;
+const GIB = 1024 ** 3;
+// Leave room above the 5 GiB reserve while a clone-only refill is interrupted.
+// A complete spare costs about 0.52 GiB on this repository's APFS volume.
+const CLONE_REFILL_FREE_BYTES = 8 * GIB;
+const CLONE_RETIRE_FREE_BYTES = 7 * GIB;
 const NIL_SLOT_NAME = "00000000-0000-4000-8000-000000000000";
 const SLOW_GIT_MS = 300_000;
+const CHECKOUT_ROLLBACK_MS = 30_000;
 // Reuse only reconfigures hooks and links, but runs on the start path under the host's load.
 // A timeout discards the spare and sends the start through a full install.
 const REUSE_TIMEOUT = Duration.seconds(30);
@@ -60,12 +76,19 @@ const SLOT_FILE = /^([0-9a-f-]{36})\.pool\.json$/;
 const GitCommit = Schema.String.check(Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/));
 const isGitCommit = Schema.is(GitCommit);
 
+const BurstDemand = Schema.Struct({
+  size: Schema.Int.check(Schema.isBetween({ minimum: 2, maximum: MAX_TRACKED_BURST })),
+  at: Schema.Finite,
+});
+type BurstDemand = typeof BurstDemand.Type;
+
 const RepositoryDemand = Schema.Struct({
   gitDir: Schema.String,
   cwd: Schema.String,
   projectId: ProjectId,
   usedAt: Schema.Finite,
   activeSince: Schema.Finite,
+  burst: Schema.optionalKey(BurstDemand),
 });
 type RepositoryDemand = typeof RepositoryDemand.Type;
 type Target = RepositoryDemand & { readonly commit: string };
@@ -158,6 +181,9 @@ export class WarmWorktreePool extends Context.Service<
   }
 >()("t3/project/WarmWorktreePool") {}
 
+/** Further parallel installs and APFS copies contend for the same disk. */
+export const WORKTREE_SETUP_CONCURRENCY = 2;
+
 function processGroupExists(pid: number): boolean {
   try {
     process.kill(-pid, 0);
@@ -198,7 +224,11 @@ export const make = (options?: {
     // Windows uses a different shell and has no nice. Its normal launch path still applies.
     if (platform !== "darwin" && platform !== "linux") {
       return {
-        claim: () => Effect.succeed(null),
+        claim: (input: ClaimInput) =>
+          Effect.sync(() => {
+            input.onMiss?.("unsupported-platform", undefined);
+            return null;
+          }),
         noteWorktreeStart: () => Effect.void,
         reserveForegroundSetup: Effect.void,
         recycle: () => Effect.succeed("unavailable" as const),
@@ -214,8 +244,10 @@ export const make = (options?: {
         ? 0
         : env.T3CODE_WARM_WORKTREES_PER_REPO === "2"
           ? 2
-          : 1;
-    const capacity = settings.getSettings.pipe(
+          : env.T3CODE_WARM_WORKTREES_PER_REPO === "1"
+            ? 1
+            : undefined;
+    const configuredCapacity = settings.getSettings.pipe(
       Effect.map((current) => current.spareWorktrees ?? legacyCapacity),
     );
     const shell = env.SHELL || "/bin/sh";
@@ -233,6 +265,7 @@ export const make = (options?: {
     const recentFile = path.join(root, "recent.json");
     const managedRoot = path.dirname(root);
     const recent = new Map<string, RepositoryDemand>();
+    const requests = new Map<string, { times: number[]; burst: BurstDemand | undefined }>();
     const occupied = new Set<string>();
     const attempted = new Map<string, number>();
     const reservationGate = yield* Semaphore.make(1);
@@ -269,10 +302,13 @@ export const make = (options?: {
           if (foreground === 0) yield* postponeRefill;
         }),
     );
+    let idlePollMs = RETRY_POLL_MS;
+    let nextGrowthAt = Infinity;
     const awaitDemand = Effect.gen(function* () {
-      const remaining = refillAfter - (yield* Clock.currentTimeMillis);
+      const now = yield* Clock.currentTimeMillis;
+      const wakeAt = now < refillAfter ? refillAfter : Math.min(now + idlePollMs, nextGrowthAt);
       yield* Queue.take(wake).pipe(
-        Effect.timeoutOption(Duration.millis(remaining > 0 ? remaining : 60_000)),
+        Effect.timeoutOption(Duration.millis(Math.max(0, wakeAt - now))),
       );
     });
     let ownsPool = false;
@@ -326,21 +362,43 @@ export const make = (options?: {
         Effect.orElseSucceed(() => null),
       );
     };
-    const runGit = (cwd: string, args: readonly string[], background = false) =>
+    const runGit = (
+      cwd: string,
+      args: readonly string[],
+      background = false,
+      forceKillAfterMs?: number,
+    ) =>
       git.execute({
         operation: "WarmWorktreePool.git",
         cwd,
         args,
         allowNonZeroExit: true,
         ...(background ? { priority: "background" as const, timeoutMs: SLOW_GIT_MS } : {}),
+        ...(forceKillAfterMs === undefined ? {} : { forceKillAfterMs }),
       });
-    const run = (cwd: string, args: readonly string[], background = false) =>
-      runGit(cwd, args, background).pipe(
+    const run = (
+      cwd: string,
+      args: readonly string[],
+      background = false,
+      forceKillAfterMs?: number,
+    ) =>
+      runGit(cwd, args, background, forceKillAfterMs).pipe(
         Effect.flatMap((result) =>
           result.exitCode === 0 && !result.stdoutTruncated
             ? Effect.succeed(result.stdout)
             : Effect.fail(new WarmWorktreeError({ operation: args[0] ?? "git" })),
         ),
+      );
+
+    // Foreground admission can interrupt maintenance while Git is changing a
+    // worktree. A command already in progress keeps its own timeout and disk
+    // checks. Foreground callers do not join this fiber.
+    const finishGitMutation = <A, E, R>(command: Effect.Effect<A, E, R>) =>
+      command.pipe(
+        Effect.interruptible,
+        Effect.forkChild,
+        Effect.flatMap(Fiber.join),
+        Effect.uninterruptible,
       );
 
     const acquireOwner = Effect.gen(function* () {
@@ -413,23 +471,61 @@ export const make = (options?: {
       );
     });
 
+    const recentBurst = (gitDir: string, now: number) => {
+      const burst = requests.get(gitDir)?.burst ?? recent.get(gitDir)?.burst;
+      return burst !== undefined && now - burst.at < BURST_RETENTION_MS ? burst : undefined;
+    };
+    const recordRequest = (gitDir: string, now: number) => {
+      const state = requests.get(gitDir) ?? { times: [], burst: undefined };
+      const burst = recentBurst(gitDir, now);
+      state.times = state.times.filter((at) => now - at < BURST_WINDOW_MS);
+      state.times.push(now);
+      if (state.times.length > MAX_TRACKED_BURST) state.times.shift();
+      if (state.times.length >= (burst?.size ?? 2)) {
+        state.burst = { size: state.times.length, at: now };
+      }
+      requests.set(gitDir, state);
+    };
+    const capacity = Effect.fnUntraced(function* (gitDir: string, copyOnWrite: boolean) {
+      const configured = yield* configuredCapacity;
+      if (configured !== undefined || !copyOnWrite) {
+        const fixed = configured ?? 1;
+        return { keep: fixed, refill: fixed, growAt: Infinity };
+      }
+      const now = yield* Clock.currentTimeMillis;
+      const burst = recentBurst(gitDir, now);
+      // Hold one extra when possible so a single start leaves enough for the next burst.
+      const keep = burst === undefined ? 2 : Math.min(MAX_ADAPTIVE_SPARES, burst.size + 1);
+      const quietAt = (recent.get(gitDir)?.usedAt ?? now) + GROWTH_QUIET_MS;
+      // Keep earned spares available during the next wave. Above the default two,
+      // defer new work so an arriving chat does not interrupt a speculative refill.
+      return keep > 2 && now < quietAt
+        ? { keep, refill: 2, growAt: quietAt }
+        : { keep, refill: keep, growAt: Infinity };
+    });
+
     /**
-     * Only the most recently started repository holds spares, and the setting is also the total.
+     * Only the most recently started repository holds spares, and the capacity is also the total.
      * Every record file counts, in any state, and a record of another repository blocks a new slot.
      */
-    const reserveSlot = Effect.fnUntraced(function* (slot: string, record: Slot) {
-      const limit = yield* capacity;
+    const reserveSlot = Effect.fnUntraced(function* (
+      slot: string,
+      record: Slot,
+      copyOnWrite: boolean,
+    ) {
+      const { refill } = yield* capacity(record.gitDir, copyOnWrite);
       const current = yield* slots;
+      const free = (yield* availableBytes(root)) ?? 0;
       if (
         !ownsPool ||
-        current.length >= limit ||
+        current.length >= refill ||
         current.some((entry) => entry.record?.gitDir !== record.gitDir) ||
-        ((yield* availableBytes(root)) ?? 0) < MIN_FREE_BYTES ||
+        free < (copyOnWrite ? CLONE_REFILL_FREE_BYTES : MIN_FREE_BYTES) ||
         foreground > 0
       )
-        return false;
+        return null;
       yield* writeRecord(slot, record);
-      return true;
+      return { cloneOnly: copyOnWrite && free < MIN_FREE_BYTES };
     }, reservationGate.withPermit);
 
     const identify = Effect.fnUntraced(function* (cwd: string, background = false) {
@@ -445,7 +541,10 @@ export const make = (options?: {
       return { top: yield* realNative(top), gitDir: yield* realNative(common) };
     });
 
-    const plan = Effect.fnUntraced(function* (target: Target, background = false) {
+    const plan = Effect.fnUntraced(function* (
+      target: Pick<Target, "cwd" | "gitDir" | "projectId" | "commit">,
+      background = false,
+    ) {
       const [project, serverSettings] = yield* Effect.all(
         [projects.getById(target.projectId), settings.getSettings],
         { concurrency: 2 },
@@ -549,6 +648,7 @@ export const make = (options?: {
       const hash = yield* crypto.digest("SHA-256", new TextEncoder().encode(key));
       return {
         command,
+        copyOnWrite: platform === "darwin" && command !== null && cache?.copyOnWrite === true,
         key: Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(""),
         inputs: [
           `:(top,literal)${fileName}`,
@@ -585,12 +685,37 @@ export const make = (options?: {
       return diff.exitCode === 0;
     });
 
+    const canKeepSpare = Effect.fnUntraced(function* (
+      target: Target,
+      ready: NonNullable<Slot["ready"]>,
+      setupPlan: NonNullable<Effect.Success<ReturnType<typeof plan>>>,
+    ) {
+      if (!(yield* sameInputs(target, ready, setupPlan, true))) return false;
+      if (ready.commit === target.commit) return true;
+      // The spare's detached HEAD alone should not keep an abandoned base alive.
+      const refs = yield* run(
+        target.cwd,
+        [
+          "for-each-ref",
+          "--count=1",
+          `--contains=${ready.commit}`,
+          "--format=%(refname)",
+          "refs/heads/",
+          "refs/remotes/",
+          "refs/tags/",
+        ],
+        true,
+      );
+      return refs !== "";
+    });
+
     const runPhase = Effect.fnUntraced(function* (
       target: Target,
       slot: string,
       command: string,
       phase: "prepare" | "reuse",
       subagentWorktree = true,
+      cloneOnly = false,
     ) {
       // The server journals the group before writing the start line. EOF after
       // that line means its owner exited, even when scope finalizers could not run.
@@ -627,6 +752,7 @@ export const make = (options?: {
             ...projectScriptRuntimeEnv({ project: { cwd: target.cwd }, worktreePath: slot }),
             ...(subagentWorktree ? { T3CODE_SUBAGENT_WORKTREE: "1" } : {}),
             T3CODE_WORKTREE_SETUP_CACHE: phase,
+            ...(cloneOnly ? { T3CODE_WORKTREE_SETUP_CLONE_ONLY: "1" } : {}),
             COLORTERM: "",
             NO_COLOR: "1",
             FORCE_COLOR: "0",
@@ -679,16 +805,8 @@ export const make = (options?: {
           );
         }),
       );
-      const diskPressure = Effect.forever(
-        Effect.gen(function* () {
-          yield* Effect.sleep("5 seconds");
-          if (((yield* availableBytes(root)) ?? 0) < MIN_FREE_BYTES) {
-            return yield* new WarmWorktreeError({ operation: "disk pressure" });
-          }
-        }),
-      );
       const code = yield* phase === "prepare"
-        ? Effect.raceFirst(install, diskPressure).pipe(Effect.timeout("10 minutes"))
+        ? install.pipe(Effect.timeout("10 minutes"))
         : spawner.exitCode(childCommand).pipe(Effect.timeout(REUSE_TIMEOUT));
       if (code !== 0) return yield* new WarmWorktreeError({ operation: phase });
     });
@@ -738,15 +856,15 @@ export const make = (options?: {
           head.exitCode === 0 &&
           record.claim !== undefined &&
           head.stdout.trimEnd() === `refs/heads/${record.claim.branch}`;
-        if (head.exitCode !== 1 && !ownBranch) return false;
+        if (head.exitCode !== 1 && !ownBranch) return null;
         const at = (yield* run(slot, ["rev-parse", "--verify", "HEAD"], background)).trimEnd();
-        if (![record.commit, record.ready?.commit, record.claim?.commit].includes(at)) return false;
+        if (![record.commit, record.ready?.commit, record.claim?.commit].includes(at)) return null;
         const status = yield* run(
           slot,
-          ["status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=normal"],
+          ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal"],
           background,
-        );
-        return status
+        ).pipe(Effect.withSpan("WarmWorktreePool.status"));
+        const unchanged = status
           .split("\0")
           .every(
             (entry) =>
@@ -756,7 +874,8 @@ export const make = (options?: {
                 entry.endsWith("/") &&
                 path.basename(entry.slice(3)) === "node_modules"),
           );
-      }).pipe(Effect.orElseSucceed(() => false));
+        return unchanged ? at : null;
+      }).pipe(Effect.orElseSucceed(() => null));
     const clean = (slot: string, keepModules: boolean, background: boolean) =>
       run(slot, ["clean", "-qffdx", ...(keepModules ? ["-e", "node_modules/"] : [])], background);
     const trackedChanges = (slot: string, background: boolean) =>
@@ -768,7 +887,7 @@ export const make = (options?: {
 
     const noteWorktreeStart = Effect.fn("WarmWorktreePool.noteWorktreeStart")(
       function* (input: { projectId: ProjectId; cwd: string }) {
-        if (!ownsPool || (yield* capacity) === 0) return;
+        if (!ownsPool || (yield* configuredCapacity) === 0) return;
         yield* loadRecent;
         const identity = yield* identify(input.cwd, true);
         const project = yield* projects.getById(input.projectId);
@@ -782,12 +901,14 @@ export const make = (options?: {
         const previous = recent.get(identity.gitDir);
         const activeSince =
           previous && usedAt - previous.usedAt < MAX_IDLE_MS ? previous.activeSince : usedAt;
+        const burst = recentBurst(identity.gitDir, usedAt);
         remember({
           gitDir: identity.gitDir,
           cwd,
           projectId: input.projectId,
           usedAt,
           activeSince,
+          ...(burst === undefined ? {} : { burst }),
         });
         yield* saveRecent;
         Queue.offerUnsafe(wake, undefined);
@@ -911,11 +1032,9 @@ export const make = (options?: {
         // Git's own refusal misses ignored files, branches and commits; the record names all
         // the pool may have left here.
         if (!(yield* pristine(slot, record, true))) return yield* keep("changed since prepared");
-        if (!ownsPool) return;
-        const removed = yield* runGit(
-          root,
-          ["--git-dir", record.gitDir, "worktree", "remove", "--", slot],
-          true,
+        if (!ownsPool || foreground > 0) return;
+        const removed = yield* finishGitMutation(
+          runGit(root, ["--git-dir", record.gitDir, "worktree", "remove", "--", slot], true),
         );
         if (removed.exitCode !== 0 || (yield* fs.exists(slot)))
           return yield* keep("git refused removal");
@@ -936,9 +1055,10 @@ export const make = (options?: {
      */
     const cleanAfterSetup = (slot: string) =>
       Effect.gen(function* () {
+        if ((yield* readRecord(slot))?.setup !== true) return false;
         const inUse = yield* checkHeld(slot).pipe(Effect.orElseSucceed(() => true));
         if (!inUse && ownsPool) {
-          yield* clean(slot, true, true);
+          yield* finishGitMutation(clean(slot, true, true));
           return true;
         }
         yield* Effect.logWarning("Spare worktree kept", { reason: "in use after setup" });
@@ -958,36 +1078,72 @@ export const make = (options?: {
         const registration: Slot = {
           gitDir: target.gitDir,
           commit: target.commit,
-          setup: setupPlan.command !== null,
         };
         const recordFile = recordPath(slot);
         if (recordFile === null) return yield* new WarmWorktreeError({ operation: "record slot" });
         if ((yield* fs.exists(slot)) || (yield* fs.exists(recordFile))) return;
         yield* fs.makeDirectory(repoDirectory, { recursive: true });
         if ((yield* realNative(repoDirectory)) !== repoDirectory) return;
-        if (!(yield* reserveSlot(slot, registration))) return;
+        const reservation = yield* reserveSlot(slot, registration, setupPlan.copyOnWrite);
+        if (reservation === null) return;
         if (!ownsPool) return yield* new WarmWorktreeError({ operation: "pool ownership" });
-        yield* run(
-          target.cwd,
-          [
-            "-c",
-            "checkout.workers=1",
-            "worktree",
-            "add",
-            "--detach",
-            "--quiet",
-            slot,
-            target.commit,
-          ],
-          true,
+        const checkDiskPressure = Effect.gen(function* () {
+          const limit = reservation.cloneOnly ? CLONE_RETIRE_FREE_BYTES : MIN_FREE_BYTES;
+          if (((yield* availableBytes(root)) ?? 0) < limit)
+            return yield* new WarmWorktreeError({ operation: "disk pressure" });
+        });
+        const diskPressure = Effect.forever(
+          Effect.sleep(reservation.cloneOnly ? "250 millis" : "5 seconds").pipe(
+            Effect.andThen(checkDiskPressure),
+          ),
         );
-        if (setupPlan.command !== null) {
-          // Also after a failed or stopped install, so retirement finds only `node_modules`.
-          yield* runPhase(target, slot, setupPlan.command, "prepare").pipe(
-            Effect.onError(() => cleanAfterSetup(slot).pipe(Effect.ignore)),
+        if (foreground > 0) return;
+        yield* finishGitMutation(
+          Effect.raceFirst(
+            run(
+              target.cwd,
+              [
+                "-c",
+                "checkout.workers=1",
+                "worktree",
+                "add",
+                "--detach",
+                "--quiet",
+                slot,
+                target.commit,
+              ],
+              true,
+              CHECKOUT_ROLLBACK_MS,
+            ),
+            diskPressure,
+          ),
+        );
+        const command = setupPlan.command;
+        if (command !== null) {
+          yield* checkDiskPressure;
+          // The setup record permits ignored modules. Check who left them before
+          // the installer can write anything to this checkout.
+          if (!(yield* pristine(slot, registration, true))) return;
+          const installed = yield* Effect.raceFirst(
+            Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const outcome = yield* Effect.exit(
+                  restore(runPhase(target, slot, command, "prepare", true, reservation.cloneOnly)),
+                );
+                // The installer can stop immediately. Finish removing its setup
+                // output before maintenance tries to validate the spare.
+                if (Exit.isFailure(outcome)) {
+                  yield* cleanAfterSetup(slot).pipe(Effect.ignore);
+                  return yield* outcome;
+                }
+                return yield* cleanAfterSetup(slot);
+              }),
+            ),
+            diskPressure,
           );
-          if (!(yield* cleanAfterSetup(slot))) return;
+          if (!installed) return;
         }
+        const preparedRegistration: Slot = { ...registration, setup: command !== null };
         const dirty = yield* trackedChanges(slot, true);
         // modulesReady checks the installed root directory. A tracked test fixture
         // elsewhere in the tree provides no evidence that this directory was installed.
@@ -1002,11 +1158,11 @@ export const make = (options?: {
           (setupPlan.command !== null && !(yield* modulesReady(slot))) ||
           (yield* ownGitSetup(slot, true))
         ) {
-          yield* writeRecord(slot, registration);
+          yield* writeRecord(slot, preparedRegistration);
           return yield* new WarmWorktreeError({ operation: "verify prepared checkout" });
         }
         yield* writeRecord(slot, {
-          ...registration,
+          ...preparedRegistration,
           ready: {
             commit: target.commit,
             key: setupPlan.key,
@@ -1040,9 +1196,13 @@ export const make = (options?: {
     );
 
     const maintainOwned = Effect.fn("WarmWorktreePool.maintain")(function* () {
+      idlePollMs = IDLE_POLL_MS;
       yield* loadRecent;
       const now = yield* Clock.currentTimeMillis;
       lastRefillCheck = { at: now, reason: "maintenance" };
+      for (const [gitDir, state] of requests) {
+        if (now - state.times.at(-1)! >= BURST_RETENTION_MS) requests.delete(gitDir);
+      }
       for (const target of recent.values()) {
         if (now - target.usedAt >= MAX_IDLE_MS) {
           recent.delete(target.gitDir);
@@ -1051,7 +1211,6 @@ export const make = (options?: {
         }
       }
       yield* saveRecent;
-      const limit = yield* capacity;
       // Only the repository started in most recently may hold spares.
       const active = orderedRecent()[0];
       const qualifies = active !== undefined && (yield* eligible(active));
@@ -1064,6 +1223,11 @@ export const make = (options?: {
       const target = qualifies && isGitCommit(head) ? { ...active, commit: head } : undefined;
       const planned =
         target === undefined ? Option.none() : yield* plan(target, true).pipe(Effect.option);
+      const copyOnWrite = Option.isSome(planned) && planned.value?.copyOnWrite === true;
+      const { keep, refill, growAt } =
+        active === undefined
+          ? { keep: 0, refill: 0, growAt: Infinity }
+          : yield* capacity(active.gitDir, copyOnWrite);
       // An unanswered plan keeps the spares for a later pass; a repository that no longer
       // qualifies loses them.
       const keepActive = qualifies && !(Option.isSome(planned) && planned.value === null);
@@ -1083,12 +1247,12 @@ export const make = (options?: {
           path.dirname(slot) !== root &&
           ready.activeSince === active.activeSince &&
           now - (ready.preparedAt ?? ready.activeSince) < MAX_IDLE_MS &&
-          kept.length < limit &&
+          kept.length < keep &&
           // A spare whose install inputs changed is retired; a fresh one is prepared below.
           (Option.isNone(planned) ||
             planned.value === null ||
             target === undefined ||
-            (yield* sameInputs(target, ready, planned.value, true).pipe(
+            (yield* canKeepSpare(target, ready, planned.value).pipe(
               Effect.orElseSucceed(() => true),
             )))
         )
@@ -1098,22 +1262,35 @@ export const make = (options?: {
 
       let free = yield* availableBytes(root);
       kept.sort((a, b) => (a.ready.preparedAt ?? 0) - (b.ready.preparedAt ?? 0));
-      while (free !== null && free < RETIRE_FREE_BYTES && kept.length > 0) {
+      const retireFloor = copyOnWrite ? CLONE_RETIRE_FREE_BYTES : RETIRE_FREE_BYTES;
+      while (free !== null && free < retireFloor && kept.length > 0) {
         yield* retire(kept.shift()!.slot);
         free = yield* availableBytes(root);
       }
-      if (limit === 0 || foreground > 0) return;
-      if ((free ?? 0) < MIN_FREE_BYTES) {
+      if (refill === 0) return;
+      if (foreground > 0) {
+        idlePollMs = RETRY_POLL_MS;
+        return;
+      }
+      if ((free ?? 0) < (copyOnWrite ? CLONE_REFILL_FREE_BYTES : MIN_FREE_BYTES)) {
+        idlePollMs = RETRY_POLL_MS;
         lastRefillCheck = { at: now, reason: free === null ? "disk-unknown" : "disk-floor" };
         return;
       }
-      if (target === undefined || Option.isNone(planned) || planned.value === null) return;
+      if (target === undefined || Option.isNone(planned) || planned.value === null) {
+        if (target !== undefined && Option.isNone(planned)) idlePollMs = RETRY_POLL_MS;
+        return;
+      }
       if ((attempted.get(target.gitDir) ?? -1) >= target.usedAt) return;
       const setupPlan = planned.value;
       // Every record file counts, and another repository's must be gone first.
       const records = yield* slots;
-      if (records.length >= limit || records.some((e) => e.record?.gitDir !== target.gitDir))
+      if (records.some((e) => e.record?.gitDir !== target.gitDir)) {
+        idlePollMs = RETRY_POLL_MS;
         return;
+      }
+      if (records.length < keep) nextGrowthAt = growAt;
+      if (records.length >= refill) return;
       // A repository folder name too long for a record file can never hold a spare.
       if (recordPath(newSlotPath(target.cwd, NIL_SLOT_NAME)) === null) return;
       const start = foregroundStarted;
@@ -1122,25 +1299,29 @@ export const make = (options?: {
           Effect.sync(() => {
             // Disk pressure clears by itself; it must not hold off the next quiet pass.
             const pressure = isWarmWorktreeError(error) && error.operation === "disk pressure";
+            if (pressure) idlePollMs = RETRY_POLL_MS;
             if (!pressure && start === foregroundStarted)
               attempted.set(target.gitDir, target.usedAt);
           }),
         ),
       );
       // Recheck disk and foreground load before the next fill, without an idle-minute gap.
-      if (prepared && records.length + 1 < limit) Queue.offerUnsafe(wake, undefined);
+      if (prepared && records.length + 1 < refill) Queue.offerUnsafe(wake, undefined);
     });
 
     const maintain = Effect.gen(function* () {
       if (blind) return;
+      nextGrowthAt = Infinity;
       const now = yield* Clock.currentTimeMillis;
       if (!(yield* options?.hostIdle ?? Effect.succeed(true))) {
+        idlePollMs = RETRY_POLL_MS;
         lastRefillCheck = { at: now, reason: "host-busy" };
         return;
       }
       yield* acquireOwner;
       if (!ownsPool) return;
       if (foreground > 0 || now < refillAfter) {
+        idlePollMs = RETRY_POLL_MS;
         lastRefillCheck = { at: now, reason: foreground > 0 ? "foreground" : "quiet-period" };
         return;
       }
@@ -1160,6 +1341,31 @@ export const make = (options?: {
           return yield* new WarmWorktreeError({ operation: "config" });
         yield* Effect.sleep(Duration.millis(backoff + (yield* Random.nextIntBetween(0, 40))));
       }
+    });
+
+    const attachBranchAtHead = Effect.fnUntraced(function* (
+      slot: string,
+      branch: string,
+      commit: string,
+    ) {
+      const validated = yield* run(slot, ["check-ref-format", "--branch", branch]);
+      if (validated.trimEnd() !== branch)
+        return yield* new WarmWorktreeError({ operation: "branch" });
+      const ref = `refs/heads/${branch}`;
+      // The checkout and index already describe this commit. Create the branch and
+      // attach HEAD in one transaction, with a compare against the verified SHA.
+      const result = yield* git.execute({
+        operation: "WarmWorktreePool.git",
+        cwd: slot,
+        args: ["update-ref", "-m", "checkout: attach worktree branch", "--stdin"],
+        allowNonZeroExit: true,
+        env: { LC_ALL: "C" },
+        stdin: `start\ncreate ${ref} ${commit}\nsymref-update HEAD ${ref} oid ${commit}\nprepare\ncommit\n`,
+      });
+      if (result.exitCode === 0) return true;
+      // Git versions without symbolic transaction commands reject the batch before commit.
+      if (/unknown command: symref-update/.test(result.stderr)) return false;
+      return yield* new WarmWorktreeError({ operation: "attach branch" });
     });
 
     /**
@@ -1210,11 +1416,14 @@ export const make = (options?: {
           }),
         });
         if (blind || !ownsPool) return yield* miss("pool-unavailable");
-        if ((yield* capacity) === 0) return yield* miss("disabled");
+        const configured = yield* configuredCapacity;
+        if (configured === 0) return yield* miss("disabled");
         const identity = yield* identify(input.cwd);
         yield* loadRecent;
         const previous = recent.get(identity.gitDir);
         const usedAt = yield* Clock.currentTimeMillis;
+        if (platform === "darwin" && configured === undefined)
+          recordRequest(identity.gitDir, usedAt);
         if (!previous || usedAt - previous.usedAt >= MAX_IDLE_MS)
           return yield* miss("no-recent-demand");
         const { activeSince } = previous;
@@ -1266,14 +1475,17 @@ export const make = (options?: {
         const ranked = yield* Effect.forEach(candidates, (candidate) =>
           sameInputs(target, candidate.ready, setupPlan).pipe(
             Effect.orElseSucceed(() => false),
-            Effect.map((same) => ({ slot: candidate.slot, same })),
+            Effect.map((same) => ({
+              slot: candidate.slot,
+              rank: same ? (candidate.ready.commit === target.commit ? 2 : 1) : 0,
+            })),
           ),
         );
         // Pick and reserve with no await in between, so concurrent starts take different spares.
         // A spare with unchanged install inputs skips setup, so it goes first.
         const slot = ranked
           .filter((candidate) => !occupied.has(candidate.slot))
-          .sort((a, b) => Number(b.same) - Number(a.same))[0]?.slot;
+          .sort((a, b) => b.rank - a.rank)[0]?.slot;
         if (slot === undefined) return yield* miss("occupied");
         occupied.add(slot);
         let handedOver = false;
@@ -1303,16 +1515,18 @@ export const make = (options?: {
                 const inUse = yield* checkHeld(slot).pipe(
                   Effect.tap((used) => (used ? disown(slot) : Effect.void)),
                   Effect.orElseSucceed(() => true),
+                  Effect.withSpan("WarmWorktreePool.checkHeld"),
                 );
                 if (inUse) return false;
                 // Only a spare exactly as prepared is handed out. Anything else is left as it is,
                 // no longer the pool's, and the start goes cold.
-                if (
-                  !(yield* ownsCheckout(slot, target.gitDir)) ||
-                  (keepModules && !(yield* modulesReady(slot))) ||
-                  (yield* ownGitSetup(slot, false)) ||
-                  !(yield* pristine(slot, record, false))
-                ) {
+                const at =
+                  (yield* ownsCheckout(slot, target.gitDir)) &&
+                  (!keepModules || (yield* modulesReady(slot))) &&
+                  !(yield* ownGitSetup(slot, false))
+                    ? yield* pristine(slot, record, false)
+                    : null;
+                if (at !== ready.commit) {
                   yield* disown(slot);
                   return false;
                 }
@@ -1342,18 +1556,30 @@ export const make = (options?: {
                 const pending: Slot = { ...record, claim: claimed };
                 yield* writeRecord(slot, pending);
                 journaled = pending;
-                yield* run(slot, [
-                  "-c",
-                  "checkout.workers=0",
-                  "checkout",
-                  "--quiet",
-                  "-b",
-                  input.branch,
-                  target.commit,
-                ]);
-                // Only now does this claim own the branch; rollback and retirement rely on it.
-                // Rollback learns it first, so a failed receipt write still removes the branch.
                 const created: Slot = { ...pending, claim: { ...claimed, ownsBranch: true } };
+                yield* Effect.gen(function* () {
+                  const attached =
+                    at === target.commit &&
+                    (yield* attachBranchAtHead(slot, input.branch, target.commit).pipe(
+                      Effect.tap((attached) =>
+                        Effect.sync(() => {
+                          if (attached) journaled = created;
+                        }),
+                      ),
+                      Effect.uninterruptible,
+                    ));
+                  if (!attached) {
+                    yield* run(slot, [
+                      "-c",
+                      "checkout.workers=1",
+                      "checkout",
+                      "--quiet",
+                      "-b",
+                      input.branch,
+                      target.commit,
+                    ]);
+                  }
+                }).pipe(Effect.withSpan("WarmWorktreePool.checkout"));
                 journaled = created;
                 yield* writeRecord(slot, created);
                 if (setupReady && setupPlan.command !== null)
@@ -1363,7 +1589,7 @@ export const make = (options?: {
                     setupPlan.command,
                     "reuse",
                     input.subagentWorktree === true,
-                  );
+                  ).pipe(Effect.withSpan("WarmWorktreePool.reuseSetup"));
                 if (baseBranch)
                   yield* writeConfig(input.cwd, [
                     `branch.${input.branch}.gh-merge-base`,
@@ -1401,8 +1627,13 @@ export const make = (options?: {
           }),
         ).pipe(Effect.ensuring(Effect.suspend(() => (handedOver ? Effect.void : release))));
       },
-      Effect.tapError(() => Effect.logWarning("Warm worktree claim failed")),
-      Effect.orElseSucceed(() => null),
+      (effect, input) =>
+        effect.pipe(
+          Effect.catch(() => {
+            input.onMiss?.("claim-error", lastRefillCheck);
+            return Effect.logWarning("Warm worktree claim failed").pipe(Effect.as(null));
+          }),
+        ),
     );
 
     yield* acquireOwner;

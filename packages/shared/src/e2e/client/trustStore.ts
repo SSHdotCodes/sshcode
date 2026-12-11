@@ -16,6 +16,42 @@ export const PLAIN_CHOICE_ITEM_PREFIX = "t3code.e2e.plain.";
 export const SERVER_KEY_ITEM_PREFIX = "t3code.e2e.seen.";
 /** The newest protocol version a server said it runs, in an authenticated handshake. */
 export const SERVER_VERSION_ITEM_PREFIX = "t3code.e2e.version.";
+/** Server keys a trusted server vouched for (`ServerConfig.introductions`), one item for all. */
+export const INTRODUCTIONS_ITEM = "t3code.e2e.introductions";
+/** At most this many computers per introducing server. */
+const MAX_INTRODUCTIONS = 8;
+/** An introduced computer's label is cut to this many characters when saved. */
+const MAX_INTRODUCTION_LABEL = 64;
+
+/** A computer a server this device trusts vouched for, with the key it named. */
+export interface Introduction {
+  readonly environmentId: string;
+  readonly publicKey: Uint8Array;
+  readonly label: string;
+  /** The environment whose config carried it. */
+  readonly introducedBy: string;
+}
+
+/** An introduction that took no effect: `introducedBy` named another key for `environmentId`. */
+export interface IntroductionConflict {
+  readonly environmentId: string;
+  readonly label: string;
+  readonly introducedBy: string;
+  /**
+   * True when this device remembers or pinned a key for the computer and it stays in use; the
+   * introduction disagrees with that key. False when no key is held here and another server
+   * introduced a different one (`disagreesWith`), so neither is used.
+   */
+  readonly keepsRememberedKey: boolean;
+  /** The other server whose introduction names a different key, when no key is held here. */
+  readonly disagreesWith?: string;
+}
+
+/** A key this device may add a computer with: one it remembers, or one it was introduced to. */
+export interface AdditionKey {
+  readonly publicKey: Uint8Array;
+  readonly source: "remembered" | "introduced";
+}
 
 /** Explicit per-server plaintext choice in the public build (§13.3, A-E17.2). */
 export interface PlaintextChoice {
@@ -71,6 +107,28 @@ export interface ClientTrustStore {
   readonly readServerVersion: (environmentId: string) => Promise<number | undefined>;
   readonly rememberServerVersion: (environmentId: string, version: number) => Promise<void>;
   readonly watchPin: (environmentId: string, onChange: () => void) => () => void;
+  /**
+   * The introductions in effect: for each environment, the key every server that introduced
+   * it names, when that key also matches any key this device remembers or pinned for it.
+   */
+  readonly readIntroductions: () => Promise<ReadonlyArray<Introduction>>;
+  /**
+   * Replaces what `introducedBy` vouches for. Every introduction is kept, labels cut to 64
+   * characters, but one that names a different key than this device remembers or pinned for
+   * that environment, or, when it holds none, than another server introduced, is a conflict: it
+   * takes no effect, and neither does the other server's for that environment. Removing the
+   * remembered key (`forgetServerKey`) lets a kept introduction take effect again. Resolves
+   * with the conflicts not reported before, so each is shown once.
+   */
+  readonly replaceIntroductions: (
+    introducedBy: string,
+    offered: ReadonlyArray<Omit<Introduction, "introducedBy">>,
+  ) => Promise<ReadonlyArray<IntroductionConflict>>;
+  /**
+   * The key adding this environment would check its server against: the remembered or pinned
+   * one, else an introduced one. Undefined when this device holds none.
+   */
+  readonly readAdditionKey: (environmentId: string) => Promise<AdditionKey | undefined>;
 }
 
 export interface PreparedEnrollment {
@@ -235,6 +293,91 @@ function readServerKeyValue(raw: unknown): Uint8Array | undefined {
   } catch {
     throw new ClientTrustError("corrupt");
   }
+}
+
+interface StoredIntroductions {
+  readonly entries: ReadonlyArray<Introduction>;
+  /** Conflicts already reported: environment, key and introducer. */
+  readonly conflicts: ReadonlyArray<{
+    readonly e: string;
+    readonly s: string;
+    readonly by: string;
+  }>;
+}
+
+/** Unreadable introductions are none: a trusted server sends them again on its next config. */
+function readIntroductionsValue(raw: unknown): StoredIntroductions {
+  const none = { entries: [], conflicts: [] };
+  if (typeof raw !== "string") return none;
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (typeof value !== "object" || value === null || !("v" in value) || value.v !== 1)
+      return none;
+    const list = (key: string): ReadonlyArray<Record<string, unknown>> => {
+      const items = (value as Record<string, unknown>)[key];
+      return Array.isArray(items)
+        ? items.filter(
+            (item): item is Record<string, unknown> => typeof item === "object" && item !== null,
+          )
+        : [];
+    };
+    const text = (item: Record<string, unknown>, key: string) => {
+      const field = item[key];
+      return typeof field === "string" && field.length > 0 ? field : undefined;
+    };
+    const entries = list("entries").flatMap((item): Array<Introduction> => {
+      const environmentId = text(item, "e");
+      const key = text(item, "s");
+      const label = text(item, "l");
+      const introducedBy = text(item, "by");
+      if (!environmentId || !key || !label || !introducedBy) return [];
+      try {
+        const publicKey = keyBytes(key);
+        checkX25519Secret(noblePrimitives.equal, publicKey);
+        return [{ environmentId, publicKey, label, introducedBy }];
+      } catch {
+        return [];
+      }
+    });
+    const conflicts = list("conflicts").flatMap((item) => {
+      const e = text(item, "e");
+      const key = text(item, "s");
+      const by = text(item, "by");
+      return e && key && by ? [{ e, s: key, by }] : [];
+    });
+    return { entries, conflicts };
+  } catch {
+    return none;
+  }
+}
+
+/**
+ * The key the introductions of one environment agree on, or undefined when there are none or
+ * two servers name different keys.
+ */
+function agreedIntroduction(
+  entries: ReadonlyArray<Introduction>,
+  environmentId: string,
+): Introduction | undefined {
+  const named = entries.filter((entry) => entry.environmentId === environmentId);
+  const [first] = named;
+  if (first === undefined) return undefined;
+  return named.every((entry) => noblePrimitives.equal(entry.publicKey, first.publicKey))
+    ? first
+    : undefined;
+}
+
+function introductionsValue(stored: StoredIntroductions): string {
+  return JSON.stringify({
+    v: 1,
+    entries: stored.entries.map((entry) => ({
+      e: entry.environmentId,
+      s: Base64Url.encode(entry.publicKey),
+      l: entry.label,
+      by: entry.introducedBy,
+    })),
+    conflicts: stored.conflicts,
+  });
 }
 
 function readPlaintextChoiceValue(raw: unknown): PlaintextChoice | undefined {
@@ -482,5 +625,132 @@ export function createClientTrustStore(storage: ClientTrustStorage): ClientTrust
       });
     },
     watchPin: storage.watchPin,
+    async readIntroductions() {
+      const stored = await transact(
+        [INTRODUCTIONS_ITEM],
+        "readonly",
+        (items) => readIntroductionsValue(items.get(INTRODUCTIONS_ITEM)).entries,
+      );
+      const ids = [...new Set(stored.map((entry) => entry.environmentId))];
+      if (ids.length === 0) return [];
+      const keys = [INTRODUCTIONS_ITEM, ...ids.flatMap((id) => [serverKeyItem(id), pinItem(id)])];
+      return transact(keys, "readonly", (items) => {
+        const entries = readIntroductionsValue(items.get(INTRODUCTIONS_ITEM)).entries;
+        return ids.flatMap((id) => {
+          const agreed = agreedIntroduction(entries, id);
+          if (agreed === undefined) return [];
+          let held: Uint8Array | undefined;
+          try {
+            held =
+              readServerKeyValue(items.get(serverKeyItem(id))) ??
+              readPin(items.get(pinItem(id)))?.publicKey;
+          } catch {
+            return [];
+          }
+          return held === undefined || noblePrimitives.equal(held, agreed.publicKey)
+            ? [agreed]
+            : [];
+        });
+      });
+    },
+    async replaceIntroductions(introducedBy, offered) {
+      if (!introducedBy.length) throw new ClientTrustError("corrupt");
+      const usable = new Map<string, Omit<Introduction, "introducedBy">>();
+      for (const entry of offered) {
+        // A server vouching for itself adds nothing; one entry per computer.
+        if (
+          entry.environmentId === introducedBy ||
+          !entry.environmentId.length ||
+          !entry.label.length ||
+          usable.has(entry.environmentId) ||
+          usable.size >= MAX_INTRODUCTIONS
+        )
+          continue;
+        try {
+          checkX25519Secret(noblePrimitives.equal, entry.publicKey);
+        } catch {
+          continue;
+        }
+        if (entry.publicKey.length !== KEY_BYTES) continue;
+        usable.set(entry.environmentId, {
+          ...entry,
+          label: [...entry.label].slice(0, MAX_INTRODUCTION_LABEL).join(""),
+        });
+      }
+      const ids = [...usable.keys()];
+      const keys = [INTRODUCTIONS_ITEM, ...ids.flatMap((id) => [serverKeyItem(id), pinItem(id)])];
+      return transact(keys, "readwrite", (items) => {
+        const raw = items.get(INTRODUCTIONS_ITEM);
+        const stored = readIntroductionsValue(raw);
+        const entries = stored.entries.filter((entry) => entry.introducedBy !== introducedBy);
+        const reported = stored.conflicts.filter((conflict) => conflict.by !== introducedBy);
+        const others = [...entries];
+        const fresh: Array<IntroductionConflict> = [];
+        for (const entry of usable.values()) {
+          // Kept even when it conflicts: removing the key it disagrees with lets it take effect.
+          entries.push({ ...entry, introducedBy });
+          const encoded = Base64Url.encode(entry.publicKey);
+          let remembered: Uint8Array | undefined;
+          try {
+            remembered =
+              readServerKeyValue(items.get(serverKeyItem(entry.environmentId))) ??
+              readPin(items.get(pinItem(entry.environmentId)))?.publicKey;
+          } catch {
+            // An unreadable remembered key is not one this introduction may stand in for.
+            remembered = new Uint8Array(KEY_BYTES);
+          }
+          // A key this device holds decides alone: an introduction naming it conflicts with
+          // nothing, even when another server disagrees (that one was told when it reported).
+          const disagreesWith =
+            remembered === undefined
+              ? others.find(
+                  (other) =>
+                    other.environmentId === entry.environmentId &&
+                    !noblePrimitives.equal(other.publicKey, entry.publicKey),
+                )?.introducedBy
+              : undefined;
+          if (
+            remembered === undefined
+              ? disagreesWith === undefined
+              : noblePrimitives.equal(remembered, entry.publicKey)
+          )
+            continue;
+          const conflict = { e: entry.environmentId, s: encoded, by: introducedBy };
+          const known = stored.conflicts.some(
+            (each) => each.e === conflict.e && each.s === conflict.s && each.by === conflict.by,
+          );
+          reported.push(conflict);
+          if (!known)
+            fresh.push({
+              environmentId: entry.environmentId,
+              label: entry.label,
+              introducedBy,
+              keepsRememberedKey: remembered !== undefined,
+              ...(disagreesWith === undefined ? {} : { disagreesWith }),
+            });
+        }
+        const next = introductionsValue({ entries, conflicts: reported });
+        if (entries.length === 0 && reported.length === 0) {
+          if (raw !== undefined) items.delete(INTRODUCTIONS_ITEM);
+        } else if (raw !== next) items.set(INTRODUCTIONS_ITEM, next);
+        return fresh;
+      });
+    },
+    readAdditionKey(id) {
+      const seen = serverKeyItem(id);
+      const pin = pinItem(id);
+      return transact([seen, pin, INTRODUCTIONS_ITEM], "readonly", (items) => {
+        const remembered =
+          readServerKeyValue(items.get(seen)) ?? readPin(items.get(pin))?.publicKey;
+        if (remembered !== undefined) return { publicKey: remembered, source: "remembered" };
+        // Two servers naming different keys vouch for neither.
+        const first = agreedIntroduction(
+          readIntroductionsValue(items.get(INTRODUCTIONS_ITEM)).entries,
+          id,
+        );
+        if (first === undefined) return undefined;
+        return { publicKey: first.publicKey, source: "introduced" };
+      });
+    },
   };
 }

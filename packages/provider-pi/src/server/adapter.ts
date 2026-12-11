@@ -109,6 +109,7 @@ import {
   buildPiRpcLaunch,
   isStepFileChangeTool,
   materializePiT3McpExtension,
+  writePiMcpFile,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
 import { PI_FLAVOR, STEP_CODE_FLAVOR, type PiFlavor } from "./flavor.ts";
@@ -590,7 +591,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const mcpSession = yield* mcpSessions.read(input.threadId);
-      const provideCacheFs = <A, E>(effect: Effect.Effect<A, E, FileSystem.FileSystem>) =>
+      const provideCacheFs = <A, E, R>(effect: Effect.Effect<A, E, R | FileSystem.FileSystem>) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.mapError(
@@ -613,6 +614,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         return yield* protocolError(resolvedLaunchArgs.message);
       }
       const launch = buildPiRpcLaunch({
+        userMcpFile: yield* provideCacheFs(writePiMcpFile(mcpSession)),
         flavor,
         launchArgs: resolvedLaunchArgs.args,
         environment: yield* prepareChatEnvironment({

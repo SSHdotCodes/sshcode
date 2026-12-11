@@ -9,13 +9,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   SEND_AFTER_RECONNECT_GRACE_MS,
   SEND_DEADLINE_MS,
+  SEND_STUCK_GRACE_MS,
   SendTimeoutError,
   claimSendInFlight,
   connectedGeneration,
   idsForSend,
   isUnconfirmedSendFailure,
+  localDispatchIsAbandoned,
   releaseSendInFlight,
   sendInFlightBlocks,
+  settleWithin,
   settleWithinSession,
   type SendConnection,
   type SendInFlightRef,
@@ -316,5 +319,45 @@ describe("retrying a send that was never confirmed", () => {
     // A rejection is final: resending its command id only repeats the rejection.
     expect(isUnconfirmedSendFailure(failWith(new Error("Thread is archived.")))).toBe(false);
     expect(isUnconfirmedSendFailure(AsyncResult.success(undefined))).toBe(false);
+  });
+});
+
+describe("a send that never settles", () => {
+  const connected = { phase: "connected" as const, generation: 4 };
+
+  it("stops holding the composer once its deadline and margin pass", () => {
+    const send = { generation: 4, deadlineMs: 1_000_000 };
+    expect(sendInFlightBlocks(send, connected, 1_000_000)).toBe(true);
+    expect(sendInFlightBlocks(send, connected, 1_000_000 + SEND_STUCK_GRACE_MS)).toBe(true);
+    expect(sendInFlightBlocks(send, connected, 1_000_001 + SEND_STUCK_GRACE_MS)).toBe(false);
+  });
+
+  it("lets a later send through when an unconfirmed dispatch outlived every deadline", () => {
+    const startedAt = new Date(5_000_000).toISOString();
+    const limit = 5_000_000 + SEND_DEADLINE_MS + SEND_STUCK_GRACE_MS;
+    expect(localDispatchIsAbandoned(startedAt, false, limit)).toBe(false);
+    expect(localDispatchIsAbandoned(startedAt, false, limit + 1)).toBe(true);
+    // A send that still owns the composer keeps its dispatch, however old.
+    expect(localDispatchIsAbandoned(startedAt, true, limit + 1)).toBe(false);
+    expect(localDispatchIsAbandoned(null, false, limit + 1)).toBe(false);
+  });
+});
+
+describe("waking a resting host before a send", () => {
+  it("gives up at the send deadline when the host never wakes", async () => {
+    const wake = deferredResult<void>();
+    const settled = settleWithin(wake.promise, SEND_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(SEND_DEADLINE_MS);
+    const result = await settled;
+    expect(result._tag === "Failure" && Cause.squash(result.cause)).toBeInstanceOf(
+      SendTimeoutError,
+    );
+  });
+
+  it("passes a wake through as it settles", async () => {
+    const wake = deferredResult<void>();
+    const settled = settleWithin(wake.promise, SEND_DEADLINE_MS);
+    wake.resolve(AsyncResult.success(undefined));
+    expect((await settled)._tag).toBe("Success");
   });
 });

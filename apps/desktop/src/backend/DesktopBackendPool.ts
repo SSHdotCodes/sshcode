@@ -85,8 +85,10 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as FileSystem from "effect/FileSystem";
@@ -170,6 +172,9 @@ export class DesktopBackendPool extends Context.Service<
     readonly unregister: (
       id: BackendInstanceId,
     ) => Effect.Effect<void, DesktopBackendPoolCannotUnregisterPrimaryError>;
+    // Fires whenever a backend instance registers, unregisters, starts, restarts,
+    // stops, or changes config so desktop IPC can push a wakeup to renderers.
+    readonly topologyChanges: Stream.Stream<void>;
   }
 >()("@t3tools/desktop/backend/DesktopBackendPool") {}
 
@@ -232,6 +237,10 @@ export const layer = Layer.effect(
     // the same FileSystem, spawner, HTTP client and log factory the
     // primary instance uses.
     const factoryContext = yield* Effect.context<BackendInstanceFactoryRequirements>();
+    const topologyChangesPubSub = yield* PubSub.sliding<void>(16);
+    const notifyTopologyChange = PubSub.publish(topologyChangesPubSub, undefined).pipe(
+      Effect.asVoid,
+    );
 
     const showHomeUnavailable = electronDialog
       .showErrorBox(
@@ -311,6 +320,7 @@ export const layer = Layer.effect(
           ),
         ),
       onShutdown: () => desktopWindow.handleBackendNotReady,
+      onTopologyChange: () => notifyTopologyChange,
       onPreflightFailed: handlePrimaryPreflightFailure,
       onStateDirOwned: () => showHomeUnavailable,
     });
@@ -352,7 +362,14 @@ export const layer = Layer.effect(
               // Provide the captured factory services first, then the child scope
               // last so instance finalizers are owned by the unregisterable scope.
               const instanceScope = yield* Scope.fork(layerScope, "sequential");
-              const instance = yield* DesktopBackendManager.makeBackendInstance(spec).pipe(
+              const wrappedSpec: BackendInstanceSpec = {
+                ...spec,
+                onTopologyChange: () =>
+                  (spec.onTopologyChange?.() ?? Effect.void).pipe(
+                    Effect.andThen(notifyTopologyChange),
+                  ),
+              };
+              const instance = yield* DesktopBackendManager.makeBackendInstance(wrappedSpec).pipe(
                 Effect.provide(factoryContext),
                 Scope.provide(instanceScope),
               );
@@ -371,7 +388,7 @@ export const layer = Layer.effect(
         ).pipe(
           Effect.flatMap((result) =>
             result._tag === "Registered"
-              ? Effect.succeed(result.instance)
+              ? notifyTopologyChange.pipe(Effect.as(result.instance))
               : Deferred.await(result.done).pipe(Effect.andThen(register(spec))),
           ),
         ),
@@ -426,7 +443,12 @@ export const layer = Layer.effect(
             undefined,
             next as ReadonlyMap<BackendInstanceId, RegisteredInstance>,
           ] as const);
-        }).pipe(Effect.andThen(Deferred.succeed(done, undefined)), Effect.asVoid);
+        }).pipe(
+          Effect.andThen(notifyTopologyChange),
+          Effect.andThen(Deferred.succeed(done, undefined)),
+          Effect.asVoid,
+        );
+        yield* notifyTopologyChange;
         yield* Option.match(action.entry.scope, {
           onNone: () => Effect.void,
           onSome: (scope) => Scope.close(scope, Exit.void).pipe(Effect.ignore),
@@ -451,6 +473,7 @@ export const layer = Layer.effect(
       primary: Effect.succeed(primary),
       register,
       unregister,
+      topologyChanges: Stream.fromPubSub(topologyChangesPubSub),
     });
   }),
 );
@@ -464,6 +487,7 @@ export const layer = Layer.effect(
 // silently noop'ing.
 export const layerTest = (
   instances: readonly DesktopBackendInstance[],
+  options?: { readonly topologyChanges?: Stream.Stream<void> },
 ): Layer.Layer<DesktopBackendPool> =>
   Layer.effect(
     DesktopBackendPool,
@@ -481,6 +505,7 @@ export const layerTest = (
         primary: Effect.succeed(primary),
         register: () => Effect.die("DesktopBackendPool.layerTest does not support register"),
         unregister: () => Effect.die("DesktopBackendPool.layerTest does not support unregister"),
+        topologyChanges: options?.topologyChanges ?? Stream.empty,
       });
     }),
   );

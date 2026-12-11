@@ -1,4 +1,5 @@
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import { threadSearchMatchKey, type EnvironmentThreadSearchMatch } from "./state/threadSearch.ts";
 
 const COMPOSER_THREAD_RESULT_LIMIT = 5;
 
@@ -122,7 +123,14 @@ export function chatMentionWords(query: string): string[] {
  * of nothing else is asked as written.
  */
 export function chatMentionSearchQuery(query: string): string {
-  const words = chatMentionWords(query);
+  // Keep dotted identifiers such as example.dev together in message search.
+  const words = [
+    ...new Set(
+      (query.match(/[\p{L}\p{N}]+(?:[.'’][\p{L}\p{N}]+)*/gu) ?? []).flatMap((part) =>
+        part.includes(".") ? [part.toLowerCase()] : chatMentionWords(part),
+      ),
+    ),
+  ];
   return (words.length > 0 ? words.join(" ") : query.trim()).slice(
     0,
     CHAT_MENTION_QUERY_MAX_LENGTH,
@@ -284,73 +292,95 @@ export function liftNamedChats<T>(input: {
     .map((entry) => entry.result);
 }
 
-/**
- * The chats a `@[description]` most likely means, best first. Two readings are fused: the
- * server's search by meaning and keyword over what was said in each chat (`matches`, best
- * first), and how many of the description's words the chat's title and its model carry,
- * which the server's search cannot see ("the Muse Wonder one"). Chats the description names
- * (half its words or more) come first, most words first; the rest follow by meaning. Nothing to go on yet lists the chats in use
- * and the latest ones. Subagent chats are left out, as the server's search leaves them out:
- * they repeat their lead's words and outnumber the chats a person works in.
- */
+/** Combines immediate title matches with indexed messages, including chats outside the loaded lists. */
 export function rankComposerChatMentions(input: {
   shells: ReadonlyArray<ComposerThreadCandidate>;
   environmentId: EnvironmentId;
   excludeThreadId: ThreadId | null;
   query: string;
-  matches: ReadonlyArray<{ readonly threadId: ThreadId }>;
+  matches: ReadonlyArray<
+    Pick<
+      EnvironmentThreadSearchMatch,
+      | "environmentId"
+      | "threadId"
+      | "title"
+      | "literal"
+      | "matchStrength"
+      | "activityAt"
+      | "messageCreatedAt"
+    >
+  >;
+  otherEnvironmentLabel?: (environmentId: EnvironmentId) => string | null;
   workingThreadIds?: ReadonlySet<ThreadId>;
   limit?: number;
   /** How long ago a chat was last used, as the app writes it ("2h ago"). */
   age?: (updatedAt: string) => string | null | undefined;
 }): ComposerThreadItem[] {
   const words = chatMentionWords(input.query);
-  const semanticRank = new Map<ThreadId, number>();
-  for (const match of input.matches) {
-    if (!semanticRank.has(match.threadId)) semanticRank.set(match.threadId, semanticRank.size);
+  const hasQuery = input.query.trim().length > 0;
+  const keyOf = (shell: ComposerThreadCandidate) =>
+    threadSearchMatchKey({ environmentId: shell.environmentId, threadId: shell.id });
+  const matchesByKey = new Map(
+    input.matches.map((match, rank) => [threadSearchMatchKey(match), { match, rank }]),
+  );
+  const candidates = new Map(input.shells.map((shell) => [keyOf(shell), shell]));
+  for (const [key, { match }] of matchesByKey) {
+    if (match.title === undefined || candidates.has(key)) continue;
+    candidates.set(key, {
+      id: match.threadId,
+      environmentId: match.environmentId,
+      title: match.title,
+      updatedAt: match.activityAt ?? match.messageCreatedAt ?? "",
+      archivedAt: null,
+    });
   }
   const working = (shell: ComposerThreadCandidate) =>
     Number(input.workingThreadIds?.has(shell.id) ?? false);
-  const ranked = input.shells
-    .filter(
-      (shell) =>
-        shell.environmentId === input.environmentId &&
-        shell.id !== input.excludeThreadId &&
-        shell.archivedAt === null &&
-        shell.deletedAt == null &&
-        shell.lineage?.relationshipToParent !== "subagent",
-    )
-    .map((shell) => {
-      const { named, share } = chatNaming(words, {
+  const ranked = [...candidates.values()]
+    .flatMap((shell) => {
+      const local = shell.environmentId === input.environmentId;
+      const machine = local ? null : (input.otherEnvironmentLabel?.(shell.environmentId) ?? null);
+      if (
+        (local ? shell.id === input.excludeThreadId : machine === null) ||
+        (!hasQuery && shell.archivedAt !== null) ||
+        shell.deletedAt != null ||
+        shell.lineage?.relationshipToParent === "subagent"
+      )
+        return [];
+      const { named, inTitle, covered } = chatNaming(words, {
         title: shell.title,
         model: shell.modelSelection?.model,
         providerInstanceId: shell.providerInstanceId,
       });
-      const rank = semanticRank.get(shell.id) ?? UNRANKED;
-      return {
-        shell,
-        named,
-        rank,
-        // The description names this chat: its title and model carry at least half the words.
-        isNamed: share >= 0.5,
-        score: share + (rank === UNRANKED ? 0 : 0.6 / (1 + 0.25 * rank)),
-      };
+      const indexed = matchesByKey.get(keyOf(shell));
+      const keyword = (indexed?.match.matchStrength ?? 0) > 0;
+      const literal = indexed?.match.literal ?? keyword;
+      const completeName = words.length > 0 && covered === words.length;
+      if (hasQuery && !completeName && !indexed) return [];
+      return [
+        {
+          shell,
+          machine,
+          named: completeName ? named : 0,
+          rank: indexed?.rank ?? UNRANKED,
+          tier:
+            literal || (completeName && inTitle === words.length)
+              ? 2
+              : completeName || keyword
+                ? 1
+                : 0,
+        },
+      ];
     })
-    .filter((entry) => words.length === 0 || entry.score > 0)
     .sort(
       (left, right) =>
-        // Named chats first, the one more words point at ahead; the search's order only
-        // settles ties there. It ranks what was said in a chat, which is much the same
-        // across the chats of one topic, so it must not lift a chat missing a named word
-        // ("muse wonder" asked for, Muse Ember listed first) over one that has them all.
-        Number(right.isNamed) - Number(left.isNamed) ||
-        (left.isNamed
-          ? right.named - left.named || left.rank - right.rank
-          : right.score - left.score) ||
+        right.tier - left.tier ||
+        right.named - left.named ||
+        left.rank - right.rank ||
         working(right.shell) - working(left.shell) ||
         right.shell.updatedAt.localeCompare(left.shell.updatedAt),
     );
-  return ranked.slice(0, input.limit ?? CHAT_MENTION_RESULT_LIMIT).map(({ shell }) => {
+  return ranked.slice(0, input.limit ?? CHAT_MENTION_RESULT_LIMIT).map(({ shell, machine }) => {
     // Chats often share a title (the same task given to several models), so each row says
     // what it ran on and when: the two things a description picks between.
     const model = shell.modelSelection?.model
@@ -359,9 +389,10 @@ export function rankComposerChatMentions(input: {
       .pop()
       ?.trim();
     const description = [
+      machine,
       working(shell) ? "Working" : null,
       model || null,
-      input.age?.(shell.updatedAt) || null,
+      (shell.updatedAt && input.age?.(shell.updatedAt)) || null,
     ]
       .filter((part) => part !== null)
       .join(" · ");

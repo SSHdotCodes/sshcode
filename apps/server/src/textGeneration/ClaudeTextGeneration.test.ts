@@ -192,6 +192,33 @@ function withFakeClaudeEnv<A, E, R>(
 }
 
 it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
+  it.effect("writes a one-shot summary from only the digest", () =>
+    withFakeClaudeEnv(
+      {
+        output: JSON.stringify({
+          structured_output: { output: "The build finished." },
+          usage: { input_tokens: 240, output_tokens: 12 },
+        }),
+        stdinMustContain: "Now 12:14 AM ET. Finished: Build",
+        argsMustContain: "--max-turns 1 --no-session-persistence --setting-sources ",
+        argsMustNotContain: "--resume",
+        cwdMustNotBe: process.cwd(),
+      },
+      (writer) =>
+        Effect.gen(function* () {
+          const result = yield* writer.generateOverviewBriefing!({
+            cwd: process.cwd(),
+            digest: "Now 12:14 AM ET. Finished: Build",
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("claudeAgent"),
+              model: "claude-haiku-5-5",
+              options: [{ id: "effort", value: "medium" }],
+            },
+          });
+          expect(result.output).toBe("The build finished.");
+        }),
+    ),
+  );
   it.effect("forwards Claude thinking settings without passing unsupported effort", () =>
     withFakeClaudeEnv(
       {

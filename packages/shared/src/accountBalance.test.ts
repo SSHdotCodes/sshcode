@@ -112,6 +112,31 @@ describe("usageWindowsForModel", () => {
     );
   });
 
+  it("counts an older reading's windows but not a reading that failed with none", () => {
+    const windows = [weekly(63, 50), weeklyFable(100, 50)];
+    const older = account("two", windows, {
+      usageLimits: {
+        checkedAt: "2026-11-17T07:00:00.000Z",
+        windows,
+        unavailable: { reason: "probeFailed" },
+      },
+    });
+    expect(usageWindowsForModel(older, fable).map((window) => window.label)).toEqual([
+      "Weekly",
+      "Weekly · Fable",
+    ]);
+    // A full older reading still keeps new chats off the account.
+    expect(pick([account("one", [weekly(30, 50)]), older], "two")?.instanceId).toBe("one");
+    const unread = account("two", null, {
+      usageLimits: {
+        checkedAt: "2026-11-17T07:00:00.000Z",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      },
+    });
+    expect(usageWindowsForModel(unread, fable)).toEqual([]);
+  });
+
   it("keeps the limits for every model and the model's own", () => {
     const provider = account("one", [weekly(10, 50), weeklyFable(20, 50), session(5)]);
     expect(usageWindowsForModel(provider, fable).map((window) => window.label)).toEqual([

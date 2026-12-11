@@ -984,6 +984,7 @@ export const OTHER_LISTENER_ENTRIES: ReadonlyArray<RouteEntry> = [
   controlEntry("status", ["GET"], "/e2e/status"),
   controlEntry("preflight", ["GET"], "/e2e/preflight"),
   controlEntry("devices", ["GET"], "/e2e/devices"),
+  controlEntry("serverKey", ["GET"], "/e2e/server-key"),
   controlEntry("deviceRemove", ["DELETE"], "/e2e/devices/:deviceId"),
   controlEntry("enroll", ["POST"], "/e2e/enroll"),
   controlEntry("enrollKey", ["POST"], "/e2e/enroll-key"),

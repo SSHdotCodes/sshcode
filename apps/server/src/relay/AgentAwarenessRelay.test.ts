@@ -6,10 +6,13 @@ import {
   MessageId,
   NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -526,6 +529,9 @@ describe("AgentAwarenessRelay", () => {
         }),
       );
       yield* relay.publishThread(THREAD_ID);
+      assert.equal(publications.length, 1);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
       assert.equal(publications.length, 2);
       yield* TestClock.adjust("1 second");
       yield* relay.drain;
@@ -533,7 +539,7 @@ describe("AgentAwarenessRelay", () => {
       assert.equal(publications[2]?.state?.phase, "completed");
       yield* TestClock.adjust("1 minute");
       yield* relay.drain;
-      assert.equal(shellReads.length, 3);
+      assert.equal(shellReads.length, 4);
     }),
   );
 
@@ -809,46 +815,84 @@ describe("AgentAwarenessRelay", () => {
       assert.equal(publications.length, 1);
     }),
   );
-  it.effect("publishes a held completion when its background item ends, not on tool output", () =>
-    Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-      // The relay pulls the next event only after it has handled the previous one.
-      const pulls = yield* Queue.unbounded<void>();
-      const { relay, shellReads, publications } = yield* makeTestRelay({
-        readShell: (threadId) => store.getThreadShell(threadId).pipe(Effect.orDie),
-        domainEvents: Stream.fromEffectRepeat(
-          Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
-        ),
-      });
-      yield* relay.start();
+  // Feeds each event through the in-memory projection and the relay's event
+  // stream, so every publish reads the shell the server would read.
+  const startStoreRelay = Effect.fnUntraced(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const events = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+    // The relay pulls the next event only after it has handled the previous one.
+    const pulls = yield* Queue.unbounded<void>();
+    const test = yield* makeTestRelay({
+      readShell: (threadId) => store.getThreadShell(threadId).pipe(Effect.orDie),
+      domainEvents: Stream.fromEffectRepeat(
+        Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(events))),
+      ),
+    });
+    yield* test.relay.start();
+    yield* Queue.take(pulls);
+    const deliver = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
+      yield* store.apply(event);
+      yield* Queue.offer(events, event);
       yield* Queue.take(pulls);
-      const deliver = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
-        yield* store.apply(event);
-        yield* Queue.offer(events, event);
-        yield* Queue.take(pulls);
-        yield* relay.drain;
-      });
-
-      const now = yield* DateTime.now;
-      const runId = RunId.make("run:held-item");
-      const run = {
-        id: runId,
-        threadId: THREAD_ID,
-        ordinal: 1,
+      yield* test.relay.drain;
+    });
+    const now = yield* DateTime.now;
+    yield* deliver({
+      id: EventId.make("event:store-relay:thread"),
+      type: "thread.created",
+      threadId: THREAD_ID,
+      occurredAt: now,
+      payload: {
+        createdBy: "user",
+        creationSource: "web",
+        id: THREAD_ID,
+        projectId: PROJECT_ID,
+        title: "Thread",
         providerInstanceId: ProviderInstanceId.make("codex"),
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
-        providerThreadId: null,
-        userMessageId: MessageId.make("message:held-item"),
-        rootNodeId: null,
-        activeAttemptId: null,
-        status: "running" as const,
-        requestedAt: now,
-        startedAt: now,
-        completedAt: null,
-        checkpointId: null,
-        contextHandoffId: null,
-      };
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    });
+    const phases = () => test.publications.map((publication) => publication.state?.phase);
+    return { ...test, deliver, phases, now };
+  });
+
+  const storeRun = (ordinal: number, now: DateTime.Utc) => ({
+    id: RunId.make(`run:store-relay:${ordinal}`),
+    threadId: THREAD_ID,
+    ordinal,
+    providerInstanceId: ProviderInstanceId.make("codex"),
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
+    providerThreadId: null,
+    userMessageId: MessageId.make(`message:store-relay:${ordinal}`),
+    rootNodeId: null,
+    activeAttemptId: null,
+    status: "running" as const,
+    requestedAt: now,
+    startedAt: now,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  });
+
+  it.effect("publishes a held completion when its background item ends, not on tool output", () =>
+    Effect.gen(function* () {
+      const { relay, deliver, phases, shellReads, now } = yield* startStoreRelay();
+      const run = storeRun(1, now);
+      const runId = run.id;
       const item = (
         id: string,
         fields: Pick<OrchestrationV2TurnItem, "status"> &
@@ -889,35 +933,6 @@ describe("AgentAwarenessRelay", () => {
       const background = { type: "dynamic_tool" as const, toolName: "watch", input: {} };
 
       yield* deliver({
-        id: EventId.make("event:held-item:thread"),
-        type: "thread.created",
-        threadId: THREAD_ID,
-        occurredAt: now,
-        payload: {
-          createdBy: "user",
-          creationSource: "web",
-          id: THREAD_ID,
-          projectId: PROJECT_ID,
-          title: "Thread",
-          providerInstanceId: ProviderInstanceId.make("codex"),
-          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test-model" },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          activeProviderThreadId: null,
-          lineage: { rootThreadId: THREAD_ID, parentThreadId: null, relationshipToParent: null },
-          forkedFrom: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-          settledOverride: null,
-          settledAt: null,
-          lastVisitedAt: null,
-          deletedAt: null,
-        },
-      });
-      yield* deliver({
         id: EventId.make("event:held-item:run"),
         type: "run.created",
         threadId: THREAD_ID,
@@ -936,10 +951,7 @@ describe("AgentAwarenessRelay", () => {
         occurredAt: now,
         payload: { ...run, status: "completed", completedAt: now },
       });
-      assert.deepEqual(
-        publications.map((publication) => publication.state?.phase),
-        ["running"],
-      );
+      assert.deepEqual(phases(), ["running"]);
 
       // Streaming output never reaches the shell read.
       const readsBeforeOutput = shellReads.length;
@@ -963,10 +975,115 @@ describe("AgentAwarenessRelay", () => {
       yield* deliver(
         itemEvent("event:held-item:end", item("item:tool", { ...background, status: "completed" })),
       );
-      assert.deepEqual(
-        publications.map((publication) => publication.state?.phase),
-        ["running", "completed"],
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["running", "completed"]);
+    }).pipe(Effect.scoped, Effect.provide(ProjectionStore.layerMemory)),
+  );
+
+  // A background command can leave the roster before its result starts
+  // the next run. Delegated subagents
+  // race the same way through their completion delivery.
+  it.effect("keeps a chat working while a finished background command wakes it", () =>
+    Effect.gen(function* () {
+      const { relay, deliver, phases, now } = yield* startStoreRelay();
+      const roster = (
+        pendingBackgroundTasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,
+      ) =>
+        ({
+          id: EventId.make(`event:wake:roster:${pendingBackgroundTasks.length}`),
+          type: "provider-thread.updated",
+          threadId: THREAD_ID,
+          occurredAt: now,
+          payload: {
+            id: ProviderThreadId.make("provider-thread:wake"),
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            providerSessionId: null,
+            appThreadId: THREAD_ID,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            pendingBackgroundTasks,
+            contextUsage: null,
+            nativeMetadata: null,
+            goal: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        }) satisfies OrchestrationV2DomainEvent;
+      const lead = storeRun(1, now);
+      const wake = storeRun(2, now);
+
+      yield* deliver({
+        id: EventId.make("event:wake:lead"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: lead.id,
+        occurredAt: now,
+        payload: lead,
+      });
+      yield* deliver(
+        roster([
+          {
+            taskId: "bash-tests",
+            kind: "command",
+            wakesAgent: true,
+            description: "Run agy steering tests and typechecks on main",
+          },
+        ]),
       );
+      yield* deliver({
+        id: EventId.make("event:wake:lead-completed"),
+        type: "run.updated",
+        threadId: THREAD_ID,
+        runId: lead.id,
+        occurredAt: now,
+        payload: { ...lead, status: "completed", completedAt: now },
+      });
+      assert.deepEqual(phases(), ["running"]);
+
+      // The command ends; its result starts the next run moments later.
+      yield* deliver(roster([]));
+      yield* TestClock.adjust("200 millis");
+      yield* deliver({
+        id: EventId.make("event:wake:run"),
+        type: "run.created",
+        threadId: THREAD_ID,
+        runId: wake.id,
+        occurredAt: now,
+        payload: { ...wake, status: "preparing", startedAt: null },
+      });
+      yield* deliver({
+        id: EventId.make("event:wake:running"),
+        type: "run.updated",
+        threadId: THREAD_ID,
+        runId: wake.id,
+        occurredAt: now,
+        payload: wake,
+      });
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["running", "starting", "running"]);
+
+      // Done for real: nothing holds the run and nothing wakes it.
+      yield* deliver({
+        id: EventId.make("event:wake:completed"),
+        type: "run.updated",
+        threadId: THREAD_ID,
+        runId: wake.id,
+        occurredAt: now,
+        payload: { ...wake, status: "completed", completedAt: now },
+      });
+      assert.deepEqual(phases(), ["running", "starting", "running"]);
+      yield* TestClock.adjust("5 seconds");
+      yield* relay.drain;
+      assert.deepEqual(phases(), ["running", "starting", "running", "completed"]);
     }).pipe(Effect.scoped, Effect.provide(ProjectionStore.layerMemory)),
   );
 });

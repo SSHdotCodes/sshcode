@@ -127,6 +127,59 @@ it("drops JSON noise, merges tagged unions, and keeps explicit nulls, including 
   });
 });
 
+it("collapses Effect non-finite number sentinels beside number schemas while keeping literal enums", () => {
+  const tool = Tool.make("numeric", {
+    parameters: Schema.Struct({
+      timeoutMs: Schema.Number,
+      ratio: Schema.NullOr(Schema.Number),
+      sentinelOnly: Schema.Literals(["Infinity", "-Infinity", "NaN"]),
+    }),
+    success: Schema.Struct({
+      usedPercent: Schema.Number,
+      runOutInMinutes: Schema.NullOr(Schema.Number),
+    }),
+  });
+
+  expect(advertisedJsonSchema(tool)).toEqual({
+    type: "object",
+    properties: {
+      timeoutMs: { type: "number" },
+      ratio: { type: ["number", "null"] },
+      sentinelOnly: { type: "string", enum: ["Infinity", "-Infinity", "NaN"] },
+    },
+    required: ["timeoutMs", "ratio", "sentinelOnly"],
+  });
+  expect(
+    advertisedOutputSchema({
+      type: "object",
+      properties: {
+        timeoutMs: {
+          description: "Milliseconds.",
+          anyOf: [{ type: "number" }, { type: "string", enum: ["Infinity", "-Infinity", "NaN"] }],
+        },
+      },
+    }),
+  ).toEqual({
+    type: "object",
+    properties: {
+      timeoutMs: { type: "number", description: "Milliseconds." },
+    },
+  });
+  const output = advertisedOutputSchema(Tool.getJsonSchemaFromSchema(tool.successSchema));
+  expect(output).toEqual({
+    type: "object",
+    properties: {
+      usedPercent: { type: "number" },
+      runOutInMinutes: { type: ["number", "null"] },
+    },
+    required: ["usedPercent", "runOutInMinutes"],
+  });
+  const validator = new AjvJsonSchemaValidator().getValidator(output as JsonSchemaType);
+  expect(validator({ usedPercent: 42.5, runOutInMinutes: null }).valid).toBe(true);
+  expect(validator({ usedPercent: 100, runOutInMinutes: 12 }).valid).toBe(true);
+  expect(validator({ usedPercent: "NaN", runOutInMinutes: null }).valid).toBe(false);
+});
+
 it("preserves strict object boundaries when flattening an action union", () => {
   const tool = Tool.make("strict", {
     parameters: Schema.Union([

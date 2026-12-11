@@ -9,6 +9,8 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { AVAILABLE_CONNECTION_STATE } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as Introductions from "../connection/introductions.ts";
+import { E2eClient } from "../e2e/client.ts";
 import {
   GitHubRoutingPermissions,
   type GitHubRoutingPermission,
@@ -39,6 +41,11 @@ export function* enabledEnvironmentIds(
     }
   }
 }
+
+const EMPTY_INTRODUCTIONS: Introductions.IntroductionsState = Object.freeze({
+  introduced: new Set<EnvironmentIdType>(),
+  conflicts: [],
+});
 
 const EMPTY_ENVIRONMENT_CATALOG_STATE: EnvironmentCatalogState = Object.freeze({
   isReady: false,
@@ -122,6 +129,82 @@ export function createEnvironmentCatalogAtoms<R, E>(
       { initialValue: AVAILABLE_CONNECTION_STATE },
     ),
   );
+
+  const introductionsAtom = runtime.atom(
+    Stream.unwrap(
+      Effect.serviceOption(Introductions.Introductions).pipe(
+        Effect.map((service) =>
+          Option.isSome(service) ? SubscriptionRef.changes(service.value.state) : Stream.empty,
+        ),
+      ),
+    ),
+    { initialValue: EMPTY_INTRODUCTIONS },
+  );
+  /** What trusted servers introduced, and conflicts to show once each. */
+  const introductionsValueAtom = Atom.make((get) =>
+    Option.getOrElse(AsyncResult.value(get(introductionsAtom)), () => EMPTY_INTRODUCTIONS),
+  ).pipe(Atom.withLabel("environment-introductions-value"));
+  /**
+   * Whether a computer T3 Connect lists needs confirming before this device may add it
+   * (rule K, `connection/introductions.ts`). Follows saved computers and introductions.
+   */
+  const relayAdditionNeedsConfirmingResultAtom = Atom.family((environmentId: EnvironmentIdType) =>
+    runtime
+      .atom(
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+            const introductions = yield* Effect.serviceOption(Introductions.Introductions);
+            const e2e = yield* Effect.serviceOption(E2eClient);
+            return Stream.mergeAll(
+              [
+                SubscriptionRef.changes(registry.entries).pipe(Stream.map(() => undefined)),
+                SubscriptionRef.changes(registry.platformSettled).pipe(Stream.map(() => undefined)),
+                Option.isSome(introductions)
+                  ? SubscriptionRef.changes(introductions.value.state).pipe(
+                      Stream.map(() => undefined),
+                    )
+                  : Stream.empty,
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(
+              Stream.mapEffect(() =>
+                Effect.gen(function* () {
+                  return yield* Introductions.needsConfirming(
+                    e2e,
+                    yield* SubscriptionRef.get(registry.entries),
+                    environmentId,
+                    yield* SubscriptionRef.get(registry.platformSettled),
+                  );
+                }),
+              ),
+              Stream.changes,
+            );
+          }),
+        ),
+        { initialValue: false },
+      )
+      .pipe(Atom.withLabel(`environment-relay-addition:${environmentId}`)),
+  );
+  const relayAdditionNeedsConfirmingAtom = Atom.family((environmentId: EnvironmentIdType) =>
+    Atom.make((get) =>
+      Option.getOrElse(
+        AsyncResult.value(get(relayAdditionNeedsConfirmingResultAtom(environmentId))),
+        () => false,
+      ),
+    ).pipe(Atom.withLabel(`environment-relay-addition-value:${environmentId}`)),
+  );
+  const dismissIntroductionConflict = createRuntimeCommand(runtime, {
+    label: "environment-catalog:dismiss-introduction-conflict",
+    scheduler: commandScheduler,
+    concurrency: serial,
+    execute: (environmentId: EnvironmentIdType) =>
+      Effect.serviceOption(Introductions.Introductions).pipe(
+        Effect.flatMap((service) =>
+          Option.isSome(service) ? service.value.dismissConflict(environmentId) : Effect.void,
+        ),
+      ),
+  });
 
   const register = createRuntimeCommand(runtime, {
     label: "environment-catalog:register",
@@ -240,6 +323,9 @@ export function createEnvironmentCatalogAtoms<R, E>(
     networkStatusAtom,
     networkStatusValueAtom,
     stateAtom,
+    introductionsValueAtom,
+    relayAdditionNeedsConfirmingAtom,
+    dismissIntroductionConflict,
     register,
     remove,
     removeRoute,

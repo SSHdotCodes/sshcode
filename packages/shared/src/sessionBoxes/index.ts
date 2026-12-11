@@ -28,3 +28,25 @@ export {
   sessionBoxHue,
 } from "./identity.ts";
 export { SESSION_BOX_FACE_COUNTS, SESSION_BOX_FACE_PICTURES } from "./faces.ts";
+export {
+  SESSION_AURA_EFFECTS,
+  SESSION_AURA_EFFECT_NAMES,
+  defaultSessionAuraEffect,
+  isSessionAuraColor,
+  isSessionAuraEffect,
+  resolveSessionAuraEffect,
+  vividColorFromRgba,
+  vividColorFromSvgText,
+  type SessionAuraEffect,
+} from "./aura.ts";
+export {
+  auraBolts,
+  auraCrackles,
+  auraGlyphColumns,
+  auraLook,
+  auraRandom,
+  auraSparks,
+  type AuraBolt,
+  type AuraLook,
+  type AuraSpark,
+} from "./auraShapes.ts";

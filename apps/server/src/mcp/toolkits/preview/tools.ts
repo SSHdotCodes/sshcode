@@ -1,6 +1,5 @@
 import {
   OrchestratorMcpFailure,
-  ToolActivityIcon,
   PreviewAutomationActInput,
   PreviewAutomationDialogInput,
   PreviewAutomationError,
@@ -41,13 +40,13 @@ const dependencies = [
 /** What a browser action fails with, including the access gate's refusal. */
 const PreviewToolFailure = Schema.Union([PreviewAutomationError, OrchestratorMcpFailure]);
 
-const presentationFields = { toolIcon: Schema.optional(ToolActivityIcon) };
+const pageUrlFields = { url: Schema.optional(Schema.String) };
 
 // What an action changed on an observed tab (see BrowserObservations). Kept
 // loose here: its full shape would be advertised to every agent session.
 const PreviewActPageChange = Schema.Record(Schema.String, Schema.Unknown);
 
-const actFields = { ...presentationFields, page: Schema.optional(PreviewActPageChange) };
+const actFields = { page: Schema.optional(PreviewActPageChange) };
 
 const PreviewActResult = Schema.Struct(actFields).annotate({
   description: "The preview action completed successfully.",
@@ -129,7 +128,7 @@ const PreviewResizeTool = safeBrowserTool(
     description:
       "Resize a tab with {mode:'fill'}, {mode:'freeform',width:1024,height:768}, or {mode:'preset',preset:'iphone-12-pro',orientation:'portrait'}. Changes layout with the desktop user agent.",
     parameters: PreviewAutomationResizeInput,
-    success: Schema.Struct({ ...PreviewAutomationResizeResult.fields, ...presentationFields }),
+    success: Schema.Struct({ ...PreviewAutomationResizeResult.fields, ...pageUrlFields }),
     failure: PreviewToolFailure,
     dependencies,
   })
@@ -143,7 +142,7 @@ const PreviewSetAppearanceTool = safeBrowserTool(
     parameters: PreviewAutomationSetColorSchemeInput,
     success: Schema.Struct({
       ...PreviewAutomationSetColorSchemeResult.fields,
-      ...presentationFields,
+      ...pageUrlFields,
     }),
     failure: PreviewToolFailure,
     dependencies,
@@ -198,7 +197,7 @@ const PreviewActTool = browserTool(
  * null valid instead of failing only for non-object expressions.
  */
 export const PreviewEvaluateResult = Schema.Struct({
-  ...presentationFields,
+  ...pageUrlFields,
   value: Schema.Unknown.annotate({
     description: "The JSON-serializable value the expression produced, or null.",
   }),
@@ -220,7 +219,7 @@ const PreviewWaitForTool = readonlyBrowserTool(
     description:
       "Wait for preview tab conditions. Matches all supplied locator, selector, text, and URL checks on tabId or your current tab.",
     parameters: PreviewAutomationWaitForInput,
-    success: Schema.Struct({ ...presentationFields, notice: Schema.optional(Schema.String) }),
+    success: Schema.Struct({ ...pageUrlFields, notice: Schema.optional(Schema.String) }),
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Wait for preview page condition"),
@@ -230,7 +229,7 @@ const PreviewRecordingStartTool = safeBrowserTool(
   Tool.make("preview_recording_start", {
     description: "Start recording a collaborative browser tab (tabId or current tab).",
     parameters: PreviewAutomationTabTargetInput,
-    success: Schema.Struct({ ...PreviewAutomationRecordingStatus.fields, ...presentationFields }),
+    success: Schema.Struct({ ...PreviewAutomationRecordingStatus.fields, ...pageUrlFields }),
     failure: PreviewToolFailure,
     dependencies,
   }).annotate(Tool.Title, "Start browser recording"),
@@ -241,7 +240,7 @@ const PreviewRecordingStopTool = safeBrowserTool(
     description:
       "Stop recording a preview tab and save it locally. Transfers the compressed recording (up to 50 MiB) and returns its path.",
     parameters: PreviewAutomationTabTargetInput,
-    success: Schema.Struct({ ...PreviewAutomationRecordingArtifact.fields, ...presentationFields }),
+    success: Schema.Struct({ ...PreviewAutomationRecordingArtifact.fields, ...pageUrlFields }),
     failure: PreviewToolFailure,
     dependencies: [...dependencies, FileSystem.FileSystem, ServerConfig.ServerConfig],
   }).annotate(Tool.Title, "Stop browser recording"),

@@ -1,3 +1,4 @@
+import { DraftConflict } from "../../components/DraftConflict";
 import { useModelMentionCatalog } from "./use-model-mention-catalog";
 import { useChatBackdropEnabled } from "./useNewChatDashboard";
 import { isWorkflowThread } from "../workflows/workflowVisibility";
@@ -38,12 +39,14 @@ import {
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
+  type ProviderInstanceId,
   type ProviderInteractionMode,
   type RuntimeMode,
   type ServerConfig as T3ServerConfig,
   type SharedSkillsList,
   type UsageLimitsReport,
 } from "@t3tools/contracts";
+import { isClaudeUltrathinkPrompt } from "@t3tools/shared/model";
 import {
   collectProviderUsageLimits,
   hasProviderUsageLimits,
@@ -969,6 +972,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const settingsRouteSession = useMemo<ExistingThreadSettingsRouteSession>(
     () => ({
       ownerId: settingsOwnerId,
+      turnRunning: props.activeThreadBusy,
       environmentId: props.environmentId,
       projectId: props.selectedThread.projectId,
       providerInstanceId: currentModelSelection.instanceId,
@@ -1010,6 +1014,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       currentModelSelection,
       currentModelOption?.providerDriver,
       props.reportedModelSelection,
+      props.activeThreadBusy,
       props.onChangeDraftMessage,
       currentRuntimeMode,
       props.onUpdateModelSelection,
@@ -1035,6 +1040,52 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     settingsRouteSession,
     settingsSheetPresentation.open,
   ]);
+
+  const { onPickDraftMedia, onUpdateModelSelection, serverConfig: composerServerConfig } = props;
+  const threadProjectId = props.selectedThread.projectId;
+  const currentModelId = currentModelSelection?.model;
+  const currentModelOptions = currentModelSelection?.options;
+  const handleOpenSchedule = useCallback(() => {
+    void Promise.resolve(inputRef.current?.flushPendingInput()).finally(() =>
+      setScheduleOpen(true),
+    );
+  }, [inputRef]);
+  const handlePickCamera = useCallback(() => onPickDraftMedia("camera"), [onPickDraftMedia]);
+  const currentModelIconUrl = currentModelOption?.providerIconUrl;
+  const currentModelDriver = currentModelOption?.providerDriver;
+  const renderModelIcon = useCallback(
+    (size: number) => (
+      <ProviderIcon iconUrl={currentModelIconUrl} provider={currentModelDriver} size={size} />
+    ),
+    [currentModelDriver, currentModelIconUrl],
+  );
+  const handlePlanTipSelect = useCallback(
+    (instanceId: ProviderInstanceId, model: string) => {
+      const option = buildModelOptions(
+        composerServerConfig,
+        null,
+        instanceId,
+        threadProjectId,
+      ).find((candidate) => candidate.selection.model === model);
+      // Only the account changes: the chat keeps its effort and speed.
+      if (option) {
+        onUpdateModelSelection(
+          withRememberedModelOptions(
+            option.selection,
+            model === currentModelId ? (currentModelOptions ?? []) : undefined,
+          ),
+        );
+      }
+    },
+    [
+      composerServerConfig,
+      currentModelId,
+      currentModelOptions,
+      onUpdateModelSelection,
+      threadProjectId,
+    ],
+  );
+  const modelPromptHint = isClaudeUltrathinkPrompt(draftMessage) ? "ultrathink" : undefined;
 
   useEffect(() => {
     if (settingsSheetPresentation.isActive) {
@@ -1109,6 +1160,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
           {terminalHandoff.status?.phase === "in-terminal" && (
             <Pressable
               accessibilityRole="button"
+              className="px-2 py-1 active:opacity-60"
+              hitSlop={{ top: 10, bottom: 10, left: 6, right: 6 }}
               disabled={!terminalHandoff.allowed}
               onPress={terminalHandoff.bringBack}
             >
@@ -1202,27 +1255,10 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
               !props.canOperateThread ||
               props.connectionState !== "connected"
             }
-            onSelect={(instanceId, model) => {
-              const option = buildModelOptions(
-                props.serverConfig,
-                null,
-                instanceId,
-                props.selectedThread.projectId,
-              ).find((candidate) => candidate.selection.model === model);
-              // Only the account changes: the chat keeps its effort and speed.
-              if (option) {
-                props.onUpdateModelSelection(
-                  withRememberedModelOptions(
-                    option.selection,
-                    model === currentModelSelection?.model
-                      ? (currentModelSelection.options ?? [])
-                      : undefined,
-                  ),
-                );
-              }
-            }}
+            onSelect={handlePlanTipSelect}
           />
         ) : null}
+        <DraftConflict draftKey={composerDraftKey} />
         <ComposerSurface
           style={
             isExpanded
@@ -1250,17 +1286,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             {!isExpanded ? (
               <ComposerAttachmentButton
                 disabled={isSubmissionLocked}
-                onScheduleMessage={() => {
-                  void Promise.resolve(inputRef.current?.flushPendingInput()).finally(() =>
-                    setScheduleOpen(true),
-                  );
-                }}
+                onScheduleMessage={handleOpenSchedule}
                 scheduleUnavailableReason={scheduledMessageUnavailableReason(props.serverConfig)}
                 supportsFiles={Boolean(
                   props.serverConfig?.environment.capabilities.fileAttachments,
                 )}
                 onPickMedia={props.onPickDraftMedia}
-                onPickCamera={() => props.onPickDraftMedia("camera")}
+                onPickCamera={handlePickCamera}
                 onPickFiles={props.onPickDraftFiles}
                 onOpenAgents={onOpenAgents}
               />
@@ -1527,12 +1559,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 ) : (
                   <View className="min-w-0 flex-1 flex-row items-center justify-between ios:gap-1">
                     <ComposerAttachmentButton
+                      accessibilityHidden={!isToolbarVisible}
                       disabled={isSubmissionLocked}
-                      onScheduleMessage={() => {
-                        void Promise.resolve(inputRef.current?.flushPendingInput()).finally(() =>
-                          setScheduleOpen(true),
-                        );
-                      }}
+                      onScheduleMessage={handleOpenSchedule}
                       scheduleUnavailableReason={scheduledMessageUnavailableReason(
                         props.serverConfig,
                       )}
@@ -1540,7 +1569,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                         props.serverConfig?.environment.capabilities.fileAttachments,
                       )}
                       onPickMedia={props.onPickDraftMedia}
-                      onPickCamera={() => props.onPickDraftMedia("camera")}
+                      onPickCamera={handlePickCamera}
                       onPickFiles={props.onPickDraftFiles}
                       onOpenAgents={onOpenAgents}
                     />
@@ -1551,17 +1580,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                         reportedSelection={props.reportedModelSelection}
                         onAcpSpeedChange={settingsRouteSession.onUpdateOptionSelections}
                         emphasized
-                        renderIcon={(size) => (
-                          <ProviderIcon
-                            iconUrl={currentModelOption?.providerIconUrl}
-                            provider={currentModelOption?.providerDriver}
-                            size={size}
-                          />
-                        )}
+                        renderIcon={renderModelIcon}
                         label={modelLabel}
                         shortName={currentModelOption?.shortName}
                         instanceLabel={acpInstanceName}
-                        prompt={draftMessage}
+                        prompt={modelPromptHint}
                         maxWidth="100%"
                         onPress={openSettings}
                       />

@@ -9,8 +9,8 @@ import {
   type ThreadJumpKeybindingCommand,
 } from "@t3tools/contracts";
 import {
+  createKeybindingShortcutMatcher,
   isMacPlatform,
-  matchesKeybindingShortcut,
   matchesKeybindingShortcutModifiers,
   normalizeEventKey,
   resolveEventKeys,
@@ -39,6 +39,13 @@ export interface ShortcutMatchContext {
 interface ShortcutMatchOptions {
   platform?: string;
   context?: Partial<ShortcutMatchContext>;
+}
+
+export interface ShortcutResolveOptions extends ShortcutMatchOptions {
+  /** Context that is costly to read; only read once a shortcut matches the key. */
+  readContext?: () => Partial<ShortcutMatchContext>;
+  /** The commands the caller handles; when no binding for the key is one, context is never read. */
+  matchCommand?: (command: KeybindingCommand) => boolean;
 }
 
 interface ResolvedShortcutLabelOptions extends ShortcutMatchOptions {
@@ -111,14 +118,34 @@ export function effectiveShortcutsForCommand(
   command: KeybindingCommand,
   options?: ShortcutMatchOptions,
 ): KeybindingShortcut[] {
+  // Only bindings for the same key at or after the command's first rule can claim or shadow it.
+  let singleKey: string | null = null;
+  let boundKeys: Set<string> | null = null;
+  let firstCommandIndex = -1;
+  for (let index = 0; index < keybindings.length; index += 1) {
+    const binding = keybindings[index];
+    if (!binding || binding.command !== command) continue;
+    if (firstCommandIndex === -1) firstCommandIndex = index;
+    const key = binding.shortcut.key;
+    if (singleKey === null) {
+      singleKey = key;
+    } else if (singleKey !== key) {
+      boundKeys ??= new Set([singleKey]);
+      boundKeys.add(key);
+    }
+  }
+  if (singleKey === null) return [];
+
   const platform = resolvePlatform(options);
   const context = resolveContext(options);
   const claimedShortcuts = new Set<string>();
   const effective: KeybindingShortcut[] = [];
 
-  for (let index = keybindings.length - 1; index >= 0; index -= 1) {
+  for (let index = keybindings.length - 1; index >= firstCommandIndex; index -= 1) {
     const binding = keybindings[index];
     if (!binding) continue;
+    const key = binding.shortcut.key;
+    if (boundKeys === null ? key !== singleKey : !boundKeys.has(key)) continue;
     if (!matchesWhenClause(binding.whenAst, context)) continue;
 
     const conflictKey = shortcutConflictKey(binding.shortcut, platform);
@@ -147,24 +174,82 @@ function matchesCommandShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
   command: KeybindingCommand,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
-  return resolveShortcutCommand(event, keybindings, options) === command;
+  return (
+    resolveShortcutCommand(event, keybindings, {
+      ...options,
+      matchCommand: (candidate) => candidate === command,
+    }) === command
+  );
+}
+
+const bindingIndexesByKeyCache = new WeakMap<
+  ResolvedKeybindingsConfig,
+  ReadonlyMap<string, readonly number[]>
+>();
+
+function bindingIndexesByKey(
+  keybindings: ResolvedKeybindingsConfig,
+): ReadonlyMap<string, readonly number[]> {
+  let indexesByKey = bindingIndexesByKeyCache.get(keybindings);
+  if (indexesByKey) return indexesByKey;
+  const built = new Map<string, number[]>();
+  keybindings.forEach((binding, index) => {
+    const indexes = built.get(binding.shortcut.key);
+    if (indexes) indexes.push(index);
+    else built.set(binding.shortcut.key, [index]);
+  });
+  indexesByKey = built;
+  bindingIndexesByKeyCache.set(keybindings, indexesByKey);
+  return indexesByKey;
 }
 
 export function resolveShortcutCommand(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): KeybindingCommand | null {
-  const platform = resolvePlatform(options);
-  const context = resolveContext(options);
+  const { keys, matches: matchesEvent } = createKeybindingShortcutMatcher(
+    event,
+    resolvePlatform(options),
+  );
+  const indexesByKey = bindingIndexesByKey(keybindings);
+  const candidates: number[] = [];
+  for (const key of keys) {
+    const indexes = indexesByKey.get(key);
+    if (indexes) candidates.push(...indexes);
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((left, right) => right - left);
+  const matchCommand = options?.matchCommand;
+  if (
+    matchCommand &&
+    !candidates.some((index) => {
+      const binding = keybindings[index];
+      return (
+        binding !== undefined && matchCommand(binding.command) && matchesEvent(binding.shortcut)
+      );
+    })
+  ) {
+    return null;
+  }
+  // Most keydowns match no shortcut, so the when-clause context is only built once one does.
+  let context: ShortcutMatchContext | undefined;
+  const readContext = () => {
+    if (context) return context;
+    const extraContext = options?.readContext?.();
+    context = resolveContext(
+      extraContext ? { ...options, context: { ...options?.context, ...extraContext } } : options,
+    );
+    return context;
+  };
 
-  for (let index = keybindings.length - 1; index >= 0; index -= 1) {
+  for (const index of candidates) {
     const binding = keybindings[index];
     if (!binding) continue;
-    if (!matchesWhenClause(binding.whenAst, context)) continue;
-    if (!matchesKeybindingShortcut(event, binding.shortcut, platform)) continue;
+    if (!matchesEvent(binding.shortcut)) continue;
+    if (!matchesWhenClause(binding.whenAst, readContext())) continue;
     return binding.command;
   }
   return null;
@@ -175,7 +260,7 @@ export function resolveChatShortcutCommand(
   event: ShortcutEventLike,
   primaryKeybindings: ResolvedKeybindingsConfig,
   activeKeybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): KeybindingCommand | null {
   const primaryCommand = resolveShortcutCommand(event, primaryKeybindings, options);
   if (primaryCommand !== null && projectScriptIdFromCommand(primaryCommand) === null) {
@@ -299,7 +384,7 @@ export function modelPickerJumpIndexFromCommand(command: string): number | null 
 export function isTerminalToggleShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "terminal.toggle", options);
 }
@@ -307,7 +392,7 @@ export function isTerminalToggleShortcut(
 export function isTerminalSplitShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "terminal.split", options);
 }
@@ -315,7 +400,7 @@ export function isTerminalSplitShortcut(
 export function isTerminalSplitVerticalShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "terminal.splitVertical", options);
 }
@@ -323,7 +408,7 @@ export function isTerminalSplitVerticalShortcut(
 export function isTerminalNewShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "terminal.new", options);
 }
@@ -331,7 +416,7 @@ export function isTerminalNewShortcut(
 export function isTerminalCloseShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "terminal.close", options);
 }
@@ -339,7 +424,7 @@ export function isTerminalCloseShortcut(
 export function isDiffToggleShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return matchesCommandShortcut(event, keybindings, "diff.toggle", options);
 }
@@ -347,7 +432,7 @@ export function isDiffToggleShortcut(
 export function isOpenFavoriteEditorShortcut(
   event: ShortcutEventLike,
   keybindings: ResolvedKeybindingsConfig,
-  options?: ShortcutMatchOptions,
+  options?: ShortcutResolveOptions,
 ): boolean {
   return (
     event.repeat !== true &&

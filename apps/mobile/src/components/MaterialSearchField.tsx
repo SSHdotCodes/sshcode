@@ -11,6 +11,7 @@ export function MaterialSearchField({
   placeholder,
   value,
   onChangeText,
+  onSubmitEditing,
 }: {
   readonly inputRef: RefObject<TextInputInstance | null>;
   readonly accessibilityLabel: string;
@@ -18,6 +19,7 @@ export function MaterialSearchField({
   readonly placeholder: string;
   readonly value: string;
   readonly onChangeText: (value: string) => void;
+  readonly onSubmitEditing?: (value: string) => void;
 }) {
   const { scale, mediumIconSize } = useAndroidControlSizing();
   return (
@@ -50,6 +52,9 @@ export function MaterialSearchField({
         style={{ paddingVertical: 7 * scale }}
         value={value}
         onChangeText={onChangeText}
+        onSubmitEditing={
+          onSubmitEditing ? (event) => onSubmitEditing(event.nativeEvent.text) : undefined
+        }
       />
       {value.length > 0 ? (
         <Pressable

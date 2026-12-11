@@ -133,6 +133,7 @@ export function reduceCommandPaletteUiState(
 
 export interface CommandPaletteThreadContentMatch {
   readonly about?: boolean;
+  readonly literal?: boolean;
   readonly matchStrength?: number;
   readonly activityAt?: string;
   readonly messageCreatedAt?: string | null;
@@ -613,6 +614,7 @@ export function filterCommandPaletteGroups(input: {
         rank: number;
         fuzzyScore: number;
         about: boolean;
+        literal: boolean;
         matchStrength: number;
         activityAt: string | null;
       }> = [];
@@ -644,6 +646,10 @@ export function filterCommandPaletteGroups(input: {
           rank: contentMatch ? Math.max(literalRank, 800) : fuzzyScore === null ? literalRank : 950,
           fuzzyScore: fuzzyScore ?? 0,
           about,
+          literal:
+            isThreadGroup &&
+            ((contentMatch && item.threadContentMatch?.literal === true) ||
+              matchesContext(item.searchTerms[0] ?? "")),
           matchStrength:
             (contentMatch ? item.threadContentMatch?.matchStrength : undefined) ??
             (titleStrength && about ? 1 + titleStrength(item.searchTerms[0] ?? "") : 0),

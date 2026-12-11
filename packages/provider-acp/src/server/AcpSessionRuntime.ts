@@ -36,6 +36,11 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import {
+  linuxProcStatFields,
+  makeLinuxCommandStdin,
+  type LinuxCommandStdin,
+} from "./linuxCommandStdin.ts";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
   collectSessionConfigOptionValues,
@@ -99,6 +104,7 @@ export interface AcpSpawnInput {
 }
 
 export interface AcpSessionRuntimeOptions {
+  readonly acceptsUnadvertisedHttpMcp?: boolean;
   readonly spawn: AcpSpawnInput;
   readonly cwd: string;
   readonly resumeSessionId?: string;
@@ -114,6 +120,7 @@ export interface AcpSessionRuntimeOptions {
   readonly initializeMeta?: EffectAcpSchema.InitializeRequest["_meta"];
   readonly ownDetachedProcessGroup?: boolean;
   readonly ownDescendantProcessGroups?: boolean;
+  readonly watchLinuxCommandStdin?: boolean;
   readonly processGroupPlatform?: NodeJS.Platform;
   readonly processGroupTerminationGrace?: Duration.Input;
   readonly windowsProcessTreeTerminator?: (
@@ -601,13 +608,7 @@ export function signalLinuxCgroupRootTerm(input: {
 
 function readLinuxProcessIdentity(pid: number): AcpPosixProcessIdentity | undefined {
   try {
-    const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
-    const commandEnd = stat.lastIndexOf(")");
-    if (commandEnd < 0) return undefined;
-    const fields = stat
-      .slice(commandEnd + 2)
-      .trim()
-      .split(/\s+/);
+    const fields = linuxProcStatFields(NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8"));
     // After comm: state, ppid, pgrp, session, … starttime (field 22 / index 19).
     const state = fields[0];
     const ppid = Number(fields[1]);
@@ -683,6 +684,32 @@ function makeLinuxProcessTreeController(): AcpPosixProcessTreeController {
       }),
     signalProcess: (pid, signal) => process.kill(pid, signal),
   };
+}
+
+/** Read a bounded live subtree, validating the same PID/starttime identities as the ledger. */
+function readLinuxOwnedSubtree(
+  controller: AcpPosixProcessTreeController,
+  root: AcpPosixProcessIdentity,
+  lease: AcpLinuxCgroupLease | undefined,
+): ReadonlyArray<AcpPosixProcessIdentity> {
+  const pending = [root];
+  const verified: AcpPosixProcessIdentity[] = [];
+  for (let index = 0; index < pending.length; index += 1) {
+    if (pending.length > 128) return [];
+    const candidate = pending[index]!;
+    try {
+      const current = controller.identity(candidate.pid);
+      if (current === undefined || !samePosixProcessIdentity(candidate, current)) continue;
+      if (lease !== undefined && !lease.contains(current.pid)) continue;
+      verified.push(current);
+      pending.push(
+        ...controller.childrenOf(current.pid).filter((child) => child.ppid === current.pid),
+      );
+    } catch {
+      // A descendant can exit before its cgroup or children are read.
+    }
+  }
+  return verified;
 }
 
 export function observePosixOwnershipLedger(input: {
@@ -1323,6 +1350,7 @@ export class AcpSessionRuntime extends Context.Service<
       | "process-ledger-reduced-guarantee"
       | "process-group"
       | "none";
+    readonly commandStdin?: LinuxCommandStdin;
     /** Terminates the opt-in detached ACP process group and all inherited work. */
     readonly terminateProcessGroup?: Effect.Effect<void, AcpProcessGroupTerminationError>;
     /**
@@ -1712,29 +1740,36 @@ export const make = (
           })
         : undefined;
     if (posixController !== undefined) {
-      const observeOwnership = () =>
-        observePosixOwnershipLedger({
-          childQueues: posixOwnershipChildQueues,
-          controller: posixController,
-          frontier: posixOwnershipFrontier,
-          ledger: posixOwnershipLedger,
-          root: posixOwnershipRoot,
-          rootPid: Number(child.pid),
-        });
-      yield* Effect.try({
-        try: observeOwnership,
-        catch: (cause) =>
-          new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
-      });
-      yield* observePosixOwnershipLedgerContinuously({
+      const ownership = {
         childQueues: posixOwnershipChildQueues,
         controller: posixController,
         frontier: posixOwnershipFrontier,
         ledger: posixOwnershipLedger,
         root: posixOwnershipRoot,
         rootPid: Number(child.pid),
-      }).pipe(Effect.forkIn(runtimeScope));
+      };
+      yield* Effect.try({
+        try: () => observePosixOwnershipLedger(ownership),
+        catch: (cause) =>
+          new EffectAcpErrors.AcpSpawnError({ command: options.spawn.command, cause }),
+      });
+      yield* observePosixOwnershipLedgerContinuously(ownership).pipe(Effect.forkIn(runtimeScope));
     }
+
+    const commandStdin =
+      options.watchLinuxCommandStdin === true && (yield* HostProcess.Platform) === "linux"
+        ? yield* Effect.gen(function* () {
+            const controller = posixController ?? makeLinuxProcessTreeController();
+            const root = posixOwnershipRoot.value ?? controller.identity(Number(child.pid));
+            if (root === undefined) return;
+            return makeLinuxCommandStdin({
+              platform: "linux",
+              arch: yield* HostProcess.Architecture,
+              root: () => root,
+              owned: () => readLinuxOwnedSubtree(controller, root, linuxCgroupLease),
+            });
+          })
+        : undefined;
 
     const signalOwnedProcessGroup = (signal: NodeJS.Signals) =>
       Effect.try({
@@ -2333,7 +2368,12 @@ export const make = (
         initializeResult.agentCapabilities?.mcpCapabilities?.acp === true && acpServers.length > 0
           ? acpServers
           : (activationOptions?.mcpServers ?? options.mcpServers ?? []);
-      return options.mapMcpServers?.(servers, initializeResult) ?? servers;
+      const supported =
+        options.acceptsUnadvertisedHttpMcp ||
+        initializeResult.agentCapabilities?.mcpCapabilities?.http === true
+          ? servers
+          : servers.filter((server) => !("type" in server) || server.type !== "http");
+      return options.mapMcpServers?.(supported, initializeResult) ?? supported;
     };
 
     const createSession = (
@@ -2619,6 +2659,7 @@ export const make = (
     });
 
     return {
+      ...(commandStdin === undefined ? {} : { commandStdin }),
       processContainment:
         linuxCgroupLease !== undefined
           ? "cgroup-v2"

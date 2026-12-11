@@ -7,6 +7,16 @@ export * from "./githubRoutingPermissions.ts";
 export * as Connection from "./layer.ts";
 export * from "./model.ts";
 export * as ConnectionOnboarding from "./onboarding.ts";
+export * as Introductions from "./introductions.ts";
+// Flat so consumers' inferred command types can name it.
+export {
+  type IntroductionConflict,
+  introductionConflictMessage,
+  introductionConflictTitle,
+  type IntroductionsState,
+  RELAY_NEEDS_CONFIRMING,
+  RelayAdditionRefusedError,
+} from "./introductions.ts";
 export * from "./presentation.ts";
 export * as ProfileStore from "./profileStore.ts";
 export * from "./routes.ts";

@@ -1933,14 +1933,16 @@ export default function GitActionsControl({
                 {changesSummary.insertions || changesSummary.deletions ? (
                   <>
                     {changesSummary.insertions ? (
-                      <span className="text-success">{changesSummary.insertions}</span>
+                      <span className="text-success-foreground">{changesSummary.insertions}</span>
                     ) : null}
                     {changesSummary.deletions ? (
                       <span className="text-destructive">{changesSummary.deletions}</span>
                     ) : null}
                   </>
                 ) : (
-                  <span className="font-sans text-xs text-muted-foreground/70">None</span>
+                  <span className="font-sans text-xs text-muted-foreground dark:text-muted-foreground/70">
+                    None
+                  </span>
                 )}
               </span>
             ) : null}

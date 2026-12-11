@@ -621,7 +621,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
     }),
   );
 
-  it.effect("keeps title word matches above newer mentions through hybrid search", () =>
+  it.effect("streams full title and message matches before qualifying meaning-only chats", () =>
     Effect.gen(function* () {
       const search = yield* ThreadSearch.ThreadSearch;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -647,7 +647,7 @@ it.layer(layerTest)("ThreadSearch", (it) => {
           minute: 1006,
           text: "The next item is Black Hole",
         },
-        { id: "wanted", title: "Find the Prompt for Bhbench", minute: 1005 },
+        { id: "wanted", title: "Find Black Hole Prompt for Bhbench", minute: 1005 },
         { id: "build", title: "Build a Black Hole Simulation", minute: 1004 },
       ];
       for (const { id, title, minute, text, archivedAt } of chats) {
@@ -675,13 +675,9 @@ it.layer(layerTest)("ThreadSearch", (it) => {
       const titles = chats.map(({ title }) => title);
       assert.deepEqual(
         frames.map(({ matches }) => matches.map(({ title }) => title)),
-        [
-          [titles[3], titles[4]],
-          [titles[3], titles[4], titles[0]],
-          [titles[3], titles[4], titles[0], titles[1], titles[2]],
-        ],
+        [[titles[3]], [titles[3], titles[0]], [titles[3], titles[0], titles[1], titles[2]]],
       );
-      assert.equal(frames[2]?.matches[2]?.snippet, "Let's get started");
+      assert.equal(frames[2]?.matches[1]?.snippet, "We can find the black-hole prompt later");
     }).pipe(
       Effect.provideService(FetchHttpClient.Fetch, async (_url, init) => {
         const { input } = JSON.parse(await new Response(init?.body).text()) as { input: string[] };

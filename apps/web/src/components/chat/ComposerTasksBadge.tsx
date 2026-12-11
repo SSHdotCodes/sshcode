@@ -87,7 +87,9 @@ function TaskSummary({
       </ComposerBanner.Content>
       <ComposerBanner.Actions>
         <ComposerBanner.Count
-          className={progress.completedSteps >= progress.totalSteps ? "text-success" : undefined}
+          className={
+            progress.completedSteps >= progress.totalSteps ? "text-success-foreground" : undefined
+          }
           data-composer-task-progress="true"
         >
           {progress.completedSteps}/{progress.totalSteps}

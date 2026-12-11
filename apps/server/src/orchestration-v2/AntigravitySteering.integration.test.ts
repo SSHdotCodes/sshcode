@@ -1,5 +1,13 @@
 import { assert, it } from "@effect/vitest";
-import { ANTIGRAVITY_DEFAULT_MODEL, type ProviderReplayEntry } from "@t3tools/contracts";
+import {
+  ANTIGRAVITY_DEFAULT_MODEL,
+  CommandId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+  type OrchestrationV2Command,
+  type ProviderReplayEntry,
+} from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Effect from "effect/Effect";
@@ -225,4 +233,171 @@ it.effect.each(
       );
       if (!native) assert.equal(projection.attempts[1]?.reason, "steering_restart");
     }).pipe(Effect.scoped),
+);
+
+// agy refuses a prompt sent while its running prompt waits for a permission answer.
+it.effect("queues a monitor notice agy refused while an approval was pending", () =>
+  Effect.gen(function* () {
+    const name = "antigravity-refused-monitor-steer";
+    const cwd = yield* checkpointWorkspace(name);
+    const threadId = ThreadId.make(`thread:${name}`);
+    const modelSelection = { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL };
+    const edit = {
+      toolCallId: "edit",
+      kind: "edit",
+      title: "Edit script.py",
+      status: "pending",
+      locations: [{ path: "/other-workspace/script.py" }],
+    };
+    const transcript = yield* harness.decodeTranscript({
+      provider: driver,
+      protocol: "acp.ndjson-jsonrpc",
+      version: "1",
+      scenario: name,
+      entries: [
+        request("initialize"),
+        reply("initialize", {
+          protocolVersion: 1,
+          agentInfo: { name: "agy", version: "1.5.13" },
+          agentCapabilities: { loadSession: false },
+          authMethods: [],
+        }),
+        request("session/new"),
+        reply("session/new", {
+          sessionId: "antigravity-session",
+          modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Ask" }] },
+        }),
+        request("session/prompt"),
+        update({ sessionUpdate: "tool_call", ...edit }),
+        {
+          type: "emit_inbound",
+          frame: {
+            kind: "request",
+            method: "session/request_permission",
+            params: {
+              sessionId: "antigravity-session",
+              toolCall: edit,
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+            },
+          },
+        },
+        // The monitor notice steers in while the approval waits.
+        request("session/prompt"),
+        {
+          type: "emit_inbound",
+          frame: {
+            kind: "response",
+            method: "session/prompt",
+            error: {
+              code: -32603,
+              message:
+                "Can't add this prompt to session antigravity-session: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+            },
+          },
+        },
+        {
+          type: "expect_outbound",
+          frame: { kind: "response", method: "session/request_permission", result: "<any>" },
+        },
+        update({ sessionUpdate: "tool_call_update", toolCallId: "edit", status: "completed" }),
+        chunk("Edited the script."),
+        reply("session/prompt", { stopReason: "end_turn" }),
+        // The notice runs once, as the next turn.
+        request("session/prompt"),
+        chunk("Noted the stopped monitor."),
+        reply("session/prompt", { stopReason: "end_turn" }),
+      ],
+    });
+    const firstRunId = (yield* IdAllocator.IdAllocatorV2).derive.run({ threadId, ordinal: 1 });
+    const command = (key: string) => CommandId.make(`command:${name}:${key}`);
+    const notice = MessageId.make(`message:monitor:${name}`);
+    const commands: ReadonlyArray<OrchestrationV2Command> = [
+      {
+        type: "thread.create",
+        commandId: command("create"),
+        threadId,
+        projectId: ProjectId.make(`project:${name}`),
+        title: name,
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      },
+      {
+        type: "message.dispatch",
+        commandId: command("first"),
+        threadId,
+        messageId: MessageId.make(`message:${name}:first`),
+        text: "Fix script.py in the other workspace.",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      },
+      {
+        type: "message.dispatch",
+        commandId: command("monitor"),
+        threadId,
+        messageId: notice,
+        text: "Deploy watcher: exited with code 0",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "completed",
+          summary: "Deploy watcher: exited with code 0",
+        },
+      },
+    ];
+    const [create, first, monitor] = commands;
+    const result = yield* runOrchestratorV2ProviderReplayScenario(
+      {
+        name,
+        transcript,
+        commands,
+        steps: [
+          { type: "dispatch", command: create! },
+          { type: "dispatch", command: first!, await: false, key: "first" },
+          { type: "await_run_steerable", threadId, runId: firstRunId },
+          { type: "dispatch", command: monitor! },
+          {
+            type: "respond_to_next_runtime_request",
+            threadId,
+            commandId: command("approve"),
+            decision: "accept",
+          },
+          { type: "await", key: "first" },
+          { type: "await_thread_idle", threadId },
+        ],
+        projectionThreadIds: [threadId],
+        runtimePolicyOverride: { cwd },
+      },
+      harness,
+    ).pipe(provideDeterministicTestRuntime);
+    const projection = result.projections.get(threadId)!;
+    assert.deepEqual(
+      projection.runs.map((run) => run.status),
+      ["completed", "completed"],
+    );
+    assert.equal(projection.runs[1]?.userMessageId, notice);
+    assert.isUndefined(projection.providerTurns[0]?.steeringUnavailable);
+    assert.deepEqual(
+      projection.runtimeRequests.map((request) => request.status),
+      ["resolved"],
+    );
+    assert.lengthOf(
+      projection.messages.filter((message) => message.id === notice),
+      1,
+    );
+    assert.isFalse(projection.turnItems.some((item) => item.status === "failed"));
+  }).pipe(Effect.scoped, Effect.provide(IdAllocator.layer)),
 );

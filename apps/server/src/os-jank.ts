@@ -1,3 +1,5 @@
+import * as Clock from "effect/Clock";
+import * as Semaphore from "effect/Semaphore";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   listLoginShellCandidates,
@@ -6,6 +8,10 @@ import {
   readPathFromLaunchctl,
   resolveWindowsEnvironment,
 } from "@t3tools/shared/shell";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -116,3 +122,68 @@ export const resolveBaseDir = Effect.fn(function* (raw: string | undefined) {
   }
   return resolve(yield* expandHomePath(raw.trim()));
 });
+
+/** Desktop processes can start before the user's shell exports exist. Never log shell output. */
+const readLoginShellEnvironment = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  if (platform !== "darwin" && platform !== "linux") return {};
+  const [shell] = listLoginShellCandidates(platform, (yield* HostProcess.Environment).SHELL);
+  if (!shell) return {};
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const output = yield* Effect.gen(function* () {
+    const child = yield* spawner.spawn(
+      ChildProcess.make(
+        shell,
+        ["-ilc", "printf '\\000SSHC_ENV\\000'; /usr/bin/env -0 && printf '\\000SSHC_END\\000'"],
+        {
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "ignore",
+          forceKillAfter: "1 second",
+        },
+      ),
+    );
+    const [text, code] = yield* Effect.all(
+      [Stream.mkString(Stream.decodeText(child.stdout)), child.exitCode],
+      { concurrency: 2 },
+    );
+    return code === 0 ? text : "";
+  }).pipe(Effect.scoped, Effect.timeout("5 seconds"), Effect.option);
+  const marker = "\0SSHC_ENV\0";
+  const text = Option.getOrElse(output, () => "");
+  const start = text.indexOf(marker);
+  const end = text.lastIndexOf("\0SSHC_END\0");
+  if (start === -1 || end < start + marker.length) return {};
+  return Object.fromEntries(
+    text
+      .slice(start + marker.length, end)
+      .split("\0")
+      .flatMap((entry) => {
+        const equals = entry.indexOf("=");
+        return equals > 0 ? [[entry.slice(0, equals), entry.slice(equals + 1)]] : [];
+      }),
+  );
+});
+
+export const LOGIN_SHELL_CACHE_PERIOD_MS = 10 * 60_000;
+export const makeLoginShellEnvironmentCache = Effect.fn(function* <R>(
+  read: Effect.Effect<Readonly<Record<string, string>>, never, R>,
+) {
+  const lock = yield* Semaphore.make(1);
+  let cached: { values: Readonly<Record<string, string>>; at: number } | undefined;
+  return (names: readonly string[]) =>
+    lock.withPermits(1)(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (
+          !cached ||
+          (now - cached.at >= LOGIN_SHELL_CACHE_PERIOD_MS &&
+            names.some((name) => !Object.hasOwn(cached!.values, name)))
+        ) {
+          cached = { values: yield* read, at: now };
+        }
+        return cached.values;
+      }),
+    );
+});
+export const loginShellEnvironmentCache = makeLoginShellEnvironmentCache(readLoginShellEnvironment);

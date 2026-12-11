@@ -1,5 +1,5 @@
 import { useEnvironmentDisplayLabel } from "../../state/environment-labels";
-import { hasSavedBearerRoute } from "@t3tools/client-runtime/connection";
+import { hasSavedBearerRoute, RELAY_NEEDS_CONFIRMING } from "@t3tools/client-runtime/connection";
 import { environmentPresentations } from "../../state/presentation";
 import { AppActivityIndicator } from "../../components/AppActivityIndicator";
 import { ConnectionTraceId } from "./ConnectionTraceId";
@@ -14,9 +14,10 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useCallback, useState } from "react";
-import { Pressable, type TextLayoutEvent, View } from "react-native";
+import { Alert, Pressable, type TextLayoutEvent, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
+import { environmentCatalog } from "../../connection/catalog";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { ThemedSwitch } from "../../components/ThemedSwitch";
 import { cn } from "../../lib/cn";
@@ -260,6 +261,12 @@ function CloudEnvironmentRow(props: {
   readonly onToggleError: () => void;
 }) {
   const label = useEnvironmentDisplayLabel(props.environment.environment.environmentId);
+  // Rule K: with another computer saved, this one is added only with a key this phone holds.
+  const needsConfirming = useAtomValue(
+    environmentCatalog.relayAdditionNeedsConfirmingAtom(
+      props.environment.environment.environmentId,
+    ),
+  );
   const presentation = availableCloudEnvironmentPresentation({
     isStatusPending: props.environment.availability === "checking",
     status: props.environment.status,
@@ -281,13 +288,17 @@ function CloudEnvironmentRow(props: {
           : { environment: props.environment.status.descriptor },
       )}
       onValueChange={(enabled) => {
-        if (enabled) {
-          props.onConnect();
-        }
+        if (!enabled) return;
+        if (needsConfirming) Alert.alert(RELAY_NEEDS_CONFIRMING.phone);
+        else props.onConnect();
       }}
       onToggleError={props.onToggleError}
       disabled={presentation.connectionState === "unsupported"}
-      statusText={presentation.statusText}
+      statusText={
+        needsConfirming && presentation.connectionState !== "unsupported"
+          ? "Needs confirming"
+          : presentation.statusText
+      }
       value={false}
     />
   );

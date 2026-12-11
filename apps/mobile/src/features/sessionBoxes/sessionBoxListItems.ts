@@ -13,6 +13,7 @@ import {
   threadListV2ListItemsAreEqual,
   type ThreadListV2ListItem,
   type ThreadListV2SearchListItem,
+  type ThreadListV2SectionListItem,
 } from "../threads/threadListV2";
 
 export interface SessionBoxEntry {
@@ -92,6 +93,7 @@ export type HomeListItem =
   | DiscordHeading
   | ThreadListV2ListItem
   | ThreadListV2SearchListItem
+  | ThreadListV2SectionListItem
   | SessionBoxHeadingItem
   | SessionBoxRowItem;
 

@@ -187,6 +187,45 @@ it("keeps semantic matches whose snippets do not contain the query", () => {
   ).toEqual([]);
 });
 
+it("ranks archived message hits above workspace and meaning matches in chat results", () => {
+  const base = { kind: "action" as const, searchTerms: [], icon: null, run: async () => {} };
+  const query = "blur";
+  const groups = filterCommandPaletteGroups({
+    activeGroups: [],
+    query,
+    isInSubmenu: false,
+    projectSearchItems: [],
+    threadSearchItems: [
+      { ...base, value: "workspace", title: "Recent work", searchAboutTerms: ["blur"] },
+      {
+        ...base,
+        value: "meaning",
+        title: "Image effects",
+        threadContentMatch: {
+          source: "assistant",
+          snippet: "Mask details",
+          query,
+          matchStrength: 0,
+        },
+      },
+      {
+        ...base,
+        value: "message",
+        title: "Build Prompt Based Image Redaction App",
+        threadContentMatch: {
+          source: "assistant",
+          snippet: "Published at blur.example.dev",
+          query,
+          archived: true,
+          literal: true,
+          matchStrength: 1,
+        },
+      },
+    ],
+  });
+  expect(groups[0]?.items.map((item) => item.value)).toEqual(["message", "workspace", "meaning"]);
+});
+
 describe("linked pull request thread navigation", () => {
   it("keeps archived relations searchable and routes them through the PR environment", async () => {
     const environmentId = EnvironmentId.make("remote");
@@ -562,7 +601,7 @@ describe("buildThreadActionItems", () => {
     expect(items[1]?.activityAt).toBe("2026-03-20T00:00:00.000Z");
   });
 
-  it("ranks title and project matches by activity", () => {
+  it("ranks literal title matches ahead of newer project matches", () => {
     const threadItems = buildThreadActionItems({
       threads: [
         makeThread({
@@ -594,8 +633,8 @@ describe("buildThreadActionItems", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0]?.value).toBe("threads-search");
     expect(groups[0]?.items.map((item) => item.value)).toEqual([
-      "thread:thread-context-match",
       "thread:thread-title-match",
+      "thread:thread-context-match",
     ]);
   });
 
@@ -630,12 +669,13 @@ describe("buildThreadActionItems", () => {
         thread.id === ThreadId.make("recent-title")
           ? {
               about: true,
+              literal: true,
               source: "user",
               snippet: "Review https://example.test/convex",
               query: "convex",
             }
           : thread.id === ThreadId.make("recent-content")
-            ? { source: "user", snippet: "Please check Convex", query: "convex" }
+            ? { literal: true, source: "user", snippet: "Please check Convex", query: "convex" }
             : undefined,
       runThread: async () => undefined,
     });

@@ -50,8 +50,11 @@ export function releaseSendInFlight(ref: SendInFlightRef, claim: SendInFlight): 
 export function sendInFlightBlocks(
   send: SendInFlight | null,
   connection: SendConnection | null,
+  nowMs: number = Date.now(),
 ): boolean {
   if (send === null) return false;
+  // A send whose step never settled must not lock the chat until the window reloads.
+  if (nowMs > send.deadlineMs + SEND_STUCK_GRACE_MS) return false;
   if (send.generation === null || connection === null) return true;
   return connection.phase !== "connected" || connection.generation === send.generation;
 }
@@ -62,6 +65,24 @@ export function sendInFlightBlocks(
  */
 export const SEND_AFTER_RECONNECT_GRACE_MS = 65_000;
 export const SEND_DEADLINE_MS = 180_000;
+/** Past its deadline plus this margin, nothing about a send can still hold the composer. */
+export const SEND_STUCK_GRACE_MS = 30_000;
+
+/**
+ * A local dispatch the server never confirmed, that no send still owns, and that is older than
+ * any send could take. In a chat whose run never ends, only the server confirming that exact
+ * message clears the dispatch, so one send that stalled before reaching the server would
+ * otherwise refuse every later send until a reload.
+ */
+export function localDispatchIsAbandoned(
+  startedAt: string | null,
+  sendBlocks: boolean,
+  nowMs: number = Date.now(),
+): boolean {
+  if (startedAt === null || sendBlocks) return false;
+  const started = Date.parse(startedAt);
+  return Number.isFinite(started) && nowMs - started > SEND_DEADLINE_MS + SEND_STUCK_GRACE_MS;
+}
 
 /**
  * A send shares one deadline across its steps, even if no session ever connects. A replacement
@@ -116,6 +137,24 @@ export function settleWithinSession<A>(
     step.then(finish, (defect: unknown) => finish(AsyncResult.failure(Cause.die(defect))));
     unsubscribe = input.subscribe(check);
     check();
+  });
+}
+
+/** A step before a send claims its chat, failing with `SendTimeoutError` if it outlasts `timeoutMs`. */
+export function settleWithin<A>(
+  step: Promise<AtomCommandResult<A, unknown>>,
+  timeoutMs: number,
+): Promise<AtomCommandResult<A, unknown>> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(
+      () => resolve(AsyncResult.failure(Cause.fail(new SendTimeoutError()))),
+      timeoutMs,
+    );
+    const finish = (result: AtomCommandResult<A, unknown>) => {
+      clearTimeout(timer);
+      resolve(result);
+    };
+    step.then(finish, (defect: unknown) => finish(AsyncResult.failure(Cause.die(defect))));
   });
 }
 

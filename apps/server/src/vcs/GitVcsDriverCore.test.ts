@@ -3771,12 +3771,14 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
-    it.effect("uses parallel checkout without skipping filters or hooks", () =>
+    it.effect("uses the platform checkout default without skipping filters or hooks", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTmpDir();
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
+        const hostPlatform = yield* HostProcess.Platform;
+        const defaultWorkers = hostPlatform === "darwin" ? "2" : "0";
         const driver = yield* GitVcsDriver.GitVcsDriver;
         yield* git(cwd, ["config", "filter.test.smudge", "sed s/original/filtered/g"]);
         yield* writeTextFile(cwd, ".gitattributes", "asset.txt filter=test\n");
@@ -3800,7 +3802,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         });
 
         assert.notInclude(yield* git(cwd, ["worktree", "list", "--porcelain"]), "locked");
-        assert.equal(yield* fs.readFileString(path.join(worktreePath, "checkout-workers")), "0\n");
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, "checkout-workers")),
+          `${defaultWorkers}\n`,
+        );
         assert.equal(yield* fs.readFileString(path.join(worktreePath, "asset.txt")), "filtered\n");
         assert.equal(
           yield* git(worktreePath, ["rev-parse", "HEAD"]),
@@ -3812,7 +3817,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         );
         for (const [configured, expected] of [
           ["1", "1"],
-          ["", "0"],
+          ["", defaultWorkers],
         ] as const) {
           yield* git(cwd, ["config", "checkout.workers", configured]);
           const configuredPath = path.join(yield* makeTmpDir("git-worktrees-"), "configured");
@@ -4461,7 +4466,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
     );
   });
 
-  describe("remote operations", () => {
+  describe("remote selection and lookup", () => {
     it.effect("selects a primary remote in one Git call and reports an empty remote list", () =>
       Effect.gen(function* () {
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -5294,3 +5299,91 @@ it.effect.each(["on a branch", "detached", "unborn"] as const)(
       }),
     ).pipe(Effect.provide(layerTest)),
 );
+
+it.layer(layerTest)("GitVcsDriver status index refresh", (it) => {
+  it.effect("saves stale index stats and leaves byte-identical refreshes alone", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* writeTextFile(cwd, "tracked.txt", "same content\n");
+      yield* git(cwd, ["add", "tracked.txt"]);
+      yield* git(cwd, ["commit", "-m", "add tracked file"]);
+      yield* fileSystem.utimes(path.join(cwd, "tracked.txt"), 1_000_000_000, 1_000_000_000);
+      assert.include(yield* git(cwd, ["diff-files", "--name-only"]), "tracked.txt");
+
+      yield* driver.statusDetailsLocal(cwd);
+
+      assert.strictEqual(yield* git(cwd, ["diff-files", "--name-only"]), "");
+      const indexPath = path.join(cwd, ".git", "index");
+      // Git rewrites an index with racily clean entries even if the refreshed bytes match.
+      yield* fileSystem.utimes(indexPath, 1_000_000_000, 1_000_000_000);
+      const before = NodeFS.statSync(indexPath, { bigint: true });
+      yield* driver.statusDetailsLocal(cwd);
+      const after = NodeFS.statSync(indexPath, { bigint: true });
+      assert.strictEqual(after.mtimeNs, before.mtimeNs);
+      assert.strictEqual(after.ino, before.ino);
+      assert.deepStrictEqual(
+        (yield* fileSystem.readDirectory(path.join(cwd, ".git"))).filter((name) =>
+          name.startsWith("index."),
+        ),
+        [],
+      );
+    }),
+  );
+
+  it.effect("keeps the real index's shared index when it saves an index refresh", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      yield* writeTextFile(cwd, "tracked.txt", "same content\n");
+      yield* git(cwd, ["add", "tracked.txt"]);
+      yield* git(cwd, ["commit", "-m", "add tracked file"]);
+      yield* git(cwd, ["config", "core.splitIndex", "true"]);
+      yield* git(cwd, ["config", "splitIndex.sharedIndexExpire", "now"]);
+      yield* git(cwd, ["config", "splitIndex.maxPercentChange", "0"]);
+      yield* git(cwd, ["update-index", "--split-index"]);
+      const sharedIndexes = Effect.map(fileSystem.readDirectory(path.join(cwd, ".git")), (names) =>
+        names.filter((name) => name.startsWith("sharedindex.")),
+      );
+      const before = yield* sharedIndexes;
+      for (const name of ["README.md", "tracked.txt"]) {
+        yield* fileSystem.utimes(path.join(cwd, name), 1_000_000_000, 1_000_000_000);
+      }
+
+      yield* driver.statusDetailsLocal(cwd);
+
+      const after = yield* sharedIndexes;
+      for (const name of before) assert.include(after, name);
+    }),
+  );
+
+  it.effect("keeps the untracked cache when it saves an index refresh", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      yield* initRepoWithCommit(cwd);
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const indexPath = path.join(cwd, ".git", "index");
+      yield* writeTextFile(cwd, "tracked.txt", "same content\n");
+      yield* git(cwd, ["add", "tracked.txt"]);
+      yield* git(cwd, ["commit", "-m", "add tracked file"]);
+      yield* git(cwd, ["config", "core.untrackedCache", "true"]);
+      yield* writeTextFile(cwd, "untracked.txt", "new\n");
+      yield* git(cwd, ["status"], { GIT_OPTIONAL_LOCKS: "1" });
+      yield* fileSystem.utimes(path.join(cwd, "tracked.txt"), 1_000_000_000, 1_000_000_000);
+      assert.include(Buffer.from(yield* fileSystem.readFile(indexPath)).toString("latin1"), "UNTR");
+
+      yield* driver.statusDetailsLocal(cwd);
+
+      assert.strictEqual(yield* git(cwd, ["diff-files", "--name-only"]), "");
+      assert.include(Buffer.from(yield* fileSystem.readFile(indexPath)).toString("latin1"), "UNTR");
+    }),
+  );
+});

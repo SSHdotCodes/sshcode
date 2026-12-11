@@ -263,7 +263,7 @@ const SMOKE = { name: "new-chat-smoke-mobile", width: 110, height: 240, densitie
 const smokeCloudRamp = mosaicAlphaRamp(SMOKE_MIXES);
 const smokeCoreRamp = mosaicAlphaRamp([1]);
 const SMOKE_TINT_TOP = SMOKE_MIXES.length * MOSAIC_STEPS;
-{
+const smokeLayers = (() => {
   const shades = smokeMosaic(SMOKE.width, SMOKE.height);
   const cloud = new Uint8Array(shades.length);
   const core = new Uint8Array(shades.length);
@@ -272,18 +272,97 @@ const SMOKE_TINT_TOP = SMOKE_MIXES.length * MOSAIC_STEPS;
     cloud[index] = smokeCloudRamp[Math.min(shade, SMOKE_TINT_TOP)]!;
     core[index] = shade > SMOKE_TINT_TOP ? smokeCoreRamp[shade - SMOKE_TINT_TOP]! : 0;
   }
-  for (const [layer, alpha] of [
+  return [
     ["cloud", cloud],
     ["core", core],
-  ] as const) {
-    for (const density of SMOKE.densities) {
-      const suffix = density === 1 ? "" : `@${density}x`;
-      NodeFS.writeFileSync(
-        new URL(`${SMOKE.name}-${layer}${suffix}.png`, directory),
-        encode(alpha, SMOKE.width, SMOKE.height, density),
-      );
+  ] as const;
+})();
+for (const [layer, alpha] of smokeLayers) {
+  for (const density of SMOKE.densities) {
+    const suffix = density === 1 ? "" : `@${density}x`;
+    NodeFS.writeFileSync(
+      new URL(`${SMOKE.name}-${layer}${suffix}.png`, directory),
+      encode(alpha, SMOKE.width, SMOKE.height, density),
+    );
+  }
+}
+
+/**
+ * The smoke as UIKit shows it under a header: blurred until the tiles melt into one wash. A
+ * side strip beside the header (the folded Duo's bar) draws it so the header's band runs edge
+ * to edge. The phone can't blur these gray+alpha masks itself (React Native's blur crashed on
+ * them), so the blur is baked in here. Nothing in it is sharp, so one pixel per point is
+ * plenty; the phone stretches it.
+ */
+const SMOKE_BLUR_RADIUS = 6;
+const SMOKE_BLUR_PASSES = 3;
+for (const [layer, alpha] of smokeLayers) {
+  const width = SMOKE.width * MOSAIC_CELL;
+  const height = SMOKE.height * MOSAIC_CELL;
+  const gap = mosaicGapPixels(1);
+  let pixels: Float32Array = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    if (y % MOSAIC_CELL >= MOSAIC_CELL - gap) continue;
+    for (let x = 0; x < width; x++) {
+      if (x % MOSAIC_CELL >= MOSAIC_CELL - gap) continue;
+      pixels[y * width + x] =
+        alpha[((y / MOSAIC_CELL) | 0) * SMOKE.width + ((x / MOSAIC_CELL) | 0)]!;
     }
   }
+  // Three box passes each way approximate a Gaussian; edges repeat their last pixel.
+  for (let pass = 0; pass < SMOKE_BLUR_PASSES; pass++) {
+    pixels = boxBlur(pixels, width, height, SMOKE_BLUR_RADIUS, 1, width);
+    pixels = boxBlur(pixels, height, width, SMOKE_BLUR_RADIUS, width, 1);
+  }
+  const raw = Buffer.alloc((width * 2 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 2 + 1);
+    for (let x = 0; x < width; x++) {
+      raw[row + 1 + x * 2] = 255;
+      raw[row + 2 + x * 2] = Math.round(pixels[y * width + x]!);
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 4;
+  NodeFS.writeFileSync(
+    new URL(`${SMOKE.name}-${layer}-blur.png`, directory),
+    Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      chunk("IHDR", header),
+      chunk("IDAT", NodeZlib.deflateSync(raw, { level: 9 })),
+      chunk("IEND", Buffer.alloc(0)),
+    ]),
+  );
+}
+
+/**
+ * One box-blur pass along lines of `length` samples `step` apart, `lines` of them `lineStep`
+ * apart. Samples past either end repeat the end sample.
+ */
+function boxBlur(
+  input: Float32Array,
+  length: number,
+  lines: number,
+  radius: number,
+  step: number,
+  lineStep: number,
+): Float32Array {
+  const output = new Float32Array(input.length);
+  const span = radius * 2 + 1;
+  for (let line = 0; line < lines; line++) {
+    const base = line * lineStep;
+    const at = (index: number) => input[base + Math.min(length - 1, Math.max(0, index)) * step]!;
+    let sum = 0;
+    for (let index = -radius; index <= radius; index++) sum += at(index);
+    for (let index = 0; index < length; index++) {
+      output[base + index * step] = sum / span;
+      sum += at(index + radius + 1) - at(index - radius);
+    }
+  }
+  return output;
 }
 
 /**

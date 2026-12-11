@@ -21,7 +21,12 @@ import { useAppearancePreferences } from "../settings/appearance/AppearancePrefe
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { AppText as Text, AppTextInput, type AppTextInputProps } from "../../components/AppText";
 import { FrostedCutout } from "../../components/FrostedCutout";
-import { buildPairingUrl, parsePairingUrl, readScannedPairingQr } from "./pairing";
+import {
+  buildPairingUrl,
+  parsePairingUrl,
+  readPastedAddress,
+  readScannedPairingQr,
+} from "./pairing";
 import {
   setPendingConnectionError,
   useRemoteConnections,
@@ -30,6 +35,21 @@ import { SymbolView } from "../../components/AppSymbol";
 import { hasCloudPublicConfig } from "../cloud/publicConfig";
 import { CloudEnvironmentRows } from "./CloudEnvironmentRows";
 import { splitEnvironmentSections } from "./environmentSections";
+
+/**
+ * The form's fields from a pairing link. A link with a damaged key leaves them empty and says
+ * why: filled without the key, they would pair trusting whoever answers first.
+ */
+function readPairingFields(pairingUrl: string): ReturnType<typeof parsePairingUrl> {
+  try {
+    return parsePairingUrl(pairingUrl);
+  } catch (error) {
+    setPendingConnectionError(
+      error instanceof Error ? error.message : "This pairing link is damaged.",
+    );
+    return { host: "", code: "" };
+  }
+}
 
 type ConnectionsNewRouteParams = {
   readonly mode?: string;
@@ -61,6 +81,8 @@ export function ConnectionsNewRouteScreen({
   const insets = useSafeAreaInsets();
   const [hostInput, setHostInput] = useState("");
   const [codeInput, setCodeInput] = useState("");
+  // The Mac's server key from the scanned link the fields came from; a hand edit drops it.
+  const [serverKey, setServerKey] = useState<string | undefined>(undefined);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const screenFocused = useIsFocused();
@@ -74,9 +96,10 @@ export function ConnectionsNewRouteScreen({
   const connectDisabled = isSubmitting || hostInput.trim().length === 0;
 
   useEffect(() => {
-    const { host, code } = parsePairingUrl(connectionPairingUrl);
-    setHostInput(host);
-    setCodeInput(code);
+    const parsed = readPairingFields(connectionPairingUrl);
+    setHostInput(parsed.host);
+    setCodeInput(parsed.code);
+    setServerKey(parsed.serverKey);
   }, [connectionPairingUrl]);
 
   useEffect(() => {
@@ -84,9 +107,10 @@ export function ConnectionsNewRouteScreen({
       return;
     }
 
-    const { host, code } = parsePairingUrl(routePairingUrl);
-    setHostInput(host);
-    setCodeInput(code);
+    const parsed = readPairingFields(routePairingUrl);
+    setHostInput(parsed.host);
+    setCodeInput(parsed.code);
+    setServerKey(parsed.serverKey);
   }, [routePairingUrl]);
 
   useEffect(() => {
@@ -95,13 +119,25 @@ export function ConnectionsNewRouteScreen({
     }
   }, [pairingConnectionError]);
 
+  // A pasted pairing link fills both fields and keeps its key, as a scan does. One whose key
+  // is damaged stays as typed, says so, and is refused if submitted.
   const handleHostChange = useCallback((value: string) => {
-    setHostInput(value);
-    setPendingConnectionError(null);
+    let pasted: ReturnType<typeof readPastedAddress> = null;
+    let damaged: string | null = null;
+    try {
+      pasted = readPastedAddress(value);
+    } catch (error) {
+      damaged = error instanceof Error ? error.message : "This pairing link is damaged.";
+    }
+    setHostInput(pasted?.host ?? value);
+    if (pasted) setCodeInput(pasted.code);
+    setServerKey(pasted?.serverKey);
+    setPendingConnectionError(damaged);
   }, []);
 
   const handleCodeChange = useCallback((value: string) => {
     setCodeInput(value);
+    setServerKey(undefined);
     setPendingConnectionError(null);
   }, []);
 
@@ -139,9 +175,10 @@ export function ConnectionsNewRouteScreen({
       setScannerLocked(true);
 
       try {
-        const { pairingUrl, host, code } = readScannedPairingQr(data);
+        const { pairingUrl, host, code, serverKey: scannedKey } = readScannedPairingQr(data);
         setHostInput(host);
         setCodeInput(code);
+        setServerKey(scannedKey);
         onChangeConnectionPairingUrl(pairingUrl);
         setScanComplete(true);
         setScannerLocked(false);
@@ -192,8 +229,8 @@ export function ConnectionsNewRouteScreen({
   );
 
   const handleSubmit = useCallback(async () => {
-    await connectAndClose(buildPairingUrl(hostInput, codeInput), false);
-  }, [codeInput, connectAndClose, hostInput]);
+    await connectAndClose(buildPairingUrl(hostInput, codeInput, serverKey), false);
+  }, [codeInput, connectAndClose, hostInput, serverKey]);
 
   useEffect(() => {
     if (!shouldAutoConnect || attemptedAutoConnectRef.current === routePairingUrl) {

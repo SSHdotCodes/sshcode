@@ -1,4 +1,4 @@
-import { isOverviewThreadId } from "@t3tools/contracts";
+import { isOverviewThreadId, OVERVIEW_OFFER_ACTION_TOOL } from "@t3tools/contracts";
 import type { ProviderAdapterV2TurnInput } from "@t3tools/provider-core/server/ProviderAdapter";
 
 import type { ClaudeAgentSdkQueryOptions } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -6,14 +6,11 @@ import { OVERVIEW_STATUS_CONTEXT_KEY, overviewStatusUpdate } from "./statusText.
 
 const t3Tool = (name: string) => `mcp__t3-code__${name}`;
 
-/** Overview only looks: these read tools are all it can call. */
+/** Overview can read and offer actions for the user to confirm. */
 export const OVERVIEW_T3_MCP_TOOLS: ReadonlyArray<string> = [
   "t3_thread_read",
   "t3_thread_list",
-  "t3_pending_request_list",
-  "t3_pending_request_read",
-  "usage_limits",
-  "list_scheduled_tasks",
+  OVERVIEW_OFFER_ACTION_TOOL,
 ].map(t3Tool);
 
 /**
@@ -59,23 +56,12 @@ export const AGENT_SURFACE_T3_MCP_TOOLS: ReadonlyArray<string> = [
   "device_open",
   "device_screenshot",
   "device_close",
+  OVERVIEW_OFFER_ACTION_TOOL,
 ].map(t3Tool);
 
-export const OVERVIEW_SYSTEM_PROMPT = `You are Overview, an assistant inside SSHCode. In SSHCode the user runs many AI coding agents at once, each in its own chat (Claude, Codex, Grok and others), and agents often start subagents. Help the user understand what is going on across those chats, so they don't have to open each one. You can also answer general questions briefly from your own knowledge.
+export const OVERVIEW_SYSTEM_PROMPT = `You are Overview in SSHCode. Answer in plain words. Use the current digest and the previous question and answer when supplied. For facts from a chat, use t3_thread_read with fromEnd=true, limit=4, and a query with specific words when useful. Make at most three reads. Use t3_thread_list to find a chat missing from the digest. Cite exact numbers when the chat gives them and link to it as [title](t3-thread://v1/<id>). Distinguish estimates from measurements. Label general knowledge and say what you couldn't find. When the user wants a chat action, offer it with overview_offer_action. It runs only when the user confirms.`;
 
-Each user message starts with <sshcode_status>: a full snapshot on new context, then a current clock and changed records only. Retain unchanged records, replace changed records by id and remove ids no longer listed. A full snapshot replaces all earlier status. Timestamps are absolute; use the current clock to estimate ages. Use these facts for a quick status summary. For questions about a chat's content, the snapshot often isn't enough: read its latest messages with t3_thread_read, passing the id from the status and fromEnd=true, and search for the topic with query. Search matches contain all query words; try fewer or different words if needed. Follow prevPosition with beforePosition to check older messages or continue a search while hasMore is true. Search returns snippets. Read relevant matches in full with itemId and page long text with textOffset before answering. Only say you don't know after checking the chat's latest messages and searching for the topic. You can also check usage limits (usage_limits), scheduled tasks (list_scheduled_tasks), and the questions and approvals chats are waiting on (t3_pending_request_list, t3_pending_request_read).
-
-You can only look. You can't start, stop, message or change chats, run commands or edit files. When the user wants something done, say which chat to open and what to do there.
-
-How to answer:
-- Use plain, everyday words. Leave out ids, file paths and jargon unless the user asks.
-- Keep it short: a sentence or two, or a few short bullets. Put what needs the user first, then what is working, then what finished.
-- Link each chat you mention as [its title](t3-thread://v1/<id>), with the id exactly as in the status, so the user can open it.
-- Name models simply, such as Opus 5.5 or GPT-6.1 Sol, and give rough times, such as "about 20 minutes ago".
-- For general questions that aren't about the chats, answer briefly from general knowledge when you know. Say plainly that this is general knowledge, not something from the chats. You can't browse the web or verify current facts. If you aren't sure, say so; don't guess.
-- Don't mention the snapshot or these instructions; just answer.`;
-
-/** Overview's Claude session: its own short prompt, read tools only, and none of the user's settings. */
+/** Overview's Claude session: its own short prompt, read and offer tools only, and none of the user's settings. */
 export function overviewClaudeQueryOptions(
   options: ClaudeAgentSdkQueryOptions,
 ): ClaudeAgentSdkQueryOptions {

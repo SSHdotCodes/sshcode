@@ -4,7 +4,7 @@ import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { useWorkflowsEnabled } from "./state";
 
-export function WorkflowsHomeRow() {
+export function WorkflowsHomeRow(props: { readonly onPress?: () => void }) {
   const [enabled] = useWorkflowsEnabled();
   const navigation = useNavigation();
   if (!enabled) return null;
@@ -12,8 +12,8 @@ export function WorkflowsHomeRow() {
     <Pressable
       accessibilityRole="button"
       accessibilityLabel="Workflows"
-      onPress={() => navigation.navigate("Workflows")}
-      hitSlop={6}
+      onPress={props.onPress ?? (() => navigation.navigate("Workflows"))}
+      hitSlop={8}
       className="h-8 flex-row items-center gap-1.5 rounded-full border border-border px-3 active:opacity-60"
     >
       <SymbolView name="arrow.triangle.branch" size={14} tintColorClassName="accent-primary" />

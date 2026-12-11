@@ -48,6 +48,8 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     turnCompleted: Schema.optional(Schema.Boolean),
     queueFollowUp: Schema.optional(Schema.Boolean),
     steeringDeclined: Schema.optionalKey(Schema.Literal(true)),
+    /** The turn refused this steer only, so it stays steerable. */
+    steerRefused: Schema.optionalKey(Schema.Literal(true)),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
@@ -468,7 +470,12 @@ export const layer: Layer.Layer<
                     providerTurnId: input.providerTurnId,
                     turnCompleted: turnStatus === "completed",
                     queueFollowUp: unsupported || turnEndedIncomplete,
-                    ...(unsupported && turnStatus === "running" ? { steeringDeclined: true } : {}),
+                    ...(unsupported && turnStatus === "running"
+                      ? {
+                          steeringDeclined: true,
+                          ...(cause.refused === true ? { steerRefused: true } : {}),
+                        }
+                      : {}),
                     cause,
                   });
                 }),

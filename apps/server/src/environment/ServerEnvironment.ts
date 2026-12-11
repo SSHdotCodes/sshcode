@@ -8,6 +8,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -23,7 +24,6 @@ import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { serverKeepsHostAwake } from "../background/KeepAwake.ts";
-import { systemdListenFd } from "../socketActivation.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -193,8 +193,14 @@ export const make = Effect.gen(function* () {
   const hostArchitecture = yield* HostProcess.Architecture;
   const environmentId = yield* identity.getEnvironmentId;
   const cwdBaseName = path.basename(serverConfig.cwd).trim();
-  const label = yield* resolveServerEnvironmentLabel({ cwdBaseName });
-  const machine = yield* detectServerEnvironmentMachineKind();
+  // Host label and machine probes spawn OS commands; run them concurrently with startup and join on descriptor reads.
+  const hostMetadataFiber = yield* Effect.all(
+    {
+      label: resolveServerEnvironmentLabel({ cwdBaseName }),
+      machine: detectServerEnvironmentMachineKind(),
+    },
+    { concurrency: "unbounded" },
+  ).pipe(Effect.forkScoped);
   const launcher = yield* resolveServiceLauncherMode();
   const serverSelfUpdate = resolveServerSelfUpdateCapability({
     desktopManaged: serverConfig.mode === "desktop",
@@ -208,14 +214,8 @@ export const make = Effect.gen(function* () {
   const desktopAppUpdate =
     serverSelfUpdate === "desktop-managed" && serverConfig.desktopTelemetryControlFd !== undefined;
 
-  const descriptor: ExecutionEnvironmentDescriptor = {
+  const baseDescriptor: Omit<ExecutionEnvironmentDescriptor, "label" | "platform"> = {
     environmentId,
-    label,
-    platform: {
-      os: platformOs(hostPlatform),
-      arch: platformArch(hostArchitecture),
-      ...(machine === null ? {} : { machine }),
-    },
     serverVersion: packageJson.version,
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     capabilities: {
@@ -286,21 +286,27 @@ export const make = Effect.gen(function* () {
     // The publish opt-in and relay link change at runtime (`sshcode connect
     // publish`, the client settings toggle), so the capability is read per
     // descriptor request rather than baked in at startup.
-    getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
-      // Optional publishing metadata must not stall discovery and local startup.
-      // A late answer leaves the capability out: clients read only an explicit
-      // false as "not publishing".
-      Effect.timeoutOption("250 millis"),
-      Effect.map(
-        Option.match({
-          onNone: () => descriptor,
-          onSome: (agentActivityPublishing) => ({
-            ...descriptor,
-            capabilities: { ...descriptor.capabilities, agentActivityPublishing },
-          }),
-        }),
-      ),
-    ),
+    getDescriptor: Effect.gen(function* () {
+      const [{ label, machine }, publishing] = yield* Effect.all(
+        [
+          Fiber.join(hostMetadataFiber),
+          readAgentActivityPublishingActive(secrets).pipe(Effect.timeoutOption("250 millis")),
+        ],
+        { concurrency: "unbounded" },
+      );
+      return {
+        ...baseDescriptor,
+        label,
+        platform: {
+          os: platformOs(hostPlatform),
+          arch: platformArch(hostArchitecture),
+          ...(machine === null ? {} : { machine }),
+        },
+        capabilities: Option.isSome(publishing)
+          ? { ...baseDescriptor.capabilities, agentActivityPublishing: publishing.value }
+          : baseDescriptor.capabilities,
+      };
+    }),
   });
 });
 

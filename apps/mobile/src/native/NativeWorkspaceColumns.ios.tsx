@@ -7,6 +7,9 @@ const nativeControls = requireOptionalNativeModule<{
   readonly supportsWorkspaceColumns?: boolean;
   readonly ViewPrototypes?: { readonly T3NativeControls_LayoutMetrics?: unknown };
 }>("T3NativeControls");
+// iPhones, the iPhone Duo included, keep the phone navigator and show the chat list
+// sidebar beside it when the window is wide enough. A fold resizes that one tree rather
+// than swapping navigator hosts, which would remount every open screen.
 export const NATIVE_WORKSPACE_COLUMNS_SUPPORTED =
   Platform.OS === "ios" && Platform.isPad && nativeControls?.supportsWorkspaceColumns === true;
 
@@ -17,8 +20,9 @@ const NATIVE_METRICS_TIMEOUT_MS = 1000;
 export function useNativeWorkspaceColumnsReady() {
   const metrics = useNativeLayoutMetrics();
   const [timedOut, setTimedOut] = useState(false);
-  // Choose the phone's native host before attaching any screens. Older clients
-  // without the observer can immediately use the compact navigator.
+  // Wait for the window's size class before attaching any screens, so an unfolded
+  // iPhone Duo opens in two columns instead of flashing the one-column layout first.
+  // Older clients without the observer can immediately use the compact navigator.
   const waiting =
     !(Platform.OS === "ios" && Platform.isPad) &&
     !!nativeControls?.ViewPrototypes?.T3NativeControls_LayoutMetrics &&
@@ -34,9 +38,5 @@ export function useNativeWorkspaceColumnsReady() {
 }
 
 export function useNativeWorkspaceColumnsSupported() {
-  const metrics = useNativeLayoutMetrics();
-  return (
-    NATIVE_WORKSPACE_COLUMNS_SUPPORTED ||
-    (nativeControls?.supportsWorkspaceColumns === true && metrics?.hasHinge === true)
-  );
+  return NATIVE_WORKSPACE_COLUMNS_SUPPORTED;
 }

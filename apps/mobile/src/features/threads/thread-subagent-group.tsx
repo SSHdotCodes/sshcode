@@ -3,7 +3,7 @@ import { SubagentGradeBadge } from "./SubagentGradeBadge";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionWorkLabel, connectionWorkStatus } from "@t3tools/client-runtime/connection";
 import { useRemoteEnvironmentRuntime } from "../../state/use-remote-environment-registry";
-import { StackActions, useIsFocused, useNavigation } from "@react-navigation/native";
+import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   type SubagentSpeed,
@@ -21,8 +21,8 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { AppState, Pressable, View, type ColorValue } from "react-native";
+import { useMemo, type ReactNode } from "react";
+import { Pressable, View, type ColorValue } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
@@ -51,6 +51,7 @@ import {
   SubagentRow,
 } from "./SubagentRow";
 import { WorkLogBlock } from "./work-log-layout";
+import { useVisibleSecondClock } from "./use-visible-second-clock";
 
 const EMPTY_LIVE_SUBAGENTS = Atom.make<ReadonlyArray<OrchestrationV2Subagent> | undefined>(
   undefined,
@@ -71,21 +72,8 @@ type SubagentItem = Extract<OrchestrationV2TurnItem, { type: "subagent" }>;
 type AgentTiming = Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">;
 
 export function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTiming> }) {
-  const focused = useIsFocused();
   const live = agents.some((agent) => isActiveSubagentStatus(agent.status));
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", (state) =>
-      setAppActive(state === "active"),
-    );
-    return () => subscription.remove();
-  }, []);
-  useEffect(() => {
-    if (!live || !focused || !appActive) return;
-    const intervalId = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(intervalId);
-  }, [appActive, focused, live]);
+  const nowMs = useVisibleSecondClock(live);
   const elapsed = subagentCardElapsed(agents, nowMs);
   return elapsed ? <Text className="shrink-0 text-xs text-foreground-muted">{elapsed}</Text> : null;
 }

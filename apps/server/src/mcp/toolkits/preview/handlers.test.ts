@@ -6,6 +6,8 @@ import {
   EnvironmentId,
   type OrchestrationV2StoredEvent,
   type OrchestrationV2ThreadShell,
+  PreviewAutomationTimeoutError,
+  PreviewTabId,
   ProviderInstanceId,
   RunId,
   ThreadId,
@@ -929,13 +931,123 @@ describe("preview_* restricted caller isolation (SEC-14)", () => {
             y: 10,
           });
           expect(sharedAct.isError).toBe(false);
+          expect(sharedAct.structuredContent).toEqual({
+            page: { url: "http://localhost:3000" },
+          });
           expect(shellReads).toBe(1); // actsAsCaller only
           expect(lineageReads).toBe(1); // single ancestor walk (sharedId), NOT repeated for snapshot
           expect(brokerRequests.map((r) => [r.operation, r.restrictedCaller])).toEqual([
             ["click", true],
-            ["status", true],
             ["snapshot", true],
           ]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "preview_act falls back to status URL when the post-action snapshot fails, and preview_dialog skips redundant status IPC",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const ops: Array<string> = [];
+          const threadId = ThreadId.make("thread-preview-fallback");
+          const scope = {
+            environmentId: EnvironmentId.make("env:preview-fallback"),
+            thread: {
+              threadId,
+              providerSessionId: "preview-fallback",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            requestNamespace: "preview-fallback",
+            client: undefined,
+            capabilities: new Set(["preview"] as const),
+            issuedAt: 1,
+          };
+          const layer = McpHttpServer.toolkitRegistration(
+            PreviewStandardToolkit,
+            layerStandard,
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagementService.ThreadManagementService)({
+                  getThreadShell: () =>
+                    Effect.succeed(
+                      liveThreadShell(threadId, {
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                      }),
+                    ),
+                }),
+                Layer.mock(QaSandbox.QaSandbox)({ touch: () => Effect.void }),
+                Layer.mock(BrowserObservations.BrowserObservations)({
+                  observeActionChange: () => Effect.succeed(undefined),
+                }),
+                Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({
+                  invoke: (request) =>
+                    Effect.gen(function* () {
+                      ops.push(request.operation);
+                      if (request.operation === "snapshot") {
+                        return yield* new PreviewAutomationTimeoutError({
+                          operation: "snapshot",
+                          environmentId: request.scope.environmentId,
+                          threadId: request.scope.thread.threadId,
+                          providerSessionId: request.scope.thread.providerSessionId,
+                          providerInstanceId: request.scope.thread.providerInstanceId,
+                          clientId: "test-host",
+                          connectionId: "conn-1",
+                          requestId: "req-1",
+                          timeoutMs: 2_000,
+                        });
+                      }
+                      if (request.operation === "status" || request.operation === "dialog") {
+                        return {
+                          available: true,
+                          visible: true,
+                          tabId: PreviewTabId.make("tab_nav"),
+                          url: "https://example.test/after-click",
+                          title: "After Click",
+                          loading: false,
+                        } as never;
+                      }
+                      return undefined as never;
+                    }),
+                }),
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3-preview-fallback-" }).pipe(
+                  Layer.provideMerge(NodeServices.layer),
+                ),
+              ),
+            ),
+            Layer.provideMerge(McpServer.McpServer.layer),
+          );
+          const { actRes, actOps, dialogRes, dialogOps } = yield* Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            const actRes = yield* server.callTool({
+              name: "preview_act",
+              arguments: { action: "click", x: 10, y: 10 },
+            });
+            const actOps = [...ops];
+            ops.length = 0;
+            const dialogRes = yield* server.callTool({
+              name: "preview_dialog",
+              arguments: { accept: true },
+            });
+            const dialogOps = [...ops];
+            return { actRes, actOps, dialogRes, dialogOps };
+          }).pipe(
+            Effect.provide(layer),
+            Effect.provideService(McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+          expect(actRes.isError).toBe(false);
+          expect(actRes.structuredContent).toEqual({
+            page: { url: "https://example.test/after-click" },
+          });
+          expect(actOps).toEqual(["click", "snapshot", "status"]);
+          expect(dialogRes.isError).toBe(false);
+          expect(dialogRes.structuredContent).toMatchObject({
+            url: "https://example.test/after-click",
+          });
+          expect(dialogOps).toEqual(["dialog"]);
         }),
       ),
   );

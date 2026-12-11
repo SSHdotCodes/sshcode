@@ -50,6 +50,28 @@ const filePath = Effect.gen(function* () {
   return path.join(config.stateDir, "subagent-rankings.json");
 });
 
+it("keeps explicit user feedback in the relevant task group without publishing grade notes", () => {
+  const result = rankingsSnapshot(
+    [
+      run(0, {
+        kind: "ui",
+        thumb: "down",
+        grade: { score: 8, note: "private note" },
+        fixRounds: 1,
+      }),
+      run(1, { kind: "code", thumb: "up" }),
+    ],
+    now + 2,
+  );
+  expect(result.models[0]?.byKind.find((group) => group.kind === "ui")?.yourRuns).toContain(
+    "user votes +0/−1",
+  );
+  expect(result.models[0]?.byKind.find((group) => group.kind === "code")?.yourRuns).toContain(
+    "user votes +1/−0",
+  );
+  expect(JSON.stringify(result)).not.toContain("private note");
+});
+
 it("names the task kinds a model does clearly better or worse at, so leads can pick by kind", () => {
   const graded = (n: number, kind: RunRecord["kind"], score: number) =>
     run(n, { kind, grade: { score } });

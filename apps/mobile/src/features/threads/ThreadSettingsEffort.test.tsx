@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 import { ThreadSettingsEffort } from "./ThreadSettingsEffort";
 
+let fontScale = 1;
 const haptic = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock("expo-haptics", () => ({
   selectionAsync: haptic,
@@ -15,6 +16,7 @@ vi.mock("../../components/AppText", () => ({
 }));
 vi.mock("uniwind", () => ({ useResolveClassNames: () => ({ color: "#4b7cf3" }) }));
 vi.mock("react-native", () => ({
+  useWindowDimensions: () => ({ fontScale }),
   StyleSheet: { flatten: (style: unknown) => style },
   View: (props: {
     children: ReactNode;
@@ -173,7 +175,14 @@ it("offers the route's choices when no ranked effort is selected", () => {
       act(() => rows[0]!.click());
       expect(onPick).toHaveBeenLastCalledWith("low");
     }
+    fontScale = 3.1;
+    show("high");
+    expect(host.querySelector("[role=slider]")).toBeNull();
+    expect(host.querySelector("[aria-checked=true]")?.textContent).toBe("High");
+    act(() => host.querySelector("button")!.click());
+    expect(onPick).toHaveBeenLastCalledWith("low");
   } finally {
+    fontScale = 1;
     act(() => root.unmount());
     vi.unstubAllGlobals();
   }

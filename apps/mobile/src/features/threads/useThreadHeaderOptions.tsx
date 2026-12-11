@@ -13,6 +13,7 @@ import { useUiMode } from "../discord/useUiMode";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { useMemo } from "react";
 import { Platform, useWindowDimensions } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { AppNativeStackNavigationOptions } from "../../native/StackHeader";
 import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -91,6 +92,8 @@ export function useThreadHeaderOptions(props: {
   const privateLabel = usePrivacyLabel();
   const privacy = usePrivacyMode();
   const { width: windowWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const usableWidth = Math.max(0, windowWidth - insets.left - insets.right);
   const title = privateLabel("Chat", props.gitControls.threadId, props.title);
   const usesNativeWorkspaceColumns = useNativeWorkspaceColumnsSupported();
   const usesDuoHeader = usesNativeWorkspaceColumns && Platform.OS === "ios" && !Platform.isPad;
@@ -136,11 +139,38 @@ export function useThreadHeaderOptions(props: {
     (() => {
       if (linkPeer !== null) openThread(linkPeer);
     });
-  // The chat's overflow menu: Link, then past team board pushes. A live push opens from its
-  // pill and presence chips; past pushes stay here, read-only, even while a new one runs.
+  // A bot's home chat shows the bot in the title and opens its info sheet; any other chat
+  // can be sent to a bot on the same machine.
+  const headerEnvironmentId = EnvironmentId.make(props.gitControls.environmentId);
+  const headerThreadId = ThreadId.make(props.gitControls.threadId);
+  const bot = useBotForThread(headerEnvironmentId, headerThreadId);
+  // With Bots off the bot's chat still opens; its title is the bot, never its folder.
+  const parkedBot = useParkedBotForThread(headerEnvironmentId, headerThreadId);
+  const botRuntime = useBotRuntime(bot);
+  const botStatus = useOptionalBotStatus(bot, botRuntime);
+  const botEntries = useBotEntries();
+  const sendTargets = useMemo(
+    () =>
+      bot === null ? botEntries.filter((entry) => entry.environmentId === headerEnvironmentId) : [],
+    [bot, botEntries, headerEnvironmentId],
+  );
+  // On folded Duo (~382 pt usable) and compact narrow phones, keep secondary actions inside
+  // the single More menu so UIKit never overflows primary header shortcuts or crushes the title.
+  const narrowCompactHeader = !layout.usesSplitView && usableWidth <= 385;
+  const openFindInChat = props.onFindInChat;
+  const openMedia = props.onOpenMedia;
+  const foldFindInMore = narrowCompactHeader && openFindInChat !== undefined;
+  const foldMediaInMore = narrowCompactHeader && openMedia !== undefined;
+  // The chat's overflow menu: secondary actions (Find/Media on narrow compact headers),
+  // Send to bot, Link, past team board pushes, and Archive.
   const moreHeaderItem = useMemo(
     () =>
-      teamBoardMenuLabel !== null || linkMenu.items.length > 0 || archiveChat !== undefined
+      foldFindInMore ||
+      foldMediaInMore ||
+      sendTargets.length > 0 ||
+      teamBoardMenuLabel !== null ||
+      linkMenu.items.length > 0 ||
+      archiveChat !== undefined
         ? {
             accessibilityLabel: "More",
             icon: { name: "ellipsis.circle", type: "sfSymbol" },
@@ -148,6 +178,37 @@ export function useThreadHeaderOptions(props: {
             label: "More",
             menu: {
               items: [
+                ...(foldFindInMore
+                  ? [
+                      {
+                        icon: { name: "text.magnifyingglass", type: "sfSymbol" as const },
+                        label: "Find in chat",
+                        onPress: openFindInChat,
+                        type: "action" as const,
+                      },
+                    ]
+                  : []),
+                ...(foldMediaInMore
+                  ? [
+                      {
+                        icon: { name: "photo.on.rectangle", type: "sfSymbol" as const },
+                        label: "Media",
+                        onPress: openMedia,
+                        type: "action" as const,
+                      },
+                    ]
+                  : []),
+                ...sendTargets.map((entry) => ({
+                  icon: { name: "paperplane", type: "sfSymbol" as const },
+                  label: sendToBotLabel(entry.bot.name),
+                  onPress: () =>
+                    navigation.navigate("BotSend", {
+                      environmentId: String(entry.environmentId),
+                      botId: entry.bot.id,
+                      threadId: String(headerThreadId),
+                    }),
+                  type: "action" as const,
+                })),
                 ...nativeLinkMenuItems(linkMenu.items, linkMenu.handle),
                 ...(teamBoardMenuLabel === null
                   ? []
@@ -161,8 +222,8 @@ export function useThreadHeaderOptions(props: {
                         label: "Team board",
                         onPress: () =>
                           navigation.navigate("ThreadTeamBoard", {
-                            environmentId: EnvironmentId.make(props.gitControls.environmentId),
-                            threadId: ThreadId.make(props.gitControls.threadId),
+                            environmentId: headerEnvironmentId,
+                            threadId: headerThreadId,
                             ...(teamBoardMenuList ? { history: true } : {}),
                           }),
                         type: "action" as const,
@@ -186,29 +247,19 @@ export function useThreadHeaderOptions(props: {
           }
         : null,
     [
+      foldFindInMore,
+      foldMediaInMore,
+      openFindInChat,
+      openMedia,
+      sendTargets,
+      headerEnvironmentId,
+      headerThreadId,
       linkMenu,
       archiveChat,
       teamBoardMenuLabel,
       teamBoardMenuList,
       navigation,
-      props.gitControls.environmentId,
-      props.gitControls.threadId,
     ],
-  );
-  // A bot's home chat shows the bot in the title and opens its info sheet; any other chat
-  // can be sent to a bot on the same machine.
-  const headerEnvironmentId = EnvironmentId.make(props.gitControls.environmentId);
-  const headerThreadId = ThreadId.make(props.gitControls.threadId);
-  const bot = useBotForThread(headerEnvironmentId, headerThreadId);
-  // With Bots off the bot's chat still opens; its title is the bot, never its folder.
-  const parkedBot = useParkedBotForThread(headerEnvironmentId, headerThreadId);
-  const botRuntime = useBotRuntime(bot);
-  const botStatus = useOptionalBotStatus(bot, botRuntime);
-  const botEntries = useBotEntries();
-  const sendTargets = useMemo(
-    () =>
-      bot === null ? botEntries.filter((entry) => entry.environmentId === headerEnvironmentId) : [],
-    [bot, botEntries, headerEnvironmentId],
   );
   const botId = bot?.bot.id;
   const botHeaderItems = useMemo<NativeHeaderItems>(() => {
@@ -227,30 +278,8 @@ export function useThreadHeaderOptions(props: {
           type: "button",
         },
       ];
-    if (sendTargets.length === 0) return [];
-    return [
-      {
-        accessibilityLabel: "More",
-        icon: { name: "ellipsis.circle", type: "sfSymbol" },
-        identifier: "thread-bot-send",
-        label: "More",
-        menu: {
-          items: sendTargets.map((entry) => ({
-            icon: { name: "paperplane", type: "sfSymbol" as const },
-            label: sendToBotLabel(entry.bot.name),
-            onPress: () =>
-              navigation.navigate("BotSend", {
-                environmentId: String(entry.environmentId),
-                botId: entry.bot.id,
-                threadId: String(headerThreadId),
-              }),
-            type: "action" as const,
-          })),
-        },
-        type: "menu",
-      },
-    ];
-  }, [botId, headerEnvironmentId, headerThreadId, navigation, sendTargets]);
+    return [];
+  }, [botId, headerEnvironmentId, navigation]);
   const pinnedMessages = headerThread?.pinnedMessages;
   const headerProjectId = headerThread?.projectId;
   // Shown only while the chat has a pin; newest pin first, each one jumps to its message.
@@ -332,7 +361,7 @@ export function useThreadHeaderOptions(props: {
             },
           ]
         : []),
-      ...(props.onOpenMedia
+      ...(openMedia && !foldMediaInMore
         ? [
             {
               accessibilityLabel: "Media",
@@ -340,11 +369,11 @@ export function useThreadHeaderOptions(props: {
               identifier: "thread-media",
               icon: { name: "photo.on.rectangle", type: "sfSymbol" },
               type: "button",
-              onPress: props.onOpenMedia,
+              onPress: openMedia,
             },
           ]
         : []),
-      ...(props.onFindInChat
+      ...(openFindInChat && !foldFindInMore
         ? [
             {
               accessibilityLabel: "Find in chat",
@@ -352,7 +381,7 @@ export function useThreadHeaderOptions(props: {
               identifier: "thread-find",
               icon: { name: "text.magnifyingglass", type: "sfSymbol" },
               type: "button",
-              onPress: props.onFindInChat,
+              onPress: openFindInChat,
             },
           ]
         : []),
@@ -394,8 +423,10 @@ export function useThreadHeaderOptions(props: {
       botHeaderItems,
       computerUseStatus,
       onMergeBack,
-      props.onOpenMedia,
-      props.onFindInChat,
+      openMedia,
+      openFindInChat,
+      foldMediaInMore,
+      foldFindInMore,
       pinnedHeaderItem,
       moreHeaderItem,
       sideChatHeaderItem,
@@ -522,7 +553,7 @@ export function useThreadHeaderOptions(props: {
     [navigation, threadCenterHeaderItems, layout.usesSplitView, panes.primarySidebarVisible],
   );
 
-  const botTitleWidth = Math.max(160, windowWidth - 200);
+  const botTitleWidth = Math.max(140, usableWidth - 200);
   const options: AppNativeStackNavigationOptions = {
     headerShown: true,
     headerTitle:
@@ -602,6 +633,7 @@ export function useThreadHeaderOptions(props: {
       botStatus?.kind,
       botStatus?.label,
       peerTitle,
+      botTitleWidth,
       splitLeftHeaderItems,
       threadCenterHeaderItems,
       compactRightHeaderItems,

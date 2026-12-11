@@ -33,6 +33,7 @@ import { PanelLoading } from "./ui/panel-loading";
 import { DiscordTypingIndicator } from "./chat/DiscordTypingIndicator";
 import { ICloudFolderNotice } from "./chat/ICloudFolderNotice";
 import { readServerConfigs, readThreadShell, readThreadShells } from "../state/entities";
+import { ChatHeaderAura } from "./sessionAura/ChatHeaderAura";
 import { openQuestThread, questPanelRole } from "../questBridge";
 import {
   HarnessMascotDriver,
@@ -82,6 +83,7 @@ import {
   connectedGeneration,
   idsForSend,
   isUnconfirmedSendFailure,
+  localDispatchIsAbandoned,
   releaseSendInFlight,
   sendInFlightBlocks,
   SendTimeoutError,
@@ -189,6 +191,8 @@ import { effectiveSnoozed, threadWokeAt } from "@t3tools/client-runtime/state/th
 import { childThreadInputsTitle } from "@t3tools/client-runtime/state/threads";
 import { useAcknowledgeThreadWoke, useThreadActions } from "../hooks/useThreadActions";
 import {
+  antigravityCommandWaitMessage,
+  antigravityCommandWaitMinutes,
   deriveProviderSubagentStatus,
   deriveReportedModelSelection,
   formatModelSelectionEffort,
@@ -393,7 +397,6 @@ import { resolveDiscoveredServerUrl } from "../browser/browserTargetResolver";
 import { previewRuntimeTabId } from "../browser/previewRuntimeTabId";
 import { addBrowserSurface } from "./preview/addBrowserSurface";
 import { closePreviewSession } from "./preview/closePreviewSession";
-import { ThreadPreviewMiniPlayer } from "./preview/ThreadPreviewMiniPlayer";
 import { usePreviewSession } from "./preview/usePreviewSession";
 import { subscribePreviewAction } from "./preview/previewActionBus";
 import { getConfiguredPreviewUrls } from "./preview/previewEmptyStateLogic";
@@ -413,8 +416,9 @@ import { PullRequestDetailGhost } from "./pullRequest/PullRequestGhosts";
 import { PullRequestsUnavailableState } from "./pullRequest/PullRequestsUnavailableState";
 import { RightPanelTabs } from "./RightPanelTabs";
 import { LinkPullRequestDialogHost } from "./pullRequest/LinkPullRequestDialog";
-import { ThreadPullRequestsPanel } from "./pullRequest/ThreadPullRequestsPanel";
-import { useDeviceState } from "~/state/device";
+import { trackRequiredChunkLoad } from "../lib/chunkReloadGuard";
+import { loadThreadPullRequestsPanel } from "./chat/rightPanelSurfacePreload";
+import { readLoadedDeviceState, useDeviceState } from "~/state/device";
 import { DeviceSetup } from "./device/DeviceSetup";
 import { Dialog } from "./ui/dialog";
 import { WizardPopup } from "./ui/wizard";
@@ -435,6 +439,7 @@ import {
   ShieldQuestionIcon,
   SquareIcon,
   TargetIcon,
+  TriangleAlertIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { cn, randomUUID } from "~/lib/utils";
@@ -754,6 +759,7 @@ import {
   shouldRefocusComposerOnWindowFocus,
 } from "./ChatView.logic";
 import { prepareComposerSendAttachments } from "./chat/composerSendAttachments.logic";
+import { useOptimisticUserMessages } from "./chat/optimisticUserMessages";
 import { Boolean as BooleanSchema } from "effect/Schema";
 import { DiscordMemberList } from "./discord/DiscordMemberList";
 import { useLocalStorage } from "~/hooks/useLocalStorage";
@@ -914,6 +920,14 @@ const DevicePanel = lazy(() =>
   import("./device/DevicePanel").then((module) => ({ default: module.DevicePanel })),
 );
 const FilePreviewPanel = lazy(() => import("./files/FilePreviewPanel"));
+const LazyThreadPullRequestsPanel = lazy(() => trackRequiredChunkLoad(loadThreadPullRequestsPanel));
+const LazyThreadPreviewMiniPlayer = lazy(() =>
+  trackRequiredChunkLoad(() =>
+    import("./preview/ThreadPreviewMiniPlayer").then((module) => ({
+      default: module.ThreadPreviewMiniPlayer,
+    })),
+  ),
+);
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
 const TYPE_TO_FOCUS_EDITABLE_SELECTOR = [
   "input",
@@ -966,10 +980,19 @@ function floatingLayerOpen(): boolean {
 
 function eventPathContainsSelector(event: Event, selector: string): boolean {
   const path = event.composedPath();
-  if (path.length === 0 && event.target) {
-    path.push(event.target);
+  if (path.length === 0) {
+    return event.target instanceof Element && event.target.closest(selector) !== null;
   }
-  return path.some((target) => target instanceof Element && target.closest(selector));
+  let lastElement: Element | null = null;
+  for (const target of path) {
+    if (!(target instanceof Element)) continue;
+    if (target.matches(selector)) return true;
+    lastElement = target;
+  }
+  // Real browser paths end at the root element (`parentElement === null`); truncated mocks fall back to `closest`.
+  return lastElement !== null && lastElement.parentElement !== null
+    ? lastElement.closest(selector) !== null
+    : false;
 }
 
 const SECRET_REQUEST_SELECTOR = '[data-v2-item-type="secret_request"]';
@@ -981,10 +1004,10 @@ const SECRET_REQUEST_SELECTOR = '[data-v2-item-type="secret_request"]';
  */
 function shouldRedirectInputToComposer(event: Event): boolean {
   if (event.defaultPrevented) return false;
+  if (eventPathContainsSelector(event, TYPE_TO_FOCUS_EDITABLE_SELECTOR)) return false;
   // Near a pending secret request, input is meant for its private field: it
   // must never land in the composer draft, which is persisted and sent.
   if (eventPathContainsSelector(event, SECRET_REQUEST_SELECTOR)) return false;
-  if (eventPathContainsSelector(event, TYPE_TO_FOCUS_EDITABLE_SELECTOR)) return false;
   if (eventPathContainsSelector(event, TYPE_TO_FOCUS_INTERACTIVE_SELECTOR)) return false;
   if (floatingLayerOpen()) return false;
   return true;
@@ -2329,9 +2352,6 @@ export default function ChatView(props: ChatViewProps) {
     const src = item.src;
     return () => revokeBlobPreviewUrl(src);
   }, [expandedImage]);
-  const [optimisticUserMessages, setOptimisticUserMessages] = useState<
-    Array<ChatMessage & { readonly acknowledged?: boolean }>
-  >([]);
   // Last live snapshot from the setup stream. The server drops a finished
   // snapshot after a grace period and emits null; holding it here bridges the
   // gap until the settled activity arrives on the thread projection.
@@ -2361,7 +2381,6 @@ export default function ChatView(props: ChatViewProps) {
   const feedbackUploading = feedbackSubmissions.some(
     (submission) => submission.status === "uploading",
   );
-  const optimisticUserMessagesRef = useCommittedRef(optimisticUserMessages);
   const [localDraftErrorsByDraftId, setLocalDraftErrorsByDraftId] = useState<
     Record<string, LocalThreadErrorEntry>
   >({});
@@ -2455,6 +2474,11 @@ export default function ChatView(props: ChatViewProps) {
   const fanoutStateAtom = draftFanoutStateAtom(routeThreadKey);
   const fanoutState = useAtomValue(fanoutStateAtom);
   const sendInFlightRef = fanoutState.sendInFlight;
+  const [optimisticUserMessages, setOptimisticUserMessages] = useOptimisticUserMessages({
+    routeThreadKey,
+    threadId,
+    sendInFlight: sendInFlightRef,
+  });
   const unconfirmedSendRef = fanoutState.unconfirmedSend;
   // Retry on an unconfirmed send's notice sends the restored draft through the composer's path.
   const retryUnconfirmedSendRef = useRef<
@@ -4414,14 +4438,9 @@ export default function ChatView(props: ChatViewProps) {
     setAttachmentPreviewHandoffByMessageId({});
   };
   const clearAttachmentPreviewHandoffsStable = useStableCallback(clearAttachmentPreviewHandoffs);
-  useEffect(() => {
-    return () => {
-      clearAttachmentPreviewHandoffsStable();
-      for (const message of optimisticUserMessagesRef.current) {
-        revokeUserMessagePreviewUrls(message);
-      }
-    };
-  }, [clearAttachmentPreviewHandoffsStable]);
+  // Unconfirmed messages outlive this view, so their previews are released where they leave
+  // the chat: on failure, or once the server's copy replaces them.
+  useEffect(() => clearAttachmentPreviewHandoffsStable, [clearAttachmentPreviewHandoffsStable]);
   const handoffAttachmentPreviews = (messageId: MessageId, previewUrls: string[]) => {
     if (previewUrls.length === 0) return;
 
@@ -6569,13 +6588,29 @@ export default function ChatView(props: ChatViewProps) {
     useRightPanelStore.getState().open(activeThreadRef, "pull-requests");
   };
   const addPullRequestsSurfaceStable = useStableCallback(addPullRequestsSurface);
-  const { state: deviceState, loaded: deviceStateLoaded } = useDeviceState(
-    activeThreadRef?.environmentId ?? null,
-  );
   const [deviceSetupThread, setDeviceSetupThread] = useState<ScopedThreadRef | null>(null);
+  const deviceSetupOpen =
+    deviceSetupThread !== null &&
+    deviceSetupThread.environmentId === activeThreadRef?.environmentId &&
+    deviceSetupThread.threadId === activeThreadRef?.threadId;
+  const shouldWatchDeviceState =
+    deviceSetupOpen ||
+    activePreviewMiniPlayer?.source.kind === "device" ||
+    // A device opened by hand or from another window must still reach this chat,
+    // so agent device access is not required.
+    serverConfig?.settings.enableDeviceSupport === true;
+  const { state: deviceState, loaded: deviceStateLoaded } = useDeviceState(
+    shouldWatchDeviceState ? (activeThreadRef?.environmentId ?? null) : null,
+  );
   const addDeviceSurface = () => {
     if (!activeThreadRef) return;
-    if (!deviceState.onboardingCompleted || deviceState.hostStatus === "disabled") {
+    const loadedDeviceState = readLoadedDeviceState(activeThreadRef.environmentId);
+    const needsSetup =
+      loadedDeviceState !== null
+        ? !loadedDeviceState.onboardingCompleted || loadedDeviceState.hostStatus === "disabled"
+        : !serverConfig?.settings.enableDeviceSupport ||
+          !serverConfig?.settings.deviceOnboardingCompleted;
+    if (needsSetup) {
       setDeviceSetupThread(activeThreadRef);
       return;
     }
@@ -8018,18 +8053,17 @@ export default function ChatView(props: ChatViewProps) {
     serverVisibleTurnItems,
     handoffAttachmentPreviewsStable,
     optimisticUserMessages,
+    setOptimisticUserMessages,
   ]);
 
   // Keyed on the thread, not the draft: a draft's promotion to its server
   // route keeps this instance and drops `draftId`, and the send it is still
-  // dispatching must survive that swap.
+  // dispatching must survive that swap. A kept view shown again re-runs its
+  // effects with its state intact, and must not drop the send it shows.
+  const shownThreadIdRef = useRef(threadId);
   useEffect(() => {
-    setOptimisticUserMessages((existing) => {
-      for (const message of existing) {
-        revokeUserMessagePreviewUrls(message);
-      }
-      return [];
-    });
+    if (shownThreadIdRef.current === threadId) return;
+    shownThreadIdRef.current = threadId;
     resetLocalDispatch();
     setExpandedImage(null);
   }, [resetLocalDispatch, threadId]);
@@ -8857,12 +8891,32 @@ export default function ChatView(props: ChatViewProps) {
     };
   }, [activeGoal, activeThread, isWorking, sendStandaloneCommandStable]);
 
+  const quietCommandMinutes =
+    activeEnvironmentConnectionPhase === "connected" &&
+    activePendingApproval === null &&
+    activePendingUserInput === null
+      ? antigravityCommandWaitMinutes(
+          activeThreadShell?.source.antigravityCommandQuietSince,
+          Date.parse(`${nowMinute}:00Z`),
+        )
+      : null;
   const backgroundWorkBannerItem = useMemo<ComposerBannerStackItem | null>(() => {
+    if (!activeThread) return null;
+    const warning =
+      quietCommandMinutes === null
+        ? null
+        : {
+            variant: "warning" as const,
+            icon: <TriangleAlertIcon />,
+            title: antigravityCommandWaitMessage(quietCommandMinutes),
+          };
     const presentation = presentPendingBackgroundWork(activeBackgroundTasks, {
       leadWorking: isWorking,
     });
-    if (presentation === null || !activeThread) {
-      return null;
+    if (presentation === null) {
+      return warning === null
+        ? null
+        : { id: `background-work:${activeThread.id}`, priority: "activity", ...warning };
     }
     const bannerStops = resolveBackgroundWorkBannerStops({
       items: presentation.items,
@@ -9011,6 +9065,7 @@ export default function ChatView(props: ChatViewProps) {
                 </Fragment>
               );
             }),
+      ...warning,
       // While the agent works, the composer's Stop covers the turn. A lone
       // app monitor is the exception: its own square stays on this row,
       // because the banner Stop would interrupt the agent.
@@ -9052,6 +9107,7 @@ export default function ChatView(props: ChatViewProps) {
     isStoppingBackgroundWork,
     isWorking,
     onOpenRelatedThreadStable,
+    quietCommandMinutes,
     stoppingMonitorId,
     activePendingApproval,
     activePendingUserInput,
@@ -9418,14 +9474,21 @@ export default function ChatView(props: ChatViewProps) {
       if (event.defaultPrevented && terminalFocusOwner === null) {
         return;
       }
-      const shortcutContext = getShortcutContextStable(event.target);
+      let cachedShortcutContext: ReturnType<typeof getShortcutContextStable> | undefined;
+      const getShortcutContext = () => {
+        if (cachedShortcutContext === undefined) {
+          cachedShortcutContext = getShortcutContextStable(event.target);
+        }
+        return cachedShortcutContext;
+      };
 
-      if (
-        !shortcutContext.terminalFocus &&
-        !shortcutContext.modelPickerOpen &&
-        shouldTypeToFocusComposer(event)
-      ) {
-        if (composerRef.current?.insertTextAtEnd(event.key)) {
+      if (shouldTypeToFocusComposer(event)) {
+        const shortcutContext = getShortcutContext();
+        if (
+          !shortcutContext.terminalFocus &&
+          !shortcutContext.modelPickerOpen &&
+          composerRef.current?.insertTextAtEnd(event.key)
+        ) {
           event.preventDefault();
           event.stopPropagation();
           return;
@@ -9433,7 +9496,7 @@ export default function ChatView(props: ChatViewProps) {
       }
 
       const command = resolveChatShortcutCommand(event, keybindings, scriptKeybindings, {
-        context: shortcutContext,
+        readContext: getShortcutContext,
       });
       if (!command) return;
 
@@ -9508,19 +9571,21 @@ export default function ChatView(props: ChatViewProps) {
         return;
       }
 
-      if (
-        (command === "chat.previousPrompt" || command === "chat.nextPrompt") &&
-        !shortcutContext.terminalFocus &&
-        !shortcutContext.previewFocus &&
-        !shortcutContext.modelPickerOpen
-      ) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.repeat) {
-          closeThreadFindStable();
-          timelinePromptNavigationRef.current?.(command === "chat.previousPrompt" ? -1 : 1);
+      if (command === "chat.previousPrompt" || command === "chat.nextPrompt") {
+        const shortcutContext = getShortcutContext();
+        if (
+          !shortcutContext.terminalFocus &&
+          !shortcutContext.previewFocus &&
+          !shortcutContext.modelPickerOpen
+        ) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!event.repeat) {
+            closeThreadFindStable();
+            timelinePromptNavigationRef.current?.(command === "chat.previousPrompt" ? -1 : 1);
+          }
+          return;
         }
-        return;
       }
 
       if (command === "rightPanel.toggle") {
@@ -10513,7 +10578,15 @@ export default function ChatView(props: ChatViewProps) {
     // A send that is still waiting for the host would otherwise swallow this one silently.
     // One bound to a session a reconnect has replaced settles on its own and does not count.
     const sendInFlightIsStale = sendInFlightRef.current !== null && !isSendInFlight();
-    if ((isSendBusy && !sendQueuesBehindSetup && !sendInFlightIsStale) || isSendInFlight()) {
+    const localDispatchAbandoned = localDispatchIsAbandoned(
+      localDispatchStartedAt,
+      isSendInFlight(),
+    );
+    if (localDispatchAbandoned) resetLocalDispatch();
+    if (
+      (isSendBusy && !sendQueuesBehindSetup && !sendInFlightIsStale && !localDispatchAbandoned) ||
+      isSendInFlight()
+    ) {
       if (directAnnotation) {
         notifyDirectAnnotationAttached();
       } else if (
@@ -13368,7 +13441,9 @@ export default function ChatView(props: ChatViewProps) {
         }
       />
     ) : renderedRightPanelSurface?.kind === "pull-requests" && activeThreadRef ? (
-      <ThreadPullRequestsPanel threadRef={activeThreadRef} />
+      <Suspense fallback={null}>
+        <LazyThreadPullRequestsPanel threadRef={activeThreadRef} />
+      </Suspense>
     ) : renderedRightPanelSurface?.kind === "device" ? (
       <Suspense fallback={null}>
         <DevicePanel
@@ -13589,17 +13664,13 @@ export default function ChatView(props: ChatViewProps) {
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
     >
       <Dialog
-        open={
-          deviceSetupThread !== null &&
-          deviceSetupThread.environmentId === activeThreadRef?.environmentId &&
-          deviceSetupThread.threadId === activeThreadRef?.threadId
-        }
+        open={deviceSetupOpen}
         onOpenChange={(open) => {
           if (!open) setDeviceSetupThread(null);
         }}
       >
         <WizardPopup>
-          {activeThreadRef ? (
+          {deviceSetupOpen && activeThreadRef ? (
             <DeviceSetup
               environmentId={activeThreadRef.environmentId}
               state={deviceState}
@@ -13619,7 +13690,7 @@ export default function ChatView(props: ChatViewProps) {
         <header
           data-chat-header
           className={cn(
-            "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-motion",
+            "relative isolate bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-motion",
             isElectron
               ? cn(
                   "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
@@ -13632,6 +13703,7 @@ export default function ChatView(props: ChatViewProps) {
             props.comparisonColumn && "hidden",
           )}
         >
+          <ChatHeaderAura environmentId={activeThread.environmentId} threadId={activeThread.id} />
           {isElectron && rightPanelControlsAtRoot ? (
             <span
               aria-hidden
@@ -14473,11 +14545,13 @@ export default function ChatView(props: ChatViewProps) {
             activePreviewMiniPlayer &&
             previewMiniPlayerVisible &&
             (activePreviewMiniPlayer.source.kind === "device" || canOperatePreview) ? (
-              <ThreadPreviewMiniPlayer
-                key={`${activeThreadKey}:${previewMiniPlayerSourceKey(activePreviewMiniPlayer.source)}`}
-                threadRef={activeThreadRef}
-                miniPlayer={activePreviewMiniPlayer}
-              />
+              <Suspense fallback={null}>
+                <LazyThreadPreviewMiniPlayer
+                  key={`${activeThreadKey}:${previewMiniPlayerSourceKey(activePreviewMiniPlayer.source)}`}
+                  threadRef={activeThreadRef}
+                  miniPlayer={activePreviewMiniPlayer}
+                />
+              </Suspense>
             ) : null}
 
             <AlertDialog open={branchRestoreConfirmOpen} onOpenChange={setBranchRestoreConfirmOpen}>

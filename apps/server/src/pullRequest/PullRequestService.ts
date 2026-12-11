@@ -787,19 +787,24 @@ export const make = Effect.gen(function* () {
   const githubOrganizations = yield* Cache.makeWith<string, ReadonlyArray<string>>(
     (key) => {
       const host = key.split("\n", 1)[0]!;
-      const api = registry.get(GITHUB);
-      const read =
-        api === null
-          ? undefined
-          : withRateLimitBackoff(api, host, rateLimits).getViewerOrganizations;
-      return read === undefined
-        ? Effect.succeed([])
-        : read({ host, cwd: accountCwd }).pipe(
-            Effect.map((organizations) =>
-              [...new Set(organizations.map((organization) => organization.toLowerCase()))].sort(),
-            ),
-            Effect.orElseSucceed(() => []),
-          );
+      return registry.get(GITHUB).pipe(
+        Effect.flatMap((api) => {
+          const read =
+            api === null
+              ? undefined
+              : withRateLimitBackoff(api, host, rateLimits).getViewerOrganizations;
+          return read === undefined
+            ? Effect.succeed([])
+            : read({ host, cwd: accountCwd }).pipe(
+                Effect.map((organizations) =>
+                  [
+                    ...new Set(organizations.map((organization) => organization.toLowerCase())),
+                  ].sort(),
+                ),
+                Effect.orElseSucceed(() => []),
+              );
+        }),
+      );
     },
     { capacity: VIEWER_CACHE_CAPACITY, timeToLive: () => VIEWER_CACHE_TTL },
   );
@@ -989,76 +994,79 @@ export const make = Effect.gen(function* () {
           Effect.map((refinedProviders) => ({ refinedProviders, projects })),
         ),
       ),
-      Effect.map(({ refinedProviders, projects }) => {
-        const supported: SupportedProject[] = [];
-        const unimplemented = new Map<
-          string,
-          { kind: SourceControlProviderKind; projectCount: number }
-        >();
-        const viewerRoots = new Map<string, string[]>();
-        const seen = new Set<string>();
-        for (const project of projects) {
-          if (filter.projectId !== undefined && project.id !== filter.projectId) continue;
-          if (filter.projectIds !== undefined && !filter.projectIds.includes(project.id)) continue;
-          const identity = project.repositoryIdentity;
-          let kind = identity?.provider as SourceControlProviderKind | undefined;
-          const repository = sourceControlRepositorySelector(project.repositoryIdentity);
-          if (!identity || kind === undefined || repository === null) continue;
-          // Worktrees of one repository are separate projects; reading the remote once keeps
-          // the page from repeating every change request per local checkout. The host is part
-          // of the key, so the same `owner/repo` on two hosts stays two repositories.
-          let refinedProvider: SourceControlProviderInfo | null | undefined;
-          if (
-            kind === "unknown" ||
-            (kind === "forgejo" && isSshRemoteUrl(identity.locator.remoteUrl))
-          ) {
-            const provider = detectSourceControlProviderFromRemoteUrl(identity.locator.remoteUrl);
-            refinedProvider = provider === null ? null : refinedProviders.get(provider.baseUrl);
-            kind = refinedProvider?.kind ?? kind;
+      Effect.flatMap(
+        Effect.fnUntraced(function* ({ refinedProviders, projects }) {
+          const supported: SupportedProject[] = [];
+          const unimplemented = new Map<
+            string,
+            { kind: SourceControlProviderKind; projectCount: number }
+          >();
+          const viewerRoots = new Map<string, string[]>();
+          const seen = new Set<string>();
+          for (const project of projects) {
+            if (filter.projectId !== undefined && project.id !== filter.projectId) continue;
+            if (filter.projectIds !== undefined && !filter.projectIds.includes(project.id))
+              continue;
+            const identity = project.repositoryIdentity;
+            let kind = identity?.provider as SourceControlProviderKind | undefined;
+            const repository = sourceControlRepositorySelector(project.repositoryIdentity);
+            if (!identity || kind === undefined || repository === null) continue;
+            // Worktrees of one repository are separate projects; reading the remote once keeps
+            // the page from repeating every change request per local checkout. The host is part
+            // of the key, so the same `owner/repo` on two hosts stays two repositories.
+            let refinedProvider: SourceControlProviderInfo | null | undefined;
+            if (
+              kind === "unknown" ||
+              (kind === "forgejo" && isSshRemoteUrl(identity.locator.remoteUrl))
+            ) {
+              const provider = detectSourceControlProviderFromRemoteUrl(identity.locator.remoteUrl);
+              refinedProvider = provider === null ? null : refinedProviders.get(provider.baseUrl);
+              kind = refinedProvider?.kind ?? kind;
+            }
+            const host =
+              refinedProvider?.kind === "forgejo"
+                ? new URL(refinedProvider.baseUrl).host.toLowerCase()
+                : pullRequestHostOf(identity, kind);
+            if (filter.host !== undefined && host !== filter.host.toLowerCase()) {
+              continue;
+            }
+            const api = yield* registry.get(kind);
+            // Recorded before the de-duplication below, so the viewer lookup keeps the alternates
+            // the listing is about to drop.
+            if (api !== null) {
+              const roots = viewerRoots.get(host);
+              if (roots === undefined) viewerRoots.set(host, [project.workspaceRoot]);
+              else if (!roots.includes(project.workspaceRoot)) roots.push(project.workspaceRoot);
+            }
+            const repositoryKey =
+              api?.repositoryKey?.({ canonicalKey: identity.canonicalKey }) ?? null;
+            const key = listCursorKey(host, repositoryKey ?? repository);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (api === null) {
+              const counted = unimplemented.get(host);
+              if (counted === undefined) unimplemented.set(host, { kind, projectCount: 1 });
+              else counted.projectCount += 1;
+              continue;
+            }
+            supported.push({
+              cursorKey: key,
+              projectId: project.id,
+              projectTitle: project.title,
+              cwd: project.workspaceRoot,
+              workspaceRoot: project.workspaceRoot,
+              ...(project.recentChatOnly ? { recentChatOnly: true } : {}),
+              api: withRateLimitBackoff(api, host, rateLimits),
+              repository,
+              host,
+              remote: repositoryKey ?? normalizeGitRemoteUrl(`https://${host}/${repository}`),
+              repositoryKey:
+                repositoryKey === null ? null : canonicalRepositoryKey(repositoryKey.toLowerCase()),
+            });
           }
-          const host =
-            refinedProvider?.kind === "forgejo"
-              ? new URL(refinedProvider.baseUrl).host.toLowerCase()
-              : pullRequestHostOf(identity, kind);
-          if (filter.host !== undefined && host !== filter.host.toLowerCase()) {
-            continue;
-          }
-          const api = registry.get(kind);
-          // Recorded before the de-duplication below, so the viewer lookup keeps the alternates
-          // the listing is about to drop.
-          if (api !== null) {
-            const roots = viewerRoots.get(host);
-            if (roots === undefined) viewerRoots.set(host, [project.workspaceRoot]);
-            else if (!roots.includes(project.workspaceRoot)) roots.push(project.workspaceRoot);
-          }
-          const repositoryKey =
-            api?.repositoryKey?.({ canonicalKey: identity.canonicalKey }) ?? null;
-          const key = listCursorKey(host, repositoryKey ?? repository);
-          if (seen.has(key)) continue;
-          seen.add(key);
-          if (api === null) {
-            const counted = unimplemented.get(host);
-            if (counted === undefined) unimplemented.set(host, { kind, projectCount: 1 });
-            else counted.projectCount += 1;
-            continue;
-          }
-          supported.push({
-            cursorKey: key,
-            projectId: project.id,
-            projectTitle: project.title,
-            cwd: project.workspaceRoot,
-            workspaceRoot: project.workspaceRoot,
-            ...(project.recentChatOnly ? { recentChatOnly: true } : {}),
-            api: withRateLimitBackoff(api, host, rateLimits),
-            repository,
-            host,
-            remote: repositoryKey ?? normalizeGitRemoteUrl(`https://${host}/${repository}`),
-            repositoryKey:
-              repositoryKey === null ? null : canonicalRepositoryKey(repositoryKey.toLowerCase()),
-          });
-        }
-        return { supported, unimplemented, viewerRoots };
-      }),
+          return { supported, unimplemented, viewerRoots };
+        }),
+      ),
     );
 
   /**
@@ -1189,7 +1197,7 @@ export const make = Effect.gen(function* () {
     const kind =
       publicProvider?.kind ??
       ((yield* Cache.get(githubHosts, "github")).hosts.includes(host) ? GITHUB : null);
-    const api = kind === null ? null : registry.get(kind);
+    const api = kind === null ? null : yield* registry.get(kind);
     if (api === null || (ref.projectId === undefined && kind !== GITHUB)) {
       return yield* new PullRequestUnavailableError({ reason: "provider-unsupported" });
     }
@@ -1304,32 +1312,37 @@ export const make = Effect.gen(function* () {
         SourceControlProviderKind,
         ReadonlyArray<string>,
       ];
-      const registered = registry.get(kind);
-      if (registered === null) {
-        return Effect.die(new Error(`Missing pull request provider: ${kind}`));
-      }
-      // Let through a pause: a press the reader is waiting on has to be answered, and the
-      // callers that are not that press are held back at the gate below instead, before they
-      // reach this lookup at all.
-      const api = withRateLimitBackoff(registered, host, rateLimits, { viewerAllowsPause: true });
-      return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
-        Effect.map((viewer) => ({
-          host,
-          kind,
-          viewer: viewer as string | null,
-          error: null as PullRequestProviderError | null,
-        })),
-        Effect.tap((result) =>
-          Effect.map(Clock.currentTimeMillis, (at) => viewersByHost.set(host, { at, result })),
-        ),
-        Effect.catch((error) =>
-          Effect.succeed({
-            host,
-            kind,
-            viewer: null,
-            error,
-          }),
-        ),
+      return registry.get(kind).pipe(
+        Effect.flatMap((registered) => {
+          if (registered === null) {
+            return Effect.die(new Error(`Missing pull request provider: ${kind}`));
+          }
+          // Let through a pause: a press the reader is waiting on has to be answered, and the
+          // callers that are not that press are held back at the gate below instead, before they
+          // reach this lookup at all.
+          const api = withRateLimitBackoff(registered, host, rateLimits, {
+            viewerAllowsPause: true,
+          });
+          return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
+            Effect.map((viewer) => ({
+              host,
+              kind,
+              viewer: viewer as string | null,
+              error: null as PullRequestProviderError | null,
+            })),
+            Effect.tap((result) =>
+              Effect.map(Clock.currentTimeMillis, (at) => viewersByHost.set(host, { at, result })),
+            ),
+            Effect.catch((error) =>
+              Effect.succeed({
+                host,
+                kind,
+                viewer: null,
+                error,
+              }),
+            ),
+          );
+        }),
       );
     },
     {
@@ -1496,7 +1509,7 @@ export const make = Effect.gen(function* () {
         unimplemented,
         viewerRoots,
       } = yield* listWorkspaceProjects(input);
-      const github = registry.get(GITHUB);
+      const github = yield* registry.get(GITHUB);
       const hostMatchesFilter = (host: string) =>
         input.host === undefined || host === input.host.toLowerCase();
       const localGitHubHosts = [
@@ -2079,10 +2092,8 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const host = input.host.toLowerCase();
     const { supported } = yield* listWorkspaceProjects({ host });
-    const project = supported.find(
-      (candidate) => registry.get(candidate.api.kind)?.getRoutingIdentity !== undefined,
-    );
-    const api = project === undefined ? null : registry.get(project.api.kind);
+    const project = supported.find((candidate) => candidate.api.getRoutingIdentity !== undefined);
+    const api = project === undefined ? null : yield* registry.get(project.api.kind);
     if (project === undefined || api?.getRoutingIdentity === undefined) {
       return yield* new PullRequestUnavailableError({ reason: "provider-unsupported" });
     }
@@ -2108,7 +2119,7 @@ export const make = Effect.gen(function* () {
           detail: "The GitHub account could not be verified before starting the operation.",
         });
       const project = yield* requireProject(input).pipe(Effect.mapError(rejected));
-      const api = registry.get(project.api.kind);
+      const api = yield* registry.get(project.api.kind);
       if (
         api?.withVerifiedCredential === undefined ||
         input.host?.toLowerCase() !== project.host.toLowerCase()
@@ -2127,7 +2138,7 @@ export const make = Effect.gen(function* () {
 
   const routing = Effect.fn("PullRequestService.routing")(function* (input: PullRequestRef) {
     const project = yield* requireProject(input);
-    const api = registry.get(project.api.kind);
+    const api = yield* registry.get(project.api.kind);
     if (api?.getRoutingIdentity === undefined) {
       return yield* new PullRequestUnavailableError({ reason: "provider-unsupported" });
     }

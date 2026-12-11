@@ -123,9 +123,20 @@ describe("shared native connection signals", () => {
       });
       const context = yield* NativeSignals.make;
       const connectivity = Context.get(context, Connectivity.Connectivity);
+      const wakeups = Context.get(context, Wakeups.ConnectionWakeups);
       const statuses = yield* Queue.unbounded<string>();
+      const statusAtWakeup = yield* Deferred.make<string>();
       yield* connectivity.changes.pipe(
         Stream.runForEach((status) => Queue.offer(statuses, status)),
+        Effect.forkScoped,
+      );
+      yield* wakeups.changes.pipe(
+        Stream.runForEach(() =>
+          connectivity.status.pipe(
+            Effect.flatMap((current) => Deferred.succeed(statusAtWakeup, current)),
+            Effect.asVoid,
+          ),
+        ),
         Effect.forkScoped,
       );
       yield* Deferred.await(listening);
@@ -134,6 +145,11 @@ describe("shared native connection signals", () => {
       const appState = native.appState.mock.calls[0]![1];
       appState("background");
       appState("active");
+      // iOS can emit more active edges while a slow native sample is pending.
+      appState("inactive");
+      appState("active");
+      appState("active");
+      expect(yield* Deferred.await(statusAtWakeup)).toBe("unknown");
       expect(yield* connectivity.status).toBe("unknown");
       expect(yield* Queue.take(statuses)).toBe("unknown");
       expect(native.read).toHaveBeenCalledTimes(2);

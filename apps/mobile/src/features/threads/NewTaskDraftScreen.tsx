@@ -1,3 +1,4 @@
+import { SideStripBackground } from "../../components/SideStripBackground";
 import { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { useModelMentionCatalog } from "./use-model-mention-catalog";
 import { resolveNewChatLayout, scratchHeroTextHeight } from "./new-chat-layout";
@@ -101,7 +102,9 @@ import { ProviderIcon } from "../../components/ProviderIcon";
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { harnessMascotIdentity, harnessThemeDriver } from "@t3tools/shared/harnessThemes";
+import { isClaudeUltrathinkPrompt } from "@t3tools/shared/model";
 import { hasProviderUsageLimits, isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
+import { DraftConflict } from "../../components/DraftConflict";
 import { COMPOSER_LAYOUT_TRANSITION, ComposerSurface } from "./ThreadComposer";
 import { playThreadFeedback } from "./useThreadFeedback";
 import { ProviderCreditNotice } from "./ComposerUsageLimits";
@@ -265,6 +268,12 @@ type NewTaskDraftScreenProps = {
   /** Durable native share inbox item to merge into this project draft. */
   readonly incomingShareId?: string;
 };
+
+/**
+ * The sheet header's band, where UIKit blurs what lies under it (measured on the folded
+ * iPhone Duo, iOS 27). The smoke in a side strip blurs this far down to match.
+ */
+const SHEET_HEADER_BAND = 74;
 
 /** The draft's harness look: Claude Code on a model that isn't Claude keeps the user's theme. */
 function draftHarnessDriver(
@@ -1498,58 +1507,111 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   });
   const showBranchLoading = flow.branchesLoading && flow.availableBranches.length === 0;
 
-  async function handlePickAttachments(
-    source: "library" | "camera" | "files" = "library",
-  ): Promise<void> {
-    const draftKey = flow.draftKey;
-    if (!draftKey || isComposerInteractionLocked || voiceInput.isBusy) {
-      return;
-    }
-    const capabilities = selectedEnvironmentServerConfig?.environment.capabilities;
-    const maxBytes = capabilities?.fileAttachments?.maxUploadBytes;
-    if (source === "files" && maxBytes === undefined) {
-      Alert.alert("File attachments are not available on this server.");
-      return;
-    }
-    const insertion = captureComposerDraftInsertion(draftKey);
-    const existingCount = countComposerDraftAttachmentsAfterSelection(draftKey, insertion);
-    const { error, rejectedCount } = await withComposerVideoPreparation(
-      draftKey,
-      async (onCompressing) => {
-        const result =
-          source === "files"
-            ? await pickComposerFiles({ existingCount, maxBytes, onCompressing })
-            : await pickComposerMedia({
-                source,
-                existingCount,
-                maxVideoBytes: capabilities?.attachmentUploads === true ? maxBytes : undefined,
-                onCompressing,
-              });
-        const attachments = "files" in result ? result.files : result.attachments;
-        if (!shareImportMountedRef.current || latestDraftKeyRef.current !== draftKey) {
-          scheduleUnusedComposerAttachmentCleanup(attachments);
-          return { error: null, rejectedCount: 0 };
-        }
-        return {
-          error: result.error,
-          rejectedCount:
-            attachments.length > 0 ? flow.appendAttachments(attachments, insertion) : 0,
-        };
-      },
-    );
-    const problems = [
-      ...(error ? [error] : []),
-      ...(rejectedCount > 0
-        ? [`You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`]
-        : []),
-    ];
-    if (problems.length > 0) {
-      Alert.alert(
-        source === "files" ? "Could not attach file" : "Could not attach photo or video",
-        problems.join("\n\n"),
+  const {
+    appendAttachments,
+    draftKey: currentDraftKey,
+    modelOptions: flowModelOptions,
+    selectedModel: flowSelectedModel,
+    setSelectedModelKey,
+  } = flow;
+  const handlePickAttachments = useCallback(
+    async (source: "library" | "camera" | "files" = "library"): Promise<void> => {
+      if (!currentDraftKey || isComposerInteractionLocked || voiceInput.isBusy) {
+        return;
+      }
+      const capabilities = selectedEnvironmentServerConfig?.environment.capabilities;
+      const maxBytes = capabilities?.fileAttachments?.maxUploadBytes;
+      if (source === "files" && maxBytes === undefined) {
+        Alert.alert("File attachments are not available on this server.");
+        return;
+      }
+      const insertion = captureComposerDraftInsertion(currentDraftKey);
+      const existingCount = countComposerDraftAttachmentsAfterSelection(currentDraftKey, insertion);
+      const { error, rejectedCount } = await withComposerVideoPreparation(
+        currentDraftKey,
+        async (onCompressing) => {
+          const result =
+            source === "files"
+              ? await pickComposerFiles({ existingCount, maxBytes, onCompressing })
+              : await pickComposerMedia({
+                  source,
+                  existingCount,
+                  maxVideoBytes: capabilities?.attachmentUploads === true ? maxBytes : undefined,
+                  onCompressing,
+                });
+          const attachments = "files" in result ? result.files : result.attachments;
+          if (!shareImportMountedRef.current || latestDraftKeyRef.current !== currentDraftKey) {
+            scheduleUnusedComposerAttachmentCleanup(attachments);
+            return { error: null, rejectedCount: 0 };
+          }
+          return {
+            error: result.error,
+            rejectedCount: attachments.length > 0 ? appendAttachments(attachments, insertion) : 0,
+          };
+        },
       );
-    }
-  }
+      const problems = [
+        ...(error ? [error] : []),
+        ...(rejectedCount > 0
+          ? [`You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`]
+          : []),
+      ];
+      if (problems.length > 0) {
+        Alert.alert(
+          source === "files" ? "Could not attach file" : "Could not attach photo or video",
+          problems.join("\n\n"),
+        );
+      }
+    },
+    [
+      appendAttachments,
+      currentDraftKey,
+      isComposerInteractionLocked,
+      selectedEnvironmentServerConfig,
+      voiceInput.isBusy,
+    ],
+  );
+  const handlePickCamera = useCallback(
+    () => handlePickAttachments("camera"),
+    [handlePickAttachments],
+  );
+  const handlePickFiles = useCallback(
+    () => handlePickAttachments("files"),
+    [handlePickAttachments],
+  );
+  const handleOpenSchedule = useCallback(() => {
+    void Promise.resolve(promptInputRef.current?.flushPendingInput()).finally(() => {
+      promptInputRef.current?.blur();
+      setScheduleOpen(true);
+    });
+  }, []);
+  const draftModelIconUrl = flow.selectedModelOption?.providerIconUrl;
+  const draftModelDriver = flow.selectedModelOption?.providerDriver;
+  const renderDraftModelIcon = useCallback(
+    (size: number) => (
+      <ProviderIcon iconUrl={draftModelIconUrl} provider={draftModelDriver} size={size} />
+    ),
+    [draftModelDriver, draftModelIconUrl],
+  );
+  const handlePickDashboardAccount = useCallback(
+    (instanceId: string) => {
+      const option = flowSelectedModel
+        ? flowModelOptions.find(
+            (candidate) =>
+              candidate.selection.instanceId === instanceId &&
+              candidate.selection.model === flowSelectedModel.model,
+          )
+        : undefined;
+      // The Usage card names the account: this chat stays on it.
+      if (option) setSelectedModelKey(option.key, flowSelectedModel?.options, true);
+    },
+    [flowModelOptions, flowSelectedModel, setSelectedModelKey],
+  );
+  const draftPromptHint = isClaudeUltrathinkPrompt(flow.prompt) ? "ultrathink" : undefined;
+  const backdropBleed = useMemo(
+    () => ({ left: insets.left, right: insets.right }),
+    [insets.left, insets.right],
+  );
 
   const handleNativePasteImages = useCallback(
     async (uris: ReadonlyArray<string>) => {
@@ -1989,6 +2051,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   if (!selectedProject || scratchFallback !== null) {
     return (
       <View className="flex-1 bg-sheet" collapsable={false}>
+        <SideStripBackground className="bg-sheet" />
         {Platform.OS === "android" ? (
           <>
             <NativeStackScreenOptions options={{ headerShown: false }} />
@@ -2296,32 +2359,38 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
 
   const workspaceControls = (
     <View className="flex-row items-center gap-1 px-2">
-      <ComposerInlineControl
-        accessibilityHint={`Switches to ${flow.workspaceMode === "local" ? "a new worktree" : "the current checkout"}`}
-        accessibilityLabel={workspaceLabel}
-        disabled={isComposerInteractionLocked || voiceInput.isBusy}
-        renderIcon={(size) => (
-          <NewTaskWorkspaceIcon
-            workspaceMode={flow.workspaceMode}
-            worktreePath={flow.selectedWorktreePath}
-            size={size}
-          />
-        )}
-        label={workspaceLabel}
-        maxWidth={flow.workspaceMode === "local" ? 220 : 148}
-        onPress={() => flow.setWorkspaceMode(flow.workspaceMode === "local" ? "worktree" : "local")}
-        showChevron={false}
-      />
+      <View className="min-w-0 shrink">
+        <ComposerInlineControl
+          accessibilityHint={`Switches to ${flow.workspaceMode === "local" ? "a new worktree" : "the current checkout"}`}
+          accessibilityLabel={workspaceLabel}
+          disabled={isComposerInteractionLocked || voiceInput.isBusy}
+          renderIcon={(size) => (
+            <NewTaskWorkspaceIcon
+              workspaceMode={flow.workspaceMode}
+              worktreePath={flow.selectedWorktreePath}
+              size={size}
+            />
+          )}
+          label={workspaceLabel}
+          maxWidth={flow.workspaceMode === "local" ? 220 : 148}
+          onPress={() =>
+            flow.setWorkspaceMode(flow.workspaceMode === "local" ? "worktree" : "local")
+          }
+          showChevron={false}
+        />
+      </View>
 
-      <ComposerInlineControl
-        accessibilityLabel={`${flow.workspaceMode === "worktree" ? "Base branch" : "Branch"}: ${selectedBranchLabel}`}
-        chevronDirection="right"
-        disabled={isComposerInteractionLocked}
-        icon="arrow.triangle.branch"
-        label={showBranchLoading ? "Loading branches…" : selectedBranchLabel}
-        maxWidth={190}
-        onPress={() => openContextPicker("NewTaskBranch")}
-      />
+      <View className="min-w-0 shrink">
+        <ComposerInlineControl
+          accessibilityLabel={`${flow.workspaceMode === "worktree" ? "Base branch" : "Branch"}: ${selectedBranchLabel}`}
+          chevronDirection="right"
+          disabled={isComposerInteractionLocked}
+          icon="arrow.triangle.branch"
+          label={showBranchLoading ? "Loading branches…" : selectedBranchLabel}
+          maxWidth={190}
+          onPress={() => openContextPicker("NewTaskBranch")}
+        />
+      </View>
     </View>
   );
 
@@ -2427,6 +2496,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         provider={flow.selectedProviderStatus ?? undefined}
         environmentId={selectedProject.environmentId}
       />
+      {flow.draftKey ? <DraftConflict draftKey={flow.draftKey} /> : null}
       <ComposerSurface
         opaque={showsBackdrop}
         style={{
@@ -2519,21 +2589,14 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
                     scheduleUnavailableReason={scheduledMessageUnavailableReason(
                       selectedEnvironmentServerConfig,
                     )}
-                    onScheduleMessage={() => {
-                      void Promise.resolve(promptInputRef.current?.flushPendingInput()).finally(
-                        () => {
-                          promptInputRef.current?.blur();
-                          setScheduleOpen(true);
-                        },
-                      );
-                    }}
+                    onScheduleMessage={handleOpenSchedule}
                     disabled={isComposerInteractionLocked}
                     supportsFiles={Boolean(
                       selectedEnvironmentServerConfig?.environment.capabilities.fileAttachments,
                     )}
                     onPickMedia={handlePickAttachments}
-                    onPickCamera={() => handlePickAttachments("camera")}
-                    onPickFiles={() => handlePickAttachments("files")}
+                    onPickCamera={handlePickCamera}
+                    onPickFiles={handlePickFiles}
                   />
                   <View
                     className="min-w-0 flex-1 flex-row items-center justify-end gap-2"
@@ -2546,17 +2609,11 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
                         onAcpSpeedChange={flow.setSelectedModelOptions}
                         disabled={isComposerInteractionLocked}
                         emphasized
-                        renderIcon={(size) => (
-                          <ProviderIcon
-                            iconUrl={flow.selectedModelOption?.providerIconUrl}
-                            provider={flow.selectedModelOption?.providerDriver}
-                            size={size}
-                          />
-                        )}
+                        renderIcon={renderDraftModelIcon}
                         label={draftModelLabel}
                         shortName={flow.selectedModelOption?.shortName}
                         instanceLabel={draftAcpInstanceName}
-                        prompt={flow.prompt}
+                        prompt={draftPromptHint}
                         maxWidth="100%"
                         onPress={settingsSheetPresentation.open}
                       />
@@ -2675,18 +2732,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
         selection={flow.selectedModel}
         balanceAccounts={selectedEnvironmentServerConfig?.settings.balanceAccounts === true}
         acceptsAccount={acceptsAccount}
-        onPickAccount={(instanceId) => {
-          const selected = flow.selectedModel;
-          const option = selected
-            ? flow.modelOptions.find(
-                (candidate) =>
-                  candidate.selection.instanceId === instanceId &&
-                  candidate.selection.model === selected.model,
-              )
-            : undefined;
-          // The Usage card names the account: this chat stays on it.
-          if (option) flow.setSelectedModelKey(option.key, selected?.options, true);
-        }}
+        onPickAccount={handlePickDashboardAccount}
         maxHeight={dashboardRoom}
         compact={layout.compactDashboard}
         bottomInset={controlsBottomPadding}
@@ -2717,9 +2763,12 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
 
   return (
     <View className="flex-1 bg-sheet" collapsable={false}>
+      <SideStripBackground className="bg-sheet" />
       {showsBackdrop ? (
         <NewChatBackdrop
           {...heroIdentity}
+          bleed={backdropBleed}
+          stripHeaderBlur={SHEET_HEADER_BAND}
           {...(composerTop === null ? {} : { crownY: composerTop - 24 })}
         />
       ) : null}

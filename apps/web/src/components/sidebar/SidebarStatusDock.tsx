@@ -21,7 +21,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { useNavigate } from "@tanstack/react-router";
 import { BellIcon } from "lucide-react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, type ReactNode, useCallback, useMemo, useState } from "react";
 
 import { useNowMinuteMs } from "../../hooks/useNowMinute";
 import { cn } from "../../lib/utils";
@@ -42,8 +42,6 @@ const RING_SIZE = 20;
 const RING_STROKE = 2.25;
 const RING_RADIUS = (RING_SIZE - RING_STROKE) / 2;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
-/** Kept clear at the row's end for the bell and its count. */
-const TRAILING_WIDTH = 48;
 
 const ringName = (ring: StatusRing) =>
   ring.label ?? PROVIDER_DISPLAY_NAMES[ring.limits.driver] ?? String(ring.limits.driver);
@@ -131,13 +129,14 @@ function LimitRing({ ring, now, onOpen }: { ring: StatusRing; now: number; onOpe
 }
 
 /**
- * The row above the sidebar's footer: a ring per subscription plan, as on the phone's
- * status row, and the count of chats waiting for the user.
+ * The sidebar's bottom bar: a ring per subscription plan at the left, as on the phone's
+ * status row, then the count of chats waiting for the user and the `trailing` controls.
  */
 export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
   readonly needsYouCount: number;
   readonly needsYouActive: boolean;
   readonly onToggleNeedsYou: () => void;
+  readonly trailing?: ReactNode;
 }) {
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebar();
@@ -159,10 +158,11 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
   );
   const [room, setRoom] = useState(RING_LIMIT);
   const observeRoom = useCallback(
-    (row: HTMLDivElement) =>
-      observeResize(row, ([entry]) => {
+    // The rings get whatever the bell and the trailing controls leave.
+    (rings: HTMLDivElement) =>
+      observeResize(rings, ([entry]) => {
         if (!entry) return;
-        const width = entry.contentRect.width - TRAILING_WIDTH;
+        const width = entry.contentRect.width;
         setRoom(Math.max(1, Math.min(RING_LIMIT, Math.floor(width / RING_SLOT))));
       }),
     [],
@@ -194,11 +194,10 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
 
   return (
     <div
-      ref={observeRoom}
       data-sidebar="status-dock"
-      className="flex h-9 shrink-0 items-center px-(--sidebar-content-inset)"
+      className="flex h-11 shrink-0 items-center gap-0.5 border-t border-sidebar-border/60 ps-2 pe-2"
     >
-      <div className="flex min-w-0 flex-1 items-center">
+      <div ref={observeRoom} className="flex min-w-0 flex-1 items-center overflow-hidden">
         {visible.shown.map((ring) => (
           <LimitRing
             key={ring.key}
@@ -253,6 +252,7 @@ export const SidebarStatusDock = memo(function SidebarStatusDock(props: {
           {props.needsYouActive ? "Show all chats" : needsYouLabel}
         </TooltipPopup>
       </Tooltip>
+      {props.trailing}
     </div>
   );
 });

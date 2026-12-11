@@ -60,10 +60,13 @@ export type SessionBoxPaint = Pick<SessionBoxPresentation, "hue" | "face" | "bad
 export function SessionBoxPainting({
   box,
   size,
+  showBadge = true,
 }: {
   readonly box: SessionBoxPaint;
   readonly identity?: string;
   readonly size: number;
+  /** The chat list's picture rows leave it off: their status column already says it. */
+  readonly showBadge?: boolean;
 }) {
   return (
     <span
@@ -73,7 +76,7 @@ export function SessionBoxPainting({
       className="session-box-colors relative shrink-0"
     >
       <PaintedIcon key={box.face} id={box.face} size={size} className="session-box-paint-in" />
-      {box.badge !== null ? (
+      {showBadge && box.badge !== null ? (
         <span
           key={box.badge}
           data-working={box.tone === "working"}

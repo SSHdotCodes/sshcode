@@ -78,6 +78,7 @@ import {
   canRevokeOtherClients,
   isQrShareableEndpoint,
   isWslSettingsRowVisible,
+  savedBackendStatus,
   selectQrEndpointOption,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
@@ -88,6 +89,7 @@ import {
   useRelativeTimeTick,
 } from "./settingsLayout";
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
+import { LocalVersionSettingsRow } from "./LocalVersionSettingsRow";
 import { searchableSetting } from "./settingsSearch";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
@@ -147,6 +149,7 @@ import { ListState } from "../ui/list-state";
 import { AnimatedHeight } from "../AnimatedHeight";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Textarea } from "../ui/textarea";
+import { getPairingServerKeyFromUrl, RemotePairingUrlInvalidError } from "@t3tools/shared/remote";
 import { getPairingTokenFromUrl } from "../../pairingUrl";
 import { readHostedPairingRequest } from "../../hostedPairing";
 import {
@@ -325,40 +328,59 @@ function parseManualDesktopSshTarget(input: {
   };
 }
 
-function parsePairingUrlFields(
-  input: string,
-): { readonly host: string; readonly pairingCode: string } | null {
+function parsePairingUrlFields(input: string): {
+  readonly host: string;
+  readonly pairingCode: string;
+  readonly serverKey?: string;
+} | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
+  let url: URL;
   try {
     const urlLikeInput =
       /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//u.test(trimmed) || trimmed.startsWith("//")
         ? trimmed
         : `https://${trimmed}`;
-    const url = new URL(urlLikeInput, window.location.origin);
-    const hostedPairingRequest = readHostedPairingRequest(url);
-    if (hostedPairingRequest) {
-      return {
-        host: hostedPairingRequest.host,
-        pairingCode: hostedPairingRequest.token,
-      };
-    }
-
-    const pairingCode = getPairingTokenFromUrl(url);
-    if (!pairingCode) return null;
-    return {
-      host: url.origin,
-      pairingCode,
-    };
+    url = new URL(urlLikeInput, window.location.origin);
   } catch {
     return null;
   }
+  // A link with a damaged key throws rather than reading as a bare host: pairing without the
+  // key it carried would trust whoever answers first.
+  const hostedPairingRequest = readHostedPairingRequest(url);
+  if (hostedPairingRequest) {
+    if (hostedPairingRequest.serverKeyDamaged === true) {
+      throw new RemotePairingUrlInvalidError({ serverKey: true });
+    }
+    return {
+      host: hostedPairingRequest.host,
+      pairingCode: hostedPairingRequest.token,
+      ...(hostedPairingRequest.serverKey === undefined
+        ? {}
+        : { serverKey: hostedPairingRequest.serverKey }),
+    };
+  }
+
+  const pairingCode = getPairingTokenFromUrl(url);
+  const serverKey = getPairingServerKeyFromUrl(url);
+  if (!pairingCode) return null;
+  return {
+    host: url.origin,
+    pairingCode,
+    ...(serverKey === undefined ? {} : { serverKey }),
+  };
 }
 
-function parseRemotePairingFields(input: { readonly host: string; readonly pairingCode: string }): {
+function parseRemotePairingFields(input: {
   readonly host: string;
   readonly pairingCode: string;
+  /** The key of the pasted link the fields came from; a hand edit drops it. */
+  readonly serverKey: string | undefined;
+}): {
+  readonly host: string;
+  readonly pairingCode: string;
+  readonly serverKey?: string;
 } {
   const parsedPairingUrl = parsePairingUrlFields(input.host);
   if (parsedPairingUrl) return parsedPairingUrl;
@@ -371,7 +393,11 @@ function parseRemotePairingFields(input: { readonly host: string; readonly pairi
   if (!pairingCode) {
     throw new Error("Enter a pairing code.");
   }
-  return { host, pairingCode };
+  return {
+    host,
+    pairingCode,
+    ...(input.serverKey === undefined ? {} : { serverKey: input.serverKey }),
+  };
 }
 
 function formatDesktopSshConnectionError(error: unknown): string {
@@ -507,17 +533,24 @@ function endpointDefaultPreferenceKey(endpoint: AdvertisedEndpoint): string {
   return `${endpoint.provider.id}:${endpoint.reachability}:${scheme}:${endpoint.label}`;
 }
 
+/** What only this client's creation response holds: the code, and the server key to show. */
+interface CreatedPairingCredential {
+  readonly credential: string;
+  readonly serverKey?: string;
+}
+
 function resolveAdvertisedEndpointPairingUrl(
   endpoint: AdvertisedEndpoint,
   credential: string,
+  serverKey: string | undefined,
 ): string {
   if (endpoint.compatibility.hostedHttpsApp === "compatible") {
     return (
-      resolveHostedPairingUrl(endpoint.httpBaseUrl, credential) ??
-      resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential)
+      resolveHostedPairingUrl(endpoint.httpBaseUrl, credential, serverKey) ??
+      resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential, serverKey)
     );
   }
-  return resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential);
+  return resolveDesktopPairingUrl(endpoint.httpBaseUrl, credential, serverKey);
 }
 
 function isHostedAppPairingUrl(value: string): boolean {
@@ -548,6 +581,8 @@ function endpointShareHint(endpoint: AdvertisedEndpoint, url: string): string {
 type PairingLinkListRowProps = {
   pairingLink: ServerPairingLinkRecord;
   credential: string | undefined;
+  /** The server's end-to-end key from the same creation, for the link's `sk`. */
+  serverKey: string | undefined;
   endpointUrl: string | null | undefined;
   endpoints: ReadonlyArray<AdvertisedEndpoint>;
   defaultEndpointKey: string | null;
@@ -560,6 +595,7 @@ type PairingLinkListRowProps = {
 const PairingLinkListRow = memo(function PairingLinkListRow({
   pairingLink,
   credential,
+  serverKey,
   endpointUrl,
   endpoints,
   defaultEndpointKey,
@@ -581,22 +617,22 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
   const qrPanelId = useId();
 
   const currentOriginPairingUrl = useMemo(
-    () => (credential ? resolveCurrentOriginPairingUrl(credential) : null),
-    [credential],
+    () => (credential ? resolveCurrentOriginPairingUrl(credential, serverKey) : null),
+    [credential, serverKey],
   );
   const hostedPairingUrl = useMemo(
     () =>
       credential && endpointUrl != null && endpointUrl !== ""
-        ? resolveHostedPairingUrl(endpointUrl, credential)
+        ? resolveHostedPairingUrl(endpointUrl, credential, serverKey)
         : null,
-    [endpointUrl, credential],
+    [endpointUrl, credential, serverKey],
   );
   const endpointPairingUrl = useMemo(() => {
     const endpoint = selectPairingEndpoint(endpoints, defaultEndpointKey);
     return endpoint && credential
-      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential)
+      ? resolveAdvertisedEndpointPairingUrl(endpoint, credential, serverKey)
       : null;
-  }, [defaultEndpointKey, endpoints, credential]);
+  }, [defaultEndpointKey, endpoints, credential, serverKey]);
   const endpointCopyOptions = useMemo(() => {
     const options: Array<{
       readonly id: string;
@@ -611,7 +647,7 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
       if (endpoint.status === "unavailable") {
         continue;
       }
-      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential);
+      const url = resolveAdvertisedEndpointPairingUrl(endpoint, credential, serverKey);
       options.push({
         id: endpoint.id,
         preferenceKey: endpointDefaultPreferenceKey(endpoint),
@@ -622,11 +658,11 @@ const PairingLinkListRow = memo(function PairingLinkListRow({
       });
     }
     return options;
-  }, [endpoints, credential]);
+  }, [endpoints, credential, serverKey]);
   const shareablePairingUrl =
     endpointPairingUrl ??
     (credential && endpointUrl != null && endpointUrl !== ""
-      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential))
+      ? (hostedPairingUrl ?? resolveDesktopPairingUrl(endpointUrl, credential, serverKey))
       : currentOriginPairingUrl);
   // Value of the copy attempt that last failed. The clipboard-failure reveal
   // dialog must show exactly what failed to copy, not the row's default URL.
@@ -1228,7 +1264,7 @@ type PairingClientsListProps = {
   presentation?: AccessSectionPresentation;
   isLoading: boolean;
   pairingLinks: ReadonlyArray<ServerPairingLinkRecord>;
-  createdPairingCredentials: ReadonlyMap<string, string>;
+  createdPairingCredentials: ReadonlyMap<string, CreatedPairingCredential>;
   clientSessions: ReadonlyArray<ServerClientSessionRecord>;
   revokingPairingLinkId: string | null;
   revokingClientSessionId: string | null;
@@ -1258,7 +1294,8 @@ const PairingClientsList = memo(function PairingClientsList({
         <PairingLinkListRow
           key={pairingLink.id}
           pairingLink={pairingLink}
-          credential={createdPairingCredentials.get(pairingLink.id)}
+          credential={createdPairingCredentials.get(pairingLink.id)?.credential}
+          serverKey={createdPairingCredentials.get(pairingLink.id)?.serverKey}
           endpointUrl={endpointUrl}
           endpoints={endpoints}
           defaultEndpointKey={defaultEndpointKey}
@@ -1436,43 +1473,6 @@ type SavedBackendListRowProps = {
   onRemove: (environment: EnvironmentPresentation) => void;
   onAddRoute: (environment: EnvironmentPresentation) => void;
 };
-
-/**
- * Status word for a row subtitle: "Reconnecting: <reason>" instead of the
- * long-form sentence, since the row has one line and the full text is one
- * hover away.
- */
-function savedBackendStatus(environment: EnvironmentPresentation): {
-  readonly text: string;
-  readonly tone: "muted" | "error";
-} {
-  if (!environment.entry.enabled && environment.connection.phase !== "unsupported")
-    return { text: "Off", tone: "muted" };
-  const { connection } = environment;
-  switch (connection.phase) {
-    case "connected":
-      return { text: "Connected", tone: "muted" };
-    case "connecting":
-      return { text: "Connecting", tone: "muted" };
-    case "reconnecting":
-      return {
-        text: connection.error ? `Reconnecting: ${connection.error}` : "Reconnecting",
-        tone: "error",
-      };
-    // Not a failure: the machine is fine, this build just cannot talk to it.
-    case "unsupported":
-      return { text: "Client not supported", tone: "muted" };
-    case "error":
-      return {
-        text: connection.error ? `Connection failed: ${connection.error}` : "Connection failed",
-        tone: "error",
-      };
-    case "offline":
-      return { text: "Offline", tone: "muted" };
-    case "available":
-      return { text: "Not connected", tone: "muted" };
-  }
-}
 
 /**
  * One added machine in the Environments list. The switch is the main action;
@@ -1658,6 +1658,10 @@ function SavedBackendListRow({
       : enabled
         ? connectionStatusText(environment.connection)
         : "Switched off"
+  }${
+    enabled && environment.connection.identityWarning !== undefined
+      ? `\n${environment.connection.identityWarning}`
+      : ""
   }${encryptionText === null ? "" : `\n${encryptionText}`}${
     versionMismatch
       ? `\nUpdate available: ${versionMismatch.serverVersion} → ${versionMismatch.clientVersion}`
@@ -1774,9 +1778,8 @@ function SavedBackendListRow({
           label={serverUpdateState.status === "failed" ? "Retry update" : "Update"}
         />
       ) : null}
-      {enabled ? (
-        <EncryptionChoiceAction environmentId={environmentId} connection={environment.connection} />
-      ) : null}
+      {/* Shown whenever there is an offer or a choice to take back, enabled or not. */}
+      <EncryptionChoiceAction environmentId={environmentId} connection={environment.connection} />
       {showUpdateAction ? (
         <ServerUpdateAction
           environmentId={environmentId}
@@ -2216,10 +2219,15 @@ export function ConnectionsSettings() {
   >(null);
   // Only this client's creation response can supply a shareable credential.
   const [createdPairingCredentials, setCreatedPairingCredentials] = useState<
-    ReadonlyMap<string, string>
+    ReadonlyMap<string, CreatedPairingCredential>
   >(() => new Map());
   const handlePairingLinkCreated = useCallback((created: AuthPairingCredentialResult) => {
-    setCreatedPairingCredentials((current) => new Map(current).set(created.id, created.credential));
+    setCreatedPairingCredentials((current) =>
+      new Map(current).set(created.id, {
+        credential: created.credential,
+        ...(created.e2eServerKey === undefined ? {} : { serverKey: created.e2eServerKey }),
+      }),
+    );
   }, []);
   const [revokingDesktopPairingLinkId, setRevokingDesktopPairingLinkId] = useState<string | null>(
     null,
@@ -2234,6 +2242,7 @@ export function ConnectionsSettings() {
   const [savedBackendMode, setSavedBackendMode] = useState<"remote" | "ssh">("remote");
   const [savedBackendHost, setSavedBackendHost] = useState("");
   const [savedBackendPairingCode, setSavedBackendPairingCode] = useState("");
+  const [savedBackendServerKey, setSavedBackendServerKey] = useState<string | undefined>();
   const [savedBackendSshHost, setSavedBackendSshHost] = useState("");
   const [savedBackendSshUsername, setSavedBackendSshUsername] = useState("");
   const [savedBackendSshPort, setSavedBackendSshPort] = useState("");
@@ -2281,7 +2290,6 @@ export function ConnectionsSettings() {
     DesktopServerExposureState["mode"] | null
   >(null);
   const primaryServerConfig = primaryEnvironment?.serverConfig ?? null;
-  const primaryVersionMismatch = resolveServerConfigVersionMismatch(primaryServerConfig);
   const primaryServerUpdateState = useAtomValue(
     serverEnvironment.updateStateAtom(primaryEnvironmentId),
   );
@@ -2626,6 +2634,7 @@ export function ConnectionsSettings() {
 
       setSavedBackendHost("");
       setSavedBackendPairingCode("");
+      setSavedBackendServerKey(undefined);
       setSavedBackendSshHost("");
       setSavedBackendSshUsername("");
       setSavedBackendSshPort("");
@@ -2667,6 +2676,7 @@ export function ConnectionsSettings() {
       remotePairingInput = parseRemotePairingFields({
         host: savedBackendHost,
         pairingCode: savedBackendPairingCode,
+        serverKey: savedBackendServerKey,
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to add backend.";
@@ -2705,6 +2715,7 @@ export function ConnectionsSettings() {
 
     setSavedBackendHost("");
     setSavedBackendPairingCode("");
+    setSavedBackendServerKey(undefined);
     setSavedBackendSshHost("");
     setSavedBackendSshUsername("");
     setSavedBackendSshPort("");
@@ -2730,6 +2741,7 @@ export function ConnectionsSettings() {
     savedBackendHost,
     savedBackendMode,
     savedBackendPairingCode,
+    savedBackendServerKey,
     savedBackendSshHost,
     savedBackendSshPort,
     savedBackendSshUsername,
@@ -2932,13 +2944,21 @@ export function ConnectionsSettings() {
     [setDefaultAdvertisedEndpointKey],
   );
   const handleSavedBackendHostChange = useCallback((value: string) => {
-    const parsedPairingUrl = parsePairingUrlFields(value);
+    let parsedPairingUrl: ReturnType<typeof parsePairingUrlFields>;
+    try {
+      parsedPairingUrl = parsePairingUrlFields(value);
+    } catch {
+      // Left as typed: connecting reads the link again and says what is wrong with it.
+      parsedPairingUrl = null;
+    }
     if (parsedPairingUrl) {
       setSavedBackendHost(parsedPairingUrl.host);
       setSavedBackendPairingCode(parsedPairingUrl.pairingCode);
+      setSavedBackendServerKey(parsedPairingUrl.serverKey);
       return;
     }
     setSavedBackendHost(value);
+    setSavedBackendServerKey(undefined);
   }, []);
 
   const renderConnectionModeCard = (input: {
@@ -3000,7 +3020,10 @@ export function ConnectionsSettings() {
           <span className="mb-1.5 block text-xs font-medium text-foreground">Pairing code</span>
           <Input
             value={savedBackendPairingCode}
-            onChange={(event) => setSavedBackendPairingCode(event.target.value)}
+            onChange={(event) => {
+              setSavedBackendPairingCode(event.target.value);
+              setSavedBackendServerKey(undefined);
+            }}
             placeholder="PAIRCODE"
             disabled={isAddingSavedBackend}
             spellCheck={false}
@@ -3716,49 +3739,12 @@ export function ConnectionsSettings() {
           >
             <LocalEnvironmentSetting />
             {canManageLocalBackend ? (
-              <SettingsRow
-                title="Version"
-                description={
-                  primaryServerUpdateState.status !== "idle" ? (
-                    <ServerUpdateProgress state={primaryServerUpdateState} />
-                  ) : (
-                    [
-                      primaryServerConfig?.environment.serverVersion ?? null,
-                      primaryEnvironment?.displayUrl ?? null,
-                    ]
-                      .filter((value): value is string => value !== null)
-                      .join(" · ") || "Loading…"
-                  )
-                }
-                control={
-                  primaryVersionMismatch &&
-                  primaryEnvironmentId !== null &&
-                  primaryServerUpdateState.status !== "running" ? (
-                    <ServerUpdateAction
-                      size="sm"
-                      environmentId={primaryEnvironmentId}
-                      serverLabel={
-                        primaryEnvironment ? `${primaryEnvironment.label} server` : "server"
-                      }
-                      selfUpdate={resolveServerSelfUpdateCapability(primaryServerConfig)}
-                      installation={
-                        primaryServerConfig?.environment.capabilities.serverInstallation
-                      }
-                      desktopAppUpdate={supportsDesktopAppUpdate(primaryServerConfig)}
-                      threadContinuation={supportsServerUpdateThreadContinuation(
-                        primaryServerConfig,
-                      )}
-                      targetVersion={primaryVersionMismatch.clientVersion}
-                      label={
-                        primaryServerUpdateState.status === "failed"
-                          ? "Retry update"
-                          : `Update to ${primaryVersionMismatch.clientVersion}`
-                      }
-                    />
-                  ) : primaryServerUpdateState.status === "idle" && primaryServerConfig ? (
-                    <span className="text-xs text-muted-foreground">Up to date</span>
-                  ) : undefined
-                }
+              <LocalVersionSettingsRow
+                environmentId={primaryEnvironmentId}
+                serverConfig={primaryServerConfig}
+                serverLabel={primaryEnvironment ? `${primaryEnvironment.label} server` : "server"}
+                displayUrl={primaryEnvironment?.displayUrl ?? null}
+                serverUpdateState={primaryServerUpdateState}
               />
             ) : null}
             {canManageLocalBackend && desktopBridge ? (

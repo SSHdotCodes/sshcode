@@ -33,6 +33,7 @@ import {
   type ProviderInstanceId,
   type ProviderRequestKind,
   type ProviderSessionId,
+  mcpServerVariableRecord,
   type RuntimeRequestId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -630,6 +631,20 @@ const OPENCODE_RESTRICTED_PERMISSIONS = [
  */
 export function openCodePermissionRules(
   runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  disabledSkills: ReadonlyArray<string> = [],
+): PermissionRuleset {
+  // Skills the user switched off; the last matching rule wins, so
+  // these follow every allow below.
+  const skillRules = disabledSkills.map((name) => ({
+    permission: "skill",
+    pattern: name,
+    action: "deny" as const,
+  }));
+  return [...openCodeRuntimePermissionRules(runtimePolicy), ...skillRules];
+}
+
+function openCodeRuntimePermissionRules(
+  runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
 ): PermissionRuleset {
   const sandboxPolicy = recordValue(runtimePolicy, "sandboxPolicy");
   const sandboxType = recordString(sandboxPolicy, "type");
@@ -752,10 +767,9 @@ function permissionRuleEquals(
  * were added specifically for the selected child agent.
  */
 export function openCodeChildPermissionRules(
-  runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  parentRules: PermissionRuleset,
   nativeChildRules: PermissionRuleset,
 ): PermissionRuleset {
-  const parentRules = openCodePermissionRules(runtimePolicy);
   const inheritedRules = parentRules.filter(
     (rule) => rule.permission === "external_directory" || rule.action === "deny",
   );
@@ -996,6 +1010,19 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const messageIdClock = yield* Ref.make({ epochMillis: -1, counter: 0 });
 
+  // The user's skill switches ride along, or a turn would drop them. Subagents
+  // get their root thread's.
+  const parentPermissionRules = Effect.fnUntraced(function* (
+    state: OpenCodeThreadState,
+    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+  ) {
+    let root = state;
+    while (root.parentSubagent !== null) root = root.parentSubagent.parentState;
+    const appThreadId = root.providerThread.appThreadId;
+    const tools = appThreadId === null ? undefined : (yield* mcpSessions.read(appThreadId))?.tools;
+    return openCodePermissionRules(policy, tools?.disabledSkills);
+  });
+
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: OPENCODE_PROVIDER,
@@ -1043,6 +1070,54 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 oauth: false,
               },
             }),
+          );
+        }
+        // A server T3 starts serves this session alone. An external one shares
+        // added servers with every client in the directory, including threads
+        // that switched them off, so it gets none, like T3's own. One that fails
+        // to register must not stop the session.
+        for (const server of connection.external ? [] : (mcpSession?.tools?.servers ?? [])) {
+          yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
+            client.mcp.add({
+              name: server.name,
+              config:
+                server.transport.type === "stdio"
+                  ? {
+                      type: "local",
+                      command: [server.transport.command, ...server.transport.args],
+                      environment: mcpServerVariableRecord(server.transport.env),
+                    }
+                  : {
+                      type: "remote",
+                      url: server.transport.url,
+                      headers: mcpServerVariableRecord(server.transport.headers),
+                      ...(server.transport.oauth && {
+                        oauth: {
+                          clientId: server.transport.oauth.clientId,
+                          ...(server.transport.oauth.clientSecret && {
+                            clientSecret: server.transport.oauth.clientSecret.value,
+                          }),
+                        },
+                      }),
+                    },
+            }),
+          ).pipe(
+            Effect.flatMap((response) => {
+              const status = response.data?.[server.name]?.status;
+              return status === undefined || status === "connected"
+                ? Effect.void
+                : Effect.logWarning("OpenCode did not connect an MCP server.", {
+                    server: server.name,
+                    status,
+                  });
+            }),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not add an MCP server to OpenCode.", {
+                server: server.name,
+                errorTag: causeErrorTag(cause),
+                reasonCount: cause.reasons.length,
+              }),
+            ),
           );
         }
 
@@ -1478,8 +1553,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               () => client.session.get({ sessionID: childSessionId }),
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
+            const parentRules = yield* parentPermissionRules(state, turn.runtimePolicy);
             const childPermission = openCodeChildPermissionRules(
-              turn.runtimePolicy,
+              parentRules,
               nativeChildSession.permission ?? [],
             );
             yield* sdkCall(
@@ -3241,12 +3317,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               }
               // No title: OpenCode generates one from the first prompt only when
               // session.create leaves it unset (SessionPrompt.ensureTitle).
+              const disabledSkills = (yield* mcpSessions.read(threadInput.threadId))?.tools
+                ?.disabledSkills;
               const response = yield* sdkCall(
                 "session.create",
-                { permission: openCodePermissionRules(threadInput.runtimePolicy) },
+                { permission: openCodePermissionRules(threadInput.runtimePolicy, disabledSkills) },
                 () =>
                   client.session.create({
-                    permission: openCodePermissionRules(threadInput.runtimePolicy),
+                    permission: openCodePermissionRules(threadInput.runtimePolicy, disabledSkills),
                   }),
               );
               const nativeSession = unwrapData("session.create", response);
@@ -3830,10 +3908,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   return yield* protocolError(
                     "OpenCode did not preserve the requested rewind boundary.",
                   );
+                // The fork replaces the session, so it needs the skill rules too.
+                const appThreadId = rollbackInput.providerThread.appThreadId;
+                const disabledSkills =
+                  appThreadId === null
+                    ? []
+                    : ((yield* mcpSessions.read(appThreadId))?.tools?.disabledSkills ?? []);
                 yield* sdkCall("session.update", { sessionID: fork.id }, () =>
                   client.session.update({
                     sessionID: fork.id,
-                    permission: openCodePermissionRules(input.runtimePolicy),
+                    permission: openCodePermissionRules(input.runtimePolicy, disabledSkills),
                   }),
                 );
                 retainedThread = {

@@ -27,6 +27,7 @@ import {
   type DpopFailureReason as DpopFailureReasonType,
 } from "@t3tools/contracts";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
+import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +42,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import { E2eRequestSession } from "./E2eRequestSession.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
+import * as E2eDevices from "../e2e/E2eDeviceStore.ts";
 import * as E2eRequire from "../e2e/E2eRequire.ts";
 import * as OwnerSession from "./OwnerSession.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
@@ -764,6 +766,20 @@ export const make = Effect.gen(function* () {
   // While require is on the reusable dev token is ignored everywhere (A-E7a.3).
   const requireService = Option.getOrUndefined(yield* Effect.serviceOption(E2eRequire.E2eRequire));
   const requirePolicy = () => E2eRequire.currentOf(requireService);
+  // The key the encrypted socket answers with, for pairing links that carry it. Absent in
+  // processes without the store (the CLI), and while the store is locked.
+  const deviceStore = Option.getOrUndefined(yield* Effect.serviceOption(E2eDevices.E2eDeviceStore));
+  const withServerKey = <E, R>(issued: Effect.Effect<AuthPairingCredentialResult, E, R>) =>
+    deviceStore === undefined
+      ? issued
+      : Effect.zipWith(
+          issued,
+          deviceStore
+            .withIdentity((identity) => Buffer.from(identity.publicKey()).toString("base64url"))
+            .pipe(Effect.option),
+          (result, key): AuthPairingCredentialResult =>
+            Option.isSome(key) ? { ...result, e2eServerKey: key.value } : result,
+        );
   const configuredDevAuth = resolveReusableDevAuth(config);
   const devAuthNow = () => (requirePolicy().enforced ? undefined : configuredDevAuth);
   // No session column distinguishes a desktop exchange from a bearer minted
@@ -1120,20 +1136,22 @@ export const make = Effect.gen(function* () {
     readonly label?: string;
     readonly purpose?: "startup";
   }) =>
-    createPairingLink({
-      scopes: input.scopes,
-      subject: input.subject,
-      ...(input.label ? { label: input.label } : {}),
-      ...(input.purpose ? { purpose: input.purpose } : {}),
-    }).pipe(
-      Effect.map(
-        (issued) =>
-          ({
-            id: issued.id,
-            credential: issued.credential,
-            ...(issued.label ? { label: issued.label } : {}),
-            expiresAt: issued.expiresAt,
-          }) satisfies AuthPairingCredentialResult,
+    withServerKey(
+      createPairingLink({
+        scopes: input.scopes,
+        subject: input.subject,
+        ...(input.label ? { label: input.label } : {}),
+        ...(input.purpose ? { purpose: input.purpose } : {}),
+      }).pipe(
+        Effect.map(
+          (issued) =>
+            ({
+              id: issued.id,
+              credential: issued.credential,
+              ...(issued.label ? { label: issued.label } : {}),
+              expiresAt: issued.expiresAt,
+            }) satisfies AuthPairingCredentialResult,
+        ),
       ),
     );
 
@@ -1270,6 +1288,7 @@ export const make = Effect.gen(function* () {
               expiresAt: DateTime.toUtc(session.expiresAt ?? REUSABLE_DEV_SESSION_EXPIRES_AT),
             }) satisfies AuthPairingCredentialResult,
         ),
+        withServerKey,
         Effect.catch((cause) =>
           SessionStore.isSessionCredentialInvalidError(cause)
             ? fallback
@@ -1312,9 +1331,7 @@ export const make = Effect.gen(function* () {
       Effect.map((issued) => {
         const url = new URL(baseUrl);
         url.pathname = "/pair";
-        url.searchParams.delete("token");
-        url.hash = new URLSearchParams([["token", issued.credential]]).toString();
-        return url.toString();
+        return setPairingTokenOnUrl(url, issued.credential, issued.e2eServerKey).toString();
       }),
       Effect.withSpan("EnvironmentAuth.issueStartupPairingUrl"),
     );

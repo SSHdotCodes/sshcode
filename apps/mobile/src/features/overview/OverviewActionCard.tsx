@@ -1,0 +1,100 @@
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import {
+  confirmOverviewAction,
+  overviewActionCommand,
+  overviewActionCopy,
+  type OverviewOfferedAction,
+} from "@t3tools/client-runtime/overview-actions";
+import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
+import * as Haptics from "expo-haptics";
+import { useRef, useState } from "react";
+import { View } from "react-native";
+
+import { AppText as Text } from "../../components/AppText";
+import { useThreadShells } from "../../state/entities";
+import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
+import { useEnvironmentScope } from "../../state/session";
+import { createdChatShellAtom, threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { RequestActionButton } from "../threads/RequestActionButton";
+import { useOpenOverviewChat } from "./OverviewDigestSections";
+
+const COMMAND_OPTIONS = { reportFailure: false, reportDefect: false } as const;
+
+export function OverviewActionCard({
+  offer,
+  environmentId,
+}: {
+  readonly offer: OverviewOfferedAction;
+  readonly environmentId: EnvironmentId;
+}) {
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const save = useAtomSet(updateMobilePreferencesAtom);
+  const key = `${environmentId}:${offer.id}`;
+  const ready = AsyncResult.isSuccess(preferences);
+  const done = ready && preferences.value.overviewDoneActions?.includes(key) === true;
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const open = useOpenOverviewChat();
+  const local = useAtomValue(createdChatShellAtom({ environmentId, threadId: offer.threadId }));
+  const remoteShells = useThreadShells(local === null && offer.action === "open");
+  const remote = remoteShells.find((shell) => shell.id === offer.threadId);
+  const target = local
+    ? { environmentId, shell: local }
+    : remote
+      ? { environmentId: remote.environmentId, shell: remote.source }
+      : undefined;
+  const start = useAtomCommand(threadEnvironment.startTurn, COMMAND_OPTIONS);
+  const stop = useAtomCommand(threadEnvironment.interruptTurn, COMMAND_OPTIONS);
+  const mayOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const command = overviewActionCommand(offer, target?.shell, local != null);
+  const permitted = command?.type === "open" || mayOperate;
+  const copy = overviewActionCopy(offer, done);
+
+  const confirm = async () => {
+    if (!ready || !permitted || command === null || pending.current || done) return;
+    pending.current = true;
+    setBusy(true);
+    setFailed(false);
+    void Haptics.selectionAsync();
+    try {
+      const succeeded = await confirmOverviewAction(offer, target, environmentId, {
+        open,
+        start,
+        stop,
+      });
+      if (succeeded)
+        save({
+          transform: (current) => ({
+            overviewDoneActions: [...new Set([...(current.overviewDoneActions ?? []), key])],
+          }),
+        });
+      else setFailed(true);
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  };
+  return (
+    <View className="gap-2 rounded-[18px] border border-border bg-card p-3">
+      {copy.detail ? (
+        <Text className="text-sm leading-normal text-foreground">{copy.detail}</Text>
+      ) : null}
+      <View className="self-start">
+        <RequestActionButton
+          label={copy.label}
+          tone="secondary"
+          disabled={!ready || done || busy || command === null || !permitted}
+          onPress={() => void confirm()}
+        />
+      </View>
+      {failed ? (
+        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+          That didn't go through. Try again.
+        </Text>
+      ) : null}
+    </View>
+  );
+}

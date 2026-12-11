@@ -35,8 +35,9 @@ let root: Root;
 let draft: ReturnType<typeof useThreadSettingsDraft>;
 let threadSelection = selection;
 let threadRuntimeMode: "full-access" | "approval-required" = "full-access";
-function Probe({ prompt }: { prompt?: string } = {}) {
+function Probe({ prompt, existing = false }: { prompt?: string; existing?: boolean } = {}) {
   const state = useThreadSettingsDraft({
+    applyImmediately: existing,
     selectedModel: threadSelection,
     optionDescriptors: prompt === undefined ? descriptors : [effort],
     runtimeMode: threadRuntimeMode,
@@ -175,4 +176,30 @@ it("discards an older access pick after a remote change", () => {
   act(() => root.render(<Probe />));
   expect(draft.runtimeMode).toBe("full-access");
   expect(draft.hasChanges).toBe(false);
+});
+
+it("publishes existing-chat settings on tap and follows the next remote pick", () => {
+  act(() => root.render(<Probe existing />));
+  act(() => draft.applyOptionChange("fastMode", true));
+  act(() => draft.setRuntimeMode("approval-required"));
+  expect(onUpdateOptionSelections).toHaveBeenCalledWith([{ id: "fastMode", value: true }]);
+  expect(onUpdateRuntimeMode).toHaveBeenCalledWith("approval-required");
+  // The chat now carries what was tapped, and another device picked a model meanwhile.
+  threadRuntimeMode = "approval-required";
+  threadSelection = { ...selection, model: "remote" };
+  act(() => root.render(<Probe existing />));
+  expect(draft.selection).toEqual(threadSelection);
+  expect(draft.hasChanges).toBe(false);
+  act(() => draft.save("approval-required"));
+  expect(onUpdateRuntimeMode).toHaveBeenCalledTimes(1);
+  expect(onUpdateOptionSelections).toHaveBeenCalledTimes(1);
+  expect(onSelectModel).not.toHaveBeenCalled();
+});
+
+it("never replays an existing chat runtime correction on Done", () => {
+  act(() => root.render(<Probe existing />));
+  act(() => draft.save("approval-required"));
+  expect(onUpdateRuntimeMode).not.toHaveBeenCalled();
+  expect(onSelectModel).not.toHaveBeenCalled();
+  expect(onUpdateOptionSelections).not.toHaveBeenCalled();
 });

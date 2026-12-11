@@ -181,6 +181,19 @@ function summary(runs: ReadonlyArray<RunRecord>): string {
   return `${n} ${n === 1 ? "run" : "runs"}, ${rated} rated${done}${Number.isNaN(average) ? "" : ` · ${average.toFixed(1)}/${SUBAGENT_GRADE_MAX}`}${low ? ` · low grades ${low}/${graded.length}` : ""} · ${median < 30_000 ? `${Math.max(1, Math.round(median / 1000))}s` : `${Math.round(median / 60000)}m`} median${rated < 3 ? " · few runs" : ""}`;
 }
 
+/** Keep explicit corrections visible even if unflagged completions dominate the
+ * weighted average. No individual prompts, notes or task ids are shared. */
+function feedbackNotes(runs: ReadonlyArray<RunRecord>) {
+  let up = 0,
+    down = 0;
+  for (const run of runs)
+    for (const turn of turns(run)) {
+      if (turn.thumb === "up") up++;
+      if (turn.thumb === "down") down++;
+    }
+  return up + down ? " · user votes +" + up + "/−" + down : "";
+}
+
 function stats(runs: ReadonlyArray<RunRecord>) {
   const { average, rated } = score(runs);
   return {
@@ -304,7 +317,9 @@ export function rankingsSnapshot(
           stats: stats(active),
           byKind: TASK_KINDS.flatMap((kind) => {
             const matching = active.filter((r) => r.kind === kind);
-            return matching.length ? [{ kind, yourRuns: summary(matching) }] : [];
+            return matching.length
+              ? [{ kind, yourRuns: summary(matching) + feedbackNotes(matching) }]
+              : [];
           }),
         };
       })

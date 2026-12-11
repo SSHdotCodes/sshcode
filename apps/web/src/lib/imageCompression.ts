@@ -234,12 +234,12 @@ function canRecompress(): boolean {
   );
 }
 
-interface Canvas2D {
+export interface Canvas2D {
   canvas: OffscreenCanvas | HTMLCanvasElement;
   context: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D;
 }
 
-function createCanvas(width: number, height: number): Canvas2D | null {
+export function createCanvas(width: number, height: number): Canvas2D | null {
   if (typeof OffscreenCanvas === "function") {
     const canvas = new OffscreenCanvas(width, height);
     const context = canvas.getContext("2d");
@@ -261,7 +261,7 @@ function createCanvas(width: number, height: number): Canvas2D | null {
  * and it keeps alpha, so screenshots with transparency survive intact.
  * Browsers that can't encode it silently fall back to JPEG.
  */
-async function encodeCanvas(
+export async function encodeCanvas(
   canvas: OffscreenCanvas | HTMLCanvasElement,
   quality: number,
   mimeType: string,

@@ -52,6 +52,12 @@ export interface AgentScopeShape {
    * it, even when the next session runs without one (Cursor, OpenCode).
    */
   readonly clear: (threadId: string) => Effect.Effect<void>;
+  /**
+   * Whether the chat's agent scope still has live processes other than the
+   * agent itself (such as a detached `nohup` server or background job).
+   * Fails closed (`true`) when the scope cannot be inspected safely.
+   */
+  readonly hasExtraLiveProcesses?: (threadId: string) => Effect.Effect<boolean>;
 }
 
 /** Effect's Node spawner represents a signal exit as a PlatformError with this native cause. */

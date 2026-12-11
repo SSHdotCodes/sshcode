@@ -891,10 +891,7 @@ it.effect("registers annotated tools and preserves authenticated request context
     Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
       const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
-      const toolIcon = {
-        _tag: "website" as const,
-        pageUrl: "http://example.test/",
-      };
+      const pageUrl = "http://example.test/";
       const routedRequests: Array<{
         readonly operation: string;
         readonly tabId?: string | undefined;
@@ -1022,10 +1019,13 @@ it.effect("registers annotated tools and preserves authenticated request context
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(evaluated.isError).toBe(false);
-      expect(evaluated.structuredContent).toEqual({ value: ["Connect", "Continue"], toolIcon });
+      expect(evaluated.structuredContent).toEqual({
+        value: ["Connect", "Continue"],
+        url: pageUrl,
+      });
       const evaluatedText = evaluated.content[0];
       expect(evaluatedText?.type === "text" ? decodeJsonText(evaluatedText.text) : null).toEqual({
-        toolIcon,
+        url: pageUrl,
         value: ["Connect", "Continue"],
       });
 
@@ -1037,6 +1037,7 @@ it.effect("registers annotated tools and preserves authenticated request context
         { name: "preview_wait_for", arguments: { text: "Example" } },
       ];
       for (const request of actionRequests) {
+        const routedBefore = routedRequests.length;
         const result = yield* server
           .callTool(request)
           .pipe(
@@ -1044,16 +1045,23 @@ it.effect("registers annotated tools and preserves authenticated request context
             Effect.provideService(McpSchema.McpServerClient, client),
           );
         expect(result.isError).toBe(false);
-        expect(result.structuredContent).toEqual({ toolIcon });
-        // An action then looks at its tab for what changed; this tab was never observed.
-        expect(routedRequests.at(-1)?.operation).toBe(
-          request.name === "preview_act" ? "snapshot" : "status",
-        );
+        const expected =
+          request.name === "preview_act" ? { page: { url: pageUrl } } : { url: pageUrl };
+        expect(result.structuredContent).toEqual(expected);
+        // An action on an unobserved tab takes its URL from the post-action snapshot with no status IPC.
+        // wait_for still reads status for the page URL.
+        const ops = routedRequests.slice(routedBefore).map((entry) => entry.operation);
+        if (request.name === "preview_act") {
+          expect(ops).toEqual([request.arguments.action, "snapshot"]);
+        } else {
+          expect(ops).toEqual(["waitFor", "status"]);
+        }
         const text = result.content[0];
-        expect(text?.type === "text" ? decodeJsonText(text.text) : null).toEqual({ toolIcon });
+        expect(text?.type === "text" ? decodeJsonText(text.text) : null).toEqual(expected);
       }
 
-      // On the observed tab, an action reports the page against that snapshot.
+      // On the observed tab, an action reports the page against that snapshot without a status IPC.
+      const routedBeforeObserved = routedRequests.length;
       const observedAction = yield* server
         .callTool({
           name: "preview_act",
@@ -1064,12 +1072,18 @@ it.effect("registers annotated tools and preserves authenticated request context
           Effect.provideService(McpSchema.McpServerClient, client),
         );
       expect(observedAction.isError).toBe(false);
+      expect(routedRequests.slice(routedBeforeObserved).map((entry) => entry.operation)).toEqual([
+        "click",
+        "snapshot",
+      ]);
       expect(observedAction.structuredContent).toMatchObject({
         page: {
+          url: pageUrl,
           baseSnapshotId: (snapshot.structuredContent as { snapshotId: string }).snapshotId,
           unchanged: true,
         },
       });
+      expect(observedAction.structuredContent).not.toHaveProperty("toolIcon");
     }),
   ).pipe(Effect.provide(layerTest)),
 );

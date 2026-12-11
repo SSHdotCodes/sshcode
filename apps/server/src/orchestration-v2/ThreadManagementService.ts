@@ -116,6 +116,11 @@ export function existingThreadIdsForCommand(
     case "thread.visit":
     case "thread.mark-unread":
       return [];
+    case "thread.metadata.update":
+      // A shell asking for its picture must not hydrate a migrated chat's transcript.
+      return command.appearancePatch || command.detectedPicture !== undefined
+        ? []
+        : [command.threadId];
     case "thread.fork":
       return [command.sourceThreadId];
     case "thread.merge_back":

@@ -1,25 +1,18 @@
 import { useLegacyPlanModeState } from "./use-legacy-plan-mode-enabled";
 import { acpWorkModeDescriptor, findAcpApprovalModes } from "@t3tools/shared/acpComposer";
-import type { ProviderInteractionMode } from "@t3tools/contracts";
 import { useThreadSettingsDraft } from "./use-thread-settings-draft";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts";
-import {
-  modelPreferencesMigrationPatch,
-  resolveModelPreferences,
-} from "@t3tools/shared/serverSettings";
+import { modelPreferencesMigrationPatch } from "@t3tools/shared/serverSettings";
 import type {
   EnvironmentId,
   ModelSelection,
-  ProjectId,
   ProviderInstanceId,
   ProviderOptionDescriptor,
-  ProviderOptionSelection,
   RuntimeMode,
   ServerProvider,
-  ServerSettings,
 } from "@t3tools/contracts";
 import type { LegendListRenderItemProps } from "@legendapp/list/react-native";
+import type { MenuAction, NativeActionEvent } from "@react-native-menu/menu";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import {
@@ -59,6 +52,7 @@ import { AppText as Text } from "../../components/AppText";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { AutoModelToggle } from "../autoModel/AutoModelToggle";
 import { AndroidAnchoredMenu } from "../../components/AndroidAnchoredMenu";
+import { ControlPillMenu } from "../../components/ControlPillMenu";
 import { MaterialButton } from "../../components/MaterialButton";
 import { MaterialIconButton } from "../../components/MaterialIconButton";
 import { MakerLogoIcon, ProviderIcon } from "../../components/ProviderIcon";
@@ -105,7 +99,7 @@ import {
   createNativeMailSearchToolbarItem,
   NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET,
 } from "../layout/native-mail-search-toolbar";
-import { useNativeMailSearchToolbar } from "../../native/use-native-mail-search-toolbar";
+import { useNativeSheetSearchPlacement } from "../../native/use-native-mail-search-toolbar";
 import { ModelRow, ChoiceRow } from "./ThreadSettingsRows";
 import { ThreadSettingsRowDivider } from "./ThreadSettingsRows.shared";
 import { ThreadSettingsEffort } from "./ThreadSettingsEffort";
@@ -184,7 +178,7 @@ function MakerMark(props: MakerMarkProps & { readonly size: number }) {
     return (
       <View
         className="items-center justify-center rounded bg-subtle-strong px-0.5"
-        style={{ height: props.size, minWidth: props.size }}
+        style={{ minHeight: props.size, minWidth: props.size }}
       >
         <Text className="text-3xs font-t3-bold text-foreground-muted">{props.monogram}</Text>
       </View>
@@ -223,10 +217,7 @@ function ProviderHeader(props: {
           size={15}
         />
       )}
-      <Text
-        className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted"
-        numberOfLines={1}
-      >
+      <Text className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted">
         {props.label}
       </Text>
       {props.collapsible ? (
@@ -288,11 +279,7 @@ function DisclosureRow(props: {
       {props.fast ? <FastModeBolt lit={props.fastLit ?? true} /> : null}
       <View className="flex-1" />
       {props.value ? (
-        <Text
-          className="max-w-[44%] shrink text-right text-sm text-foreground-muted"
-          numberOfLines={1}
-          ellipsizeMode="middle"
-        >
+        <Text className="max-w-[44%] shrink text-right text-sm text-foreground-muted">
           {props.value}
         </Text>
       ) : null}
@@ -385,6 +372,7 @@ type ThreadSettingsSessionValue = {
   readonly providerGroups: ReadonlyArray<ProviderGroup>;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly balanceAccounts: boolean;
+  readonly turnRunning: boolean;
   readonly accountSession: AccountRouteSession;
   /** Says where new chats start; a running chat has no such note. */
   readonly isNewChat: boolean;
@@ -449,7 +437,8 @@ function ThreadSettingsSessionProvider(
   const balanceAccounts = settings?.balanceAccounts === true;
   const [manageHidden, setManageHidden] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const draft = useThreadSettingsDraft(props);
+  const isNewChat = props.currentThreadInstanceId === undefined;
+  const draft = useThreadSettingsDraft({ ...props, applyImmediately: !isNewChat });
   const {
     pendingModel,
     setPendingModel,
@@ -544,7 +533,6 @@ function ThreadSettingsSessionProvider(
     uses: makerUsesOf(appAtomRegistry.get(environmentThreadShells.threadShellsAtom)),
     now: Date.now(),
   }));
-  const isNewChat = props.currentThreadInstanceId === undefined;
   // A running chat keeps its account; so does a new chat put on one by name.
   const appliedAccount =
     props.currentThreadInstanceId ??
@@ -722,17 +710,15 @@ function ThreadSettingsSessionProvider(
       ? findMakerModel(makerGroups, { instanceId: selection.instanceId, slug: selection.model })
       : null;
   }, [makerGroups, pendingModel, props.selectedModel]);
-  const runtimeModeChoices = useMemo(() => {
-    const supported = runtimeModeChoicesForSupportedModes(
-      displayedModel?.supportedRuntimeModes,
-      runtimeDriver,
-    );
-    if (!approvalModes) return supported;
-    return supported.flatMap((choice) => {
-      const native = approvalModes.approvals[choice.mode];
-      return native ? [{ ...choice, description: native.description ?? choice.description }] : [];
-    });
-  }, [approvalModes, displayedModel?.supportedRuntimeModes, runtimeDriver]);
+  const runtimeModeChoices = useMemo(
+    () =>
+      runtimeModeChoicesForSupportedModes(
+        displayedModel?.supportedRuntimeModes,
+        runtimeDriver,
+        approvalModes,
+      ),
+    [approvalModes, displayedModel?.supportedRuntimeModes, runtimeDriver],
+  );
   const compatibleRuntimeMode = compatibleRuntimeModeForChoices(
     draft.runtimeMode,
     runtimeModeChoices,
@@ -744,9 +730,9 @@ function ThreadSettingsSessionProvider(
       props.providerGroups.some((group) => group.models.some((model) => model.isLegacy)),
     [manageHidden, props.providerGroups],
   );
-  const commitPendingModel = useCallback(() => {
-    if (pendingModel) {
-      if (!canCommitPendingModel(pendingModel, props.providerGroups)) {
+  const rememberPick = useCallback(
+    (option: ModelOption) => {
+      if (!canCommitPendingModel(option, props.providerGroups)) {
         Alert.alert(
           "Model unavailable",
           "Set up this provider on web or desktop, or select another model.",
@@ -755,33 +741,35 @@ function ThreadSettingsSessionProvider(
       }
       void Haptics.selectionAsync();
       rememberModelOptions(
-        pendingModel.selection.instanceId,
-        pendingModel.selection.model,
-        pendingModel.selection.options ?? [],
+        option.selection.instanceId,
+        option.selection.model,
+        option.selection.options ?? [],
       );
       const ref = {
-        instanceId: pendingModel.selection.instanceId,
-        slug: pendingModel.selection.model,
+        instanceId: option.selection.instanceId,
+        slug: option.selection.model,
       };
       const model = findMakerModel(makerGroups, ref);
       if (model) saveModelRoute(model, ref, providers, balanceAccounts);
-    }
+      return true;
+    },
+    [props.providerGroups, makerGroups, providers, balanceAccounts],
+  );
+  const { onSelectModel } = props;
+  const applyExistingPick = useCallback(
+    (option: ModelOption) => {
+      if (rememberPick(option)) onSelectModel(option, false);
+    },
+    [rememberPick, onSelectModel],
+  );
+  const commitPendingModel = useCallback(() => {
+    if (pendingModel && !rememberPick(pendingModel)) return false;
     saveDraft(
       compatibleRuntimeMode,
       pendingModel !== null && isNewChat && keptAccount === pendingModel.selection.instanceId,
     );
     return true;
-  }, [
-    isNewChat,
-    keptAccount,
-    makerGroups,
-    pendingModel,
-    props.providerGroups,
-    providers,
-    balanceAccounts,
-    saveDraft,
-    compatibleRuntimeMode,
-  ]);
+  }, [isNewChat, keptAccount, rememberPick, pendingModel, saveDraft, compatibleRuntimeMode]);
 
   const toggleProvider = useCallback((providerKey: string) => {
     setProviderExpansionOverrides((current) => {
@@ -795,6 +783,11 @@ function ThreadSettingsSessionProvider(
 
   const pressModel = useCallback(
     (option: ModelOption, accountPick = false) => {
+      if (!isNewChat) {
+        if (!isApplied(option))
+          applyExistingPick({ ...option, selection: withRememberedModelOptions(option.selection) });
+        return;
+      }
       void Haptics.selectionAsync();
       const instanceId = option.selection.instanceId;
       const pinned = accountPinAfterPick({
@@ -814,7 +807,15 @@ function ThreadSettingsSessionProvider(
         }),
       );
     },
-    [appliedAccount, isApplied, keptAccount, props.currentThreadInstanceId, setPendingModel],
+    [
+      applyExistingPick,
+      isNewChat,
+      appliedAccount,
+      isApplied,
+      keptAccount,
+      props.currentThreadInstanceId,
+      setPendingModel,
+    ],
   );
 
   const value = useMemo<ThreadSettingsSessionValue>(
@@ -825,6 +826,7 @@ function ThreadSettingsSessionProvider(
       providers,
       balanceAccounts,
       accountSession,
+      turnRunning: props.turnRunning === true,
       isNewChat,
       manageHidden,
       setManageHidden,
@@ -898,6 +900,7 @@ function ThreadSettingsSessionProvider(
       providerGroups,
       providers,
       balanceAccounts,
+      props.turnRunning,
       accountSession,
       isNewChat,
       manageHidden,
@@ -1024,7 +1027,6 @@ function ThreadSettingsProviderListHeader(props: {
             ? "text-warning-foreground"
             : "text-danger-foreground"
         }`}
-        numberOfLines={2}
       >
         {health.outOfCredit ? "" : `${health.title}. `}
         <Text className="text-foreground-muted">{health.message}</Text>
@@ -1052,12 +1054,16 @@ function ThreadSettingsOptionsItem(props: {
   return (
     <View className="pb-4">
       <ChatGptSharingStatus provider={selectedProvider} />
-      <Text
-        accessibilityRole="header"
-        className="px-5 pb-2 pt-2 text-sm font-t3-medium text-foreground-muted"
-      >
-        Current model
-      </Text>
+      <View className="flex-row items-center gap-2 pb-2 pl-5 pr-4 pt-2">
+        <Text
+          accessibilityRole="header"
+          className="min-w-0 flex-1 text-sm font-t3-medium text-foreground-muted"
+        >
+          Current model
+        </Text>
+        {/* Here, not in the header: on a narrow column it pushed Save into the overflow menu. */}
+        {Platform.OS === "ios" ? <AutoModelToggle /> : null}
+      </View>
       <Animated.View
         className="mx-4 overflow-hidden rounded-2xl bg-grouped-card ios:rounded-[24px] ios:border-continuous"
         layout={THREAD_SETTINGS_OPTIONS_LAYOUT_TRANSITION}
@@ -1068,7 +1074,7 @@ function ThreadSettingsOptionsItem(props: {
             hasOptions && "android:border-b android:border-border-subtle",
           )}
         >
-          <Text className="text-base font-t3-medium text-foreground" numberOfLines={2}>
+          <Text className="text-base font-t3-medium text-foreground">
             {session.displayedMakerModel?.name ??
               session.displayedOption?.label ??
               session.displayedModelSelection?.model ??
@@ -1228,17 +1234,157 @@ function useProviderCatalogRefresh(environmentId: EnvironmentId | null) {
     () => createProviderCatalogRefreshRunner(refreshProvidersCommand),
     [refreshProvidersCommand],
   );
-  const [refreshing, setRefreshing] = useState(false);
+  const [pending, setPending] = useState<readonly EnvironmentId[]>([]);
+  const refreshing = environmentId !== null && pending.includes(environmentId);
+  const selected = useRef(environmentId);
+  useEffect(() => {
+    selected.current = environmentId;
+    return () => {
+      selected.current = null;
+    };
+  }, [environmentId]);
   const refresh = useCallback(() => {
     if (!environmentId || refreshing) return;
-    setRefreshing(true);
+    setPending((current) => [...current, environmentId]);
     void refreshProviderCatalog(environmentId).then((result) => {
-      setRefreshing(false);
+      setPending((current) => current.filter((id) => id !== environmentId));
+      if (selected.current !== environmentId) return;
       const error = providerCatalogRefreshError(result);
       if (error) Alert.alert("Could not refresh models", error);
     });
   }, [environmentId, refreshing, refreshProviderCatalog]);
   return { refreshing, refresh };
+}
+
+/** Maker and legacy filters, as MenuView actions for in-content menus. */
+function useModelFilterMenu() {
+  const {
+    makerGroups,
+    providerFilter,
+    showLegacy,
+    hasLegacyModels,
+    setProviderFilter,
+    setShowLegacy,
+  } = useThreadSettingsSession();
+  const providerFilters = useMemo(
+    () => [
+      { id: "all-providers", title: "All makers", value: null },
+      { id: "favorites", title: "Favorites", value: FAVORITES_PROVIDER_FILTER },
+      ...makerGroups.map((group) => ({
+        id: `${MAKER_FILTER_PREFIX}${group.maker.id}`,
+        title: group.maker.label,
+        value: `${MAKER_FILTER_PREFIX}${group.maker.id}`,
+      })),
+    ],
+    [makerGroups],
+  );
+  const actions = useMemo<MenuAction[]>(
+    () => [
+      {
+        title: "Maker",
+        subactions: providerFilters.map((filter) => ({
+          id: filter.id,
+          title: filter.title,
+          state: providerFilter === filter.value ? "on" : "off",
+        })),
+      },
+      ...(hasLegacyModels
+        ? [
+            {
+              id: "show-legacy",
+              title: "Show legacy models",
+              state: showLegacy ? ("on" as const) : ("off" as const),
+            },
+          ]
+        : []),
+    ],
+    [hasLegacyModels, providerFilter, providerFilters, showLegacy],
+  );
+  const onPressAction = useCallback(
+    ({ nativeEvent }: NativeActionEvent) => {
+      if (nativeEvent.event === "show-legacy") {
+        setShowLegacy(!showLegacy);
+      } else {
+        const filter = providerFilters.find((item) => item.id === nativeEvent.event);
+        if (filter) setProviderFilter(filter.value);
+      }
+    },
+    [providerFilters, setProviderFilter, setShowLegacy, showLegacy],
+  );
+  return {
+    providerFilters,
+    actions,
+    onPressAction,
+    active: providerFilter !== null || showLegacy,
+  };
+}
+
+/** Model search and filters above the list, where the header can't hold them beside Save. */
+function ThreadSettingsListSearch() {
+  const { searchQuery, setSearchQuery } = useThreadSettingsSession();
+  const filters = useModelFilterMenu();
+  return (
+    <View className="flex-row items-center gap-2 px-4 pb-2 pt-3">
+      <View className="min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-full bg-grouped-card pl-3.5 pr-1">
+        <SymbolView
+          name="magnifyingglass"
+          size={16}
+          tintColorClassName="accent-icon-subtle"
+          type="monochrome"
+        />
+        <TextInput
+          accessibilityLabel="Find a model"
+          autoCapitalize="none"
+          autoCorrect={false}
+          className="min-h-11 min-w-0 flex-1 px-0 py-0 text-base text-foreground"
+          onChangeText={setSearchQuery}
+          placeholder="Find a model"
+          placeholderTextColorClassName="accent-placeholder"
+          returnKeyType="search"
+          value={searchQuery}
+        />
+        {searchQuery.length > 0 ? (
+          <Pressable
+            accessibilityLabel="Clear model search"
+            accessibilityRole="button"
+            className="size-9 items-center justify-center"
+            hitSlop={4}
+            onPress={() => setSearchQuery("")}
+          >
+            <SymbolView
+              name="xmark.circle.fill"
+              size={17}
+              tintColorClassName="accent-icon-subtle"
+            />
+          </Pressable>
+        ) : null}
+      </View>
+      <ControlPillMenu
+        accessible
+        accessibilityRole="button"
+        accessibilityLabel="Filter models"
+        title="Model filters"
+        actions={filters.actions}
+        onPressAction={filters.onPressAction}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Filter models"
+          className="size-11 items-center justify-center rounded-full bg-grouped-card"
+        >
+          <SymbolView
+            name={
+              filters.active
+                ? "line.3.horizontal.decrease.circle.fill"
+                : "line.3.horizontal.decrease"
+            }
+            size={20}
+            tintColorClassName="accent-icon"
+          />
+        </Pressable>
+      </ControlPillMenu>
+    </View>
+  );
 }
 
 /** One native scroll owner for the model catalog and its related settings. */
@@ -1248,10 +1394,9 @@ function ThreadSettingsMainContent(props: {
   readonly onRefreshProviders: () => void;
 }) {
   const insets = useSafeAreaInsets();
-  const usesNativeMailSearchToolbar = useNativeMailSearchToolbar();
-  const bottomToolbarInset = usesNativeMailSearchToolbar
-    ? NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET
-    : 0;
+  const searchPlacement = useNativeSheetSearchPlacement();
+  const bottomToolbarInset =
+    searchPlacement === "bottom-toolbar" ? NATIVE_MAIL_SEARCH_TOOLBAR_CONTENT_INSET : 0;
   const session = useThreadSettingsSession();
   const catalogItems = useThreadSettingsCatalogItems(session);
   const [animationsReady, setAnimationsReady] = useState(false);
@@ -1414,6 +1559,11 @@ function ThreadSettingsMainContent(props: {
       maintainVisibleContentPosition={THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION}
       ListHeaderComponent={
         <>
+          {session.turnRunning && (
+            <Text className="mx-4 my-2 text-xs text-foreground-muted">
+              Saved as you tap. The running turn keeps its model.
+            </Text>
+          )}
           {Platform.OS === "android" ? (
             <View className="flex-row items-center gap-2 px-4 pb-2 pt-3">
               <View
@@ -1451,6 +1601,8 @@ function ThreadSettingsMainContent(props: {
               </View>
               <AutoModelToggle />
             </View>
+          ) : searchPlacement === "content" ? (
+            <ThreadSettingsListSearch />
           ) : null}
         </>
       }
@@ -1641,25 +1793,14 @@ function ThreadSettingsModelsScreen() {
   const session = useThreadSettingsSession();
   const presentation = useThreadSettingsPickerPresentation();
   const navigation = useNavigation<NativeStackNavigationProp<ThreadSettingsPickerStackParams>>();
-  const usesNativeMailSearchToolbar = useNativeMailSearchToolbar();
-  const hasCustomCatalogFilter = session.providerFilter !== null || session.showLegacy;
+  const searchPlacement = useNativeSheetSearchPlacement();
+  const modelFilters = useModelFilterMenu();
+  const { providerFilters, active: hasCustomCatalogFilter } = modelFilters;
   const catalogRefresh = useProviderCatalogRefresh(session.environmentId);
   const commitAndClose = useCallback(() => {
     if (!session.commitPendingModel()) return;
     presentation.onClose();
   }, [presentation, session]);
-  const providerFilters = useMemo(
-    () => [
-      { id: "all-providers", title: "All makers", value: null },
-      { id: "favorites", title: "Favorites", value: FAVORITES_PROVIDER_FILTER },
-      ...session.makerGroups.map((group) => ({
-        id: `${MAKER_FILTER_PREFIX}${group.maker.id}`,
-        title: group.maker.label,
-        value: `${MAKER_FILTER_PREFIX}${group.maker.id}`,
-      })),
-    ],
-    [session.makerGroups],
-  );
   const filterMenu = useMemo(
     () => ({
       title: "Model filters",
@@ -1697,33 +1838,8 @@ function ThreadSettingsModelsScreen() {
             <View className="flex-row items-center">
               <AndroidAnchoredMenu
                 title="Model filters"
-                actions={[
-                  {
-                    title: "Maker",
-                    subactions: providerFilters.map((filter) => ({
-                      id: filter.id,
-                      title: filter.title,
-                      state: session.providerFilter === filter.value ? "on" : "off",
-                    })),
-                  },
-                  ...(session.hasLegacyModels
-                    ? [
-                        {
-                          id: "show-legacy",
-                          title: "Show legacy models",
-                          state: session.showLegacy ? ("on" as const) : ("off" as const),
-                        },
-                      ]
-                    : []),
-                ]}
-                onPressAction={({ nativeEvent }) => {
-                  if (nativeEvent.event === "show-legacy") {
-                    session.setShowLegacy(!session.showLegacy);
-                  } else {
-                    const filter = providerFilters.find((item) => item.id === nativeEvent.event);
-                    if (filter) session.setProviderFilter(filter.value);
-                  }
-                }}
+                actions={modelFilters.actions}
+                onPressAction={modelFilters.onPressAction}
               >
                 {(open) => (
                   <MaterialIconButton
@@ -1752,26 +1868,25 @@ function ThreadSettingsModelsScreen() {
           session.showLegacy,
         ]}
         options={{
-          unstable_headerToolbarItems: usesNativeMailSearchToolbar
-            ? () => [
-                createNativeMailSearchToolbarItem({
-                  filterButtonId: "thread-settings-model-filter",
-                  filterMenu,
-                  filterSystemImageName: hasCustomCatalogFilter
-                    ? "line.3.horizontal.decrease.circle.fill"
-                    : "line.3.horizontal.decrease",
-                  onSearchTextChange: session.setSearchQuery,
-                  placeholder: "Find a model",
-                  searchTextChangeId: "thread-settings-model-search-text",
-                  showsSearchDismissButton: true,
-                }),
-                // After the search field: the sheet's corners keep Cancel and Done.
-                { type: "custom", element: <AutoModelToggle />, hidesSharedBackground: true },
-              ]
-            : undefined,
+          unstable_headerToolbarItems:
+            searchPlacement === "bottom-toolbar"
+              ? () => [
+                  createNativeMailSearchToolbarItem({
+                    filterButtonId: "thread-settings-model-filter",
+                    filterMenu,
+                    filterSystemImageName: hasCustomCatalogFilter
+                      ? "line.3.horizontal.decrease.circle.fill"
+                      : "line.3.horizontal.decrease",
+                    onSearchTextChange: session.setSearchQuery,
+                    placeholder: "Find a model",
+                    searchTextChangeId: "thread-settings-model-search-text",
+                    showsSearchDismissButton: true,
+                  }),
+                ]
+              : undefined,
           headerShown: Platform.OS !== "android",
           headerSearchBarOptions:
-            Platform.OS === "ios" && !usesNativeMailSearchToolbar
+            Platform.OS === "ios" && searchPlacement === "header"
               ? {
                   autoCapitalize: "none",
                   hideNavigationBar: false,
@@ -1804,13 +1919,15 @@ function ThreadSettingsModelsScreen() {
           }}
         />
       </MaterialScreenContent>
-      <NativeHeaderToolbar placement="left">
-        <NativeHeaderToolbar.Button
-          accessibilityLabel="Cancel model selection"
-          label="Cancel"
-          onPress={presentation.onClose}
-        />
-      </NativeHeaderToolbar>
+      {session.isNewChat && (
+        <NativeHeaderToolbar placement="left">
+          <NativeHeaderToolbar.Button
+            accessibilityLabel="Cancel model selection"
+            label="Cancel"
+            onPress={presentation.onClose}
+          />
+        </NativeHeaderToolbar>
+      )}
       <NativeHeaderToolbar placement="right">
         <NativeHeaderToolbar.Button
           accessibilityLabel={session.hasPendingChanges ? "Save model selection" : "Done"}
@@ -1818,7 +1935,7 @@ function ThreadSettingsModelsScreen() {
           onPress={commitAndClose}
         />
       </NativeHeaderToolbar>
-      {Platform.OS === "ios" && !usesNativeMailSearchToolbar ? (
+      {Platform.OS === "ios" && searchPlacement === "header" ? (
         <NativeHeaderToolbar placement="bottom">
           <NativeHeaderToolbar.Menu
             accessibilityLabel="Filter models"
@@ -1851,9 +1968,6 @@ function ThreadSettingsModelsScreen() {
               </NativeHeaderToolbar.MenuAction>
             ) : null}
           </NativeHeaderToolbar.Menu>
-          <NativeHeaderToolbar.Custom>
-            <AutoModelToggle />
-          </NativeHeaderToolbar.Custom>
         </NativeHeaderToolbar>
       ) : null}
     </>

@@ -48,6 +48,7 @@ import {
   antigravityCliSessionMode,
   antigravityModelOptions,
   antigravityThinkingConfig,
+  antigravityGlobalMcpServers,
   makeAntigravityAcpRuntime,
   type AntigravityAcpRuntimeInput,
 } from "../acp/AntigravityAcpSupport.ts";
@@ -338,7 +339,16 @@ export const AntigravityDriver: ProviderDriver<
                   TEMP: tempDirectory,
                 },
               };
+        const globalMcpServers = disposable
+          ? []
+          : yield* fileSystem
+              .readFileString(path.join(userHome, ".gemini", "config", "mcp_config.json"))
+              .pipe(
+                Effect.map(antigravityGlobalMcpServers),
+                Effect.orElseSucceed(() => []),
+              );
         const startRuntime = makeAntigravityAcpRuntime({
+          globalMcpServers,
           runtimeVersion: executable.version,
           ...input,
           authMethod: auth.authMethod,

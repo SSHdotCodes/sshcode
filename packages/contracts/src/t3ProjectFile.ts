@@ -116,6 +116,12 @@ export const T3ProjectFile = Schema.Struct({
           T3_PROJECT_FILE_PATH_MAX_LENGTH,
         ),
       ).check(Schema.isNonEmpty(), Schema.isMaxLength(64)),
+      copyOnWrite: Schema.optionalKey(
+        Schema.Boolean.annotate({
+          description:
+            "On macOS, prepare can reuse an installed checkout with copy-on-write. When T3CODE_WORKTREE_SETUP_CLONE_ONLY=1, the setup script must stop without a full install if it cannot clone the dependencies.",
+        }),
+      ),
     }).annotate({
       description:
         "Opt in to warm subagent worktrees. The repository's setup command must support T3CODE_WORKTREE_SETUP_CACHE=prepare (install only into node_modules) and =reuse (recreate any other per-checkout setup without reinstalling dependencies). Include every tracked install input. The project file itself is always included.",

@@ -87,3 +87,14 @@ export const AcpRegistrySettings = makeProviderSettingsSchema(
   },
 );
 export type AcpRegistrySettings = typeof AcpRegistrySettings.Type;
+/** Local profiles can launch Hermes directly with no registry agent ID. */
+export function isHermesAcpInstance(config: {
+  readonly agentId?: unknown;
+  readonly commandPath?: unknown;
+}) {
+  const agentId = typeof config.agentId === "string" ? config.agentId.trim() : "";
+  return agentId
+    ? agentId === "hermes"
+    : typeof config.commandPath === "string" &&
+        /(?:^|[/\\])hermes(?:-acp)?(?:\.exe)?$/iu.test(config.commandPath.trim());
+}

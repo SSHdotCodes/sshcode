@@ -23,7 +23,9 @@ function textFromBlocks(value: unknown, depth: number): string | null {
       : null;
   }
   if (!isRecord(value)) return null;
-  if (value.type === "text" && typeof value.text === "string") return value.text;
+  if ((value.type === "text" || value.type === "inputText") && typeof value.text === "string") {
+    return value.text;
+  }
   if (value.type === "content" && isRecord(value.content)) {
     return textFromBlocks(value.content, depth + 1);
   }

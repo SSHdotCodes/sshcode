@@ -87,7 +87,7 @@ import type { ComposerEditorSelection } from "../../components/ComposerEditor";
 import { appendComposerDraftAttachments } from "../../state/use-composer-drafts";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { serverEnvironment } from "../../state/server";
-import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
+import { useEnvironments } from "../../state/environments";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   useComposerPathSearch,
@@ -589,12 +589,24 @@ export function useComposerCommandMenu({
     inserted,
     local: localSelection,
   });
-  const setSelection = (next: ComposerEditorSelection) => setLocalSelection({ ownerKey, ...next });
+  const setSelection = useCallback(
+    (next: ComposerEditorSelection) => setLocalSelection({ ownerKey, ...next }),
+    [ownerKey],
+  );
   // Chats on the user's other machines can be mentioned too; they travel as transcripts.
-  const { savedConnectionsById } = useSavedRemoteConnections();
+  const { environments } = useEnvironments();
+  const connectedEnvironments = useMemo(
+    () => environments.filter((environment) => environment.connection.phase === "connected"),
+    [environments],
+  );
+  const connectedEnvironmentIds = useMemo(
+    () => connectedEnvironments.map((environment) => environment.environmentId),
+    [connectedEnvironments],
+  );
   const otherEnvironmentLabel = useCallback(
-    (id: EnvironmentId) => savedConnectionsById[id]?.environmentLabel ?? null,
-    [savedConnectionsById],
+    (id: EnvironmentId) =>
+      connectedEnvironments.find((environment) => environment.environmentId === id)?.label ?? null,
+    [connectedEnvironments],
   );
   const loadThreadTranscript = useAtomCommand(orchestrationEnvironment.threadTranscript, {
     reportFailure: false,
@@ -752,13 +764,10 @@ export function useComposerCommandMenu({
   // `@[words with spaces]` describes a chat: the server's search by meaning finds it, and
   // the chat's title and model settle which one is meant.
   const describingChat = trigger?.kind === "chat";
-  const chatMentionEnvironmentIds = useMemo(
-    () => (describingChat && environmentId ? [environmentId] : EMPTY_CHAT_MENTION_ENVIRONMENTS),
-    [describingChat, environmentId],
-  );
   const chatMentionSearch = useThreadSearch(
-    chatMentionEnvironmentIds,
+    describingChat ? connectedEnvironmentIds : EMPTY_CHAT_MENTION_ENVIRONMENTS,
     trigger?.kind === "chat" ? chatMentionSearchQuery(trigger.query) : "",
+    false,
   );
 
   // Bot home chats stay out of chat pickers, as they stay out of every chat list.
@@ -932,6 +941,7 @@ export function useComposerCommandMenu({
             excludeThreadId: currentThreadId,
             query: trigger.query,
             matches: chatMentionSearch.matches,
+            otherEnvironmentLabel,
             age: relativeTime,
           })
         : [];
@@ -992,6 +1002,8 @@ export function useComposerCommandMenu({
     modelCatalogInput,
     pathSearch.entries,
     pullRequestSearch.entries,
+    pullRequestRepository,
+    projectCwd,
     projectCwd,
     recentCommands,
     recentPaths,
@@ -1064,8 +1076,7 @@ export function useComposerCommandMenu({
             candidate.environmentId === item.thread.environmentId &&
             candidate.id === item.thread.threadId,
         );
-        if (!shell) return;
-        const record = threadComposerContext(item.thread, shell.title);
+        const record = threadComposerContext(item.thread, shell?.title ?? item.label);
         const existing = getComposerDraftSnapshot(ownerKey).context?.records ?? [];
         const alreadyAttached = existing.some((entry) => entry.contextId === record.contextId);
         if (!alreadyAttached && existing.length >= COMPOSER_CONTEXT_MAX_RECORDS) {
@@ -1181,6 +1192,7 @@ export function useComposerCommandMenu({
       onPickWorkflow,
       projectCwd,
       selectedProviderStatus?.showInteractionModeToggle,
+      setSelection,
       mentionShells,
       trigger,
     ],

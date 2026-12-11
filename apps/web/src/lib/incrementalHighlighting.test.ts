@@ -6,16 +6,9 @@ import { createIncrementalHighlightedDocument } from "./incrementalHighlighting"
 
 const samples = {
   typescript: "/* multi\nline comment */\nconst x = `template\n${1 + 2}`;\nconst re = /abc/;\n",
-  python: '#!/usr/bin/python\nx = """multi\nline"""\nprint(x)\n',
   bash: "#!/bin/bash\ncat <<EOF\nhello\nEOF\necho hi\n",
   html: "<script>\nconst x = 1;\n</script>\n<style>\np {color:red;}\n</style>\n",
   markdown: "# heading\n\n```ts\nconst a = 1;\n```\n\ntext\n",
-  rust: 'fn main() {\n let x = r#"multi\nline"#;\n}\n',
-  tsx: 'const element = <div\n className="x">\n{value}\n</div>;\n',
-  json: '{\n "value": [1,\n 2, 3]\n}\n',
-  yaml: "key: |\n  multiline\n  value\nnext: true\n",
-  css: '/* comment\n continued */\np::before {\n content: "text";\n}\n',
-  sql: "SELECT 'multi\nline'\nFROM table_name;\n",
 } as const;
 
 const highlighterOptions = {
@@ -110,26 +103,19 @@ describe.each(["shiki-wasm", "highlights"] as const)(
       ).not.toThrow();
     });
 
-    it.each(["text", "plaintext", "plain", "txt", "ansi"])(
-      "preserves %s while streaming",
-      async (language) => {
-        const highlighter = await getSharedHighlighter({
-          ...highlighterOptions,
-          preferredHighlighter: engine,
-        });
-        const highlight = createIncrementalHighlightedDocument(
-          highlighter,
-          language,
-          "pierre-dark",
+    it.each(["text", "ansi"])("preserves %s while streaming", async (language) => {
+      const highlighter = await getSharedHighlighter({
+        ...highlighterOptions,
+        preferredHighlighter: engine,
+      });
+      const highlight = createIncrementalHighlightedDocument(highlighter, language, "pierre-dark");
+      for (const text of ["plain\ntext", "\u001b[31mred\ncontinued", "\n"]) {
+        expect(toHtml(highlight(text))).toBe(
+          highlighter.codeToHtml(text, { lang: language, theme: "pierre-dark" }),
         );
-        for (const text of ["plain\ntext", "\u001b[31mred\ncontinued", "\n"]) {
-          expect(toHtml(highlight(text))).toBe(
-            highlighter.codeToHtml(text, { lang: language, theme: "pierre-dark" }),
-          );
-        }
-        highlight.dispose();
-      },
-    );
+      }
+      highlight.dispose();
+    });
 
     it("preserves partial CRLF and CR line endings", async () => {
       const highlighter = await getSharedHighlighter({

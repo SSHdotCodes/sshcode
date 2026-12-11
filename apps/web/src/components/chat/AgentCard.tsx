@@ -258,7 +258,7 @@ function CardStatsBlock({ stats }: { readonly stats: ReadonlyArray<CardStatItem>
                   className={cn(
                     "shrink-0 text-xs font-medium tabular-nums",
                     sentiment === "good"
-                      ? "text-success"
+                      ? "text-success-foreground"
                       : sentiment === "bad"
                         ? "text-destructive"
                         : "text-muted-foreground",

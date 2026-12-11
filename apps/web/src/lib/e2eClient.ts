@@ -3,7 +3,10 @@
  * Provided once in the app runtime, so the connection layer and `environmentFetch` share one
  * set of sessions. The desktop renderer is this same code.
  */
-import { createBrowserTrustStore } from "@t3tools/client-runtime/e2e/browserStore";
+import {
+  createBrowserTrustStore,
+  createUnavailableTrustStore,
+} from "@t3tools/client-runtime/e2e/browserStore";
 import { E2eClient, layer as layerE2eClient } from "@t3tools/client-runtime/e2e/client";
 import type { E2ePlatform } from "@t3tools/client-runtime/e2e/client";
 import { wireFromWebSocket } from "@t3tools/shared/e2e/client/rpcSocket";
@@ -21,22 +24,23 @@ function primitives(): NoisePrimitives | undefined {
 }
 
 /**
- * The browser's platform, or undefined where it cannot keep keys at all (no IndexedDB, Web
- * Locks or BroadcastChannel). Without it every connection is made as before.
+ * The browser's platform. Where it cannot keep keys (no IndexedDB, Web Locks or
+ * BroadcastChannel) its store holds nothing and it has no primitives: direct routes connect as
+ * before, and T3 Connect, which this browser cannot encrypt, is refused with that reason.
  */
 export function browserE2ePlatform(input: {
   readonly desktop: boolean;
   readonly appVersion: string;
-}): E2ePlatform | undefined {
-  let trust: E2ePlatform["trust"];
+}): E2ePlatform {
+  let trust: E2ePlatform["trust"] | undefined;
   try {
     trust = createBrowserTrustStore();
   } catch {
-    return undefined;
+    trust = undefined;
   }
   return {
-    trust,
-    primitives: primitives(),
+    trust: trust ?? createUnavailableTrustStore(),
+    primitives: trust === undefined ? undefined : primitives(),
     enrolledAt: () => new Date().toISOString(),
     // oxlint-disable-next-line t3code/no-plaintext-environment-io -- This is the encrypted socket itself.
     openSocket: (url) => wireFromWebSocket(new WebSocket(url)),

@@ -42,7 +42,12 @@ import {
 import { isLoopbackHostname } from "./requestProvenance.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { githubMediaResponse } from "./assets/GitHubMediaFetch.ts";
-import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
+import {
+  statFilePath,
+  statMediaFile,
+  streamMediaFile,
+  type OpenMediaFile,
+} from "./assets/MediaFile.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   storeAttachmentUpload,
@@ -64,9 +69,17 @@ import {
   appBrowserOrigins,
   browserApiCorsAllowedHeaders,
   browserApiCorsAllowedMethods,
+  browserApiCorsExposedHeaders,
   MCP_HTTP_PATH,
   MCP_OAUTH_PATH_PREFIX,
 } from "./httpCors.ts";
+import {
+  fileChangeEtag,
+  matchesConditionalHeaders,
+  matchesIfNoneMatch,
+  sha256EtagToken,
+  weakFileEtag,
+} from "./httpConditional.ts";
 import { routedPath } from "./auth/mcpOAuthHttp.ts";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
@@ -183,6 +196,24 @@ function assetByteRange(header: string, size: bigint) {
   };
 }
 
+const bytesOrHeadResponse = (
+  body: Uint8Array,
+  headers: Record<string, string>,
+  method: "GET" | "HEAD",
+  contentType?: string,
+) =>
+  method === "HEAD"
+    ? HttpServerResponse.stream(Stream.empty, {
+        status: 200,
+        headers,
+        contentLength: body.byteLength,
+        ...(contentType !== undefined ? { contentType } : {}),
+      })
+    : HttpServerResponse.uint8Array(body, {
+        headers,
+        ...(contentType !== undefined ? { contentType } : {}),
+      });
+
 export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   asset: {
     readonly path: string;
@@ -196,6 +227,10 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   rangeHeader?: string,
   ifRangeHeader?: string,
   method: "GET" | "HEAD" = "GET",
+  conditionalHeaders?: {
+    readonly ifNoneMatch?: string | undefined;
+    readonly ifModifiedSince?: string | undefined;
+  },
 ) {
   const headers = assetResponseHeaders(asset.path, asset);
   if (
@@ -210,10 +245,7 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     const body = new TextEncoder().encode(
       injectMcpAppCookieBootstrap(injectMcpAppThemeBootstrap(new TextDecoder().decode(bytes))),
     );
-    headers["Content-Length"] = String(body.byteLength);
-    return method === "HEAD"
-      ? HttpServerResponse.empty({ status: 200, headers })
-      : HttpServerResponse.uint8Array(body, { headers });
+    return bytesOrHeadResponse(body, headers, method);
   }
   const mediaFile = asset.file;
   const mediaInfo = mediaFile ? yield* statMediaFile(asset.path, mediaFile) : undefined;
@@ -223,6 +255,19 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
     // with validators that cannot establish byte-for-byte identity. Attachment media
     // carries no `file`, and must not outlive the signed URL that granted it either.
     headers["Cache-Control"] = "private, no-store";
+  }
+  if (!isMedia) {
+    // Workspace previews change in place, so the validator carries the change time.
+    const info = mediaInfo ?? (yield* statFilePath(asset.path));
+    headers["Last-Modified"] = info.mtime.toUTCString();
+    headers.ETag = fileChangeEtag(info);
+    // Same-second overwrites share HTTP-date precision; only revalidate signed files with ETag.
+    if (matchesIfNoneMatch(conditionalHeaders?.ifNoneMatch, headers.ETag)) {
+      return HttpServerResponse.empty({
+        status: 304,
+        headers: { ...headers, Vary: "Accept-Encoding" },
+      });
+    }
   }
   let status = 200;
   let offset = 0n;
@@ -251,12 +296,8 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   if (mediaFile && mediaInfo) {
     const size = bytesToRead ?? mediaInfo.size;
     headers["Content-Length"] = String(size);
-    if (!isMedia) {
-      headers["Last-Modified"] = mediaInfo.mtime.toUTCString();
-      headers.ETag = `W/"${mediaInfo.size.toString(16)}-${mediaInfo.mtimeMs.toString(16)}"`;
-    }
     if (method === "HEAD" || size === 0n) {
-      return HttpServerResponse.empty({ status, headers });
+      return HttpServerResponse.stream(Stream.empty, { status, headers });
     }
     const body = streamMediaFile(mediaFile, offset, size);
     if (!body) {
@@ -267,14 +308,33 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
       headers,
     });
   }
-  return yield* HttpServerResponse.file(asset.path, { status, offset, bytesToRead, headers });
+  const response = yield* HttpServerResponse.file(asset.path, {
+    status,
+    offset,
+    bytesToRead,
+    headers,
+  });
+  if (isMedia || headers.ETag === undefined) {
+    return response.pipe(
+      HttpServerResponse.removeHeader("etag"),
+      HttpServerResponse.removeHeader("last-modified"),
+    );
+  }
+  return HttpServerResponse.setHeader(response, "etag", headers.ETag);
 });
 
 export const layerHttpCompression = routeMiddleware(
   "httpCompression",
-  HttpRouter.middleware(HttpMiddleware.compression(), {
-    global: true,
-  }),
+  HttpRouter.middleware(
+    HttpMiddleware.compression({
+      algorithms: ["zstd", "br", "gzip", "deflate"],
+      levels: { zstd: 5, br: 5, gzip: 6 },
+      minSize: 512,
+    }),
+    {
+      global: true,
+    },
+  ),
 );
 
 export const layerBrowserApiCors = routeMiddleware(
@@ -294,6 +354,7 @@ export const layerBrowserApiCors = routeMiddleware(
       const corsOptions = {
         allowedMethods: browserApiCorsAllowedMethods,
         allowedHeaders: browserApiCorsAllowedHeaders,
+        exposedHeaders: browserApiCorsExposedHeaders,
         maxAge: 600,
         ...(devOrigin ? { credentials: true } : {}),
       };
@@ -493,10 +554,24 @@ export const layerAssetRoute = registerRoute(
       return HttpServerResponse.text("Not Found", { status: 404 });
     }
     if (asset.kind === "bytes") {
-      return HttpServerResponse.uint8Array(asset.bytes, {
-        contentType: asset.mimeType,
-        headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" },
-      });
+      const etag = `W/"b-${sha256EtagToken(asset.bytes)}"`;
+      const headers = {
+        "cache-control": "private, max-age=3600",
+        "x-content-type-options": "nosniff",
+        etag,
+      };
+      if (matchesIfNoneMatch(request.headers["if-none-match"], etag)) {
+        return HttpServerResponse.empty({
+          status: 304,
+          headers: { ...headers, vary: "Accept-Encoding" },
+        });
+      }
+      return bytesOrHeadResponse(
+        asset.bytes,
+        headers,
+        request.method === "HEAD" ? "HEAD" : "GET",
+        asset.mimeType,
+      );
     }
     if (asset.kind === "github-media") {
       return yield* githubMediaResponse(asset, request.headers).pipe(
@@ -519,6 +594,10 @@ export const layerAssetRoute = registerRoute(
       request.method === "GET" ? request.headers.range : undefined,
       request.headers["if-range"],
       request.method === "HEAD" ? "HEAD" : "GET",
+      {
+        ifNoneMatch: request.headers["if-none-match"],
+        ifModifiedSince: request.headers["if-modified-since"],
+      },
     ).pipe(
       Effect.orElseSucceed(() => HttpServerResponse.text("Internal Server Error", { status: 500 })),
     );
@@ -752,9 +831,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     };
     // Deployments can preserve HTML size and mtime while changing its bundle URLs.
     const modifiedAt = isHtml ? undefined : Option.getOrUndefined(fileInfo.mtime);
-    const etag = modifiedAt
-      ? `W/"${fileInfo.size.toString(16)}-${modifiedAt.getTime().toString(16)}"`
-      : undefined;
+    const etag = modifiedAt ? weakFileEtag(fileInfo.size, modifiedAt.getTime()) : undefined;
     if (etag !== undefined && modifiedAt !== undefined) {
       headers.ETag = etag;
       headers["Last-Modified"] = modifiedAt.toUTCString();
@@ -762,20 +839,12 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 
     // If-None-Match takes precedence over dates and uses weak comparison for
     // GET/HEAD, including when compression changes the transferred bytes.
-    const ifNoneMatch = request.headers["if-none-match"];
-    const ifModifiedSince = request.headers["if-modified-since"];
-    const unchanged =
-      ifNoneMatch !== undefined
-        ? ifNoneMatch.split(",").some((value) => {
-            const candidate = value.trim();
-            return (
-              candidate === "*" ||
-              (etag !== undefined && candidate.replace(/^W\//i, "") === etag.slice(2))
-            );
-          })
-        : ifModifiedSince !== undefined &&
-          modifiedAt !== undefined &&
-          Date.parse(modifiedAt.toUTCString()) <= Date.parse(ifModifiedSince);
+    const unchanged = matchesConditionalHeaders({
+      ifNoneMatch: request.headers["if-none-match"],
+      ifModifiedSince: request.headers["if-modified-since"],
+      etag,
+      lastModified: headers["Last-Modified"],
+    });
     if (!isHtml && unchanged) {
       return HttpServerResponse.empty({
         status: 304,

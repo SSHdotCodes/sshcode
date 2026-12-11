@@ -133,6 +133,7 @@ export function shouldPublishAgentAwarenessEvent(
     case "thread.unpinned":
     case "thread.pin-reordered":
     case "thread.active-reordered":
+    case "thread.tool-overrides-updated":
     case "thread.visited":
     case "thread.marked-unread":
     case "thread.runtime-mode-updated":
@@ -437,7 +438,7 @@ export const make = Effect.gen(function* () {
   let publishedRelayConfig: NonNullable<Effect.Success<typeof readRelayConfig>> | undefined;
 
   // Deadlines for publishes that need confirmation (tombstones and
-  // first-state completions). The confirming publish is re-enqueued through
+  // completions). The confirming publish is re-enqueued through
   // the same drainable worker as every other publish, so a confirmed
   // tombstone can never race an in-flight live update; a recovered state
   // clears the deadline. Assigned after the worker exists.
@@ -612,15 +613,17 @@ export const make = Effect.gen(function* () {
     // immediately is destructive or noisy:
     // - null (tombstone) while the previous published state was live: deletes
     //   the thread from every armed card mid-conversation.
-    // - completed as the thread's FIRST published state: sessions boot at
-    //   "ready" before their first turn, which projects as completed for an
-    //   instant and sends a spurious Done notification at thread birth.
+    // - completed: the work a settled run waits on can end a moment before it
+    //   wakes the agent. A background command's or subagent's result clears
+    //   the hold, and the run it starts lands a few hundred milliseconds
+    //   later. Sessions also boot at "ready", which projects as completed for
+    //   an instant. Either would send a Done push for a chat still working.
     // Defer, schedule a re-publish through the ordinary worker queue, and
     // only publish if the projection still holds when it drains.
     const requiresConfirmation =
       (snapshot.state === null &&
         publishedStateByThread.get(threadId) !== agentAwarenessPublishIdentity(null)) ||
-      (snapshot.state?.phase === "completed" && !publishedStateByThread.has(threadId));
+      snapshot.state?.phase === "completed";
     if (requiresConfirmation) {
       const nowMs = (yield* DateTime.now).epochMilliseconds;
       const deadline = publishConfirmDeadlines.get(threadId);

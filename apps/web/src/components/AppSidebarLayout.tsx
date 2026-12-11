@@ -140,8 +140,10 @@ function SidebarControl() {
         return;
       }
       if (
-        resolveShortcutCommand(event, keybindings, { context: { usagePageOpen } }) !==
-        "sidebar.toggle"
+        resolveShortcutCommand(event, keybindings, {
+          matchCommand: (candidate) => candidate === "sidebar.toggle",
+          readContext: () => ({ usagePageOpen }),
+        }) !== "sidebar.toggle"
       )
         return;
 
@@ -231,7 +233,9 @@ function NavigationHistoryShortcuts() {
         return;
       }
       const command = resolveShortcutCommand(event, keybindings, {
-        context: {
+        matchCommand: (candidate) =>
+          candidate === "navigation.back" || candidate === "navigation.forward",
+        readContext: () => ({
           terminalFocus: isTerminalFocused(),
           terminalOpen: routeThreadRef
             ? selectThreadTerminalUiState(
@@ -246,7 +250,7 @@ function NavigationHistoryShortcuts() {
             : false,
           editableFocus: isEditableFocused(event.target),
           modelPickerOpen: isModelPickerOpen(),
-        },
+        }),
       });
       if (command !== "navigation.back" && command !== "navigation.forward") return;
 

@@ -627,7 +627,9 @@ export function NewChatDashboard({
                     <strong>
                       {account.limit
                         ? `${Math.round(account.limit.usedPercent)}% used`
-                        : "No limits reported"}
+                        : account.limitsUnknown
+                          ? "Limits unknown"
+                          : "No limits reported"}
                     </strong>
                   </div>
                   <div

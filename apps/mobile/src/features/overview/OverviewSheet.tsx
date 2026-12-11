@@ -1,13 +1,16 @@
+import { SideStripBackground } from "../../components/SideStripBackground";
 import { useNavigation } from "@react-navigation/native";
+import { overviewModelCandidates, overviewAskModel } from "@t3tools/client-runtime/overview";
 import {
-  OVERVIEW_SUGGESTIONS,
-  overviewAskModel,
-  type OverviewEntry,
-} from "@t3tools/client-runtime/overview";
-import type { EnvironmentId } from "@t3tools/contracts";
+  formatOverviewTime,
+  overviewDigestByEnvironment,
+  overviewSections,
+} from "@t3tools/client-runtime/overview-digest";
+import type { NeedsYouRow } from "@t3tools/client-runtime/needsYou";
+import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
 import * as Haptics from "expo-haptics";
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   Platform,
   Pressable,
@@ -31,7 +34,12 @@ import {
   useAppearancePreferences,
 } from "../settings/appearance/AppearancePreferencesProvider";
 import { useHarnessProseStyle } from "../settings/appearance/useHarnessProseStyle";
-import { useServerConfigs } from "../../state/entities";
+import { useServerConfigs, useThreadShells } from "../../state/entities";
+import { useEnvironmentScope } from "../../state/session";
+import { OverviewActionCard } from "./OverviewActionCard";
+import { OverviewDigestSection, OverviewStuckChat } from "./OverviewDigestSections";
+import { useOverviewBriefing, useOverviewLook } from "./useOverviewBriefing";
+import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { NeedsYouList, useMinuteClock } from "./NeedsYouList";
 import { useOverview, useOverviewEnvironmentId } from "./useOverview";
 
@@ -48,31 +56,78 @@ export function OverviewSheet() {
   const environmentId = useOverviewEnvironmentId();
   return (
     <HarnessThemeScope driver={OVERVIEW_DRIVER}>
-      <OverviewContent environmentId={environmentId} />
+      <OverviewContent key={environmentId} environmentId={environmentId} />
     </HarnessThemeScope>
   );
 }
 
-function OverviewContent({ environmentId }: { readonly environmentId: EnvironmentId | null }) {
+/**
+ * Overview as the detail beside the chat list when no chat is open (the unfolded iPhone Duo):
+ * the same briefing and questions, without the sheet's close button.
+ */
+export function OverviewPane() {
+  const environmentId = useOverviewEnvironmentId();
+  return (
+    <HarnessThemeScope driver={OVERVIEW_DRIVER}>
+      <OverviewContent key={environmentId} environmentId={environmentId} embedded />
+    </HarnessThemeScope>
+  );
+}
+
+function OverviewContent({
+  environmentId,
+  embedded = false,
+}: {
+  readonly environmentId: EnvironmentId | null;
+  readonly embedded?: boolean;
+}) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
   const openLink = useOpenPullRequest();
   const configs = useServerConfigs();
-  const providers = environmentId === null ? null : (configs.get(environmentId)?.providers ?? null);
+  const config = environmentId === null ? undefined : configs.get(environmentId);
+  const providers = config?.providers ?? null;
+  const balanceAccounts = config?.settings.balanceAccounts ?? false;
   const now = useMinuteClock();
-  const askModel = useMemo(() => overviewAskModel(providers, now), [providers, now]);
-  const unavailable = askModel !== null && "unavailable" in askModel ? askModel.unavailable : null;
-  const { entries, working, error, failure, send } = useOverview(
-    environmentId,
-    askModel !== null && "selection" in askModel ? askModel.selection : null,
-    now,
+  const askModel = useMemo(
+    () => overviewAskModel(providers, now, balanceAccounts),
+    [providers, now, balanceAccounts],
   );
-  const [waitingCount, setWaitingCount] = useState(0);
+  const unavailable = askModel !== null && "unavailable" in askModel ? askModel.unavailable : null;
+  const selection = askModel !== null && "selection" in askModel ? askModel.selection : null;
+  const mayOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const briefingAvailable =
+    providers !== null && overviewModelCandidates(providers, now, "briefing").length > 0;
+  const canAsk = selection !== null && mayOperate;
+  const overview = useOverview(
+    environmentId,
+    canAsk ? selection : null,
+    now,
+    askModel !== null && "selection" in askModel ? askModel.fallback : undefined,
+  );
+  const { entries, working, error, failure, send } = overview;
+  const since = useOverviewLook();
+  const shells = useThreadShells();
+  const [attention, setAttention] = useState<{ rows: ReadonlyArray<NeedsYouRow>; ready: boolean }>({
+    rows: [],
+    ready: false,
+  });
+  const onRowsChange = useCallback((rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => {
+    setAttention({ rows, ready });
+  }, []);
+  const digest = useMemo(
+    () => overviewDigestByEnvironment(shells, attention.rows, since ?? now, now),
+    [attention.rows, now, shells, since],
+  );
+  const sections = overviewSections(digest, attention.rows.length);
+  const canBrief = mayOperate && briefingAvailable;
+  const briefing = useOverviewBriefing(environmentId, since, canBrief);
   const [draft, setDraft] = useState("");
+  const sectionOffsets = useRef({ needs: 0, working: 0, finished: 0 });
   const scrollRef = useRef<ScrollViewInstance>(null);
   // Like the side chat: follow a new question until it reaches the top, so a
   // long answer reads from its start. Dragging stops that until the next one.
-  const followRef = useRef({ following: true, y: 0, question: 0, content: 0, viewport: 0 });
+  const followRef = useRef({ following: false, y: 0, question: 0, content: 0, viewport: 0 });
   const follow = () => {
     const scroll = followRef.current;
     if (!scroll.following) return;
@@ -88,7 +143,14 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
   };
 
   const ask = (text: string) => {
-    if (text.trim().length === 0 || environmentId === null) return;
+    if (
+      text.trim().length === 0 ||
+      text.length > 4_000 ||
+      environmentId === null ||
+      working ||
+      !canAsk
+    )
+      return;
     void Haptics.selectionAsync();
     followRef.current.following = true;
     setDraft("");
@@ -97,7 +159,7 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
   const onLinkPress = (href: string) => {
     const linkedThreadId = parseThreadLinkHref(href);
     if (linkedThreadId && environmentId !== null) {
-      navigation.goBack();
+      if (!embedded) navigation.goBack();
       navigation.navigate("Thread", {
         environmentId: String(environmentId),
         threadId: String(linkedThreadId),
@@ -109,14 +171,29 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
 
   const last = entries.at(-1);
   const lastQuestionId = entries.findLast((entry) => entry.role === "user")?.id;
-  const looking = working && !(last?.role === "assistant" && last.streaming);
+  const looking =
+    working && !overview.briefingWorking && !(last?.role === "assistant" && last.streaming);
 
   return (
-    <View collapsable={false} className="flex-1 bg-sheet">
-      <KeyboardAvoidingView automaticOffset behavior="padding" className="flex-1">
+    <View collapsable={false} className={embedded ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
+      <SideStripBackground className={embedded ? "bg-screen" : "bg-sheet"} />
+      {/* Beside the chat list the pane runs under the side rail; its content keeps to the safe
+          area, as an open chat's column does. */}
+      <KeyboardAvoidingView
+        automaticOffset
+        behavior="padding"
+        className="flex-1"
+        style={embedded ? { paddingLeft: insets.left, paddingRight: insets.right } : undefined}
+      >
         <View
           className="flex-row items-center gap-3 px-5 pb-2"
-          style={{ paddingTop: Platform.OS === "android" ? insets.top + 12 : 18 }}
+          style={{
+            paddingTop: embedded
+              ? insets.top + 8
+              : Platform.OS === "android"
+                ? insets.top + 12
+                : 18,
+          }}
         >
           <HarnessMascot driver={OVERVIEW_DRIVER} size={28} still />
           <View className="min-w-0 flex-1 gap-0.5">
@@ -127,23 +204,51 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
             >
               Overview
             </Text>
-            <Text
-              maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
-              numberOfLines={2}
-              className="text-xs leading-normal text-foreground-muted"
-            >
-              What waits on you, and your chats
-            </Text>
+            {canBrief ? (
+              <View className="flex-row items-center gap-2">
+                {briefing.generatedAt !== null ? (
+                  <Text
+                    maxFontSizeMultiplier={HEADER_MAX_FONT_SCALE}
+                    className="text-xs leading-normal text-foreground-muted"
+                  >
+                    Updated {formatOverviewTime(briefing.generatedAt)}
+                  </Text>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Brief me again"
+                  accessibilityState={{ disabled: briefing.reading }}
+                  disabled={briefing.reading}
+                  hitSlop={8}
+                  onPress={briefing.refresh}
+                  className="h-8 w-8 items-center justify-center rounded-full active:bg-subtle disabled:opacity-50"
+                >
+                  <SymbolView
+                    name="arrow.clockwise"
+                    size={14}
+                    tintColorClassName="accent-icon"
+                    type="monochrome"
+                  />
+                </Pressable>
+              </View>
+            ) : null}
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close Overview"
-            hitSlop={8}
-            onPress={() => navigation.goBack()}
-            className="h-8 w-8 items-center justify-center rounded-full bg-subtle active:opacity-60"
-          >
-            <SymbolView name="xmark" size={13} tintColorClassName="accent-icon" type="monochrome" />
-          </Pressable>
+          {embedded ? null : (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close Overview"
+              hitSlop={8}
+              onPress={() => navigation.goBack()}
+              className="h-8 w-8 items-center justify-center rounded-full bg-subtle active:opacity-60"
+            >
+              <SymbolView
+                name="xmark"
+                size={13}
+                tintColorClassName="accent-icon"
+                type="monochrome"
+              />
+            </Pressable>
+          )}
         </View>
 
         <ScrollView
@@ -168,42 +273,142 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
             follow();
           }}
         >
-          <NeedsYouList onCountChange={setWaitingCount} />
-          {entries.length === 0 ? (
-            waitingCount === 0 && unavailable === null ? (
-              <View className="items-center gap-3 pt-6">
-                <HarnessMascot driver={OVERVIEW_DRIVER} state="greet" size={56} />
-                <Text className="max-w-[300px] text-center text-sm leading-normal text-foreground-muted">
-                  Ask what your chats are up to. I only look; I never change anything.
-                </Text>
-                <View className="mt-1 flex-row flex-wrap justify-center gap-2">
-                  {OVERVIEW_SUGGESTIONS.map((suggestion) => (
-                    <Pressable
-                      key={suggestion}
-                      accessibilityRole="button"
-                      disabled={environmentId === null}
-                      onPress={() => ask(suggestion)}
-                      className="rounded-full border border-border bg-card px-3.5 py-2 active:opacity-60"
-                    >
-                      <Text className="text-sm text-foreground">{suggestion}</Text>
-                    </Pressable>
-                  ))}
+          {since !== null && attention.ready && sections.some((s) => s.count > 0) ? (
+            <View className="flex-row items-stretch rounded-[18px] border border-border bg-card">
+              {sections.map(({ key, count, label }) => (
+                <Pressable
+                  key={key}
+                  disabled={!count}
+                  accessibilityRole="button"
+                  accessibilityLabel={count + " " + label}
+                  onPress={() => {
+                    followRef.current.following = false;
+                    scrollRef.current?.scrollTo({
+                      y: Math.max(0, sectionOffsets.current[key] - 8),
+                      animated: true,
+                    });
+                  }}
+                  className="min-h-14 flex-1 items-center justify-center py-2 active:opacity-60 disabled:opacity-50"
+                >
+                  <Text
+                    className={
+                      key === "needs" && count
+                        ? "text-lg font-t3-bold tabular-nums text-adaptive-amber-700-400"
+                        : "text-lg font-t3-bold tabular-nums text-foreground"
+                    }
+                  >
+                    {count}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    className="text-xs text-foreground-muted"
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+          {canBrief && (briefing.reading || briefing.failed || briefing.text) ? (
+            <View accessibilityLabel="Briefing" className="gap-1">
+              {briefing.reading ? (
+                <View className="min-h-6 flex-row" accessibilityLiveRegion="polite">
+                  <ShimmeringWorkContent
+                    icon="arrow.clockwise"
+                    iconSubtleColor="transparent"
+                    showIcon={false}
+                    label="Reading your chats…"
+                    textClassName="text-sm text-foreground-muted"
+                  />
                 </View>
-              </View>
-            ) : null
-          ) : (
-            entries.map((entry) =>
-              entry.role === "user" ? (
-                <OverviewQuestion
-                  key={entry.id}
-                  text={entry.text}
-                  onLinkPress={onLinkPress}
-                  onLayout={entry.id === lastQuestionId ? measureQuestion : undefined}
+              ) : briefing.failed ? (
+                <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+                  Couldn't write the briefing.
+                </Text>
+              ) : briefing.text ? (
+                <OverviewProse text={briefing.text} onLinkPress={onLinkPress} preserveSoftBreaks />
+              ) : null}
+            </View>
+          ) : null}
+          <View
+            style={attention.rows.length + digest.stuck.length ? undefined : { display: "none" }}
+            onLayout={(e) => {
+              sectionOffsets.current.needs = e.nativeEvent.layout.y;
+            }}
+          >
+            <NeedsYouList
+              embedded={embedded}
+              onRowsChange={onRowsChange}
+              stuckRows={digest.stuck.map((row, index) => (
+                <OverviewStuckChat
+                  embedded={embedded}
+                  key={`${row.environmentId}:${row.shell.id}:${row.kind}`}
+                  row={row}
+                  first={index === 0 && attention.rows.length === 0}
                 />
-              ) : (
-                <OverviewAnswer key={entry.id} entry={entry} onLinkPress={onLinkPress} />
-              ),
-            )
+              ))}
+            />
+          </View>
+          {digest.working.length ? (
+            <View
+              onLayout={(e) => {
+                sectionOffsets.current.working = e.nativeEvent.layout.y;
+              }}
+            >
+              <OverviewDigestSection
+                embedded={embedded}
+                title="Working"
+                rows={digest.working}
+                now={now}
+              />
+            </View>
+          ) : null}
+          {digest.finished.length ? (
+            <View
+              onLayout={(e) => {
+                sectionOffsets.current.finished = e.nativeEvent.layout.y;
+              }}
+            >
+              <OverviewDigestSection
+                embedded={embedded}
+                title="Finished"
+                rows={digest.finished}
+                now={now}
+              />
+            </View>
+          ) : null}
+          {since !== null &&
+          overview.shellsReady &&
+          attention.ready &&
+          attention.rows.length === 0 &&
+          digest.stuck.length === 0 &&
+          digest.finished.length === 0 &&
+          digest.working.length === 0 ? (
+            <Text className="text-sm text-foreground-muted">All quiet.</Text>
+          ) : null}
+          {entries.map((entry) =>
+            entry.role === "user" ? (
+              <OverviewQuestion
+                key={entry.id}
+                text={entry.text}
+                onLinkPress={onLinkPress}
+                onLayout={entry.id === lastQuestionId ? measureQuestion : undefined}
+              />
+            ) : (
+              <View key={entry.id} className="gap-2">
+                <OverviewProse text={entry.text} onLinkPress={onLinkPress} />
+                {environmentId && !entry.streaming
+                  ? entry.actions?.map((offer) => (
+                      <OverviewActionCard
+                        key={offer.id}
+                        environmentId={environmentId}
+                        offer={offer}
+                      />
+                    ))
+                  : null}
+              </View>
+            ),
           )}
           {looking ? (
             <View accessible accessibilityLabel="Looking" className="flex-row items-center gap-2">
@@ -256,7 +461,7 @@ function OverviewContent({ environmentId }: { readonly environmentId: Environmen
                 accessibilityLabel="Send"
                 icon="arrow.up"
                 variant="primary"
-                disabled={draft.trim().length === 0 || environmentId === null}
+                disabled={draft.trim().length === 0 || draft.length > 4_000 || !canAsk || working}
                 onPress={() => ask(draft)}
               />
             </View>
@@ -299,15 +504,17 @@ function OverviewQuestion(props: {
   );
 }
 
-function OverviewAnswer(props: {
-  readonly entry: OverviewEntry;
+export function OverviewProse(props: {
+  readonly text: string;
+  readonly preserveSoftBreaks?: boolean;
   readonly onLinkPress: (href: string) => void;
 }) {
   const styles = useMarkdownPreviewStyles();
   const proseStyle = useHarnessProseStyle();
   return (
     <SelectableMarkdownText
-      markdown={props.entry.text}
+      markdown={props.text}
+      preserveSoftBreaks={props.preserveSoftBreaks}
       plainValues
       textStyle={{ ...styles.nativeTextStyle, ...proseStyle }}
       onLinkPress={props.onLinkPress}

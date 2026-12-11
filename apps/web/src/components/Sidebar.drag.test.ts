@@ -349,6 +349,39 @@ describe("sidebar drag projection", () => {
     }
   });
 
+  it("keeps section heads at their measured height while a chat moves below them", () => {
+    const items = [
+      pinnedHeader,
+      thread("p", "pinned"),
+      divider,
+      thread("a1", "active"),
+      thread("a2", "active"),
+      settledHeader,
+      thread("s", "settled"),
+    ];
+    // At rest the "Pinned" and "Chats" heads are taller than the 24px drag label.
+    const args = layout(items, "a2", "a1");
+    let shift = 0;
+    for (const [index, rect] of args.rects.entries()) {
+      rect.top += shift;
+      rect.bottom += shift;
+      const head = index === 0 ? 28 : index === 2 ? 34 : 0;
+      rect.height += head;
+      rect.bottom += head;
+      shift += head;
+    }
+    const strategy = createSidebarSortingStrategy({
+      items,
+      settledOrder: [],
+      settledExpanded: true,
+      boundaryLabelHeight: 24,
+    });
+    expect(strategy({ ...args, index: 0 })).toEqual(stationary);
+    expect(strategy({ ...args, index: 1 })).toEqual(stationary);
+    expect(strategy({ ...args, index: 2 })).toEqual(stationary);
+    expect(strategy({ ...args, index: 3 })).toEqual({ ...stationary, y: 83 });
+  });
+
   it("keeps the pinned header above the gap when a lower pin moves to the top", () => {
     const result = preview(
       { items: pinned, settledOrder: [], settledExpanded: true },

@@ -205,7 +205,9 @@ function DisabledCommandPaletteResultRow(props: {
             <ThreadSearchMatchExcerpt match={item.threadContentMatch} />
           ) : null}
           {item.description ? (
-            <span className="min-w-0 text-muted-foreground/70 text-xs">{item.description}</span>
+            <span className="min-w-0 text-muted-foreground text-xs dark:text-muted-foreground/70">
+              {item.description}
+            </span>
           ) : null}
         </span>
       ) : (
@@ -264,7 +266,9 @@ function CommandPaletteResultRow(props: {
             <ThreadSearchMatchExcerpt match={item.threadContentMatch} />
           ) : null}
           {item.description ? (
-            <span className="min-w-0 text-muted-foreground/70 text-xs">{item.description}</span>
+            <span className="min-w-0 text-muted-foreground text-xs dark:text-muted-foreground/70">
+              {item.description}
+            </span>
           ) : null}
         </span>
       ) : (

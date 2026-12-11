@@ -19,12 +19,12 @@ import {
   IsoDateTime,
   isKnownOrchestrationV2EventType,
   NonNegativeInt,
+  OrchestrationV2DomainEvent,
   OrchestrationV2DomainEventJson,
   OrchestrationV2StoredEvent,
   ProjectId,
   StoredProjectIcon,
   ThreadId,
-  type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -139,10 +139,11 @@ export class OrchestrationEventStore extends Context.Service<
       readonly skipUnknownEventTypes?: boolean;
     }) => Stream.Stream<ApplicationStoredEvent, OrchestrationEventStoreError>;
 
-    /** Find the shell rows changed in a bounded range without reading event bodies. */
+    /** Find the latest known change per shell row, up to the supplied limit. */
     readonly readShellChanges: (input: {
       readonly afterSequence: number;
       readonly throughSequence: number;
+      readonly limit: number;
     }) => Effect.Effect<ReadonlyArray<ShellApplicationEvent>, OrchestrationEventStoreError>;
 
     /** Publish only after the surrounding event/projection transaction commits. */
@@ -288,6 +289,9 @@ function rowToApplicationStoredEvent(
 }
 
 const isKnownProjectEventType = Schema.is(ProjectEventType);
+const knownThreadEventTypes = OrchestrationV2DomainEvent.members.flatMap(({ fields }) =>
+  "literals" in fields.type ? fields.type.literals : [fields.type.literal],
+);
 type ApplicationEventHeader = Pick<
   ApplicationEventRow,
   "aggregate_kind" | "event_type" | "sequence" | "stream_id"
@@ -769,7 +773,8 @@ const makeEventStore = Effect.gen(function* () {
 
   const readShellChanges: OrchestrationEventStore["Service"]["readShellChanges"] = (input) =>
     sql<ApplicationEventHeader>`
-      SELECT sequence, aggregate_kind, stream_id, event_type
+      -- With one MAX, SQLite returns event_type from the same unique sequence.
+      SELECT MAX(sequence) AS sequence, aggregate_kind, stream_id, event_type
       FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
       WHERE sequence > ${input.afterSequence}
         AND sequence <= ${input.throughSequence}
@@ -777,11 +782,16 @@ const makeEventStore = Effect.gen(function* () {
           aggregate_kind = 'project'
           OR (application_event_version = 2 AND aggregate_kind = 'thread')
         )
+        AND (
+          (aggregate_kind = 'project' AND event_type IN ${sql.in(ProjectEventType.literals)})
+          OR (aggregate_kind = 'thread' AND event_type IN ${sql.in(knownThreadEventTypes)})
+        )
+      GROUP BY aggregate_kind, stream_id
       ORDER BY sequence ASC
+      LIMIT ${input.limit}
     `.pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.readShellChanges:query")),
-      Effect.flatMap((rows) => Effect.filter(rows, (row) => keepReplayRow(row, true))),
       Effect.map((rows) =>
         rows.flatMap((row): ReadonlyArray<ShellApplicationEvent> => {
           if (row.aggregate_kind === "thread") {

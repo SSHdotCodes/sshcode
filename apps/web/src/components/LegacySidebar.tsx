@@ -3808,15 +3808,16 @@ export default function LegacySidebar() {
 
   useEffect(() => {
     const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
-      const shortcutContext = getCurrentSidebarShortcutContext();
-
       if (event.defaultPrevented || event.repeat || isCommandPaletteOpen() || isModelPickerOpen()) {
         return;
       }
 
       const command = resolveShortcutCommand(event, keybindings, {
         platform,
-        context: shortcutContext,
+        matchCommand: (candidate) =>
+          threadTraversalDirectionFromCommand(candidate) !== null ||
+          threadJumpIndexFromCommand(candidate) !== null,
+        readContext: getCurrentSidebarShortcutContext,
       });
       const traversalDirection = threadTraversalDirectionFromCommand(command);
       if (traversalDirection !== null) {

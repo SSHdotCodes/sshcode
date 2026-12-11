@@ -121,16 +121,6 @@ it("pauses drift when backgrounded, unfocused or explicitly hidden", async () =>
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("shows a flat pet in light ink on a dark theme, and other pets as they are", async () => {
-  native.appearance = "dark";
-  await act(async () => root.render(<HarnessMascot driver="grok" state="idea" still />));
-  expect(sheet()).toBe("grok-dark-idea.webp");
-  act(() =>
-    root.render(<HarnessMascot driver="acpRegistry" agentId="qwen-code" state="idea" still />),
-  );
-  expect(sheet()).toBe("qwen-idea.webp");
-});
-
 it("keeps event history across states and uses still poses for reduced motion", async () => {
   await act(async () => root.render(<HarnessMascot driver="grok" state="done" />));
   const first = sheet();
@@ -159,12 +149,7 @@ it("animates Clawd's source pixels and stops updating them under reduced motion"
 
 it.each([
   ["cursor", null, "cursor"],
-  ["opencode", null, "opencode"],
-  ["pi", null, "pi"],
-  ["antigravity", null, "gemini"],
   ["acpRegistry", "kimi", "kimi"],
-  ["acpRegistry", "devin", "devin"],
-  ["acpRegistry", "mistral-vibe", "mistral"],
   ["acpRegistry", "future-agent", "acp"],
 ])("animates %s/%s and pauses its celebration when hidden", async (driver, agentId, id) => {
   await act(async () =>

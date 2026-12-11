@@ -10,6 +10,7 @@ import {
 } from "./environment.ts";
 import { ServerAuthDescriptor } from "./auth.ts";
 import {
+  EnvironmentId,
   ForwardCompatibleArray,
   IsoDateTime,
   NonNegativeInt,
@@ -777,7 +778,20 @@ export const ServerDirectEndpoint = Schema.Struct({
 });
 export type ServerDirectEndpoint = typeof ServerDirectEndpoint.Type;
 
+/**
+ * A computer this server manages and vouches for: its environment id and the public half of
+ * the key its encrypted socket answers with (base64url, as a pairing link's `sk`). A client takes it only from a config that reached it encrypted or
+ * over a direct route, and adds a computer T3 Connect lists only with a key it already holds.
+ */
+export const ServerIntroduction = Schema.Struct({
+  environmentId: EnvironmentId,
+  serverKey: TrimmedNonEmptyString,
+  label: TrimmedNonEmptyString,
+});
+export type ServerIntroduction = typeof ServerIntroduction.Type;
+
 export const ServerConfig = Schema.Struct({
+  composerDraftSync: Schema.optionalKey(Schema.Boolean),
   chatTabs: Schema.optionalKey(Schema.Array(ChatTab)),
   environment: ExecutionEnvironmentDescriptor,
   auth: ServerAuthDescriptor,
@@ -802,6 +816,11 @@ export const ServerConfig = Schema.Struct({
    * servers that predate the feature; empty when bound to loopback only.
    */
   directEndpoints: Schema.optionalKey(ForwardCompatibleArray(ServerDirectEndpoint)),
+  /**
+   * Computers this server vouches for ({@link ServerIntroduction}). Absent on servers that
+   * predate it and while no key is known; only owner-scoped sessions receive it.
+   */
+  introductions: Schema.optionalKey(ForwardCompatibleArray(ServerIntroduction)),
   observability: ServerObservability,
   settings: ServerSettings,
   /** Whether shell subscriptions can emit an opt-in catch-up completion marker. */
@@ -833,6 +852,7 @@ export const ServerConfig = Schema.Struct({
   threadFind: Schema.optionalKey(Schema.Boolean),
   threadFindProgressive: Schema.optionalKey(Schema.Boolean),
   threadSearchProgressive: Schema.optionalKey(Schema.Boolean),
+  mcpServerSettings: Schema.optionalKey(Schema.Boolean),
   agentToolsSettings: Schema.optionalKey(Schema.Boolean),
   modelRankings: Schema.optionalKey(Schema.Boolean),
   /** Ranking writes compare the supplied base with persisted rankings before replacing them. */

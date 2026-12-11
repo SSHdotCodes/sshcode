@@ -19,6 +19,7 @@ import { SUBAGENTS_OFF_USER_LINE, SUBAGENTS_ON_USER_LINE } from "@t3tools/shared
 import {
   CommandId,
   isAgentToolEnabled,
+  isOverviewThreadId,
   TerminalHandoffError,
   latestProviderTurnForAttempt,
   type OrchestrationV2ContextHandoff,
@@ -271,9 +272,7 @@ export const layer: Layer.Layer<
       readonly attemptId: OrchestrationV2RunAttempt["id"];
       readonly providerThreadId: OrchestrationV2ProviderThread["id"];
       readonly runOrdinal: number;
-      readonly inheritedBackgroundTurnItems: ReturnType<
-        typeof RunExecutionService.selectInheritedBackgroundTurnItems
-      >;
+      readonly inheritedBackgroundTurnItems: ReadonlyArray<ProjectionStore.InheritedBackgroundTurnItemRoute>;
     }) => {
       // Recheck ownership at every start and finalization boundary, including
       // after the provider opens. Read failures must reach the caller.
@@ -288,18 +287,13 @@ export const layer: Layer.Layer<
       return {
         isCurrentAttemptInStatus,
         loadInheritedBackgroundTurnItems: () =>
-          projectionStore.getRuntimeRecoveryProjection(input.threadId).pipe(
-            Effect.map((current) =>
-              RunExecutionService.selectInheritedBackgroundTurnItems({
-                threadId: input.threadId,
-                currentProviderThreadId: input.providerThreadId,
-                currentRunOrdinal: input.runOrdinal,
-                runs: current.runs,
-                turnItems: current.turnItems,
-              }),
-            ),
-            Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems)),
-          ),
+          projectionStore
+            .getInheritedBackgroundTurnItems({
+              threadId: input.threadId,
+              currentProviderThreadId: input.providerThreadId,
+              currentRunOrdinal: input.runOrdinal,
+            })
+            .pipe(Effect.catchCause(() => Effect.succeed(input.inheritedBackgroundTurnItems))),
         shouldStartProviderTurn: () => isCurrentAttemptInStatus("running"),
         shouldFinalizeRun: () =>
           readAttemptState().pipe(
@@ -480,6 +474,7 @@ export const layer: Layer.Layer<
         // The effect is idempotent once the run has advanced or terminalized.
         return;
       }
+      const overview = isOverviewThreadId(input.threadId);
       const lineage = projection.thread.lineage;
       if (lineage?.relationshipToParent === "subagent")
         teamBoard?.registerSubagent(projection.thread.id);
@@ -509,26 +504,28 @@ export const layer: Layer.Layer<
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
       );
-      const handoffs = projection.contextHandoffs.filter(
-        (handoff) =>
-          handoff.status === "ready" &&
-          (handoff.targetRunId === run.id ||
-            (handoff.toProviderThreadId === run.providerThreadId &&
-              projection.runs.some(
-                (source) =>
-                  source.id === handoff.targetRunId &&
-                  (source.status === "failed" ||
-                    source.status === "interrupted" ||
-                    (source.status === "completed" &&
-                      handoff.delivery === undefined &&
-                      projection.messages.some(
-                        (message) =>
-                          message.id === source.userMessageId &&
-                          message.attachments.length === 0 &&
-                          message.text.trim().toLowerCase() === "/compact",
-                      ))),
-              ))),
-      );
+      const handoffs = overview
+        ? []
+        : projection.contextHandoffs.filter(
+            (handoff) =>
+              handoff.status === "ready" &&
+              (handoff.targetRunId === run.id ||
+                (handoff.toProviderThreadId === run.providerThreadId &&
+                  projection.runs.some(
+                    (source) =>
+                      source.id === handoff.targetRunId &&
+                      (source.status === "failed" ||
+                        source.status === "interrupted" ||
+                        (source.status === "completed" &&
+                          handoff.delivery === undefined &&
+                          projection.messages.some(
+                            (message) =>
+                              message.id === source.userMessageId &&
+                              message.attachments.length === 0 &&
+                              message.text.trim().toLowerCase() === "/compact",
+                          ))),
+                  ))),
+          );
       const nativeForkTransfer = projection.contextTransfers.find(
         (transfer) =>
           transfer.type === "fork" &&
@@ -812,19 +809,13 @@ export const layer: Layer.Layer<
             }
           }
         }
-        const selectInheritedBackgroundItems = (
-          current: ProjectionStore.ProjectionRuntimeRecoveryState,
-        ): ReturnType<typeof RunExecutionService.selectInheritedBackgroundTurnItems> =>
-          RunExecutionService.selectInheritedBackgroundTurnItems({
-            threadId: current.thread.id,
+        const inheritedBackgroundTurnItems = yield* projectionStore.getInheritedBackgroundTurnItems(
+          {
+            threadId: projection.thread.id,
             currentProviderThreadId: providerThread.id,
             currentRunOrdinal: run.ordinal,
-            runs: current.runs,
-            turnItems: current.turnItems,
-          });
-        const inheritedBackgroundTurnItems = yield* projectionStore
-          .getRuntimeRecoveryProjection(projection.thread.id)
-          .pipe(Effect.map(selectInheritedBackgroundItems));
+          },
+        );
         const runControls = makeRunControls({
           threadId: projection.thread.id,
           runId: run.id,
@@ -835,14 +826,25 @@ export const layer: Layer.Layer<
         });
         const { isCurrentAttemptInStatus } = runControls;
 
-        const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
+        const baseRuntimePolicy = yield* runtimePolicy.resolve({
           thread: projection.thread,
           modelSelection: run.modelSelection,
         });
+        const resolvedRuntimePolicy = overview
+          ? {
+              ...baseRuntimePolicy,
+              approvalPolicy: "never" as const,
+              sandboxPolicy: { type: "readOnly" },
+            }
+          : baseRuntimePolicy;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return;
         const existingSessionProjection = projection.providerSessions.find(
           (candidate) => candidate.id === providerSessionId,
         );
+        if (overview && providerThread.nativeThreadRef !== null) {
+          yield* providerSessions.release({ providerSessionId, reason: "manual_shutdown" });
+          if (!(yield* isCurrentAttemptInStatus("starting"))) return;
+        }
         const sessionResult = yield* Effect.result(
           providerSessions.open({
             isSubagent: projection.thread.lineage.relationshipToParent === "subagent",
@@ -850,13 +852,13 @@ export const layer: Layer.Layer<
             providerSessionId,
             modelSelection: run.modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
-            ...(existingSessionProjection === undefined
+            ...(overview || existingSessionProjection === undefined
               ? {}
               : { resumeFromSession: existingSessionProjection }),
-            ...(providerThread.nativeThreadRef?.nativeId == null
+            ...(overview || providerThread.nativeThreadRef?.nativeId == null
               ? {}
               : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
-            ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
+            ...(overview || providerThread.nativeMetadata?.itemIdentityVersion === undefined
               ? {}
               : {
                   initialProviderItemIdentityVersion:
@@ -942,7 +944,7 @@ export const layer: Layer.Layer<
         let retryLimitedRecovery = false;
         // A provider's terminal refusal is stronger evidence than cached quota windows,
         // which may be stale, account-wide, or scoped to another model.
-        for (const source of projection.runs.toReversed()) {
+        for (const source of overview ? [] : projection.runs.toReversed()) {
           if (source.ordinal >= run.ordinal) continue;
           if (source.status !== "failed") break;
           if (modelSelectionsEqual(source.modelSelection, run.modelSelection)) {
@@ -1144,7 +1146,7 @@ export const layer: Layer.Layer<
               }),
             );
           }
-          if (providerThread.nativeThreadRef === null) {
+          if (overview || providerThread.nativeThreadRef === null) {
             // Hand the run's provider thread to the adapter so it adopts this
             // row's identity when attaching native state. An adapter that mints
             // its own row instead leaves two live rows per app thread, and
@@ -1156,7 +1158,15 @@ export const layer: Layer.Layer<
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 providerSessionId,
-                existingProviderThread: providerThread,
+                existingProviderThread: overview
+                  ? {
+                      ...providerThread,
+                      nativeThreadRef: null,
+                      nativeConversationHeadRef: null,
+                      nativeMetadata: null,
+                      contextUsage: null,
+                    }
+                  : providerThread,
               }),
             );
           }
@@ -1667,7 +1677,7 @@ export const layer: Layer.Layer<
           contextUsage: handoffUsage,
         };
         const missedItems =
-          resumeFellBack || missedRunIds.size === 0
+          overview || resumeFellBack || missedRunIds.size === 0
             ? []
             : (yield* projectionStore.getTurnStartHistory(input.threadId, [
                 ...missedRunIds,
@@ -1988,10 +1998,11 @@ export const layer: Layer.Layer<
           // Legacy accepted attempts have no native id. They count only before
           // a replacement, while no accepted attempt records a native identity.
           nativeThreadHasTurns:
-            nativeInputRunIds.size > 0 ||
-            (legacyInputRunIds.size > 0 &&
-              sameNativeThread &&
-              !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+            !overview &&
+            (nativeInputRunIds.size > 0 ||
+              (legacyInputRunIds.size > 0 &&
+                sameNativeThread &&
+                !acceptedAttempts.some((source) => source.nativeThreadId !== undefined))),
           shouldStartProviderTurn: runControls.shouldStartProviderTurn,
           shouldFinalizeRun: runControls.shouldFinalizeRun,
           ...(deliverySession === session || session.driver !== "codex"
@@ -2015,7 +2026,15 @@ export const layer: Layer.Layer<
           },
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
-          recoveryHistory: recentHistoryForRecovery(projectionStore, input.threadId, message.id),
+          ...(overview
+            ? {}
+            : {
+                recoveryHistory: recentHistoryForRecovery(
+                  projectionStore,
+                  input.threadId,
+                  message.id,
+                ),
+              }),
         });
       }).pipe(
         Effect.catch((cause) => {

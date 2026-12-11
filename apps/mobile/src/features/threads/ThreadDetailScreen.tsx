@@ -5,6 +5,7 @@ import { useThreadVisit } from "./use-thread-visit";
 import { NewChatBackdrop, ThreadEmbers } from "./NewChatBackdrop";
 import { chatBackdropMood } from "@t3tools/client-runtime/new-chat-dashboard";
 import { useVisibleMinuteClock } from "./use-visible-second-clock";
+import { AppText } from "../../components/AppText";
 import { useChatBackdropEnabled } from "./useNewChatDashboard";
 import { type TimelineJumpRequest } from "@t3tools/client-runtime/state/thread-search";
 import type { ThreadFindAnchorReader } from "./thread-find";
@@ -80,6 +81,8 @@ import {
 } from "@t3tools/shared/codexArtifactTemplates";
 import type { ThreadUserInputQuestion } from "@t3tools/client-runtime/state/thread-requests";
 import {
+  antigravityCommandWaitMessage,
+  antigravityCommandWaitMinutes,
   presentPendingBackgroundWork,
   presentProviderGoal,
   providerSubagentRelayText,
@@ -505,6 +508,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     [navigation, props.environmentId, props.selectedThread.id],
   );
   const insets = useSafeAreaInsets();
+  // The column pads its body by these insets; the backdrop runs under them, as the
+  // home sky does, so a side strip (the iPhone Duo's bar) shares the chat's colors.
+  const backdropBleed = useMemo(
+    () => (Platform.OS === "ios" ? { left: insets.left, right: insets.right } : undefined),
+    [insets.left, insets.right],
+  );
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const liveKeyboardHeight = useKeyboardState((state) => state.height);
   // Android can swallow the IME hide callbacks when the app is backgrounded
@@ -912,7 +921,16 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     readonly key: string;
     readonly threadKey: string;
   } | null>(null);
-  const usageLimitsNow = useVisibleMinuteClock(usageLimitsPanel !== null);
+  const quietCommandSince =
+    props.connectionStateLabel === "connected" &&
+    props.activePendingApproval === null &&
+    props.activePendingUserInput === null
+      ? props.selectedThread.source.antigravityCommandQuietSince
+      : undefined;
+  const composerStatusNow = useVisibleMinuteClock(
+    usageLimitsPanel !== null || quietCommandSince !== undefined,
+  );
+  const quietCommandMinutes = antigravityCommandWaitMinutes(quietCommandSince, composerStatusNow);
   // A pending approval or question is part of the key: once it is answered,
   // from this client or any other, the agent resumes and spends quota.
   const usageLimitsKey = [
@@ -932,7 +950,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             props.selectedThread.modelSelection.instanceId,
             props.serverConfig?.providers ?? [],
             props.serverConfig?.usageLimitSources ?? [],
-            usageLimitsNow,
+            composerStatusNow,
           )
         : null,
     [
@@ -940,7 +958,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       props.serverConfig,
       usageLimitsKey,
       usageLimitsPanel,
-      usageLimitsNow,
+      composerStatusNow,
     ],
   );
   const showUsageLimits = useCallback(
@@ -1182,18 +1200,25 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     (model) => model.slug === providerSubagentModelSlug,
   );
   const workspaceContentWidth = useWorkspaceContentWidth();
-  // Clearing animated width can retain the unfolded width after Android resumes folded.
-  // Assign both layouts explicitly so the dock always follows its current parent.
+  // An animated width set to undefined keeps its last value, so a fold from the split
+  // layout left the composer as wide as the unfolded chat column, with Send past the
+  // edge. Assign both layouts explicitly so the dock always follows its current parent.
+  // The content width runs under side strips (the iPhone Duo's bar); the column pads its
+  // body by its safe area, so the composer must leave that out or Send hides under the strip.
+  const columnSideInsets = Platform.OS === "ios" ? insets.left + insets.right : 0;
   const composerWidthStyle = useAnimatedStyle(() =>
     isSplitLayout && workspaceContentWidth !== null
       ? {
           width: Math.max(
             0,
-            workspaceContentWidth.value - controlInsets.left - controlInsets.right,
+            workspaceContentWidth.value -
+              columnSideInsets -
+              controlInsets.left -
+              controlInsets.right,
           ),
           right: undefined,
         }
-      : { width: undefined, right: controlInsets.right },
+      : { width: "auto", right: controlInsets.right },
   );
   const selectedInstanceId = props.selectedThread.modelSelection.instanceId;
   useStreamingHaptics(props.selectedThread.id, props.selectedThreadFeed);
@@ -1596,12 +1621,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 ? "absolute inset-0 bg-thread-canvas"
                 : "absolute inset-0 bg-screen"
             }
+            // The chat's own color (a harness theme can tint it) runs under side strips too.
+            style={
+              backdropBleed ? { left: -backdropBleed.left, right: -backdropBleed.right } : undefined
+            }
           />
           {chatBackdropEnabled ? (
-            <NewChatBackdrop docked mood={chatBackdropMood(mascotState)} />
+            <NewChatBackdrop docked mood={chatBackdropMood(mascotState)} bleed={backdropBleed} />
           ) : (
             <ThreadEmbers
               threadId={props.selectedThread.id}
+              bleed={backdropBleed}
               activity={
                 props.activePendingApproval !== null || props.activePendingUserInput !== null
                   ? "needsYou"
@@ -1830,6 +1860,16 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   }}
                 />
                 <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
+                  {quietCommandMinutes === null ? null : (
+                    <View className="px-4 py-2">
+                      <AppText
+                        accessibilityLiveRegion="polite"
+                        className="text-xs text-warning-foreground"
+                      >
+                        {antigravityCommandWaitMessage(quietCommandMinutes)}
+                      </AppText>
+                    </View>
+                  )}
                   {props.queuedRunEdit !== null ? (
                     <Animated.View
                       className="shrink-0"
@@ -2045,7 +2085,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                           : { draftAttachments: props.draftAttachments })}
                         placeholder={
                           props.activePendingUserInput
-                            ? "Or type your own answer…"
+                            ? props.activePendingUserInput.questions.some(
+                                (question) => question.options.length > 0,
+                              )
+                              ? "Or type your own answer…"
+                              : "Type your answer…"
                             : bot !== null
                               ? botComposerPlaceholder(bot.bot.name)
                               : "Reply…"

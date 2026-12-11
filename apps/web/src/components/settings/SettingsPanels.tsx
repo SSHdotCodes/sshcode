@@ -1,4 +1,9 @@
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
+import {
+  chatRowDetailsFor,
+  chatRowDetailVisibility,
+  toggleChatRowDetail,
+} from "@t3tools/client-runtime/chat-row-details";
 import { useAtomValue } from "@effect/atom-react";
 import {
   useSharedSettingsSyncTargetIds,
@@ -159,6 +164,7 @@ import {
 } from "../ui/number-field";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
+import { Checkbox } from "../ui/checkbox";
 import { ScopedSwitch } from "./ScopedSwitch";
 import { useSidebarLayout } from "../sessionBoxes/sidebarLayout";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -630,6 +636,9 @@ export function useSettingsRestore(onRestored?: () => void) {
         ? ["Diff colors"]
         : []),
       ...(settings.chatWidth !== DEFAULT_UNIFIED_SETTINGS.chatWidth ? ["Chat width"] : []),
+      ...(settings.chatRowLook !== DEFAULT_UNIFIED_SETTINGS.chatRowLook
+        ? ["Chat backgrounds"]
+        : []),
       ...(settings.newChatDashboardEnabled !== DEFAULT_UNIFIED_SETTINGS.newChatDashboardEnabled
         ? ["New chat dashboard"]
         : []),
@@ -682,6 +691,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled
         ? ["Working section"]
         : []),
+      ...(settings.hiddenChatRowDetails.length > 0 ? ["Row details"] : []),
       ...(settings.sidebarAutoSettleAfterDays !==
       DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays
         ? ["Auto-settle inactive chats"]
@@ -796,6 +806,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.appearanceContrast,
       settings.diffColorScheme,
       settings.chatWidth,
+      settings.chatRowLook,
       settings.enableAgentBrowserAccess,
       settings.confirmQuit,
       settings.confirmThreadArchive,
@@ -843,6 +854,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       settings.sidebarProjectSortOrder,
       chatListTabsEnabled,
       settings.sidebarWorkingShelfEnabled,
+      settings.hiddenChatRowDetails,
       settings.sidebarThreadPreviewCount,
       settings.showSkillsInSlashMenu,
       settings.timestampFormat,
@@ -924,6 +936,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       appearanceContrast: DEFAULT_UNIFIED_SETTINGS.appearanceContrast,
       diffColorScheme: DEFAULT_UNIFIED_SETTINGS.diffColorScheme,
       chatWidth: DEFAULT_UNIFIED_SETTINGS.chatWidth,
+      chatRowLook: DEFAULT_UNIFIED_SETTINGS.chatRowLook,
       newChatDashboardEnabled: DEFAULT_UNIFIED_SETTINGS.newChatDashboardEnabled,
       chatBackdropEnabled: DEFAULT_UNIFIED_SETTINGS.chatBackdropEnabled,
       sidebarPeekEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarPeekEnabled,
@@ -953,6 +966,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       sidebarProjectGroupingMode: DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode,
       sidebarProjectSortOrder: DEFAULT_UNIFIED_SETTINGS.sidebarProjectSortOrder,
       sidebarWorkingShelfEnabled: DEFAULT_UNIFIED_SETTINGS.sidebarWorkingShelfEnabled,
+      hiddenChatRowDetails: [],
       sidebarAutoSettleAfterDays: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays,
       sidebarAutoSettleKeepPullRequests: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleKeepPullRequests,
       sidebarAutoSettleOnMerge: DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleOnMerge,
@@ -1407,6 +1421,19 @@ export function AppearanceSettingsPanel() {
                 updateSettings({ websiteIconsEnabled: Boolean(checked) })
               }
               aria-label="Website icons"
+            />
+          }
+        />
+        <SettingsRow
+          {...searchableSetting("chat-row-look")}
+          description="Working chats glow softly in the list and the open chat shows its own effect, on this device only."
+          control={
+            <Switch
+              checked={settings.chatRowLook !== "classic"}
+              onCheckedChange={(checked) =>
+                updateSettings({ chatRowLook: checked ? "bold" : "classic" })
+              }
+              aria-label="Chat backgrounds"
             />
           }
         />
@@ -2517,7 +2544,7 @@ export function GeneralSettingsPanel() {
               control={
                 <DraftInput
                   size="sm"
-                  className="w-full sm:w-44"
+                  className="w-full sm:w-40"
                   value={mixedAddProjectBaseDirectory ? "" : settings.addProjectBaseDirectory}
                   onCommit={(next) => updateSettings({ addProjectBaseDirectory: next })}
                   placeholder={mixedAddProjectBaseDirectory ? "Mixed" : "~/"}
@@ -3075,6 +3102,7 @@ export function ChatsSettingsPanel() {
           }
         />
         <SessionBoxesSettingRow />
+        <ChatRowDetailsSettingRow />
         <ChatListTabsSettingRow />
         <SettingsRow
           {...searchableSetting("working-shelf")}
@@ -4154,6 +4182,49 @@ function SessionBoxesSettingRow() {
         />
       }
     />
+  );
+}
+
+/** Which extras chat rows show; the sidebar beside Settings follows each box as it changes. */
+function ChatRowDetailsSettingRow() {
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const hidden = settings.hiddenChatRowDetails;
+  const shown = chatRowDetailVisibility(hidden);
+  return (
+    <SettingsRow
+      {...searchableSetting("chat-row-details")}
+      description="What chat rows show besides their title, status and time. Saved on this device."
+      resetAction={
+        hidden.length > 0 ? (
+          <SettingResetButton
+            label="row details"
+            onClick={() => updateSettings({ hiddenChatRowDetails: [] })}
+          />
+        ) : null
+      }
+    >
+      <div className="grid grid-cols-1 gap-x-6 gap-y-2 pb-3 pt-1 sm:grid-cols-2">
+        {chatRowDetailsFor("web").map((detail) => (
+          <label
+            key={detail.id}
+            className="flex cursor-pointer items-center gap-2 text-sm text-foreground"
+          >
+            <Checkbox
+              checked={shown[detail.id]}
+              onCheckedChange={(checked) =>
+                updateSettings({
+                  hiddenChatRowDetails: [
+                    ...toggleChatRowDetail(hidden, detail.id, Boolean(checked)),
+                  ],
+                })
+              }
+            />
+            {detail.label}
+          </label>
+        ))}
+      </div>
+    </SettingsRow>
   );
 }
 

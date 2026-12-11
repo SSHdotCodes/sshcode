@@ -158,6 +158,12 @@ export type ReviewGuideGenerationResult = Omit<
 
 /** Commit, change request, branch, and title generation backed by one provider instance. */
 export interface ProviderTextGeneration {
+  readonly generateOverviewBriefing?: (input: {
+    cwd: string;
+    digest: string;
+    modelSelection: ModelSelection;
+  }) => Effect.Effect<{ output: string }, TextGenerationError>;
+
   /** Prose-only display rewrites, using the same tool-free utility runner as titles. */
   readonly rewriteProse?: (input: {
     cwd: string;

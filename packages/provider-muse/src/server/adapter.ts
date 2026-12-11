@@ -1,3 +1,4 @@
+import { mcpServerVariableRecord } from "@t3tools/contracts";
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
@@ -1998,6 +1999,25 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           const config = mcpSession
             ? {
                 mcpServers: {
+                  ...Object.fromEntries(
+                    (mcpSession.tools?.servers ?? []).map(({ name, transport }) => [
+                      name,
+                      transport.type === "stdio"
+                        ? {
+                            transport: "stdio",
+                            mode: "optional",
+                            command: transport.command,
+                            args: [...transport.args],
+                            env: mcpServerVariableRecord(transport.env),
+                          }
+                        : {
+                            transport: "streamableHttp",
+                            mode: "optional",
+                            url: transport.url,
+                            headers: mcpServerVariableRecord(transport.headers),
+                          },
+                    ]),
+                  ),
                   // Muse defaults to "required", which fails the whole run when T3's
                   // tools cannot be reached. The agent should still work without them.
                   "t3-code": {

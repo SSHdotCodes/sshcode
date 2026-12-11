@@ -1,3 +1,4 @@
+import { delegatedTaskHandle } from "@t3tools/shared/delegatedTaskHandle";
 import type {
   ApplicationStoredEvent,
   OrchestrationProjectShell,
@@ -45,6 +46,8 @@ type SubagentSnapshotRow = Pick<
   OrchestrationV2ThreadShell,
   | "id"
   | "lineage"
+  | "forkedFrom"
+  | "overviewWaitTargets"
   | "createdBy"
   | "creationSource"
   | "status"
@@ -67,6 +70,19 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
   const parentIdOf = (thread: T): ThreadId | null =>
     thread.lineage.parentEnvironmentId === undefined ? thread.lineage.parentThreadId : null;
 
+  const waitReferences = new Set(
+    threads.flatMap(
+      (thread) => thread.overviewWaitTargets?.map((target) => target.reference) ?? [],
+    ),
+  );
+  const namedInWait = (thread: T) =>
+    waitReferences.size > 0 &&
+    thread.lineage.relationshipToParent === "subagent" &&
+    (waitReferences.has(thread.id) ||
+      (thread.forkedFrom?.type === "node" &&
+        (waitReferences.has(thread.forkedFrom.nodeId) ||
+          waitReferences.has(delegatedTaskHandle(thread.forkedFrom.nodeId)))));
+
   if (omission === "provider") {
     // Preserve the original opt-in's selection for older clients and their cached shells.
     const parents = new Set(
@@ -78,7 +94,8 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
       (thread) =>
         !isProviderNativeSubagentThread(thread) ||
         isLiveSubagentShell(thread) ||
-        parents.has(thread.id),
+        parents.has(thread.id) ||
+        namedInWait(thread),
     );
   }
 
@@ -90,6 +107,7 @@ export function omitIdleSubagentShells<T extends SubagentSnapshotRow>(
     if (
       thread.lineage.relationshipToParent === "subagent" &&
       !isLiveSubagentShell(thread) &&
+      !namedInWait(thread) &&
       thread.createdBy !== "user" &&
       thread.lastVisitedAt == null &&
       thread.status !== "failed" &&

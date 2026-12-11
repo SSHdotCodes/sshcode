@@ -14,6 +14,7 @@ import { TextAppearanceSection } from "./appearance/sections/TextAppearanceSecti
 import { HarnessThemeSection } from "./appearance/sections/HarnessThemeSection";
 import { ThemeAppearanceSection } from "./appearance/sections/ThemeAppearanceSection";
 import { ChatHeaderAppearanceSection } from "./appearance/sections/ChatHeaderAppearanceSection";
+import { ChatRowsAppearanceSection } from "./appearance/sections/ChatRowsAppearanceSection";
 
 import { useCasualVoiceSetting, useUiMode } from "../discord/useUiMode";
 import { SettingsSection } from "./components/SettingsSection";
@@ -88,6 +89,7 @@ export function SettingsAppearanceRouteScreen() {
           />
         </SettingsSection>
         <ChatHeaderAppearanceSection />
+        <ChatRowsAppearanceSection />
         <TextAppearanceSection />
         <CodeAppearanceSection />
         <TerminalAppearanceSection />

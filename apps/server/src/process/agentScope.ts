@@ -59,10 +59,125 @@ export interface ScopeState {
   readonly loadState: string;
   readonly activeState: string;
   readonly result: string;
+  readonly controlGroup?: string;
   /** `oom_kill` from the scope's memory.events, while its cgroup exists. */
   readonly oomKills: number | undefined;
   /** `populated` from the scope's cgroup.events, while its cgroup exists. */
   readonly populated: boolean | undefined;
+}
+
+export interface ScopedProcess {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly argv: ReadonlyArray<string>;
+}
+
+/** True for SSHCode's own stdio-to-HTTP ACP MCP bridge (`t3 acp-mcp-bridge` / `node .../bin.mjs acp-mcp-bridge`). */
+export function isAcpMcpBridgeArgv(argv: ReadonlyArray<string>): boolean {
+  if (argv.length < 2 || argv.at(-1) !== "acp-mcp-bridge") return false;
+  if (argv.length === 2) return true;
+  return /(?:^|\/)bin\.(?:mjs|cjs|js|ts)$/.test(argv.at(-2) ?? "");
+}
+
+/**
+ * True when a chat's scope contains any live process other than the direct agent process
+ * spawned by this server (`ppid === serverPid`) and its own `acp-mcp-bridge` child, or when
+ * the agent itself cannot be found (fail closed for providers without a per-chat scope such
+ * as OpenCode or Cursor). Detached `nohup` servers, background builds, and user stdio MCP
+ * servers all return `true`.
+ */
+export function hasExtraProcessesInScope(
+  processes: ReadonlyArray<ScopedProcess>,
+  serverPid: number,
+): boolean {
+  if (processes.length === 0) return true;
+  const agentRoots = new Set(
+    processes.filter((proc) => proc.ppid === serverPid).map((proc) => proc.pid),
+  );
+  if (agentRoots.size === 0) return true;
+  for (const proc of processes) {
+    if (agentRoots.has(proc.pid)) continue;
+    if (agentRoots.has(proc.ppid) && isAcpMcpBridgeArgv(proc.argv)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Parses `ppid` from Linux `/proc/<pid>/stat` (field 4, index 1 after the final `)`). */
+export function parseProcStatPpid(statText: string): number | null {
+  const closing = statText.lastIndexOf(")");
+  if (closing < 0) return null;
+  const rest = statText
+    .slice(closing + 1)
+    .trim()
+    .split(/\s+/);
+  const ppid = Number(rest[1]);
+  return Number.isInteger(ppid) && ppid >= 0 ? ppid : null;
+}
+
+/** Parses NUL-delimited Linux `/proc/<pid>/cmdline` into argv tokens. */
+export function parseProcCmdline(cmdlineText: string): ReadonlyArray<string> {
+  if (cmdlineText.length === 0) return [];
+  const parts = cmdlineText.split("\0");
+  while (parts.length > 0 && parts.at(-1) === "") parts.pop();
+  return parts;
+}
+
+const DARWIN_ENV_ENTRY = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/**
+ * Checks `ps -E -ww -x -o pid=,ppid=,pgid=,command=` output on macOS for any live
+ * process belonging to `threadId` (via `T3CODE_THREAD_ID=<id>` on itself or its nearest
+ * marked ancestor, covering SIP binaries whose env `ps -E` hides) other than the agent
+ * itself and its `acp-mcp-bridge` child.
+ */
+export function hasExtraDarwinProcessesForThread(
+  psStdout: string,
+  threadId: string,
+  serverPid: number,
+): boolean {
+  const rows = parseDarwinProcessList(psStdout);
+  if (rows.length === 0) return true;
+  const parentOf = new Map<number, number>();
+  const directChatId = new Map<number, string>();
+  const argvByPid = new Map<number, ReadonlyArray<string>>();
+  const prefix = `${CHAT_ID_ENV}=`;
+  for (const row of rows) {
+    parentOf.set(row.pid, row.ppid);
+    let chatId: string | undefined;
+    let firstEnv = row.words.length;
+    for (let i = 0; i < row.words.length; i += 1) {
+      const word = row.words[i]!;
+      if (firstEnv === row.words.length && DARWIN_ENV_ENTRY.test(word)) {
+        firstEnv = i;
+      }
+      if (word.startsWith(prefix)) {
+        chatId = word.slice(prefix.length);
+      }
+    }
+    if (chatId !== undefined) directChatId.set(row.pid, chatId);
+    argvByPid.set(row.pid, row.words.slice(0, firstEnv));
+  }
+  const threadProcesses: Array<ScopedProcess> = [];
+  for (const row of rows) {
+    let owner: string | undefined;
+    const seen = new Set<number>();
+    for (let pid: number | undefined = row.pid; pid !== undefined && pid > 1;) {
+      if (seen.has(pid)) break;
+      seen.add(pid);
+      owner = directChatId.get(pid);
+      if (owner !== undefined) break;
+      pid = parentOf.get(pid);
+    }
+    if (owner === threadId) {
+      threadProcesses.push({
+        pid: row.pid,
+        ppid: row.ppid,
+        argv: argvByPid.get(row.pid) ?? [],
+      });
+    }
+  }
+  return hasExtraProcessesInScope(threadProcesses, serverPid);
 }
 
 export function classifyScope(state: ScopeState): "oom-killed" | "gone" | "running" | "stopping" {
@@ -268,6 +383,21 @@ const makeDarwin = Effect.gen(function* () {
       if (resolved === null) return { command, args };
       return darwinAgentCommand(resolved, args, threadId);
     }),
+    hasExtraLiveProcesses: (threadId) =>
+      Effect.gen(function* () {
+        const listed = yield* runner
+          .run({
+            command: "/bin/ps",
+            args: DARWIN_PROCESS_LIST_ARGS,
+            timeout: "5 seconds",
+            maxOutputBytes: 16 * 1024 * 1024,
+            outputMode: "error",
+          })
+          .pipe(Effect.option);
+        // Fail closed if ps fails or cannot list processes cleanly.
+        if (listed._tag === "None" || listed.value.code !== 0) return true;
+        return hasExtraDarwinProcessesForThread(listed.value.stdout, threadId, process.pid);
+      }),
   };
   return shape;
 });
@@ -429,6 +559,7 @@ export const make = Effect.gen(function* () {
         loadState: values.get("LoadState") ?? "",
         activeState: values.get("ActiveState") ?? "",
         result: values.get("Result") ?? "",
+        controlGroup,
         oomKills:
           parseCgroupCounter(memoryEvents, "oom_kill") ?? Number(values.get("OOMKills") ?? 0),
         populated: populated === undefined ? undefined : populated === 1,
@@ -573,6 +704,105 @@ export const make = Effect.gen(function* () {
       if (scope !== undefined) yield* track(scope.systemctl, threadId, undefined);
     });
 
+  const isNotFound = (error: unknown): boolean =>
+    typeof error === "object" &&
+    error !== null &&
+    "reason" in error &&
+    (error as { readonly reason?: unknown }).reason === "NotFound";
+
+  const collectCgroupPids = (controlGroup: string): Effect.Effect<ReadonlyArray<number> | null> =>
+    Effect.gen(function* () {
+      const rootDir = path.join("/sys/fs/cgroup", controlGroup);
+      const pids = new Set<number>();
+      const visit = (dir: string, isRoot: boolean): Effect.Effect<boolean> =>
+        Effect.gen(function* () {
+          const procs = yield* fileSystem
+            .readFileString(path.join(dir, "cgroup.procs"))
+            .pipe(Effect.result);
+          if (procs._tag === "Failure") {
+            if (isNotFound(procs.failure)) return true;
+            return !isRoot;
+          }
+          for (const line of procs.success.split("\n")) {
+            const trimmed = line.trim();
+            if (/^\d+$/.test(trimmed)) pids.add(Number(trimmed));
+          }
+          const entries = yield* fileSystem
+            .readDirectory(dir)
+            .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+          for (const entry of entries) {
+            const child = path.join(dir, entry);
+            const info = yield* fileSystem.stat(child).pipe(Effect.option);
+            if (info._tag === "Some" && info.value.type === "Directory") {
+              yield* visit(child, false);
+            }
+          }
+          return true;
+        });
+      const ok = yield* visit(rootDir, true);
+      return ok ? [...pids] : null;
+    });
+
+  const readScopedLinuxProcess = (
+    pid: number,
+  ): Effect.Effect<ScopedProcess | "exited" | "unreadable"> =>
+    Effect.gen(function* () {
+      const stat = yield* fileSystem.readFileString(`/proc/${pid}/stat`).pipe(Effect.result);
+      if (stat._tag === "Failure") return isNotFound(stat.failure) ? "exited" : "unreadable";
+      const ppid = parseProcStatPpid(stat.success);
+      if (ppid === null) return "unreadable";
+      const cmdline = yield* fileSystem.readFileString(`/proc/${pid}/cmdline`).pipe(Effect.result);
+      if (cmdline._tag === "Failure") return isNotFound(cmdline.failure) ? "exited" : "unreadable";
+      return { pid, ppid, argv: parseProcCmdline(cmdline.success) } satisfies ScopedProcess;
+    });
+
+  const hasExtraLinuxProcMarkerProcesses = (threadId: string): Effect.Effect<boolean> =>
+    Effect.gen(function* () {
+      const entries = yield* fileSystem.readDirectory("/proc").pipe(Effect.result);
+      if (entries._tag === "Failure") return true;
+      const marker = `${CHAT_ID_ENV}=${threadId}`;
+      const matched: Array<ScopedProcess> = [];
+      for (const name of entries.success) {
+        if (!/^\d+$/.test(name)) continue;
+        const pid = Number(name);
+        if (pid === process.pid) continue;
+        const environ = yield* fileSystem
+          .readFileString(`/proc/${pid}/environ`)
+          .pipe(Effect.orElseSucceed(() => ""));
+        if (environ.length === 0 || !environ.split("\0").includes(marker)) continue;
+        const proc = yield* readScopedLinuxProcess(pid);
+        if (proc === "exited") continue;
+        if (proc === "unreadable") return true;
+        matched.push(proc);
+      }
+      return hasExtraProcessesInScope(matched, process.pid);
+    });
+
+  const hasExtraLiveProcesses: NonNullable<AgentScopeShape["hasExtraLiveProcesses"]> = (threadId) =>
+    Effect.gen(function* () {
+      const tracked = scopeByThread.get(threadId);
+      const scope = yield* systemd;
+      if (tracked !== undefined && scope !== undefined) {
+        const state = yield* readScope(scope.systemctl, tracked.unit);
+        // Fail closed when systemd cannot answer for an active tracked scope.
+        if (state === undefined) return true;
+        if (classifyScope(state) === "gone") return false;
+        const controlGroup = state.controlGroup ?? "";
+        if (controlGroup.length === 0) return true;
+        const pids = yield* collectCgroupPids(controlGroup);
+        if (pids === null) return true;
+        const processes: Array<ScopedProcess> = [];
+        for (const pid of pids) {
+          const proc = yield* readScopedLinuxProcess(pid);
+          if (proc === "exited") continue;
+          if (proc === "unreadable") return true;
+          processes.push(proc);
+        }
+        return hasExtraProcessesInScope(processes, process.pid);
+      }
+      return yield* hasExtraLinuxProcMarkerProcesses(threadId);
+    });
+
   return {
     wrap: Effect.fn("AgentScope.wrap")(function* ({
       command,
@@ -606,6 +836,7 @@ export const make = Effect.gen(function* () {
     oomKilled,
     stop,
     clear,
+    hasExtraLiveProcesses,
   } satisfies AgentScopeShape;
 });
 

@@ -64,6 +64,18 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect("authorizes appearance edits on the chat's own environment", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup;
+      const edit = createCommandPermissions(runtime, WS_METHODS.threadAppearanceSet);
+      registry.set(sessions(env), AsyncResult.success(grant(true)));
+      registry.set(sessions(other), AsyncResult.success(grant(false)));
+      expect(registry.get(edit.permissionAtom(other))).toBe(false);
+      yield* edit.authorize(registry, other, {}).pipe(Effect.flip);
+      registry.set(sessions(other), AsyncResult.success(grant(true)));
+      yield* edit.authorize(registry, other, {});
+    }).pipe(Effect.scoped),
+  );
   it.effect(
     "requires the destination environment's operate and filesystem-write grants for linked edit undo",
     () =>
@@ -149,10 +161,12 @@ describe("command permissions", () => {
     ),
   );
 
-  it.effect("requires settings permission on the destination for owner feedback", () =>
+  it.effect("requires settings permission on the destination for drafts and owner feedback", () =>
     Effect.gen(function* () {
       const registry = yield* setup;
       for (const method of [
+        WS_METHODS.draftsSubscribe,
+        WS_METHODS.draftsWrite,
         WS_METHODS.serverRecordAutoModelFeedback,
         WS_METHODS.serverDecideAutoModelTask,
       ]) {
@@ -190,6 +204,27 @@ describe("command permissions", () => {
         expect(registry.get(permission.permissionAtom(env))).toBe(true);
         registry.set(sessions(other), AsyncResult.success(grant(true)));
         expect(registry.get(permission.permissionAtom(other))).toBe(false);
+      }),
+    ),
+  );
+  it.effect("only a provider manager can read agent MCP configuration on the destination", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const access = createCommandPermissions(runtime, WS_METHODS.toolsAgentMcpServers);
+        registry.set(
+          sessions(env),
+          AsyncResult.success({ ...grant(false), permissions: [AuthProvidersManageScope] }),
+        );
+        registry.set(
+          sessions(other),
+          AsyncResult.success({ ...grant(false), permissions: [AuthSettingsWriteScope] }),
+        );
+        expect(access.requiredScopes({})).toEqual([AuthProvidersManageScope]);
+        expect(registry.get(access.permissionAtom(env))).toBe(true);
+        expect((yield* access.authorize(registry, other, {}).pipe(Effect.exit))._tag).toBe(
+          "Failure",
+        );
       }),
     ),
   );

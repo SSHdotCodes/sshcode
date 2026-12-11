@@ -1,3 +1,5 @@
+import { chatSearchHistoryHeaderItems } from "./ChatSearchHistoryMenu";
+import { useChatSearchHistory } from "./useChatSearchHistory";
 import { NativeHeaderToolbar, NativeStackScreenOptions } from "../../native/StackHeader";
 import { use, useCallback, useEffect, useRef } from "react";
 import { useNavigation, type ParamListBase } from "@react-navigation/native";
@@ -25,6 +27,31 @@ export function HomeHeader(props: HomeHeaderProps) {
     (Platform.isPad || !usesNativeMailSearchToolbar);
   const showsCompactCompose = Platform.OS === "ios" && Platform.isPad && !layout.usesSplitView;
   const searchBarRef = useRef<SearchBarCommands>(null);
+  const history = useChatSearchHistory();
+  // Only a finished search is kept: emptying the field by backspace would save its last letter.
+  const changeSearch = props.onSearchQueryChange;
+  const cancelSearch = () => {
+    history.remember(props.searchQuery);
+    props.onSearchQueryChange("");
+  };
+  const submitSearch = () => {
+    history.remember(props.searchQuery);
+    searchBarRef.current?.blur();
+  };
+  const searchHistoryItems = () =>
+    chatSearchHistoryHeaderItems({
+      queries: history.queries,
+      onRecall: (query) => {
+        history.remember(query);
+        searchBarRef.current?.setText(query);
+        props.onSearchQueryChange(query);
+      },
+      onClear: () => {
+        searchBarRef.current?.clearText();
+        props.onSearchQueryChange("");
+        history.clear();
+      },
+    });
   const focusAfterReveal = useRef(false);
   useEffect(
     () =>
@@ -55,7 +82,7 @@ export function HomeHeader(props: HomeHeaderProps) {
   return (
     <>
       <NativeStackScreenOptions
-        optionsVersion={showsCompactCompose}
+        optionsVersion={[showsCompactCompose, history.queries]}
         options={{
           // Static header config (glass, title, fonts) lives in Stack.tsx
           // (GLASS_HEADER_OPTIONS). Only dynamic values are set here.
@@ -64,6 +91,7 @@ export function HomeHeader(props: HomeHeaderProps) {
             sidebarHeader
               ? [
                   ...createSidebarHeaderItems({ onOpenSettings: props.onOpenSettings }),
+                  ...searchHistoryItems(),
                   ...(showsCompactCompose
                     ? [
                         withNativeGlassHeaderItem({
@@ -87,6 +115,7 @@ export function HomeHeader(props: HomeHeaderProps) {
                     onPress: props.onOpenSettings,
                     type: "button",
                   }),
+                  ...searchHistoryItems(),
                 ],
           // The keys below are set per-branch (not `undefined`) so a later
           // reapply cannot clobber options owned by NativeHeaderToolbar.
@@ -101,8 +130,9 @@ export function HomeHeader(props: HomeHeaderProps) {
                   placement: "stacked" as const,
                   allowToolbarIntegration: false,
                   placeholder: "Search",
-                  onCancelButtonPress: () => props.onSearchQueryChange(""),
-                  onChangeText: (event) => props.onSearchQueryChange(event.nativeEvent.text),
+                  onCancelButtonPress: cancelSearch,
+                  onSearchButtonPress: submitSearch,
+                  onChangeText: (event) => changeSearch(event.nativeEvent.text),
                 },
                 unstable_headerToolbarItems: () => [],
               }
@@ -111,14 +141,15 @@ export function HomeHeader(props: HomeHeaderProps) {
                   headerSearchBarOptions: {
                     ref: searchBarRef,
                     autoCapitalize: "none" as const,
-                    onCancelButtonPress: () => props.onSearchQueryChange(""),
+                    onCancelButtonPress: cancelSearch,
+                    onSearchButtonPress: submitSearch,
                   },
                   unstable_headerToolbarItems: () => [
                     createNativeMailSearchToolbarItem({
                       composeButtonId: "home-new-task",
                       composeSystemImageName: "square.and.pencil",
                       onComposePress: props.onStartNewTask,
-                      onSearchTextChange: props.onSearchQueryChange,
+                      onSearchTextChange: changeSearch,
                       placeholder: "Search",
                       searchTextChangeId: "home-search-text",
                       showsSearchDismissButton: true,
@@ -133,12 +164,9 @@ export function HomeHeader(props: HomeHeaderProps) {
                     autoCapitalize: "none" as const,
                     hideNavigationBar: false,
                     placeholder: "Search",
-                    onCancelButtonPress: () => {
-                      props.onSearchQueryChange("");
-                    },
-                    onChangeText: (event) => {
-                      props.onSearchQueryChange(event.nativeEvent.text);
-                    },
+                    onCancelButtonPress: cancelSearch,
+                    onSearchButtonPress: submitSearch,
+                    onChangeText: (event) => changeSearch(event.nativeEvent.text),
                   },
                 }),
         }}

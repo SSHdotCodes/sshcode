@@ -20,6 +20,7 @@ import {
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
+  antigravityCommandWaitMinutes,
   presentBackgroundWaitInThreadRow,
   waitingChatProgress,
 } from "@t3tools/client-runtime/state/thread-execution";
@@ -199,7 +200,13 @@ function longRunningRowFacts(thread: EnvironmentThreadShell, nowMs: number) {
 
 function threadRowWaitingLine(thread: EnvironmentThreadShell, nowMs: number): string | null {
   const facts = longRunningRowFacts(thread, nowMs);
-  if (facts.needsYou || facts.working || thread.runtime?.status === "failed") return null;
+  if (facts.needsYou || thread.runtime?.status === "failed") return null;
+  const quietMinutes = antigravityCommandWaitMinutes(
+    thread.source.antigravityCommandQuietSince,
+    nowMs,
+  );
+  if (quietMinutes !== null) return `Command quiet for ${quietMinutes} min`;
+  if (facts.working) return null;
   return (
     (thread.runtime?.activeRunId == null
       ? waitingChatProgress(thread.pendingBackgroundTasks, nowMs)?.line
@@ -419,10 +426,6 @@ export interface ThreadListV2ThreadListItem {
       equality only sees a change on rows that actually draw a time. Blank
       while the row renders a status label or the wake countdown instead. */
   readonly timeLabel: string;
-  /** Inset hairline drawn under the row. Precomputed from the final order so
-      a neighbour change (e.g. the snoozed shelf appearing) updates the row
-      through recycled-list equality instead of leaving a stale divider. */
-  readonly showTrailingDivider: boolean;
   /** A message for this thread is waiting in the outbox. Carried on the item
       so an outbox write (which never touches the thread shell) reaches the
       row through recycled-list equality instead of leaving a stale icon. */
@@ -440,9 +443,6 @@ export interface ThreadListV2PendingListItem {
   readonly type: "v2-pending";
   readonly key: string;
   readonly pendingTask: PendingNewTask;
-  /** Same rule as the thread rows: a hairline unless the next row carries its
-      own section rule or none follows. */
-  readonly showTrailingDivider: boolean;
 }
 
 export interface ThreadListV2SnoozedShelfListItem {
@@ -476,6 +476,54 @@ export type ThreadListV2ListItem =
   | ThreadListV2SnoozedShelfListItem
   | ThreadListV2SettledShelfListItem;
 
+/**
+ * Which state fill a row draws: one shared glow while it works (the open row too) and an amber
+ * tint while it needs the user (not on the open row, which keeps its neutral fill). None with
+ * Chat backgrounds off or while the row's computer is not connected.
+ */
+export function resolveThreadListV2RowState(input: {
+  readonly backgrounds: boolean;
+  readonly disconnected: boolean;
+  readonly working: boolean;
+  readonly needsYou: boolean;
+  readonly selected: boolean;
+}): "working" | "needsYou" | null {
+  if (!input.backgrounds || input.disconnected) return null;
+  if (input.working) return "working";
+  return input.needsYou && !input.selected ? "needsYou" : null;
+}
+
+/** A small label over the pinned chats and over the rest. */
+export interface ThreadListV2SectionListItem {
+  readonly type: "v2-section";
+  readonly key: "v2-section:pinned" | "v2-section:chats";
+  readonly label: "Pinned" | "Chats";
+}
+
+/**
+ * Labels the row list's two blocks, "Pinned" and "Chats", when both are there; a list with no
+ * pinned chats, or nothing below them but the snoozed and settled shelves, needs no labels.
+ */
+export function withThreadListV2SectionLabels(
+  items: ReadonlyArray<ThreadListV2ListItem>,
+): ReadonlyArray<ThreadListV2ListItem | ThreadListV2SectionListItem> {
+  const shelved = (item: ThreadListV2ThreadListItem) => item.item.snoozed || item.item.settled;
+  const firstPinned = items.findIndex(
+    (item) => item.type === "v2-thread" && item.item.pinned && !shelved(item),
+  );
+  if (firstPinned === -1) return items;
+  const firstChat = items.findIndex(
+    (item) =>
+      item.type === "v2-pending" ||
+      (item.type === "v2-thread" && !item.item.pinned && !shelved(item)),
+  );
+  if (firstChat < firstPinned) return items;
+  const result: Array<ThreadListV2ListItem | ThreadListV2SectionListItem> = [...items];
+  result.splice(firstChat, 0, { type: "v2-section", key: "v2-section:chats", label: "Chats" });
+  result.splice(firstPinned, 0, { type: "v2-section", key: "v2-section:pinned", label: "Pinned" });
+  return result;
+}
+
 /** Recycled-list equality for the flat v2 list (Home + iPad sidebar).
     Item objects are rebuilt on every minute tick and every partition run;
     without this the lists would consider every mounted row changed and
@@ -484,10 +532,12 @@ export type ThreadListV2ListItem =
     only flips equality on rows whose visible text (or snooze menu) actually
     moved. Thread references are stable across rebuilds. */
 export function threadListV2ListItemsAreEqual(
-  previous: ThreadListV2ListItem | ThreadListV2SearchListItem,
-  item: ThreadListV2ListItem | ThreadListV2SearchListItem,
+  previous: ThreadListV2ListItem | ThreadListV2SearchListItem | ThreadListV2SectionListItem,
+  item: ThreadListV2ListItem | ThreadListV2SearchListItem | ThreadListV2SectionListItem,
 ): boolean {
   switch (item.type) {
+    case "v2-section":
+      return previous.type === "v2-section" && previous.key === item.key;
     case "v2-search-match":
       return previous.type === "v2-search-match" && previous.match === item.match;
     case "v2-thread":
@@ -501,7 +551,6 @@ export function threadListV2ListItemsAreEqual(
         previous.item.longRunningStatus === item.item.longRunningStatus &&
         previous.snoozeWakeLabelText === item.snoozeWakeLabelText &&
         previous.timeLabel === item.timeLabel &&
-        previous.showTrailingDivider === item.showTrailingDivider &&
         previous.hasQueuedMessages === item.hasQueuedMessages &&
         previous.canMoveUp === item.canMoveUp &&
         previous.canMoveDown === item.canMoveDown &&
@@ -511,8 +560,7 @@ export function threadListV2ListItemsAreEqual(
       return (
         previous.type === "v2-pending" &&
         previous.key === item.key &&
-        previous.pendingTask === item.pendingTask &&
-        previous.showTrailingDivider === item.showTrailingDivider
+        previous.pendingTask === item.pendingTask
       );
     case "v2-settled-shelf":
       return (
@@ -533,18 +581,20 @@ export function threadListV2ListItemsAreEqual(
   }
 }
 
-/** The latest activity a row renders when it shows no status label. Blank for
-    status-labelled rows and snoozed rows with a wake countdown — those never
-    draw a time, so their minute tick must not invalidate the cell. */
+/** The time a row shows above its agent mark: its latest activity, whatever its state (the
+    state's words sit on the row's second line). Blank for a snoozed row's wake countdown and,
+    while searching, for rows whose status takes the time's place: those never draw a time, so
+    their minute tick must not invalidate the cell. */
 function resolveThreadListV2ItemTimeLabel(
   item: ThreadListV2Item,
   showSnoozeWakeLabel: boolean,
   searching: boolean,
 ): string {
-  if (showSnoozeWakeLabel || item.longRunningStatus) return "";
-  if (resolveThreadListV2Status(item.thread) !== "ready") return "";
-  if (searching)
+  if (showSnoozeWakeLabel) return "";
+  if (searching) {
+    if (item.longRunningStatus || resolveThreadListV2Status(item.thread) !== "ready") return "";
     return relativeTime(resolveThreadSearchActivityAt(item.thread) ?? item.thread.createdAt);
+  }
   // The Settled shelf orders by when each thread settled; label it the same way.
   const settledAt = item.settled ? resolveSettledThreadTimestamp(item.thread) : null;
   return relativeTime(settledAt ?? resolveThreadListV2ActivityAt(item.thread));
@@ -594,7 +644,6 @@ export function buildThreadListV2ListItems(input: {
         snoozeWakeLabelText !== undefined,
         layout.settledShelfSearchExpanded === true,
       ),
-      showTrailingDivider: false,
       hasQueuedMessages: queuedThreadKeys?.has(threadKey) === true,
       canMoveUp: move?.canMoveUp === true,
       canMoveDown: move?.canMoveDown === true,
@@ -605,7 +654,6 @@ export function buildThreadListV2ListItems(input: {
     type: "v2-pending",
     key: `v2-${pendingTask.key}`,
     pendingTask,
-    showTrailingDivider: false,
   }));
   const result: ThreadListV2ListItem[] = [];
   for (let index = 0; index <= threadItems.length; index++) {
@@ -633,18 +681,7 @@ export function buildThreadListV2ListItems(input: {
     const item = threadItems[index];
     if (item) result.push(item);
   }
-  // Hairlines depend on the final neighbour, so they are stamped after the
-  // splice: a recycled cell only re-renders when its divider actually flips.
-  return result.map((entry, index) => {
-    if (entry.type === "v2-snoozed-shelf" || entry.type === "v2-settled-shelf") {
-      return entry;
-    }
-    const next = result[index + 1];
-    const showTrailingDivider = next?.type === "v2-thread" || next?.type === "v2-pending";
-    return showTrailingDivider === entry.showTrailingDivider
-      ? entry
-      : { ...entry, showTrailingDivider };
-  });
+  return result;
 }
 
 /**
@@ -757,6 +794,7 @@ export function buildThreadListV2Items(input: {
       if (!about && !match) continue;
       searchOrder.set(thread, {
         about,
+        literal: match?.literal === true || matchesContext(thread.title),
         matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(thread.title) : 0),
         activityAt: resolveThreadSearchActivityAt(thread),
       });

@@ -70,6 +70,7 @@ export * from "./worktreeMcp.ts";
 export * from "./resourceTelemetry.ts";
 export * from "./rpc.ts";
 export * from "./sideChat.ts";
+export * from "./composerSync.ts";
 export * from "./notes.ts";
 export * from "./sharedSkills.ts";
 export * from "./modelscope.ts";
@@ -82,6 +83,7 @@ export * from "./clientRpcPermissions.ts";
 
 export * from "./harnessDefaults.ts";
 
+export * from "./threadAppearance.ts";
 export * from "./chatTabs.ts";
 export * from "./chatControls.ts";
 
@@ -106,3 +108,4 @@ export * from "./xPostPreview.ts";
 export * from "./benchmarkFeed.ts";
 
 export * from "./autoModel.ts";
+export * from "./mcpServers.ts";

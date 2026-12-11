@@ -55,6 +55,31 @@ type DashboardThread = Pick<
   "id" | "environmentId" | "createdAt" | "deletedAt" | "visibleItemCount" | "lineage"
 >;
 
+interface NewChatActivity {
+  readonly days: Array<{
+    readonly date: string;
+    readonly count: number;
+    readonly future: boolean;
+    readonly level: 0 | 1 | 2 | 3 | 4;
+  }>;
+  readonly total: number;
+  readonly activeDays: number;
+  readonly month: { readonly chats: number; readonly activeDays: number };
+  readonly delta: { readonly chats: number; readonly activeDays: number };
+  readonly pace: {
+    readonly daysInMonth: number;
+    readonly current: number[];
+    readonly previous: number[];
+    readonly month: string;
+    readonly previousMonth: string;
+  };
+}
+
+const newChatActivityCache = new WeakMap<
+  readonly DashboardThread[],
+  Map<string, NewChatActivity>
+>();
+
 /**
  * A bounded, read-only summary of loaded chats. `scope: "all"` counts every connected
  * computer: the activity is the person's, wherever a chat ran, so the card does not empty
@@ -65,12 +90,22 @@ export function buildNewChatActivity(
   environmentId: string | null,
   now: number,
   scope: "computer" | "all" = "computer",
-) {
+): NewChatActivity {
   const today = dayOrdinal(now);
+  const cacheKey = `${scope}\u0000${scope === "all" ? "" : (environmentId ?? "")}\u0000${today}`;
+  const byKey = newChatActivityCache.get(threads);
+  const cached = byKey?.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   const date = DateTime.toPartsUtc(DateTime.makeUnsafe(today * DAY));
   const monthStart = Date.UTC(date.year, date.month - 1, 1) / DAY;
   const previousMonthStart = Date.UTC(date.year, date.month - 2, 1) / DAY;
   const start = today - date.weekDay - 25 * 7;
+  const minDay = Math.min(start, previousMonthStart);
+  // Wide 1-day UTC padding guarantees any local instant inside [minDay, today] passes
+  // while skipping out-of-window chats before Intl formatting or Set allocation.
+  const minInstant = (minDay - 1) * DAY;
+  const maxInstant = (today + 2) * DAY;
   const counts = new Map<number, number>();
   const seen = new Set<string>();
   for (const thread of threads) {
@@ -81,12 +116,13 @@ export function buildNewChatActivity(
       thread.lineage.relationshipToParent === "subagent"
     )
       continue;
-    const key = `${thread.environmentId}:${thread.id}`;
     const instant = Date.parse(thread.createdAt);
-    if (seen.has(key) || !Number.isFinite(instant)) continue;
+    if (!Number.isFinite(instant) || instant < minInstant || instant >= maxInstant) continue;
+    const key = `${thread.environmentId}:${thread.id}`;
+    if (seen.has(key)) continue;
     seen.add(key);
     const day = dayOrdinal(instant);
-    if (day > today || day < Math.min(start, previousMonthStart)) continue;
+    if (day > today || day < minDay) continue;
     counts.set(day, (counts.get(day) ?? 0) + 1);
   }
   const level = activityLevels(
@@ -125,7 +161,7 @@ export function buildNewChatActivity(
     let sum = 0;
     return Array.from({ length }, (_, index) => (sum += counts.get(from + index) ?? 0));
   };
-  return {
+  const result: NewChatActivity = {
     days,
     total: days.reduce((sum, day) => sum + day.count, 0),
     activeDays: days.filter((day) => day.count > 0).length,
@@ -145,6 +181,11 @@ export function buildNewChatActivity(
       previousMonth: monthName.format(previousMonthStart * DAY),
     },
   };
+  const nextByKey = byKey ?? new Map<string, NewChatActivity>();
+  if (nextByKey.size >= 8) nextByKey.clear();
+  nextByKey.set(cacheKey, result);
+  if (byKey === undefined) newChatActivityCache.set(threads, nextByKey);
+  return result;
 }
 
 export type ChatPace = ReturnType<typeof buildNewChatActivity>["pace"];
@@ -269,6 +310,8 @@ export interface NewChatAccountRow {
     readonly usedPercent: number;
     readonly resetsAt?: string;
   } | null;
+  /** No limit to show because the account's limits could not be read, not because it has none. */
+  readonly limitsUnknown: boolean;
   /** The account this new chat is set to start on. */
   readonly current: boolean;
 }
@@ -313,6 +356,7 @@ export function newChatAccounts(
             ...(limit.resetsAt === undefined ? {} : { resetsAt: limit.resetsAt }),
           }
         : null,
+      limitsUnknown: !limit && provider.usageLimits?.unavailable !== undefined,
       current: provider.instanceId === selection.instanceId,
     });
   }

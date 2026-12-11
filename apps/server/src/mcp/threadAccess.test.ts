@@ -14,6 +14,8 @@ import {
   assertTargetWithinLimits,
   callerThreadAccess,
   isTargetAllowedForCaller,
+  parseThreadReference,
+  resolveTaskThreadReference,
 } from "./threadAccess.ts";
 
 it.effect("identifies the target and caller ceiling when a thread write is refused", () =>
@@ -512,4 +514,48 @@ it.effect(
       const accessExit = yield* Effect.exit(callerThreadAccess(mockDefect, child));
       expect(Exit.isFailure(accessExit)).toBe(true);
     }),
+);
+
+it("parseThreadReference URL-decodes t3-context:// and t3-thread:// URIs and preserves malformed or blank input", () => {
+  expect(parseThreadReference("t3-context://v1/thread/thread_thread%3Adelegated%3A1")).toEqual({
+    threadId: "thread:delegated:1",
+  });
+  expect(parseThreadReference("t3-context://v1/thread/thread%3Adelegated%3A1?x=1")).toEqual({
+    threadId: "thread:delegated:1",
+  });
+  expect(parseThreadReference("t3-thread://v1/thread%3Adelegated%3A1")).toEqual({
+    threadId: "thread:delegated:1",
+  });
+  expect(parseThreadReference("t3-context://v1/thread/thread_bad%ZZ")).toEqual({
+    threadId: "bad%ZZ",
+  });
+  // Blank decoded ids must not become an empty threadId (which would make ThreadId.make throw).
+  expect(parseThreadReference("t3-context://v1/thread/%20")).toEqual({
+    threadId: "t3-context://v1/thread/%20",
+  });
+  expect(parseThreadReference("t3-context://v1/thread/thread_%20")).toEqual({
+    threadId: "t3-context://v1/thread/thread_%20",
+  });
+  expect(parseThreadReference("t3-thread://v1/%20")).toEqual({
+    threadId: "t3-thread://v1/%20",
+  });
+});
+
+it.effect("resolveTaskThreadReference treats blank decoded URIs as no match without throwing", () =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagement.ThreadManagementService.pipe(
+      Effect.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: () => Effect.succeed(null),
+          getThreadRecords: () => Effect.succeed({ subagents: [] } as never),
+        }),
+      ),
+    );
+    const resolved = yield* resolveTaskThreadReference(
+      threads,
+      undefined,
+      "t3-context://v1/thread/%20" as never,
+    );
+    expect(resolved).toBe("t3-context://v1/thread/%20");
+  }),
 );

@@ -1,3 +1,5 @@
+import { ChatSearchHistoryMenu } from "../home/ChatSearchHistoryMenu";
+import { useChatSearchHistory } from "../home/useChatSearchHistory";
 import { useFocusEffect } from "@react-navigation/native";
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import {
@@ -49,9 +51,12 @@ function ToolbarButton(props: {
 
 export function WorkspaceToolbar(props: {
   readonly sidebar?: boolean;
+  /** The chat list sidebar beside Home already has settings and search (iOS only). */
+  readonly chromeInSidebar?: boolean;
   readonly onNewTask: () => void;
 }) {
   const workspace = useWorkspaceTabs();
+  const history = useChatSearchHistory();
   const input = useRef<TextInputInstance>(null);
   const [focusRequest, setFocusRequest] = useState(0);
   const insets = useSafeAreaInsets();
@@ -81,11 +86,16 @@ export function WorkspaceToolbar(props: {
       );
     workspace?.dispatch({ type: "cancel" });
   }, [workspace]);
+  const closeSearch = () => {
+    if (workspace?.state.selectedTab === "threads")
+      history.remember(workspace.state.tabs.threads.query);
+    cancelSearch();
+  };
   const handleBack = useEffectEvent(() => {
     if (!workspace || workspace.state.tabs[workspace.state.selectedTab].searchMode === "resting")
       return false;
     if (keyboardVisible) Keyboard.dismiss();
-    else cancelSearch();
+    else closeSearch();
     return true;
   });
   useEffect(() => {
@@ -101,6 +111,7 @@ export function WorkspaceToolbar(props: {
   const tab = state.tabs[state.selectedTab];
   const activeTab = TABS.find((item) => item.id === state.selectedTab)!;
   const searching = tab.searchMode !== "resting";
+  const isChatSearch = state.selectedTab === "threads";
   const expanded = tab.searchMode === "expanded" && !keyboardVisible;
   const showNavigation = !searching || expanded;
   const bottom = Math.max(insets.bottom, 12);
@@ -134,13 +145,16 @@ export function WorkspaceToolbar(props: {
                 />
                 <TextInput
                   ref={input}
-                  accessibilityLabel={`Search ${activeTab.label}`}
-                  placeholder={`Search ${activeTab.label === "PRs" ? "pull requests" : "threads"}`}
+                  accessibilityLabel={isChatSearch ? "Search chats" : "Search pull requests"}
+                  placeholder={isChatSearch ? "Search chats" : "Search pull requests"}
                   placeholderTextColor={placeholderStyle.color}
                   value={tab.query}
                   onChangeText={(query) => dispatch({ type: "query", query })}
                   onFocus={() => dispatch({ type: "search" })}
-                  onSubmitEditing={() => Keyboard.dismiss()}
+                  onSubmitEditing={(event) => {
+                    if (isChatSearch) history.remember(event.nativeEvent.text);
+                    Keyboard.dismiss();
+                  }}
                   autoCapitalize="none"
                   autoCorrect={false}
                   returnKeyType="search"
@@ -155,6 +169,7 @@ export function WorkspaceToolbar(props: {
                     accessibilityRole="button"
                     accessibilityLabel="Clear search"
                     onPress={() => {
+                      if (isChatSearch) history.remember(tab.query);
                       dispatch({ type: "query", query: "" });
                       focusSearch();
                     }}
@@ -169,7 +184,21 @@ export function WorkspaceToolbar(props: {
                 ) : null}
               </View>
             </GlassSurface>
-            <ToolbarButton label="Cancel search" icon="xmark" size={48} onPress={cancelSearch} />
+            {isChatSearch ? (
+              <ChatSearchHistoryMenu
+                queries={history.queries}
+                onRecall={(query) => {
+                  history.remember(query);
+                  dispatch({ type: "query", query });
+                  Keyboard.dismiss();
+                }}
+                onClear={() => {
+                  dispatch({ type: "query", query: "" });
+                  history.clear();
+                }}
+              />
+            ) : null}
+            <ToolbarButton label="Cancel search" icon="xmark" size={48} onPress={closeSearch} />
           </View>
         ) : null}
         {showNavigation ? <WorkspaceDock onNewTask={props.onNewTask} /> : null}

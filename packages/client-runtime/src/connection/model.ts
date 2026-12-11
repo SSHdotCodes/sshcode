@@ -117,6 +117,11 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
     /** The host speaks an older orchestration protocol; updating it restores the connection. */
     serverUpdateRequired: Schema.optionalKey(Schema.Boolean),
     plaintextOffer: PlaintextOffer,
+    /**
+     * The route answered the encrypted handshake with a key other than the one this device
+     * remembers. Nothing was sent on it; see {@link isIdentityRefusal}.
+     */
+    identityChanged: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -125,6 +130,16 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
 }
 
 export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlockedError;
+
+/**
+ * A route that answered with a different identity. It outranks every other failure so the
+ * person is told, and its route is not dialed again until something changes.
+ */
+export function isIdentityRefusal(
+  error: ConnectionAttemptError | null | undefined,
+): error is ConnectionBlockedError {
+  return error?._tag === "ConnectionBlockedError" && error.identityChanged === true;
+}
 
 /** The same failure, as one its user may answer by connecting without encryption. */
 export function withPlaintextOffer(error: ConnectionAttemptError): ConnectionAttemptError {
@@ -178,11 +193,6 @@ export interface PreparedConnection {
    * {@link plainConnection}.
    */
   readonly plain?: PreparedConnection;
-  /**
-   * Session mode: this device remembers the server's key from an earlier encrypted connection,
-   * so this route has no unencrypted form of its own. Only its user can choose one.
-   */
-  readonly keyRemembered?: true;
   /**
    * The user chose to connect this environment without encryption when the encrypted
    * connection cannot be made. Its unencrypted socket says so in its signed login, and an

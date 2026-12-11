@@ -532,6 +532,8 @@ export function threadDetailToShell(
     id: thread.id,
     projectId: thread.projectId,
     title: thread.title,
+    appearance: thread.appearance,
+    detectedPicture: thread.detectedPicture,
     providerInstanceId: thread.providerInstanceId,
     modelSelection: thread.modelSelection,
     runtimeMode: thread.runtimeMode,

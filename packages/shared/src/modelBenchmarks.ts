@@ -1114,6 +1114,26 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
       },
     },
     {
+      id: "muse-ember-1.1",
+      label: "Muse Ember 1.1",
+      aaSlug: "muse-ember-1-1",
+      scores: {
+        aaIntelligenceIndex: 41,
+      },
+      outputTokensPerSecond: 349,
+      outputTokensPerTask: 95920,
+      efforts: {
+        max: {
+          aaSlug: "muse-ember-1-1",
+          scores: {
+            aaIntelligenceIndex: 41,
+          },
+          outputTokensPerSecond: 349,
+          outputTokensPerTask: 95920,
+        },
+      },
+    },
+    {
       id: "muse-wonder-full-1.0",
       label: "Muse Wonder Full 1.0",
       aaSlug: "muse-wonder-full",
@@ -1497,6 +1517,76 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
       scores: {},
       outputTokensPerSecond: 80.1,
       outputTokensPerTask: 113473,
+    },
+    {
+      id: "minimax-m3-1-flash",
+      label: "MiniMax M3.1 Flash",
+      aaSlug: "minimax-m3-1-flash",
+      scores: {
+        aaIntelligenceIndex: 29,
+      },
+      outputTokensPerSecond: 132.1,
+      outputTokensPerTask: 138378,
+    },
+    {
+      id: "minimax-m4",
+      label: "MiniMax M4",
+      aaSlug: "minimax-m4",
+      scores: {
+        aaIntelligenceIndex: 47,
+      },
+      outputTokensPerSecond: 149.3,
+      outputTokensPerTask: 148699,
+      efforts: {
+        max: {
+          aaSlug: "minimax-m4",
+          scores: {
+            aaIntelligenceIndex: 47,
+          },
+          outputTokensPerSecond: 149.3,
+          outputTokensPerTask: 148699,
+        },
+      },
+    },
+    {
+      id: "glm-5.4",
+      label: "GLM-5.4",
+      aaSlug: "glm-5-4",
+      scores: {
+        aaIntelligenceIndex: 42,
+      },
+      outputTokensPerSecond: 99.6,
+      outputTokensPerTask: 79373,
+      efforts: {
+        max: {
+          aaSlug: "glm-5-4",
+          scores: {
+            aaIntelligenceIndex: 42,
+          },
+          outputTokensPerSecond: 99.6,
+          outputTokensPerTask: 79373,
+        },
+      },
+    },
+    {
+      id: "qwen4-35b-a3b",
+      label: "Qwen4 35B A3B",
+      aaSlug: "qwen4-35b-a3b",
+      scores: {
+        aaIntelligenceIndex: 25,
+      },
+      outputTokensPerSecond: 230.7,
+      outputTokensPerTask: 205075,
+      efforts: {
+        xhigh: {
+          aaSlug: "qwen4-35b-a3b",
+          scores: {
+            aaIntelligenceIndex: 25,
+          },
+          outputTokensPerSecond: 230.7,
+          outputTokensPerTask: 205075,
+        },
+      },
     },
   ],
 };

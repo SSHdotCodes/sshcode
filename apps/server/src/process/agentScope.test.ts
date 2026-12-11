@@ -18,9 +18,12 @@ import * as NodeChildProcess from "node:child_process";
 
 import {
   agentSliceMemoryLimits,
+  CHAT_ID_ENV,
   classifyScope,
   DARWIN_TASKPOLICY,
   darwinAgentCommand,
+  hasExtraDarwinProcessesForThread,
+  hasExtraProcessesInScope,
   isLeftoverDarwinAgent,
   make,
   ownedAgentSlice,
@@ -598,5 +601,245 @@ describe("agents a previous server left on macOS", () => {
         ),
       ),
     ),
+  );
+
+  it("detects extra live processes in a chat scope on macOS and Linux (including nohup children and SIP binaries)", () => {
+    const serverPid = 90136;
+    const threadId = "thread-subagent-1";
+    const marker = `${CHAT_ID_ENV}=${threadId}`;
+    const otherMarker = `${CHAT_ID_ENV}=thread-other`;
+
+    // Agent alone + its own acp-mcp-bridge: safe to release.
+    const cleanPs = [
+      line(21416, serverPid, `/Users/me/.local/bin/devin acp HOME=/Users/me ${marker}`),
+      line(
+        21465,
+        21416,
+        `/Applications/SSHCode.app/Contents/MacOS/SSHCode /app/dist/bin.mjs acp-mcp-bridge ${marker}`,
+      ),
+      // Another chat's background server must not affect this chat.
+      line(30001, 1, `node dev-server.js ${otherMarker}`),
+    ].join("\n");
+    expect(hasExtraDarwinProcessesForThread(cleanPs, threadId, serverPid)).toBe(false);
+
+    // Detached nohup server reparented to launchd (ppid=1) carrying T3CODE_THREAD_ID: protected!
+    const withNohup = [
+      cleanPs,
+      line(40001, 1, `/opt/homebrew/bin/node pnpm-dev-server.js ${marker}`),
+    ].join("\n");
+    expect(hasExtraDarwinProcessesForThread(withNohup, threadId, serverPid)).toBe(true);
+
+    // macOS SIP binary (/bin/sleep) whose env ps -E hides, descended from the marked agent: protected!
+    const withSipChild = [cleanPs, line(40002, 21416, "/bin/sleep 300")].join("\n");
+    expect(hasExtraDarwinProcessesForThread(withSipChild, threadId, serverPid)).toBe(true);
+
+    // Empty scope or missing agent root fails closed (OpenCode/Cursor safety).
+    expect(hasExtraProcessesInScope([], serverPid)).toBe(true);
+    expect(
+      hasExtraProcessesInScope(
+        [{ pid: 1009, ppid: 1, argv: ["node", "vite", "--port", "5173"] }],
+        serverPid,
+      ),
+    ).toBe(true);
+    expect(hasExtraDarwinProcessesForThread("", "thread-unmarked", serverPid)).toBe(true);
+    expect(
+      hasExtraDarwinProcessesForThread(
+        line(1001, serverPid, "/usr/bin/opencode serve"),
+        "thread-unmarked",
+        serverPid,
+      ),
+    ).toBe(true);
+
+    // Direct helper check for Linux cgroup process lists.
+    expect(
+      hasExtraProcessesInScope(
+        [
+          { pid: 1001, ppid: serverPid, argv: ["/usr/bin/agy", "acp"] },
+          {
+            pid: 1002,
+            ppid: 1001,
+            argv: ["/usr/bin/node", "/app/bin.mjs", "acp-mcp-bridge"],
+          },
+        ],
+        serverPid,
+      ),
+    ).toBe(false);
+    expect(
+      hasExtraProcessesInScope(
+        [
+          { pid: 1001, ppid: serverPid, argv: ["/usr/bin/claude"] },
+          { pid: 1009, ppid: 1, argv: ["node", "vite", "--port", "5173"] },
+        ],
+        serverPid,
+      ),
+    ).toBe(true);
+  });
+
+  it.live("detects a real detached nohup child process on Linux via T3CODE_THREAD_ID", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) !== "linux") return;
+      const threadId = `t3-nohup-test-${process.pid}`;
+      const detached = NodeChildProcess.spawn(
+        "/bin/sh",
+        ["-c", "nohup sleep 60 >/dev/null 2>&1 & echo $!"],
+        {
+          env: { ...process.env, [CHAT_ID_ENV]: threadId },
+          stdio: ["ignore", "pipe", "ignore"],
+        },
+      );
+      const childPid = yield* Effect.promise(
+        () =>
+          new Promise<number>((resolve, reject) => {
+            let stdout = "";
+            detached.stdout.on("data", (chunk) => {
+              stdout += String(chunk);
+            });
+            detached.once("error", reject);
+            detached.once("exit", () => resolve(Number(stdout.trim())));
+          }),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (Number.isInteger(childPid) && childPid > 1) {
+            try {
+              process.kill(childPid, "SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          }
+        }),
+      );
+      const scope = yield* make.pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+        }),
+      );
+      expect(yield* scope.hasExtraLiveProcesses!(threadId)).toBe(true);
+      process.kill(childPid, "SIGKILL");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-nohup-" }).pipe(
+          Layer.provideMerge(ProcessRunner.layer),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+
+  it.live(
+    "inspects Linux systemd scope cgroup.procs and detects an extra detached child in the cgroup",
+    () =>
+      withFakeSystemd(({ scope, units, cgroupRoot }) =>
+        Effect.gen(function* () {
+          if ((yield* HostProcess.Platform) !== "linux") return;
+          const threadId = "thread-cgroup-extra-test";
+          const launch = yield* scope.wrap({
+            command: "agent",
+            args: [],
+            name: "claude",
+            threadId,
+          });
+          const unit = unitOf(launch);
+          const controlGroup = `/app.slice/app-t3code-agents.slice/${unit}`;
+          units.set(unit, { activeState: "active", result: "success", controlGroup });
+          NodeFS.mkdirSync(NodePath.join(cgroupRoot, controlGroup), { recursive: true });
+
+          // Spawn a real direct child (ppid === process.pid) standing in for the agent itself,
+          // plus a detached nohup child (ppid !== process.pid) standing in for `nohup pnpm dev &`.
+          const directAgent = NodeChildProcess.spawn("/bin/sleep", ["60"], { stdio: "ignore" });
+          const detachedLauncher = NodeChildProcess.spawn(
+            "/bin/sh",
+            ["-c", "nohup sleep 60 >/dev/null 2>&1 & echo $!"],
+            { stdio: ["ignore", "pipe", "ignore"] },
+          );
+          const detachedPid = yield* Effect.promise(
+            () =>
+              new Promise<number>((resolve, reject) => {
+                let out = "";
+                detachedLauncher.stdout.on("data", (chunk) => {
+                  out += String(chunk);
+                });
+                detachedLauncher.once("error", reject);
+                detachedLauncher.once("exit", () => resolve(Number(out.trim())));
+              }),
+          );
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              try {
+                directAgent.kill("SIGKILL");
+              } catch {
+                // Already exited.
+              }
+              if (Number.isInteger(detachedPid) && detachedPid > 1) {
+                try {
+                  process.kill(detachedPid, "SIGKILL");
+                } catch {
+                  // Already exited.
+                }
+              }
+            }),
+          );
+
+          // Agent alone in cgroup.procs -> false (safe to release).
+          NodeFS.writeFileSync(
+            NodePath.join(cgroupRoot, controlGroup, "cgroup.procs"),
+            `${directAgent.pid}\n`,
+          );
+          expect(yield* scope.hasExtraLiveProcesses!(threadId)).toBe(false);
+
+          // Agent + detached child in cgroup.procs (even WITHOUT T3CODE_THREAD_ID) -> true (protected!).
+          NodeFS.writeFileSync(
+            NodePath.join(cgroupRoot, controlGroup, "cgroup.procs"),
+            `${directAgent.pid}\n${detachedPid}\n`,
+          );
+          expect(yield* scope.hasExtraLiveProcesses!(threadId)).toBe(true);
+
+          // Untracked thread with no T3CODE_THREAD_ID process (OpenCode/Cursor) -> true (fail closed!).
+          expect(yield* scope.hasExtraLiveProcesses!("thread-untracked-no-marker")).toBe(true);
+        }).pipe(Effect.scoped),
+      ),
+  );
+
+  it.effect("macOS hasExtraLiveProcesses uses outputMode error so truncated ps fails closed", () =>
+    Effect.gen(function* () {
+      const calls: Array<string | undefined> = [];
+      const scope = yield* make.pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Environment, { PATH: "/usr/bin:/bin" }),
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: (options) =>
+                Effect.sync(() => {
+                  calls.push(options.outputMode);
+                  return {
+                    code: 0 as ProcessRunner.ProcessRunOutput["code"],
+                    stdout: "",
+                    stderr: "",
+                    timedOut: false,
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                    stdoutInvalidUtf8: false,
+                    stderrInvalidUtf8: false,
+                  };
+                }),
+            }),
+            FileSystem.layerNoop({
+              exists: (filePath) => Effect.succeed(filePath === DARWIN_TASKPOLICY),
+            }),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-agent-scope-darwin-mode-" }).pipe(
+                Layer.provideMerge(NodeServices.layer),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(yield* scope.hasExtraLiveProcesses!("thread-darwin-empty")).toBe(true);
+      expect(calls).toEqual(["error"]);
+    }).pipe(Effect.scoped),
   );
 });

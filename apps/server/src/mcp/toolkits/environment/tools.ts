@@ -3,14 +3,19 @@ import {
   BackgroundActivityProfileSelection,
   ExecutionEnvironmentDescriptor,
   OrchestratorMcpFailure,
+  ProjectId,
   ServerSettings,
+  McpCredentialReference,
+  McpServerName,
   ServerSettingsPatch,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as Project from "../../../project/ProjectService.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
@@ -64,4 +69,48 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   }),
   success: Schema.Struct(PreferenceFields),
 }).annotate(Tool.Destructive, true);
+const mcpServerFields = Schema.Struct({
+  enabled: Schema.optionalKey(Schema.Boolean),
+  command: Schema.optionalKey(TrimmedNonEmptyString),
+  args: Schema.optionalKey(Schema.Array(Schema.String)),
+  env: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, McpCredentialReference)),
+  url: Schema.optionalKey(TrimmedNonEmptyString),
+  headers: Schema.optionalKey(Schema.Record(TrimmedNonEmptyString, McpCredentialReference)),
+  oauth: Schema.optionalKey(
+    Schema.Struct({
+      clientId: TrimmedNonEmptyString,
+      clientSecret: Schema.optionalKey(McpCredentialReference),
+    }),
+  ),
+});
+const mcpShared = {
+  ...shared,
+  dependencies: [...shared.dependencies, Project.ProjectService],
+};
+const McpServersReadTool = Tool.make("t3_mcp_servers_read", {
+  ...mcpShared,
+  description: "List MCP servers or projectId overrides (unshared, unlinked).",
+  parameters: Schema.Struct({
+    projectId: Schema.optional(ProjectId),
+  }),
+  success: Schema.Struct({
+    servers: Schema.Record(McpServerName, mcpServerFields),
+  }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+const McpServerUpdateTool = Tool.make("t3_mcp_server_update", {
+  ...mcpShared,
+  description:
+    "Set command/args/env or url/headers/oauth. Full-access, default interaction mode, unshared/unlinked. Credentials: ${ENV} or all-chats {{KEY}}. null removes; projectId scopes; {enabled} switches inherited.",
+  parameters: Schema.Struct({
+    projectId: Schema.optional(ProjectId),
+    name: McpServerName,
+    server: Schema.NullOr(mcpServerFields),
+  }),
+  success: Schema.Struct({
+    servers: Schema.Record(McpServerName, mcpServerFields),
+  }),
+}).annotate(Tool.Destructive, true);
 export const EnvironmentToolkit = Toolkit.make(EnvironmentReadTool, EnvironmentPreferencesTool);
+export const McpServerManagementToolkit = Toolkit.make(McpServersReadTool, McpServerUpdateTool);

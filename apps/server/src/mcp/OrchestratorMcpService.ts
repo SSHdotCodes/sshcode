@@ -1,3 +1,4 @@
+import { inheritedChatTools } from "@t3tools/shared/agentTools";
 import {
   linkPeerTitle,
   LINK_PEER_REPLY_NOTICE,
@@ -47,6 +48,7 @@ import {
   type ChatAttachment,
   RunId,
   isProviderAvailable,
+  isOverviewThreadId,
   MessageId,
   type ModelSelection,
   type OrchestratorMcpTaskGrades,
@@ -173,7 +175,10 @@ import { agentBehaviorLevels, DEFAULT_AGENT_BEHAVIOR } from "@t3tools/contracts"
 import { rankedModelRankingKinds } from "@t3tools/shared/modelRankings";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import { type ProjectionTimelinePage } from "../orchestration-v2/ProjectionStore.ts";
+import {
+  isLeadManagedTask,
+  type ProjectionTimelinePage,
+} from "../orchestration-v2/ProjectionStore.ts";
 import {
   EARLIER_REPLY_SEPARATOR,
   EMPTY_CHILD_RESULT_TEXT,
@@ -186,6 +191,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import { runOutcome } from "../orchestration-v2/RestartBackgroundNote.ts";
+import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -250,7 +256,13 @@ const SETTINGS_SNAPSHOT_WAIT = Duration.seconds(5);
 const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60 * 1_000;
 // Nothing is written while a task wait blocks, and Node fetch drops a silent call at 300 s.
 const DEFAULT_TASK_WAIT_TIMEOUT_MS = 4 * 60 * 1_000;
+// Antigravity's MCP client drops a silent tool call at 3m0s (`context deadline exceeded`).
+const ANTIGRAVITY_MAX_WAIT_TIMEOUT_MS = 150 * 1_000;
 const COUNCIL_DEFAULT_TIMEOUT_MS = 15 * 60 * 1_000;
+const agentWaitLimitNotice = (timeoutMs: number) =>
+  `Waited ${Math.round(timeoutMs / 1000)} s (this agent's limit); the task is still running. Wait again.`;
+const councilAgentWaitLimitNotice = (timeoutMs: number, pendingTaskIds: ReadonlyArray<string>) =>
+  `Waited ${Math.round(timeoutMs / 1000)} s (this agent's limit); some council members are still running${pendingTaskIds.length > 0 ? ` (${pendingTaskIds.join(", ")})` : ""}. Wait on their taskIds with t3_thread_wait or wait for their completion wakes.`;
 
 /** The brief every council member gets: the same question, answered blind. */
 const councilBrief = (input: OrchestratorMcpCouncilInput) =>
@@ -822,11 +834,11 @@ function pageIncludesTerminalTaskResult(input: {
   });
 }
 
-function latestTerminalResultRun(
+function eligibleTerminalResultRuns(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
   delegatedRun: OrchestrationV2Run | undefined,
   awaitingContinuationRun: OrchestrationV2Run | undefined,
-): OrchestrationV2Run | undefined {
+): ReadonlyArray<OrchestrationV2Run> {
   const monitorMessageIds = new Set(
     projection.messages
       .filter(
@@ -873,10 +885,7 @@ function latestTerminalResultRun(
         run.status !== "rolled_back" &&
         (run.id === delegatedRun?.id || run.startedAt !== null),
     )
-    .reduce<OrchestrationV2Run | undefined>(
-      (latest, run) => (latest === undefined || runRanAfter(run, latest) ? run : latest),
-      undefined,
-    );
+    .toSorted((left, right) => (runRanAfter(left, right) ? -1 : runRanAfter(right, left) ? 1 : 0));
 }
 
 function canExposeTaskRunResult(run: OrchestrationV2Run | undefined): run is OrchestrationV2Run {
@@ -1337,6 +1346,7 @@ const make = Effect.gen(function* () {
   const monitors = yield* Effect.serviceOption(MonitorService.MonitorService);
   const rankings = yield* Effect.serviceOption(SubagentRankings);
   const crypto = yield* Crypto.Crypto;
+  const mcpSessions = yield* Effect.serviceOption(McpSessionRegistry.McpSessionRegistry);
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const usageLimitSources = yield* UsageLimitSources.UsageLimitSources;
@@ -1404,9 +1414,49 @@ const make = Effect.gen(function* () {
   const heldByParent = new Map<ThreadId, ReadonlyArray<HeldParentMessage>>();
   const watchedParents = new Set<ThreadId>();
   const sendingHeldByParent = new Map<ThreadId, ReadonlySet<MessageId>>();
-  // The provider credential owns the request namespace and reuses its scope
-  // on every call. Its receipts can be collected when the credential is gone.
-  const acceptedHeldByScope = new WeakMap<McpInvocationScope, Map<MessageId, ThreadId>>();
+  // Accepted held-message receipts keyed by requestNamespace (bounded LRU) so retries
+  // carrying a fresh value-equal scope still deduplicate without unbounded growth.
+  const MAX_ACCEPTED_HELD_NAMESPACES = 256;
+  const MAX_ACCEPTED_HELD_PER_NAMESPACE = 128;
+  const acceptedHeldByNamespace = new Map<string, Map<MessageId, ThreadId>>();
+  const hasAcceptedHeldReceipt = (
+    namespace: string,
+    messageId: MessageId,
+    targetId: ThreadId,
+  ): boolean => acceptedHeldByNamespace.get(namespace)?.get(messageId) === targetId;
+  const recordAcceptedHeldReceipt = (
+    namespace: string,
+    messageId: MessageId,
+    targetId: ThreadId,
+  ): void => {
+    let receipts = acceptedHeldByNamespace.get(namespace);
+    if (receipts !== undefined) {
+      acceptedHeldByNamespace.delete(namespace);
+    } else {
+      if (acceptedHeldByNamespace.size >= MAX_ACCEPTED_HELD_NAMESPACES) {
+        const oldest = acceptedHeldByNamespace.keys().next();
+        if (!oldest.done) acceptedHeldByNamespace.delete(oldest.value);
+      }
+      receipts = new Map<MessageId, ThreadId>();
+    }
+    acceptedHeldByNamespace.set(namespace, receipts);
+    if (receipts.has(messageId)) receipts.delete(messageId);
+    else if (receipts.size >= MAX_ACCEPTED_HELD_PER_NAMESPACE) {
+      const oldest = receipts.keys().next();
+      if (!oldest.done) receipts.delete(oldest.value);
+    }
+    receipts.set(messageId, targetId);
+  };
+  const activeCallerRunId = (scope: McpInvocationScope): Effect.Effect<RunId | undefined> =>
+    scope.thread === undefined ||
+    Option.isNone(mcpSessions) ||
+    mcpSessions.value.activeRunForProviderSession === undefined
+      ? Effect.succeed(undefined)
+      : mcpSessions.value.activeRunForProviderSession(scope.thread.providerSessionId);
+  const overviewReadCounts = new WeakMap<
+    NonNullable<McpInvocationScope["thread"]>,
+    { runId: RunId; count: number }
+  >();
 
   const isPermanentHeldParentError = (error: { readonly _tag: string }) =>
     error._tag === "ThreadManagementThreadNotFoundError" ||
@@ -1876,6 +1926,45 @@ const make = Effect.gen(function* () {
     });
 
   const loadProviders = providerRegistry.getProviders;
+
+  const callerMaxWaitTimeoutMs = (scope: McpInvocationScope) =>
+    Effect.gen(function* () {
+      const instanceId = scope.thread?.providerInstanceId;
+      if (instanceId === undefined) return MAX_WAIT_TIMEOUT_MS;
+      const providers = yield* loadProviders.pipe(Effect.orElseSucceed(() => []));
+      const driver = providers.find((p) => p.instanceId === instanceId)?.driver ?? instanceId;
+      if (driver !== "antigravity" && driver !== "antigravity_pro") return MAX_WAIT_TIMEOUT_MS;
+      return ANTIGRAVITY_MAX_WAIT_TIMEOUT_MS;
+    });
+
+  const resolveWaitBudget = (input: {
+    readonly callStartedAtMs: number;
+    readonly requestedTimeoutMs: number;
+    readonly maxWaitMs: number;
+    readonly callDeadlineMs?: number;
+  }) =>
+    Effect.map(Clock.currentTimeMillis, (nowMs) => {
+      const deadlineMs =
+        input.callDeadlineMs ??
+        (input.maxWaitMs < MAX_WAIT_TIMEOUT_MS
+          ? input.callStartedAtMs + input.maxWaitMs
+          : undefined);
+      if (deadlineMs === undefined) {
+        return {
+          timeoutMs: input.requestedTimeoutMs,
+          cappedByAgentLimit: false,
+          limitMs: input.maxWaitMs,
+          deadlineMs: undefined,
+        };
+      }
+      const remainingMs = Math.max(0, deadlineMs - nowMs);
+      return {
+        timeoutMs: Math.min(input.requestedTimeoutMs, remainingMs),
+        cappedByAgentLimit: input.requestedTimeoutMs > remainingMs,
+        limitMs: input.maxWaitMs,
+        deadlineMs,
+      };
+    });
 
   const loadModelPreferences = serverSettings.getSettings.pipe(
     Effect.map((settings) => settings.providerModelPreferences ?? {}),
@@ -2512,11 +2601,12 @@ const make = Effect.gen(function* () {
       ) {
         yield* threadManagement.recoverDelegatedTask(task.childThreadId);
       }
-      const terminalRun = latestTerminalResultRun(
+      const eligibleTerminalRuns = eligibleTerminalResultRuns(
         childControls,
         childRun,
         heldForRestart ? taskResultRun : undefined,
       );
+      const terminalRun = eligibleTerminalRuns[0];
       const workState =
         task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
       const runStatus = taskStatusForRun(taskResultRun ?? childRun);
@@ -2636,12 +2726,59 @@ const make = Effect.gen(function* () {
       });
       // A summary derived here from this very run already carries its reply. A settled
       // summary may come from an earlier run, so a later turn's reply still shows.
-      const latestTerminalText =
+      // If the latest post-initial run completed with no assistant reply (e.g. a silent wake
+      // turn), look back through eligibleTerminalRuns (reusing monitor-progress and
+      // restart-superseded exclusions) for the newest earlier post-initial run with text and
+      // label which run it came from. If none exists, omit latestTerminalSummary beside an
+      // existing summary rather than emitting EMPTY_CHILD_RESULT_TEXT.
+      let latestTerminalText: string | null = null;
+      if (
         canExposeTaskRunResult(terminalRun) &&
         terminalRun.id !== childRun?.id &&
         !(task.result === null && derivedResult !== null && terminalRun.id === taskResultRun?.id)
-          ? subagentResultForRun(childProjection, terminalRun).text
-          : null;
+      ) {
+        const directTerminalResult = subagentResultForRun(childProjection, terminalRun);
+        if (
+          terminalRun.status === "completed" &&
+          directTerminalResult.messageId === null &&
+          directTerminalResult.turnItemId === null
+        ) {
+          const priorLaterRuns = eligibleTerminalRuns.filter(
+            (candidate) =>
+              candidate.id !== terminalRun.id &&
+              candidate.id !== childRun?.id &&
+              candidate.status === "completed" &&
+              canExposeTaskRunResult(candidate) &&
+              candidate.ordinal < terminalRun.ordinal &&
+              (childRun === undefined || candidate.ordinal > childRun.ordinal),
+          );
+          if (priorLaterRuns.length > 0) {
+            const priorLaterRecords = yield* threadManagement
+              .getThreadRecords(task.childThreadId, ["messages", "turnItems"], {
+                messageRoles: ["assistant"],
+                messageRunIds: priorLaterRuns.map((run) => run.id),
+                turnItemRunIds: priorLaterRuns.map((run) => run.id),
+                turnItemTypes: ["assistant_message"],
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+            for (const candidate of priorLaterRuns) {
+              const candidateReply = subagentResultForRun(priorLaterRecords, candidate);
+              if (candidateReply.messageId !== null || candidateReply.turnItemId !== null) {
+                if (derivedResult !== null && candidateReply.text.trim() === derivedResult.trim()) {
+                  break;
+                }
+                latestTerminalText = `[From run #${candidate.ordinal}; latest run #${terminalRun.ordinal} had no assistant reply]\n\n${candidateReply.text}`;
+                break;
+              }
+            }
+          }
+          if (latestTerminalText === null && derivedResult === null) {
+            latestTerminalText = directTerminalResult.text;
+          }
+        } else {
+          latestTerminalText = directTerminalResult.text;
+        }
+      }
       const pendingChildRuns = hasPendingChildRuns(childProjection, childRun);
       const pendingQuestion = childControls.runtimeRequests.some(
         (request) =>
@@ -3035,7 +3172,16 @@ const make = Effect.gen(function* () {
         } while (result.timedOut);
         if (result.run === null) return;
         const caller = yield* threadManagement.getThreadShell(watch.callerThreadId);
-        if (caller === null || caller.deletedAt !== null) return;
+        if (caller === null || caller.deletedAt !== null || caller.archivedAt !== null) return;
+        if (
+          Option.isSome(fileSystem) &&
+          caller.worktreePath !== null &&
+          isLeadManagedTask(caller) &&
+          !(yield* fileSystem.value
+            .exists(caller.worktreePath)
+            .pipe(Effect.orElseSucceed(() => true)))
+        )
+          return;
         yield* threadManagement.sendToThread({
           projectId: caller.projectId,
           threadId: caller.id,
@@ -3502,7 +3648,17 @@ const make = Effect.gen(function* () {
           ? (yield* rankings.value.getSnapshot()).models
           : [];
         const evidenceByModel = new Map(
-          runEvidence.map((model) => [modelRankingSelectionKey(model), model.yourRuns]),
+          runEvidence.map((model) => {
+            const kind = input.taskKind;
+            if (!kind) return [modelRankingSelectionKey(model), model.yourRuns] as const;
+            const matching = model.byKind.find((group) => group.kind === kind);
+            return [
+              modelRankingSelectionKey(model),
+              matching
+                ? kind + " · " + matching.yourRuns
+                : "No " + kind + " runs · overall " + model.yourRuns,
+            ] as const;
+          }),
         );
         const listed = providers.filter(
           (provider) =>
@@ -3684,8 +3840,14 @@ const make = Effect.gen(function* () {
             : {}),
         };
       }),
-    delegateTask: (callerScope, input, callerSteer?: Effect.Effect<void, OrchestratorMcpFailure>) =>
+    delegateTask: (
+      callerScope,
+      input,
+      callerSteer?: Effect.Effect<void, OrchestratorMcpFailure>,
+      callDeadlineMs?: number,
+    ) =>
       Effect.gen(function* () {
+        const callStartedAtMs = yield* Clock.currentTimeMillis;
         const steer =
           input.mode === "wait"
             ? (callerSteer ??
@@ -4044,10 +4206,16 @@ const make = Effect.gen(function* () {
         const taskId = initial.taskId;
         const withNotice = (result: DelegateTaskDetails) =>
           initial.notice === undefined ? result : { ...result, notice: initial.notice };
-        const timeoutMs = Math.min(
-          MAX_WAIT_TIMEOUT_MS,
-          Math.max(1, input.timeoutMs ?? DEFAULT_TASK_WAIT_TIMEOUT_MS),
-        );
+        const maxWaitMs = yield* callerMaxWaitTimeoutMs(scope);
+        const requestedTimeoutMs = Math.max(1, input.timeoutMs ?? DEFAULT_TASK_WAIT_TIMEOUT_MS);
+        const budget = yield* resolveWaitBudget({
+          callStartedAtMs,
+          requestedTimeoutMs,
+          maxWaitMs,
+          ...(callDeadlineMs === undefined ? {} : { callDeadlineMs }),
+        });
+        const timeoutMs = budget.timeoutMs;
+        const cappedByAgentLimit = budget.cappedByAgentLimit;
         // A wait that ends without a terminal result gives up delivery, including a
         // tools/call cancelled by a steer: upgrade so a later terminal wakes the
         // parent even mid-turn. Best effort; settled_only still wakes a settled
@@ -4056,7 +4224,9 @@ const make = Effect.gen(function* () {
         const delivered = (waited: Option.Option<DelegateTaskDetails>) =>
           Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
         // The finalizer runs uninterruptibly, so a cancel right after the wait returns still upgrades.
-        const outcome = yield* raceWithSteer(waitForTask(scope, taskId, timeoutMs), steer).pipe(
+        const waitEffect =
+          timeoutMs === 0 ? Effect.succeed(Option.none()) : waitForTask(scope, taskId, timeoutMs);
+        const outcome = yield* raceWithSteer(waitEffect, steer).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit) && Option.isSome(exit.value) && delivered(exit.value.value)
               ? Effect.void
@@ -4068,8 +4238,16 @@ const make = Effect.gen(function* () {
         const result = withNotice(
           yield* readTask(scope, taskId, Option.isSome(outcome) && Option.isNone(waited), true),
         );
-        return Option.isNone(outcome)
-          ? { ...result, notice: [result.notice, STEER_NOTICE].filter(Boolean).join(" ") }
+        if (Option.isNone(outcome)) {
+          return { ...result, notice: [result.notice, STEER_NOTICE].filter(Boolean).join(" ") };
+        }
+        return result.waitTimedOut === true && cappedByAgentLimit
+          ? {
+              ...result,
+              notice: [result.notice, agentWaitLimitNotice(budget.limitMs)]
+                .filter(Boolean)
+                .join(" "),
+            }
           : result;
       }).pipe(Effect.map(withTaskReference)),
     gradeTasks: (callerScope, grades) =>
@@ -4580,6 +4758,11 @@ const make = Effect.gen(function* () {
                   interactionMode,
                   branch: folder === undefined ? (workspaceParent?.thread.branch ?? null) : null,
                   worktreePath: folder ?? workspaceParent?.thread.worktreePath ?? null,
+                  ...inheritedChatTools(
+                    parent?.thread.toolOverrides,
+                    parent?.thread.projectId === projectId,
+                  ),
+                  ...(folder === undefined ? {} : { managedScratchFolder: folder }),
                 });
               });
               const { sequence, storedEvents } = yield* createThreadLock
@@ -4775,8 +4958,42 @@ const make = Effect.gen(function* () {
       }),
     readThread: (scope, input) =>
       Effect.gen(function* () {
+        if (scope.thread !== undefined && isOverviewThreadId(scope.thread.threadId)) {
+          const runId = yield* activeCallerRunId(scope);
+          if (runId === undefined)
+            return yield* failure("invalid_request", "Overview has no active question.");
+          const previous = overviewReadCounts.get(scope.thread);
+          const count = previous?.runId === runId ? previous.count : 0;
+          if (count >= 3)
+            return yield* failure(
+              "invalid_request",
+              "Overview has read three pages. Answer from what you found.",
+            );
+          overviewReadCounts.set(scope.thread, { runId, count: count + 1 });
+          input = {
+            ...input,
+            limit: Math.min(input.limit ?? 4, 4),
+            maxCharsPerItem: Math.min(input.maxCharsPerItem ?? 800, 800),
+            runLimit: 0,
+            ...(input.itemId === undefined && input.afterPosition === undefined
+              ? { fromEnd: true }
+              : {}),
+          };
+        }
         const { parent, target, shell } = yield* loadReadableThread(scope, input.threadId);
-        const view = input.view ?? "messages";
+        const onlyUser = input.view === "user";
+        const view = input.view === "activity" ? "activity" : "messages";
+        if (
+          onlyUser &&
+          (input.afterPosition !== undefined ||
+            input.fromEnd === false ||
+            input.itemId !== undefined)
+        ) {
+          return yield* failure(
+            "invalid_request",
+            "For user messages, page backward with beforePosition=prevPosition. For full item text omit view.",
+          );
+        }
         // Agents read the newest items unless they ask for the start; clients (the CLI) page forward.
         const fromEnd =
           input.fromEnd ??
@@ -4787,7 +5004,10 @@ const make = Effect.gen(function* () {
             ? true
             : undefined);
         const backwards = fromEnd === true || input.beforePosition !== undefined;
-        const words = input.query?.trim().toLowerCase().split(/\s+/u);
+        // Reuse the bounded search path for feedback. An empty list matches
+        // any human message and, like search, never acknowledges a child result.
+        const words =
+          input.query?.trim().toLowerCase().split(/\s+/u) ?? (onlyUser ? [] : undefined);
         if (
           (words !== undefined && words[0] === "") ||
           (input.afterPosition !== undefined && (backwards || words !== undefined)) ||
@@ -4852,10 +5072,20 @@ const make = Effect.gen(function* () {
               const row = batch.items[index]!;
               scannedItems++;
               beforePosition = row.position;
-              const text = [row.item.title, turnItemText(row.item)]
-                .filter((part) => part !== null)
-                .join("\n");
-              const lower = text.toLowerCase();
+              if (
+                onlyUser &&
+                (row.item.type !== "user_message" ||
+                  row.item.createdBy !== "user" ||
+                  row.item.creationSource === "server" ||
+                  row.item.creationSource === "provider")
+              )
+                continue;
+              const text: string = !words.length
+                ? ""
+                : [row.item.title, turnItemText(row.item)]
+                    .filter((part) => part !== null)
+                    .join("\n");
+              const lower: string = text.toLowerCase();
               if (!words.every((word) => lower.includes(word))) continue;
               if (matches.length === limit) {
                 extraMatch = true;
@@ -4863,6 +5093,7 @@ const make = Effect.gen(function* () {
                 break;
               }
               matches.push(row);
+              if (!words.length) continue;
               const matchOffset = Math.min(...words.map((word) => lower.indexOf(word)));
               const start = Math.max(0, matchOffset - 80);
               const end = start + 240;
@@ -4917,7 +5148,7 @@ const make = Effect.gen(function* () {
         );
         const recentRuns = target.runs
           .toSorted((left, right) => right.ordinal - left.ordinal)
-          .slice(0, input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT)
+          .slice(0, input.runLimit ?? (onlyUser ? 0 : DEFAULT_THREAD_RUN_LIMIT))
           .map(threadRun);
         const allItems = timeline.items.map((row) =>
           timelineItem({
@@ -5041,6 +5272,93 @@ const make = Effect.gen(function* () {
         const { parent, limits, target } = yield* loadScopedThread(scope, input.threadId);
         yield* assertLiveCallerForOtherThread(scope, parent, target);
         yield* assertTargetWithinLimits(limits, target.thread);
+        if (Option.isSome(fileSystem) && target.thread.worktreePath !== null) {
+          const worktreeExists = yield* fileSystem.value
+            .exists(target.thread.worktreePath)
+            .pipe(Effect.orElseSucceed(() => true));
+          if (!worktreeExists) {
+            const project = yield* projects.getById(target.thread.projectId).pipe(
+              Effect.map(Option.getOrUndefined),
+              Effect.orElseSucceed(() => undefined),
+              Effect.catchDefect(() => Effect.succeed(undefined)),
+            );
+            const repoExists =
+              project !== undefined &&
+              (yield* fileSystem.value
+                .exists(project.workspaceRoot)
+                .pipe(Effect.orElseSucceed(() => false)));
+            if (repoExists) {
+              const noun = isLeadManagedTask(target.thread) ? "subagent" : "thread";
+              const followUpHint = isLeadManagedTask(target.thread)
+                ? " Start a new subagent with delegate_task instead."
+                : "";
+              if (target.thread.branch === null) {
+                return yield* failure(
+                  "invalid_request",
+                  `This ${noun}'s worktree (${target.thread.worktreePath}) no longer exists.${followUpHint}`,
+                );
+              }
+              const localBranchState = yield* gitDriver
+                .execute({
+                  operation: "OrchestratorMcpService.checkLocalBranch",
+                  cwd: project.workspaceRoot,
+                  args: ["show-ref", "--verify", "--quiet", `refs/heads/${target.thread.branch}`],
+                  allowNonZeroExit: true,
+                  timeoutMs: 5_000,
+                })
+                .pipe(
+                  Effect.map((result) =>
+                    result.exitCode === 0
+                      ? ("present" as const)
+                      : result.exitCode === 1
+                        ? ("missing" as const)
+                        : ("unknown" as const),
+                  ),
+                  Effect.catch(() => Effect.succeed("unknown" as const)),
+                  Effect.catchDefect(() => Effect.succeed("unknown" as const)),
+                );
+              if (localBranchState === "missing") {
+                const suffix = `/${target.thread.branch}`;
+                const canRecreateFromRemote = yield* gitDriver
+                  .execute({
+                    operation: "OrchestratorMcpService.checkRemoteBranch",
+                    cwd: project.workspaceRoot,
+                    args: [
+                      "for-each-ref",
+                      "--format=%(refname)",
+                      `refs/remotes/*/${target.thread.branch}`,
+                    ],
+                    allowNonZeroExit: true,
+                    timeoutMs: 5_000,
+                  })
+                  .pipe(
+                    Effect.map((result) => {
+                      if (result.exitCode !== 0) return true;
+                      const matchingRemotes = result.stdout.split(/\r?\n/u).filter((line) => {
+                        if (!line.startsWith("refs/remotes/") || !line.endsWith(suffix)) {
+                          return false;
+                        }
+                        const remoteName = line.slice(
+                          "refs/remotes/".length,
+                          line.length - suffix.length,
+                        );
+                        return remoteName.length > 0 && !remoteName.includes("/");
+                      });
+                      return matchingRemotes.length === 1;
+                    }),
+                    Effect.catch(() => Effect.succeed(true)),
+                    Effect.catchDefect(() => Effect.succeed(true)),
+                  );
+                if (!canRecreateFromRemote) {
+                  return yield* failure(
+                    "invalid_request",
+                    `This ${noun}'s worktree (${target.thread.worktreePath}) no longer exists and its branch ${target.thread.branch} is gone.${followUpHint}`,
+                  );
+                }
+              }
+            }
+          }
+        }
 
         const mode = input.mode ?? "auto";
         const key = yield* requestKey(input.clientRequestId);
@@ -5057,6 +5375,11 @@ const make = Effect.gen(function* () {
           delivery: "held",
         } satisfies OrchestratorMcpThreadSendResult;
         const targetId = target.thread.id;
+        const localSubagentParentNote =
+          parent !== undefined &&
+          mode === "auto" &&
+          !input.attachmentPaths?.length &&
+          isLocalSubagentOf(parent.thread, targetId);
         // The caller's own link to the target, never one the target holds with someone else.
         const callerLink =
           parent === undefined ? undefined : sharedLink(parent.thread, target.thread);
@@ -5080,7 +5403,7 @@ const make = Effect.gen(function* () {
             parent.thread.lineage.parentThreadId !== targetId) &&
           !isLocalSubagentOf(target.thread, parent.thread.id);
         if (
-          acceptedHeldByScope.get(scope)?.get(messageId) === targetId ||
+          hasAcceptedHeldReceipt(scope.requestNamespace, messageId, targetId) ||
           sendingHeldByParent.get(targetId)?.has(messageId) ||
           heldByParent.get(targetId)?.some((message) => message.messageId === messageId)
         ) {
@@ -5105,12 +5428,8 @@ const make = Effect.gen(function* () {
             ...(input.clientRequestId === undefined
               ? {}
               : {
-                  recordAcceptance: () => {
-                    const receipts =
-                      acceptedHeldByScope.get(scope) ?? new Map<MessageId, ThreadId>();
-                    receipts.set(messageId, targetId);
-                    acceptedHeldByScope.set(scope, receipts);
-                  },
+                  recordAcceptance: () =>
+                    recordAcceptedHeldReceipt(scope.requestNamespace, messageId, targetId),
                 }),
           });
           return heldResult;
@@ -5162,6 +5481,9 @@ const make = Effect.gen(function* () {
               );
           },
         );
+        if (input.clientRequestId !== undefined && localSubagentParentNote) {
+          recordAcceptedHeldReceipt(scope.requestNamespace, messageId, targetId);
+        }
         return {
           threadId: target.thread.id,
           messageId,
@@ -5179,9 +5501,12 @@ const make = Effect.gen(function* () {
       }),
     waitForThread: (scope, input) =>
       Effect.gen(function* () {
+        const callStartedAtMs = yield* Clock.currentTimeMillis;
         const steer = yield* captureCallerSteer(scope).pipe(
           Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
         );
+        const maxWaitMs = yield* callerMaxWaitTimeoutMs(scope);
+        const requestedTimeoutMs = Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS);
         const { parent, target } = yield* loadScopedThread(scope, input.threadId, false);
         const selectedRunId =
           input.runId ??
@@ -5193,16 +5518,18 @@ const make = Effect.gen(function* () {
               )
               .pipe(Effect.mapError(threadManagementFailure)),
           )?.id;
+        const localBudget = yield* resolveWaitBudget({
+          callStartedAtMs,
+          requestedTimeoutMs,
+          maxWaitMs,
+        });
         const waited = yield* raceWithSteer(
           threadManagement
             .waitForThread({
               projectId: target.thread.projectId,
               threadId: target.thread.id,
               ...(selectedRunId === undefined ? {} : { runId: selectedRunId }),
-              timeoutMs: Math.min(
-                MAX_WAIT_TIMEOUT_MS,
-                Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-              ),
+              timeoutMs: Math.max(1, localBudget.timeoutMs),
             })
             .pipe(Effect.mapError(threadManagementFailure)),
           steer,
@@ -5214,6 +5541,9 @@ const make = Effect.gen(function* () {
             runId: result.run?.id ?? null,
             status: result.run === null ? "idle" : runOutcome(result.run),
             timedOut: result.timedOut,
+            ...(result.timedOut && localBudget.cappedByAgentLimit
+              ? { notice: agentWaitLimitNotice(localBudget.limitMs) }
+              : {}),
           } satisfies OrchestratorMcpThreadWaitResult;
         }
         const current = yield* threadManagement
@@ -5321,6 +5651,7 @@ const make = Effect.gen(function* () {
       input,
     ): Effect.Effect<OrchestratorMcpCouncilResult, OrchestratorMcpFailure> =>
       Effect.gen(function* () {
+        const callStartedAtMs = yield* Clock.currentTimeMillis;
         const signal = yield* captureCallerSteer(callerScope).pipe(
           Effect.provideService(ThreadManagementService.ThreadManagementService, threadManagement),
         );
@@ -5333,7 +5664,10 @@ const make = Effect.gen(function* () {
           ),
         );
         const task = councilBrief(input);
-        const timeoutMs = input.timeoutMs ?? COUNCIL_DEFAULT_TIMEOUT_MS;
+        const maxWaitMs = yield* callerMaxWaitTimeoutMs(callerScope);
+        const requestedTimeoutMs = Math.max(1, input.timeoutMs ?? COUNCIL_DEFAULT_TIMEOUT_MS);
+        const councilDeadlineMs =
+          maxWaitMs < MAX_WAIT_TIMEOUT_MS ? callStartedAtMs + maxWaitMs : undefined;
         const key = input.clientRequestId;
         const memberKey = Effect.fnUntraced(function* (index: number) {
           if (key === undefined) return undefined;
@@ -5361,10 +5695,11 @@ const make = Effect.gen(function* () {
                   target: member,
                   title: `Council: ${member.model ?? member.providerInstanceId ?? `member ${index + 1}`}`,
                   mode: "wait",
-                  timeoutMs,
+                  timeoutMs: requestedTimeoutMs,
                   ...(clientRequestId === undefined ? {} : { clientRequestId }),
                 },
                 steer,
+                councilDeadlineMs,
               );
             }).pipe(
               Effect.map((result) => {
@@ -5405,16 +5740,25 @@ const make = Effect.gen(function* () {
             ),
           { concurrency: "unbounded" },
         );
-        const pending = answers.filter(
+        const pendingAnswers = answers.filter(
           (answer) =>
             !["completed", "failed", "cancelled", "interrupted", "no_answer"].includes(
               answer.status,
             ),
-        ).length;
+        );
+        const pending = pendingAnswers.length;
+        const pendingTaskIds = pendingAnswers.flatMap((answer) =>
+          answer.taskId === null ? [] : [answer.taskId],
+        );
         const silent = answers.filter((answer) => answer.status === "no_answer").length;
+        const timedOutByAgentLimit =
+          !steered &&
+          councilDeadlineMs !== undefined &&
+          answers.some((answer) => answer.waitTimedOut) &&
+          (yield* Clock.currentTimeMillis) >= councilDeadlineMs;
         return {
           answers,
-          note: `${steered ? `${STEER_NOTICE} ` : ""}Compare the answers yourself: where they agree, where they differ and why. Then decide and tell the user which way you went and why; don't just count votes.${pending > 0 ? ` ${pending} member${pending === 1 ? " is" : "s are"} still answering and will wake you when done.` : ""}${silent > 0 ? ` ${silent} member${silent === 1 ? "" : "s"} gave no answer; tell the user which.` : ""}`,
+          note: `${steered ? `${STEER_NOTICE} ` : ""}${timedOutByAgentLimit ? `${councilAgentWaitLimitNotice(maxWaitMs, pendingTaskIds)} ` : ""}Compare the answers yourself: where they agree, where they differ and why. Then decide and tell the user which way you went and why; don't just count votes.${pending > 0 ? ` ${pending} member${pending === 1 ? " is" : "s are"} still answering and will wake you when done.` : ""}${silent > 0 ? ` ${silent} member${silent === 1 ? "" : "s"} gave no answer; tell the user which.` : ""}`,
         };
       }).pipe(Effect.withSpan("OrchestratorMcpService.council")),
   } satisfies OrchestratorMcpService["Service"];

@@ -465,6 +465,17 @@ describe("MuseAdapterV2", () => {
         threadId: THREAD_ID,
         providerSessionId: "test-session",
         providerInstanceId: INSTANCE_ID,
+        tools: {
+          disabledSkills: [],
+          fingerprint: "fixture",
+          servers: [
+            { name: "docs", transport: { type: "stdio", command: "docs-mcp", args: [], env: [] } },
+            {
+              name: "remote",
+              transport: { type: "http", url: "https://example.invalid/mcp", headers: [] },
+            },
+          ],
+        },
         endpoint: "http://127.0.0.1:43210/mcp",
         authorizationHeader: "Bearer thread-scoped-test-token",
         browserToolsAvailable: true,
@@ -476,6 +487,13 @@ describe("MuseAdapterV2", () => {
         const call = yield* fake.takeCall(nativeId ? "session/resume" : "session/start");
         assert.deepStrictEqual(call.params.config, {
           mcpServers: {
+            docs: { transport: "stdio", mode: "optional", command: "docs-mcp", args: [], env: {} },
+            remote: {
+              transport: "streamableHttp",
+              mode: "optional",
+              url: "https://example.invalid/mcp",
+              headers: {},
+            },
             "t3-code": {
               transport: "streamableHttp",
               mode: "optional",

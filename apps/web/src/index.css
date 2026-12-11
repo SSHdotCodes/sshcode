@@ -2881,6 +2881,14 @@ html[data-quest-panel] [class*="group-hover:opacity-0"]:not([class~="opacity-0"]
   }
 }
 
+/* A wrapping chat title leaves the end of its first line to the status. In a roomy
+   sidebar that slot is as wide as the widest status ("Working 59s"), so a status change
+   never moves a word. A narrow sidebar gives the title part of it back, down to the width
+   of the hover actions, which then still never move it. Needs an `@container` parent. */
+[data-row-status-column] {
+  min-width: clamp(3.75rem, 34cqw, 6rem);
+}
+
 /* Sidebar boxes are a little wider than tall so more fit, unless they are too narrow
    for a two-line name under the picture. Needs an `@container` parent. */
 @utility session-box-shape {

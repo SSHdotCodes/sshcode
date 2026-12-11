@@ -314,7 +314,7 @@ export function threadReadLabelPrefix(label: string) {
     : null;
 }
 
-/** Inspectable read-file output is the path when we have one, otherwise nothing. */
+/** Keep paths in the expanded row when they add information beyond the heading. */
 export function workEntryReadOutput(
   entry: Pick<
     WorkLogEntry,
@@ -337,6 +337,13 @@ export function workEntryReadOutput(
         .filter((path) => path.length > 0),
     ),
   ];
+  if (
+    paths.length === 1 &&
+    entry.structuredPayload?.type === "dynamic_tool" &&
+    entry.structuredPayload.outputOmitted === true
+  ) {
+    return null;
+  }
   if (paths.length > 0) {
     return paths.join("\n");
   }

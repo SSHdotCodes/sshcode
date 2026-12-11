@@ -334,4 +334,66 @@ http.createServer((req,res)=>{ res.statusCode=200; res.end('ok'); }).listen(port
         });
       }),
   );
+
+  it.effect("escalates to SIGKILL when a hub ignores SIGTERM so stop never leaks it", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      yield* Effect.promise(async () => {
+        const home = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-remote-sigkill-"));
+        const bin = NodePath.join(home, "bin");
+        await NodeFSP.mkdir(bin);
+        await NodeFSP.writeFile(NodePath.join(bin, "adb"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+        const root = NodePath.join(home, ".t3/device");
+        const hubDir = NodePath.join(root, `tools/expo-device-hub@${DEVICE_HUB_VERSION}`);
+        const hub = NodePath.join(hubDir, "node_modules/expo-device-hub/dist/server/cli.mjs");
+        await NodeFSP.mkdir(NodePath.join(hubDir, "node_modules/expo-device-hub/dist/server"), {
+          recursive: true,
+        });
+        await NodeFSP.writeFile(NodePath.join(hubDir, ".install-complete"), DEVICE_HUB_VERSION);
+        await NodeFSP.writeFile(
+          hub,
+          `import http from 'node:http';
+process.on('SIGTERM', () => {});
+const args=process.argv.slice(2); const port=Number(args[args.indexOf('--port')+1]);
+http.createServer((req,res)=>{ res.statusCode=200; res.end('ok'); }).listen(port,'127.0.0.1',()=>{
+  console.log('Device hub: http://localhost:'+port+'/?token=${"C".repeat(43)}');
+});`,
+        );
+        const runMode = async (mode: "start" | "stop") => {
+          const scriptPath = NodePath.join(home, `${mode}.cjs`);
+          await NodeFSP.writeFile(scriptPath, remoteDeviceScript("stubborn", mode));
+          return exec(process.execPath, [scriptPath], {
+            env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` },
+          });
+        };
+        let startedPid: number | null = null;
+        try {
+          await runMode("start");
+          const record = JSON.parse(
+            await NodeFSP.readFile(NodePath.join(root, "hosts/stubborn/hub.json"), "utf8"),
+          ) as { pid: number };
+          startedPid = record.pid;
+          await runMode("stop");
+          // After stop returns, the stubborn hub must no longer be alive.
+          let alive = true;
+          try {
+            process.kill(startedPid, 0);
+          } catch (error) {
+            alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
+          }
+          expect(alive).toBe(false);
+        } finally {
+          if (startedPid !== null) {
+            try {
+              process.kill(-startedPid, "SIGKILL");
+            } catch {}
+            try {
+              process.kill(startedPid, "SIGKILL");
+            } catch {}
+          }
+          await NodeFSP.rm(home, { recursive: true, force: true });
+        }
+      });
+    }),
+  );
 });

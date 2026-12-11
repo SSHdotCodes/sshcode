@@ -3946,6 +3946,55 @@
       }
     },
     {
+      "id": "muse-ember-1.1",
+      "label": "Muse Ember 1.1",
+      "vendor": "Meta",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 41,
+          "variant": "Muse Ember 1.1 (Max); AA Intelligence Index",
+          "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+          "asOf": "2026-12-09"
+        }
+      },
+      "outputTokensPerSecond": {
+        "value": 349,
+        "variant": "Muse Ember 1.1 (Max); Meta first-party performance, AA headline output speed",
+        "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+        "asOf": "2026-12-09"
+      },
+      "outputTokensPerTask": {
+        "value": 95920.3337407892,
+        "variant": "Muse Ember 1.1 (Max); AA Intelligence Index, output including reasoning",
+        "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+        "asOf": "2026-12-09"
+      },
+      "efforts": {
+        "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 41,
+              "variant": "Muse Ember 1.1 (Max); AA Intelligence Index",
+              "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+              "asOf": "2026-12-09"
+            }
+          },
+          "outputTokensPerSecond": {
+            "value": 349,
+            "variant": "Muse Ember 1.1 (Max); Meta first-party performance, AA headline output speed",
+            "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+            "asOf": "2026-12-09"
+          },
+          "outputTokensPerTask": {
+            "value": 95920.3337407892,
+            "variant": "Muse Ember 1.1 (Max); AA Intelligence Index, output including reasoning",
+            "url": "https://artificialanalysis.ai/models/muse-ember-1-1",
+            "asOf": "2026-12-09"
+          }
+        }
+      }
+    },
+    {
       "id": "muse-wonder-full-1.0",
       "label": "Muse Wonder Full 1.0",
       "vendor": "Meta",
@@ -4819,6 +4868,178 @@
         "variant": "Step 5 Preview; AA headline output speed; StepFun",
         "url": "https://artificialanalysis.ai/models/step-5-preview",
         "asOf": "2026-12-01"
+      }
+    },
+    {
+      "id": "minimax-m3-1-flash",
+      "label": "MiniMax M3.1 Flash",
+      "vendor": "MiniMax",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 29,
+          "variant": "MiniMax M3.1 Flash (Max); AA Intelligence Index",
+          "url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+          "asOf": "2026-12-06"
+        }
+      },
+      "outputTokensPerSecond": {
+        "value": 132.098850442677,
+        "variant": "MiniMax M3.1 Flash (Max); MiniMax first-party performance, model page headline output speed",
+        "url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+        "asOf": "2026-12-06"
+      },
+      "outputTokensPerTask": {
+        "value": 138377.56511540856,
+        "variant": "MiniMax M3.1 Flash (Max); AA Intelligence Index, output including reasoning",
+        "url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+        "asOf": "2026-12-06"
+      }
+    },
+    {
+      "id": "minimax-m4",
+      "label": "MiniMax M4",
+      "vendor": "MiniMax",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 47,
+          "variant": "MiniMax M4 (Max); AA Intelligence Index",
+          "url": "https://artificialanalysis.ai/models/minimax-m4",
+          "asOf": "2026-12-07"
+        }
+      },
+      "outputTokensPerSecond": {
+        "value": 149.332416866942,
+        "variant": "MiniMax M4 (Max); MiniMax first-party performance, AA headline output speed",
+        "url": "https://artificialanalysis.ai/models/minimax-m4",
+        "asOf": "2026-12-07"
+      },
+      "outputTokensPerTask": {
+        "value": 148699.11039505774,
+        "variant": "MiniMax M4 (Max); AA Intelligence Index, output including reasoning",
+        "url": "https://artificialanalysis.ai/models/minimax-m4",
+        "asOf": "2026-12-07"
+      },
+      "efforts": {
+        "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 47,
+              "variant": "MiniMax M4 (Max); AA Intelligence Index",
+              "url": "https://artificialanalysis.ai/models/minimax-m4",
+              "asOf": "2026-12-07"
+            }
+          },
+          "outputTokensPerSecond": {
+            "value": 149.332416866942,
+            "variant": "MiniMax M4 (Max); MiniMax first-party performance, AA headline output speed",
+            "url": "https://artificialanalysis.ai/models/minimax-m4",
+            "asOf": "2026-12-07"
+          },
+          "outputTokensPerTask": {
+            "value": 148699.11039505774,
+            "variant": "MiniMax M4 (Max); AA Intelligence Index, output including reasoning",
+            "url": "https://artificialanalysis.ai/models/minimax-m4",
+            "asOf": "2026-12-07"
+          }
+        }
+      }
+    },
+    {
+      "id": "glm-5.4",
+      "label": "GLM-5.4",
+      "vendor": "Z.AI",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 42,
+          "variant": "GLM-5.4 (Max); AA Intelligence Index",
+          "url": "https://artificialanalysis.ai/models/glm-5-4",
+          "asOf": "2026-12-07"
+        }
+      },
+      "outputTokensPerSecond": {
+        "value": 99.6032596952739,
+        "variant": "GLM-5.4 (Max); Z.AI first-party performance, AA headline output speed",
+        "url": "https://artificialanalysis.ai/models/glm-5-4",
+        "asOf": "2026-12-07"
+      },
+      "outputTokensPerTask": {
+        "value": 79372.86163923527,
+        "variant": "GLM-5.4 (Max); AA Intelligence Index, output including reasoning",
+        "url": "https://artificialanalysis.ai/models/glm-5-4",
+        "asOf": "2026-12-07"
+      },
+      "efforts": {
+        "max": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 42,
+              "variant": "GLM-5.4 (Max); AA Intelligence Index",
+              "url": "https://artificialanalysis.ai/models/glm-5-4",
+              "asOf": "2026-12-07"
+            }
+          },
+          "outputTokensPerSecond": {
+            "value": 99.6032596952739,
+            "variant": "GLM-5.4 (Max); Z.AI first-party performance, AA headline output speed",
+            "url": "https://artificialanalysis.ai/models/glm-5-4",
+            "asOf": "2026-12-07"
+          },
+          "outputTokensPerTask": {
+            "value": 79372.86163923527,
+            "variant": "GLM-5.4 (Max); AA Intelligence Index, output including reasoning",
+            "url": "https://artificialanalysis.ai/models/glm-5-4",
+            "asOf": "2026-12-07"
+          }
+        }
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "label": "Qwen4 35B A3B",
+      "vendor": "Alibaba",
+      "scores": {
+        "aaIntelligenceIndex": {
+          "value": 25,
+          "variant": "Qwen4 35B A3B (Xhigh); AA Intelligence Index",
+          "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+          "asOf": "2026-12-07"
+        }
+      },
+      "outputTokensPerSecond": {
+        "value": 230.720022186342,
+        "variant": "Qwen4 35B A3B (Xhigh); Alibaba first-party performance, AA headline output speed",
+        "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+        "asOf": "2026-12-07"
+      },
+      "outputTokensPerTask": {
+        "value": 205074.91844782163,
+        "variant": "Qwen4 35B A3B (Xhigh); AA Intelligence Index, output including reasoning",
+        "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+        "asOf": "2026-12-07"
+      },
+      "efforts": {
+        "xhigh": {
+          "scores": {
+            "aaIntelligenceIndex": {
+              "value": 25,
+              "variant": "Qwen4 35B A3B (Xhigh); AA Intelligence Index",
+              "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+              "asOf": "2026-12-07"
+            }
+          },
+          "outputTokensPerSecond": {
+            "value": 230.720022186342,
+            "variant": "Qwen4 35B A3B (Xhigh); Alibaba first-party performance, AA headline output speed",
+            "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+            "asOf": "2026-12-07"
+          },
+          "outputTokensPerTask": {
+            "value": 205074.91844782163,
+            "variant": "Qwen4 35B A3B (Xhigh); AA Intelligence Index, output including reasoning",
+            "url": "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+            "asOf": "2026-12-07"
+          }
+        }
       }
     }
   ],

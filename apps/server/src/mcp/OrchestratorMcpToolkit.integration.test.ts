@@ -103,6 +103,7 @@ const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/unused",
       folderForThread: () => Effect.succeedNone,
+      isScratchProject: () => Effect.succeed(false),
     }),
   ),
   Layer.provide(
@@ -3446,10 +3447,11 @@ describe("orchestrator MCP toolkit", () => {
             expect(queueWait.structuredContent).toMatchObject({ status: "completed" });
             yield* worker.drain();
             const reports = yield* peerResults();
-            expect(reports).toHaveLength(3);
+            // Both steers belong to the same sender and run, so they share one completion report.
+            expect(reports).toHaveLength(2);
             expect(
               reports.filter((m) => m.notification?.summary.endsWith("interrupted")),
-            ).toHaveLength(2);
+            ).toHaveLength(1);
             const queuedReply = reports.find((m) => m.notification?.outcome === "completed")!.text;
             expect(queuedReply).toContain("Claude completed: Queued result 🐈");
             expect(queuedReply).not.toContain("\uFFFD");
@@ -3482,7 +3484,7 @@ describe("orchestrator MCP toolkit", () => {
                 Stream.runDrain,
               );
             yield* worker.drain();
-            expect(yield* peerResults()).toHaveLength(3);
+            expect(yield* peerResults()).toHaveLength(2);
 
             const steerCall = yield* invoke("t3_thread_send", {
               threadId: activeThread.threadId,

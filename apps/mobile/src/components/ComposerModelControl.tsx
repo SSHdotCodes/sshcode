@@ -1,4 +1,4 @@
-import type { ComponentProps } from "react";
+import { memo, type ComponentProps } from "react";
 import { Pressable, View } from "react-native";
 import type {
   ModelCapabilities,
@@ -18,7 +18,7 @@ import { EffortGauge } from "./EffortGauge";
 import { FastModeBolt } from "./FastModeBolt";
 import { ControlPillMenu } from "./ControlPillMenu";
 
-export function ComposerModelControl({
+export const ComposerModelControl = memo(function ComposerModelControl({
   capabilities,
   selection,
   reportedSelection,
@@ -84,7 +84,10 @@ export function ComposerModelControl({
   };
   const bolt = <FastModeBolt lit={icon !== null} ultrafast={icon === "ultrafast"} />;
   const label = speed.options.length === 2 ? speedChoices.on.label : speed.label;
+  // Preserve the compact 38.5x31.5 pt visual footprint in the narrow folded composer row
+  // while expanding only the touch target past 44x44 pt via hitSlop.
   const controlClass = "min-h-11 min-w-9 shrink-0 items-center justify-center";
+  const speedHitSlop = { top: 4, bottom: 4, left: 7, right: 7 };
   return (
     <View className="min-w-0 shrink flex-row items-center">
       <View className="min-w-0 shrink">{modelControl}</View>
@@ -95,6 +98,7 @@ export function ComposerModelControl({
           accessibilityState={{ checked: icon !== null, disabled: props.disabled }}
           className={controlClass}
           disabled={props.disabled}
+          hitSlop={speedHitSlop}
           onPress={() => pickSpeed(icon === null ? speedChoices.on.id : speedChoices.off.id)}
         >
           {bolt}
@@ -105,6 +109,7 @@ export function ComposerModelControl({
         <ControlPillMenu
           accessibilityLabel={`${label}, ${current.label}`}
           accessibilityRole="button"
+          hitSlop={speedHitSlop}
           actions={speed.options.map((choice) => ({
             id: choice.id,
             title: choice.label,
@@ -117,4 +122,4 @@ export function ComposerModelControl({
       )}
     </View>
   );
-}
+});

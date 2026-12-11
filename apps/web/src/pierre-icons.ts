@@ -213,5 +213,5 @@ export function ensurePierreIconSprite(): void {
   // Apply the trusted sprite palette through CSSOM so strict guest CSP can
   // use the same icons without allowing inline stylesheet markup.
   for (const { element, css } of styles) element.style.cssText = css;
-  document.body.prepend(container);
+  document.body.append(container);
 }

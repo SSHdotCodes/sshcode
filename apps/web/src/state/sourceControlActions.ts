@@ -79,7 +79,6 @@ function useAction<
   readonly label: string;
   readonly scope: SourceControlActionScope;
   readonly action: (...args: TArgs) => Promise<R>;
-  readonly onSuccess?: () => void;
   readonly managedExternally?: boolean;
 }): SourceControlActionState<TArgs, R> {
   const isAllowed = useEnvironmentScope(input.scope.environmentId, AuthSourceControlWriteScope);
@@ -108,13 +107,11 @@ function useAction<
       }
       const execute = async (): Promise<
         AtomCommandResult<AtomCommandSuccess<R>, AtomCommandFailure<R>>
-      > => {
-        const result = await input.action(...args);
-        if (AsyncResult.isSuccess(result)) {
-          input.onSuccess?.();
-        }
-        return result as AtomCommandResult<AtomCommandSuccess<R>, AtomCommandFailure<R>>;
-      };
+      > =>
+        (await input.action(...args)) as AtomCommandResult<
+          AtomCommandSuccess<R>,
+          AtomCommandFailure<R>
+        >;
       return input.managedExternally === true
         ? execute()
         : vcsActionManager.track(
@@ -127,7 +124,7 @@ function useAction<
             execute,
           );
     },
-    [input.action, input.label, input.managedExternally, input.onSuccess, input.scope, operation],
+    [input.action, input.label, input.managedExternally, input.scope, operation],
   );
 
   return {
@@ -186,14 +183,6 @@ export function useVcsInitAction(scope: SourceControlActionScope) {
 
 export function useVcsPullAction(scope: SourceControlActionScope) {
   const pull = useAtomCommand(vcsEnvironment.pull, { reportFailure: false });
-  const status = useEnvironmentQuery(
-    scope.environmentId !== null && scope.cwd !== null
-      ? vcsEnvironment.status({
-          environmentId: scope.environmentId,
-          input: { cwd: scope.cwd },
-        })
-      : null,
-  );
   const action = useCallback(async () => {
     const target = resolveScope(scope);
     if (target === null) {
@@ -217,7 +206,6 @@ export function useVcsPullAction(scope: SourceControlActionScope) {
     label: "Pulling latest changes…",
     scope,
     action,
-    onSuccess: status.refresh,
   });
 }
 
@@ -225,14 +213,6 @@ export function useGitStackedAction(scope: SourceControlActionScope) {
   const runStackedAction = useAtomCommand(vcsActionManager.runStackedAction(scope), {
     reportFailure: false,
   });
-  const status = useEnvironmentQuery(
-    scope.environmentId !== null && scope.cwd !== null
-      ? vcsEnvironment.status({
-          environmentId: scope.environmentId,
-          input: { cwd: scope.cwd },
-        })
-      : null,
-  );
 
   const action = useCallback(
     async (input: RunVcsStackedActionInput) => {
@@ -257,7 +237,6 @@ export function useGitStackedAction(scope: SourceControlActionScope) {
     label: "Running source control action",
     scope,
     action,
-    onSuccess: status.refresh,
     managedExternally: true,
   });
 }
@@ -266,14 +245,6 @@ export function useSourceControlPublishRepositoryAction(scope: SourceControlActi
   const publishRepository = useAtomCommand(sourceControlEnvironment.publishRepository, {
     reportFailure: false,
   });
-  const status = useEnvironmentQuery(
-    scope.environmentId !== null && scope.cwd !== null
-      ? vcsEnvironment.status({
-          environmentId: scope.environmentId,
-          input: { cwd: scope.cwd },
-        })
-      : null,
-  );
   const action = useCallback(
     async (input: {
       provider: SourceControlProviderKind;
@@ -309,7 +280,6 @@ export function useSourceControlPublishRepositoryAction(scope: SourceControlActi
     label: "Publishing repository",
     scope,
     action,
-    onSuccess: status.refresh,
   });
 }
 

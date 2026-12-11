@@ -4,12 +4,8 @@ import { assert, describe, it } from "vite-plus/test";
 import {
   buildGitActionProgressStages,
   buildMenuItems,
-  formatGitActionElapsed,
   requiresDefaultBranchConfirmation,
   resolveAutoFeatureBranchName,
-  resolveDefaultBranchActionDialogCopy,
-  resolveGitActionProgressPresentation,
-  resolveGitActionResultToastTiming,
   resolveLiveThreadBranchUpdate,
   resolveQuickAction,
   resolveThreadBranchUpdate,
@@ -35,96 +31,6 @@ function status(overrides: Partial<VcsStatusResult> = {}): VcsStatusResult {
     ...overrides,
   };
 }
-
-describe("git action progress presentation", () => {
-  it("keeps the phase on the first row and hook output on the second", () => {
-    assert.deepEqual(
-      resolveGitActionProgressPresentation({
-        isRunning: true,
-        operation: "run_change_request",
-        currentLabel: "Running pre-commit...",
-        lastOutputLine: "Checking formatting and lint rules",
-        phaseStartedAtMs: 1_000,
-        hookStartedAtMs: 2_000,
-      }),
-      {
-        status: "Running pre-commit...",
-        output: "Checking formatting and lint rules",
-        startedAtMs: 2_000,
-      },
-    );
-  });
-
-  it("omits empty output and supplies a brief startup label", () => {
-    assert.deepEqual(
-      resolveGitActionProgressPresentation({
-        isRunning: true,
-        operation: "run_change_request",
-        currentLabel: "Running source control action",
-        lastOutputLine: "  ",
-        phaseStartedAtMs: 1_000,
-        hookStartedAtMs: null,
-      }),
-      {
-        status: "Starting source control action…",
-        output: null,
-        startedAtMs: 1_000,
-      },
-    );
-  });
-
-  it("presents pull progress inline without a second row", () => {
-    assert.deepEqual(
-      resolveGitActionProgressPresentation({
-        isRunning: true,
-        operation: "pull",
-        currentLabel: "Pulling latest changes...",
-        lastOutputLine: null,
-        phaseStartedAtMs: 1_000,
-        hookStartedAtMs: null,
-      }),
-      {
-        status: "Pulling latest changes...",
-        output: null,
-        startedAtMs: 1_000,
-      },
-    );
-  });
-
-  it("does not present unrelated or completed actions", () => {
-    const input = {
-      isRunning: true,
-      operation: "publish_repository",
-      currentLabel: "Publishing repository",
-      lastOutputLine: null,
-      phaseStartedAtMs: 1_000,
-      hookStartedAtMs: null,
-    };
-
-    assert.isNull(resolveGitActionProgressPresentation(input));
-    assert.isNull(resolveGitActionProgressPresentation({ ...input, isRunning: false }));
-  });
-
-  it("formats compact elapsed time without allowing negative values", () => {
-    assert.isNull(formatGitActionElapsed(null, 10_000));
-    assert.equal(formatGitActionElapsed(10_000, 9_000), "0s");
-    assert.equal(formatGitActionElapsed(10_000, 14_900), "4s");
-    assert.equal(formatGitActionElapsed(10_000, 75_000), "1m 5s");
-  });
-});
-
-describe("git action result toast timing", () => {
-  it("keeps errors sticky and dismisses successes after visible time", () => {
-    assert.deepEqual(resolveGitActionResultToastTiming("error"), {
-      timeout: 0,
-      dismissAfterVisibleMs: null,
-    });
-    assert.deepEqual(resolveGitActionResultToastTiming("success"), {
-      timeout: 0,
-      dismissAfterVisibleMs: 10_000,
-    });
-  });
-});
 
 describe("when: ref is clean and has an open PR", () => {
   it("resolveQuickAction rests in the disabled up-to-date state", () => {
@@ -975,53 +881,6 @@ describe("requiresDefaultBranchConfirmation", () => {
     assert.isTrue(requiresDefaultBranchConfirmation("commit_push_pr", true));
     assert.isFalse(requiresDefaultBranchConfirmation("commit_push", false));
     assert.isFalse(requiresDefaultBranchConfirmation("push", false));
-  });
-});
-
-describe("resolveDefaultBranchActionDialogCopy", () => {
-  it("uses push-only copy when pushing without a commit", () => {
-    const copy = resolveDefaultBranchActionDialogCopy({
-      action: "commit_push",
-      branchName: "main",
-      includesCommit: false,
-    });
-
-    assert.deepEqual(copy, {
-      title: "Push to default ref?",
-      description:
-        'This action will push local commits on "main". You can continue on this ref or create a feature ref and run the same action there.',
-      continueLabel: "Push to main",
-    });
-  });
-
-  it("uses push-and-pr copy when creating a PR without a commit", () => {
-    const copy = resolveDefaultBranchActionDialogCopy({
-      action: "commit_push_pr",
-      branchName: "main",
-      includesCommit: false,
-    });
-
-    assert.deepEqual(copy, {
-      title: "Push & create PR from default ref?",
-      description:
-        'This action will push local commits and create a pull request on "main". You can continue on this ref or create a feature ref and run the same action there.',
-      continueLabel: "Push & create PR",
-    });
-  });
-
-  it("keeps commit copy when the action includes a commit", () => {
-    const copy = resolveDefaultBranchActionDialogCopy({
-      action: "commit_push_pr",
-      branchName: "main",
-      includesCommit: true,
-    });
-
-    assert.deepEqual(copy, {
-      title: "Commit, push & create PR from default ref?",
-      description:
-        'This action will commit, push, and create a pull request on "main". You can continue on this ref or create a feature ref and run the same action there.',
-      continueLabel: "Commit, push & create PR",
-    });
   });
 });
 

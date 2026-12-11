@@ -52,6 +52,28 @@ const WINDOWS: Readonly<
  */
 const OVERAGE_INCLUDED_EVENT_TYPE = "seven_day_overage_included";
 
+/** Streamed rate-limit types that cap one model's use rather than the whole account's. */
+const MODEL_LIMIT_TYPES: ReadonlySet<string> = new Set([
+  "seven_day_opus",
+  "seven_day_sonnet",
+  OVERAGE_INCLUDED_EVENT_TYPE,
+]);
+
+/**
+ * Whether a turn was refused by its model's own limit alone: every rejected type is a
+ * model bucket and no account-wide window was refused beside it. Read from the types,
+ * so it holds where no probe named the bucket (a machine whose `get_usage` is unsupported).
+ */
+export function isClaudeModelLimitRejection(
+  rejectedTypes: ReadonlySet<string>,
+  rejectedWindowIds: Iterable<string>,
+): boolean {
+  if (rejectedTypes.size === 0) return false;
+  for (const type of rejectedTypes) if (!MODEL_LIMIT_TYPES.has(type)) return false;
+  for (const id of rejectedWindowIds) if (id in WINDOWS) return false;
+  return true;
+}
+
 export interface ClaudeScopedLimitNames {
   readonly overageIncluded: string | undefined;
 }

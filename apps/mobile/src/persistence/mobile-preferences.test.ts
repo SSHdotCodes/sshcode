@@ -365,6 +365,22 @@ describe("chat backdrop preference", () => {
   );
 });
 
+describe("chat row look preference", () => {
+  it.effect("keeps each look and drops unknown ones", () =>
+    Effect.gen(function* () {
+      for (const chatRowLook of ["bold", "quiet", "classic"] as const) {
+        const store = yield* preferencesStorage('{"themeMode":"dark"}');
+        yield* store.savePatch({ chatRowLook });
+        expect((yield* store.load).chatRowLook).toBe(chatRowLook);
+      }
+      for (const chatRowLook of ["loud", 1, null]) {
+        const store = yield* preferencesStorage(JSON.stringify({ themeMode: "dark", chatRowLook }));
+        expect(yield* store.load).toEqual({ themeMode: "dark" });
+      }
+    }),
+  );
+});
+
 describe("bedside screen preference", () => {
   it.effect("is unset by default and keeps an explicit choice", () =>
     Effect.gen(function* () {

@@ -483,6 +483,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
   // 4 MiB), so the spans that time a stall still reach the file. Only a disk
   // that stays stuck drops records, instead of growing memory or blocking push.
   const maxBufferBytes = Math.max(options.maxBytes, 4 * 1024 * 1024);
+  const wakeRequests = yield* Queue.sliding<void>(1);
   const flushRequests = yield* Queue.sliding<void>(1);
   const flushSemaphore = yield* Semaphore.make(1);
   // A failure episode starts at the first dropped record and ends when a flush
@@ -588,13 +589,20 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     );
 
   yield* Effect.addFinalizer(() => flush.pipe(Effect.ignore));
+  const waitForBatchWindow = Effect.gen(function* () {
+    while (buffer.length < FLUSH_BUFFER_THRESHOLD) {
+      yield* Queue.take(flushRequests);
+    }
+  }).pipe(Effect.timeoutOption(`${options.batchWindowMs} millis`));
   yield* Effect.forkScoped(
-    // Flush when push fills a batch or the batch window passes.
-    Queue.take(flushRequests).pipe(
-      Effect.timeoutOption(`${options.batchWindowMs} millis`),
-      Effect.andThen(flush),
-      Effect.forever,
-    ),
+    Effect.gen(function* () {
+      // Sleep while empty unless a non-disk-error backlog warning is waiting to report recovery.
+      while (buffer.length === 0 && (!failureReported || writeFailing)) {
+        yield* Queue.take(wakeRequests);
+      }
+      if (buffer.length < FLUSH_BUFFER_THRESHOLD) yield* waitForBatchWindow;
+      yield* flush;
+    }).pipe(Effect.forever),
   );
 
   return {
@@ -610,6 +618,9 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
         }
         buffer.push({ text, bytes });
         bufferBytes += bytes;
+        if (buffer.length === 1) {
+          Queue.offerUnsafe(wakeRequests, undefined);
+        }
         if (buffer.length >= FLUSH_BUFFER_THRESHOLD) {
           Queue.offerUnsafe(flushRequests, undefined);
         }

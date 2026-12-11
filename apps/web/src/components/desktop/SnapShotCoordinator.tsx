@@ -3,7 +3,7 @@ import {
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 
 import {
   type DraftId,
@@ -223,10 +223,34 @@ export function SnapShotCoordinator() {
   const currentTarget = routeThreadRef ?? routeDraftId;
   if (currentTarget) lastTargetRef.current = currentTarget;
 
+  // Keep latest render values in a ref so IPC/window subscriptions stay mounted
+  // instead of re-subscribing and polling `listPendingSnapShots` on every thread update.
+  const latestRef = useRef({
+    activeDraftThread,
+    activeThread,
+    defaultProjectRef,
+    handleNewThread,
+    routeThreadRef,
+    captureSound,
+    animateCaptures,
+  });
+  useLayoutEffect(() => {
+    latestRef.current = {
+      activeDraftThread,
+      activeThread,
+      defaultProjectRef,
+      handleNewThread,
+      routeThreadRef,
+      captureSound,
+      animateCaptures,
+    };
+  });
+
   const resolveTarget = useCallback(async (): Promise<CaptureTarget | null> => {
+    const latest = latestRef.current;
     const lastTarget = lastTargetRef.current;
     if (lastTarget) {
-      const existingTarget = resolveExistingSnapShotTarget(lastTarget, routeThreadRef);
+      const existingTarget = resolveExistingSnapShotTarget(lastTarget, latest.routeThreadRef);
       if (existingTarget) {
         lastTargetRef.current = existingTarget;
         return existingTarget;
@@ -234,33 +258,31 @@ export function SnapShotCoordinator() {
       lastTargetRef.current = null;
     }
     const projectRef = resolveThreadActionProjectRef({
-      activeDraftThread,
-      activeThread: activeThread ?? undefined,
-      defaultProjectRef,
-      handleNewThread,
+      activeDraftThread: latest.activeDraftThread,
+      activeThread: latest.activeThread ?? undefined,
+      defaultProjectRef: latest.defaultProjectRef,
+      handleNewThread: latest.handleNewThread,
     });
     if (!projectRef) return null;
-    const created = await handleNewThread(projectRef);
+    const created = await latest.handleNewThread(projectRef);
     if (!created) return null;
     lastTargetRef.current = created.draftId;
     return created.draftId;
-  }, [activeDraftThread, activeThread, defaultProjectRef, handleNewThread, routeThreadRef]);
+  }, []);
 
   const resolveCaptureTarget = useCallback(
     () => resolveSnapShotTargetOnce(targetResolutionRef, resolveTarget),
     [resolveTarget],
   );
 
-  const playCaptureSound = useCallback(
-    (id: string) => {
-      if (!captureSound || soundedCaptureIdsRef.current.has(id)) return;
-      soundedCaptureIdsRef.current.add(id);
-      try {
-        playSnapShotSound(captureSound);
-      } catch {}
-    },
-    [captureSound],
-  );
+  const playCaptureSound = useCallback((id: string) => {
+    const sound = latestRef.current.captureSound;
+    if (!sound || soundedCaptureIdsRef.current.has(id)) return;
+    soundedCaptureIdsRef.current.add(id);
+    try {
+      playSnapShotSound(sound);
+    } catch {}
+  }, []);
 
   const drain = useCallback(async () => {
     const bridge = getDesktopSnapShotBridge();
@@ -282,7 +304,7 @@ export function SnapShotCoordinator() {
             resolveCaptureTarget,
           );
           const target = capturedTarget
-            ? resolveExistingSnapShotTarget(capturedTarget, routeThreadRef)
+            ? resolveExistingSnapShotTarget(capturedTarget, latestRef.current.routeThreadRef)
             : null;
           if (!target) {
             await dismissSnapShotAnimation(item.id);
@@ -332,7 +354,7 @@ export function SnapShotCoordinator() {
       });
     drainingRef.current = operation;
     return operation;
-  }, [playCaptureSound, resolveCaptureTarget, routeThreadRef]);
+  }, [playCaptureSound, resolveCaptureTarget]);
 
   useEffect(() => {
     const bridge = getDesktopSnapShotBridge();
@@ -342,7 +364,9 @@ export function SnapShotCoordinator() {
       switch (event.type) {
         case "requested": {
           const current = lastTargetRef.current;
-          const target = current ? resolveExistingSnapShotTarget(current, routeThreadRef) : null;
+          const target = current
+            ? resolveExistingSnapShotTarget(current, latestRef.current.routeThreadRef)
+            : null;
           // Creating a new draft would navigate the renderer before a self-capture finishes.
           // Pin existing drafts now; create a destination after acquisition when none exists.
           if (target) {
@@ -354,7 +378,10 @@ export function SnapShotCoordinator() {
         }
         case "started": {
           playCaptureSound(event.id);
-          if (animateCaptures && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          if (
+            latestRef.current.animateCaptures &&
+            !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          ) {
             void beginSnapShotAnimationWhenReady(
               event.id,
               resolveSnapShotDeliveryTarget(
@@ -393,7 +420,7 @@ export function SnapShotCoordinator() {
       }
     });
     return unsubscribe;
-  }, [animateCaptures, drain, playCaptureSound, resolveCaptureTarget, routeThreadRef]);
+  }, [drain, playCaptureSound, resolveCaptureTarget]);
 
   useEffect(() => {
     const dismissOnBlur = () => {

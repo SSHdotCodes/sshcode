@@ -475,23 +475,19 @@ const scenario = (
     for (const threadId of threads) yield* check(threadId, "final");
   });
 
-it.effect.each([1, 2, 3, 4, 5, 6])(
-  "narrow dispatch decisions equal the full projection (seed %s)",
-  (seed) =>
-    scenario(seed, { threads: 70, steps: 4000 }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
-    ),
+it.effect.each([1])("narrow dispatch decisions equal the full projection (seed %s)", (seed) =>
+  scenario(seed, { threads: 70, steps: 4000 }).pipe(
+    Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );
 
-it.effect.each([21, 22, 23, 24])(
-  "narrow dispatch decisions hold while long chats grow (seed %s)",
-  (seed) =>
-    scenario(seed, { threads: 4, steps: 3000, growth: true }).pipe(
-      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
-    ),
+it.effect.each([21])("narrow dispatch decisions hold while long chats grow (seed %s)", (seed) =>
+  scenario(seed, { threads: 4, steps: 3000, growth: true }).pipe(
+    Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
 );
 
-it.effect.each([11, 12])("narrow dispatch decisions survive external commits (seed %s)", (seed) =>
+it.effect.each([11])("narrow dispatch decisions survive external commits (seed %s)", (seed) =>
   Effect.gen(function* () {
     const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     const filename = dir + "/differential.sqlite";

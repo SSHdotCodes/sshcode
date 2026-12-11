@@ -8,7 +8,14 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import { assert, it, vi } from "vite-plus/test";
 
-import { fixPath, hydratePosixHome } from "./os-jank.ts";
+import * as FileSystem from "effect/FileSystem";
+import * as TestClock from "effect/testing/TestClock";
+import {
+  loginShellEnvironmentCache,
+  makeLoginShellEnvironmentCache,
+  fixPath,
+  hydratePosixHome,
+} from "./os-jank.ts";
 
 vi.mock("node:child_process", { spy: true });
 
@@ -151,4 +158,52 @@ effectIt.effect("repairs Windows PATH even when the desktop marks it prepared", 
     assert.deepEqual(commands, ["node"]);
     assert.equal(env.PATH, "C:\\Tools;C:\\Windows");
   }),
+);
+
+effectIt.effect("shares login-shell reads and retries only stale misses", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const lookup = yield* makeLoginShellEnvironmentCache(
+      Effect.sync((): Record<string, string> =>
+        ++reads === 1 ? { A: "fixture" } : { A: "fixture", B: "new" },
+      ),
+    );
+    yield* Effect.all([lookup(["A"]), lookup(["B"])], { concurrency: "unbounded" });
+    assert.equal(reads, 1);
+    yield* TestClock.adjust("9 minutes");
+    yield* lookup(["B"]);
+    assert.equal(reads, 1);
+    yield* TestClock.adjust("2 minutes");
+    yield* lookup(["A"]);
+    assert.equal(reads, 1);
+    assert.equal((yield* lookup(["B"])).B, "new");
+    assert.equal(reads, 2);
+  }),
+);
+
+effectIt.effect("captures only exports from a fixture shell, preserving multiline values", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "fixture-login-" });
+    const shell = `${dir}/shell`;
+    yield* fs.writeFileString(
+      shell,
+      [
+        "#!/bin/sh",
+        "printf 'BEFORE=fixture banner\\n'",
+        "/usr/bin/env -i FIRST='with=equals' MULTI='line one\nline two' /bin/sh -c \"$2\"",
+        "printf 'AFTER=fixture exit\\n'",
+      ].join("\n"),
+      { mode: 0o700 },
+    );
+    const read = yield* loginShellEnvironmentCache;
+    const exports = yield* read(["FIRST", "MULTI"]).pipe(
+      Effect.provideService(HostProcess.Environment, { SHELL: shell }),
+      Effect.provideService(HostProcess.Platform, "linux"),
+    );
+    assert.equal(exports.FIRST, "with=equals");
+    assert.equal(exports.MULTI, "line one\nline two");
+    assert.notProperty(exports, "BEFORE");
+    assert.notProperty(exports, "AFTER");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

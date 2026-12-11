@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
 
 import { EnvironmentId, type AuthEnvironmentScope } from "@t3tools/contracts";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { useThreadFindHighlights } from "./chat/threadFindHighlights";
 import { searchableMessageSegments } from "@t3tools/shared/threadFindText";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
 
 import { MarkdownFindContext } from "./chat/markdownFindContext";
-import { act, type ComponentProps, type ReactNode } from "react";
+import { act, useState, type ComponentProps, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -104,6 +105,50 @@ function codeButton(renderer: ReactTestRenderer, label: string) {
   if (!button) throw new Error(`Missing code button: ${label}`);
   return button.props as ComponentProps<typeof Button>;
 }
+
+describe("Markdown code previews", () => {
+  it.each(["md", "markdown"])(
+    "renders a settled %s fence and keeps its source copyable",
+    async (language) => {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      const source = "---\ntitle: Draft\n---\n\n# Release notes\n\nThis is **ready**.";
+      const text = ["```" + language, source, "```"].join("\n");
+      const button = (label: string) =>
+        host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+      const writeText = vi.fn(async () => {});
+      const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      try {
+        await act(async () => root.render(<ChatMarkdown cwd={undefined} text={text} />));
+        expect(button("Show rendered Markdown")).toBeNull();
+        await act(async () =>
+          root.render(
+            <ChatMarkdown cwd={undefined} text={text} previewMarkdownFences isStreaming />,
+          ),
+        );
+        expect(button("Show rendered Markdown")).toBeNull();
+        await act(async () =>
+          root.render(<ChatMarkdown cwd={undefined} text={text} previewMarkdownFences />),
+        );
+        await act(async () => button("Show rendered Markdown")!.click());
+        expect(host.querySelector("h1")?.textContent).toBe("Release notes");
+        expect(host.querySelector("strong")?.textContent).toBe("ready");
+        expect(host.textContent).not.toContain("title: Draft");
+        await act(async () => button("Copy code")!.click());
+        expect(writeText).toHaveBeenCalledWith(source);
+        await act(async () => button("Show Markdown source")!.click());
+        expect(host.querySelector("h1")).toBeNull();
+      } finally {
+        await act(async () => root.unmount());
+        host.remove();
+        if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+        else Reflect.deleteProperty(navigator, "clipboard");
+      }
+    },
+  );
+});
 
 describe("ChatMarkdown bare anchor placeholders", () => {
   it.each(["<A>", "<a>", "<a >", "<a/>", "<A/>", "<a />"])(
@@ -1922,4 +1967,43 @@ describe("createHighlightCacheKey", () => {
       createHighlightCacheKey("c", "a:b", "pierre-dark"),
     );
   });
+});
+
+it("defers streaming markdown re-parses during urgent commits and flushes settled text synchronously", async () => {
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  let update: ((next: { text: string; isStreaming: boolean }) => void) | null = null;
+
+  function Harness() {
+    const [state, setState] = useState({ text: "Initial chunk", isStreaming: true });
+    update = setState;
+    return <ChatMarkdown cwd={undefined} text={state.text} isStreaming={state.isStreaming} />;
+  }
+
+  try {
+    await act(async () => {
+      root.render(<Harness />);
+    });
+    expect(container.textContent).toContain("Initial chunk");
+
+    // An urgent synchronous update while streaming must not block on re-parsing the new chunk.
+    flushSync(() => {
+      update!({ text: "Initial chunk plus streaming delta", isStreaming: true });
+    });
+    expect(container.textContent).not.toContain("streaming delta");
+
+    // The deferred render catches up cleanly once urgent work yields.
+    await act(async () => {});
+    expect(container.textContent).toContain("streaming delta");
+
+    // Settling (isStreaming: false) commits final text synchronously with no deferred lag.
+    flushSync(() => {
+      update!({ text: "Final settled answer", isStreaming: false });
+    });
+    expect(container.textContent).toContain("Final settled answer");
+  } finally {
+    await act(() => root.unmount());
+    container.remove();
+  }
 });

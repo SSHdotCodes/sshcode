@@ -1,4 +1,8 @@
-import { type TerminalSummary, WS_METHODS } from "@t3tools/contracts";
+import {
+  DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  type TerminalSummary,
+  WS_METHODS,
+} from "@t3tools/contracts";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/reactivity";
 
@@ -40,12 +44,13 @@ export function createTerminalEnvironmentAtoms<R, E>(
   return {
     observe: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:observe",
-      idleTtlMs: options?.streamIdleTtlMs ?? 5 * 60_000,
+      idleTtlMs: options?.streamIdleTtlMs ?? 0,
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalObserve>) =>
         Stream.suspend(() =>
-          subscribe(WS_METHODS.terminalObserve, input).pipe(
-            Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent),
-          ),
+          subscribe(WS_METHODS.terminalObserve, {
+            ...input,
+            maxHistoryBytes: input.maxHistoryBytes ?? DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+          }).pipe(Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent)),
         ),
     }),
     attach: createEnvironmentSubscriptionAtomFamily(runtime, {
@@ -53,9 +58,10 @@ export function createTerminalEnvironmentAtoms<R, E>(
       idleTtlMs: options?.streamIdleTtlMs ?? 5 * 60_000,
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>) =>
         Stream.suspend(() =>
-          subscribe(WS_METHODS.terminalAttach, input).pipe(
-            Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent),
-          ),
+          subscribe(WS_METHODS.terminalAttach, {
+            ...input,
+            maxHistoryBytes: input.maxHistoryBytes ?? DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+          }).pipe(Stream.scan(nextTerminalAttachSeedState, applyTerminalAttachStreamEvent)),
         ),
     }),
     events: createEnvironmentRpcSubscriptionAtomFamily(runtime, {

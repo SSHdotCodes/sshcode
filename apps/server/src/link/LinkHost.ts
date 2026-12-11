@@ -797,7 +797,9 @@ export const makeLinkHost = (
     const linkEnds = linkEndsInternal.pipe(
       Stream.filter(
         (ended): ended is LinkHostEndNotice & { readonly reason: ThreadLinkRemoteEndedReason } =>
-          ended.reason !== "unlinked",
+          ended.reason !== "unlinked" &&
+          ended.reason !== "peer-unlinked" &&
+          ended.reason !== "peer-encryption",
       ),
       Stream.map((ended) => ({
         linkId: CommandId.make(ended.shareId),

@@ -176,6 +176,28 @@ export async function writeTextToClipboard(
   }
 }
 
+/** Start the clipboard write in the click handler, even while the image is encoding. */
+export async function writePngToClipboard(
+  png: () => Promise<Blob>,
+  target: string,
+): Promise<boolean> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    throw new ClipboardApiUnavailableError({ target });
+  }
+  try {
+    const image = png();
+    void image.catch(() => undefined);
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": image })]);
+    return true;
+  } catch (cause) {
+    throw new ClipboardWriteError({ target, cause });
+  }
+}
+
 export async function readTextFromClipboard(target = "text"): Promise<string> {
   if (
     typeof window === "undefined" ||

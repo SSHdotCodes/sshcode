@@ -92,21 +92,31 @@ describe("desktop Codex callback helper", () => {
   });
   it("allows two accounts to complete independently", async () => {
     const a = request(await freePort(), "a".repeat(43));
-    const b = request(await freePort(), "c".repeat(43));
     const openedA = Promise.withResolvers<void>();
-    const openedB = Promise.withResolvers<void>();
     const receiveA = receiveCodexAuthCallback(a, async () => {
       openedA.resolve();
-      await openedB.promise;
-      await fetch(callback(a));
       return true;
     });
-    const receiveB = receiveCodexAuthCallback(b, async () => {
-      openedB.resolve();
-      await openedA.promise;
-      await fetch(callback(b));
-      return true;
-    });
-    expect(await Promise.all([receiveA, receiveB])).toEqual([callback(a), callback(b)]);
+    try {
+      await Promise.race([openedA.promise, receiveA]);
+      // Ask the OS for B's port while A owns its port, so the fixtures cannot get the same port.
+      const b = request(await freePort(), "c".repeat(43));
+      const openedB = Promise.withResolvers<void>();
+      const receiveB = receiveCodexAuthCallback(b, async () => {
+        openedB.resolve();
+        return true;
+      });
+      try {
+        await Promise.race([openedB.promise, receiveB]);
+        await Promise.all([fetch(callback(a)), fetch(callback(b))]);
+        expect(await Promise.all([receiveA, receiveB])).toEqual([callback(a), callback(b)]);
+      } finally {
+        cancelCodexAuthCallback(b);
+        await Promise.allSettled([receiveB]);
+      }
+    } finally {
+      cancelCodexAuthCallback(a);
+      await Promise.allSettled([receiveA]);
+    }
   });
 });

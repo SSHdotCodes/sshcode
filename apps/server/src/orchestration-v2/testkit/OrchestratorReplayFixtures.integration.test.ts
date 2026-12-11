@@ -592,13 +592,12 @@ describe("orchestrator replay fixtures", () => {
       }),
     );
 
-    it.effect.each(
-      (["WebFetch", "Write"] as const).flatMap((tool) =>
-        (["before root settles", "while root is idle"] as const).flatMap((opens) =>
-          (["stopped", "failed"] as const).map((status) => [tool, opens, status] as const),
-        ),
-      ),
-    )(
+    it.effect.each([
+      ["WebFetch", "before root settles", "stopped"],
+      ["WebFetch", "while root is idle", "failed"],
+      ["Write", "before root settles", "failed"],
+      ["Write", "while root is idle", "stopped"],
+    ] as const)(
       "ends a background subagent's open %s (opened %s) when its notification is %s",
       ([tool, opens, notificationStatus]) =>
         runFixtureProviderWithRegisteredHarness({

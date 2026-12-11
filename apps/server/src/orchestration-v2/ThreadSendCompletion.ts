@@ -8,10 +8,12 @@ import {
 } from "@t3tools/contracts";
 import { subagentResultForRun } from "@t3tools/provider-core/server/subagentProjection";
 import * as Effect from "effect/Effect";
+import type * as FileSystem from "effect/FileSystem";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import { clipCompletionWake } from "./NotificationMailbox.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import { restartContinuationMessageId } from "./RestartBackgroundNote.ts";
 import type { ThreadManagementService } from "./ThreadManagementService.ts";
 
@@ -42,7 +44,7 @@ export const threadSendCompletionEffects = (sql: SqlClient.SqlClient, run: Orche
     `;
     return sends.map(({ message_id, run_id, sender_id }): PendingOrchestrationEffectV2 => ({
       id: `effect:thread-send-completion:${run.id}:${message_id}`,
-      commandId: CommandId.make(`command:thread-send-completion:${message_id}`),
+      commandId: CommandId.make(`command:thread-send-completion:${run.id}:${sender_id}`),
       threadId: run.threadId,
       request: {
         type: "thread-send.complete",
@@ -59,9 +61,20 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
   threadId: ThreadId,
   commandId: CommandId,
   request: Extract<OrchestrationEffectRequestV2, { type: "thread-send.complete" }>,
+  fileSystem?: FileSystem.FileSystem,
 ) {
   const sender = yield* threads.getThreadShell(request.senderThreadId);
   if (sender === null || sender.archivedAt !== null || sender.deletedAt !== null) return;
+  // A finished subagent whose isolated workspace/helper folder has already been cleaned up
+  // cannot start a wake turn; skip the zombie completion instead of crashing repeatedly.
+  if (
+    fileSystem !== undefined &&
+    sender.worktreePath !== null &&
+    ProjectionStore.isLeadManagedTask(sender) &&
+    !(yield* fileSystem.exists(sender.worktreePath).pipe(Effect.orElseSucceed(() => true)))
+  ) {
+    return;
+  }
   const continuationId = restartContinuationMessageId(request.runId);
   const { messages, runs } = yield* threads.getThreadRecords(threadId, ["messages", "runs"], {
     messageIds: [request.messageId, continuationId],
@@ -94,11 +107,16 @@ export const deliverThreadSendCompletion = Effect.fn("ThreadSendCompletion.deliv
           report.text,
           () => `t3_thread_read({threadId:${JSON.stringify(threadId)}})`,
         );
+  // threadSendCompletionEffects keys commandId by (runId, senderThreadId) rather than messageId
+  // so multiple sends/steers from the same sender into the same target run produce one completion
+  // wake instead of N identical wakes, while distinct senders, follow-up runs, and restart
+  // continuations still deliver independently.
+  const deliveryKey = `${request.runId}:${request.senderThreadId}`;
   yield* threads.dispatch({
     type: "message.dispatch",
     commandId,
     threadId: request.senderThreadId,
-    messageId: MessageId.make(`message:thread-send-completion:${request.messageId}`),
+    messageId: MessageId.make(`message:thread-send-completion:${deliveryKey}`),
     threadSendCompletion: true,
     text,
     attachments: [],

@@ -371,6 +371,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["red green blue orange additions deletions changes counts palette colorblind"],
   },
   {
+    id: "chat-row-look",
+    title: "Chat backgrounds",
+    to: "/settings/appearance",
+    searchTerms: [
+      "aura animated background color lightning effects paintings pictures sidebar rows",
+    ],
+  },
+  {
     id: "chat-width",
     title: "Chat width",
     to: "/settings/appearance",
@@ -534,6 +542,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: "Show chats as boxes",
     to: "/settings/chats",
     searchTerms: ["boxes board grid layout list sidebar painted session needs you"],
+  },
+  {
+    id: "chat-row-details",
+    title: "Row details",
+    to: "/settings/chats",
+    searchTerms: [
+      "sidebar chat row details customize show hide picture mascot branch worktree computer machine cloud pull request lines changed diff terminals cpu gpu agent icon provider waiting monitors",
+    ],
   },
   {
     id: "auto-settle-inactive-threads",
@@ -958,7 +974,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/tools",
     scope: "environment",
     searchTerms: [
-      "SSHCode tools MCP browser terminal global provider defaults enable disable reset inheritance overrides",
+      "SSHCode tools MCP servers import agents OAuth stdio HTTP browser terminal global provider defaults enable disable reset inheritance overrides",
     ],
   },
   {

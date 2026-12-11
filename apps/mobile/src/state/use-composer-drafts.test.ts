@@ -172,6 +172,7 @@ import {
   ComposerDraftPersistenceError,
   composerDraftsAtom,
   composerCloudDraftsAtom,
+  applySyncedDraftText,
   createNewTaskDraft,
   createComposerDraftContextHistory,
   setComposerDraftContext,
@@ -206,6 +207,7 @@ import {
   undoComposerDraftMerge,
   undoComposerDraftMergeState,
 } from "./use-composer-drafts";
+import { buildPendingNewTasks } from "./pending-new-tasks-model";
 import { retainComposerAttachmentFileForPreview } from "../lib/composerAttachmentPreviewRetention";
 
 const DRAFT: ComposerDraft = {
@@ -2073,6 +2075,32 @@ describe("mobile composer drafts", () => {
       "pending-task:message-1",
       DRAFT,
     ]);
+  });
+
+  it("lists an incoming Mac draft in its project and clears only that draft", () => {
+    const project = {
+      environmentId: EnvironmentId.make("environment-1"),
+      projectId: ProjectId.make("project-1"),
+      createdAt: "2026-12-11T21:00:00.000Z",
+    };
+    const local = createNewTaskDraft(project);
+    setComposerDraftText(local, "Duo");
+    const key = "new-task:mac-123456";
+    applySyncedDraftText(key, "Start here", project);
+    expect(findNewTaskDraftKeys(appAtomRegistry.get(composerDraftsAtom), project)).toEqual(
+      expect.arrayContaining([key, local]),
+    );
+    applySyncedDraftText(key, "wrong project", { ...project, projectId: ProjectId.make("other") });
+    expect(getComposerDraftSnapshot(key).text).toBe("Start here");
+    applySyncedDraftText(key, "", project);
+    // Keep the open composer bound, but hide its empty row in the actual home list.
+    expect(getComposerDraftSnapshot(key)).toMatchObject({ text: "", project });
+    const rows = buildPendingNewTasks({
+      queuedMessages: [],
+      drafts: appAtomRegistry.get(composerDraftsAtom),
+    });
+    expect(rows.map((row) => row.key)).toEqual(["draft-task:" + local]);
+    expect(getComposerDraftSnapshot(local).text).toBe("Duo");
   });
 
   it("keeps a freshly minted new-task draft bound until content arrives, then lists it per project", () => {

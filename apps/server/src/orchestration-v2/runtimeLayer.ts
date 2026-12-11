@@ -1,3 +1,4 @@
+import * as ThreadAppearance from "../assets/ThreadAppearance.ts";
 import * as ProviderCredentials from "../provider/ProviderCredentials.ts";
 import * as ChatVisitLog from "./ChatVisitLog.ts";
 import * as LiveProgress from "../liveProgress/LiveProgress.ts";
@@ -19,6 +20,7 @@ import * as OrchestrationCommandReceipts from "../persistence/OrchestrationComma
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
+import * as ComposerSync from "../drafts/ComposerSync.ts";
 import * as NotesService from "../notes/NotesService.ts";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import * as SharedSkills from "../sharedSkills/SharedSkills.ts";
@@ -426,6 +428,7 @@ export const layer = Layer.mergeAll(
   ThreadCommandExecutor.layer,
   layerMcpAppRequestsProvided,
   layerSideChatServiceProvided,
+  ComposerSync.layer,
   NotesService.layer,
   SharedSkills.layer,
   layerThreadManagementProvided,
@@ -454,6 +457,11 @@ const layerTerminalHandoffProvided = TerminalHandoffService.layer.pipe(
 );
 
 export const layerProduction = Layer.mergeAll(
+  ThreadAppearance.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(ProjectionStore.layer, ProjectStore.layer, layerThreadManagementProvided),
+    ),
+  ),
   TeamBoardRuntime.layer.pipe(
     Layer.provide(
       Layer.mergeAll(

@@ -43,6 +43,45 @@ describe("hostedPairing", () => {
     expect(url.hash).toBe("#token=pairing-token");
   });
 
+  it("round-trips the server key in the fragment, and older links have none", () => {
+    vi.stubEnv("VITE_HOSTED_APP_URL", "https://preview.t3.codes");
+    // A throwaway 32-byte value, not a real server key.
+    const serverKey = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+    const url = new URL(
+      buildHostedPairingUrl({
+        host: "https://backend.example.com",
+        token: "pairing-token",
+        serverKey,
+      }),
+    );
+
+    expect(url.search).not.toContain(serverKey);
+    expect(readHostedPairingRequest(url)?.serverKey).toBe(serverKey);
+    expect(
+      readHostedPairingRequest(
+        new URL("https://app.t3.codes/pair?host=backend.example.com#token=pairing-token"),
+      ),
+    ).not.toHaveProperty("serverKey");
+  });
+
+  it.each([
+    ["damaged", "#token=pairing-token&sk=AAAA", ""],
+    ["unusable (all zero)", `#token=pairing-token&sk=${"A".repeat(43)}`, ""],
+    [
+      "repeated",
+      "#token=pairing-token&sk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc&sk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "",
+    ],
+    ["in the query", "#token=pairing-token", "&sk=BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"],
+  ])("attack: a %s key marks the request so it never pairs without it", (_, hash, query) => {
+    const request = readHostedPairingRequest(
+      new URL(`https://app.t3.codes/pair?host=backend.example.com${query}${hash}`),
+    );
+    expect(request).toMatchObject({ token: "pairing-token", serverKeyDamaged: true });
+    expect(request).not.toHaveProperty("serverKey");
+  });
+
   it("builds hosted channel selection URLs through the configured router origin", () => {
     vi.stubEnv("VITE_HOSTED_APP_URL", "https://app.t3.codes");
 

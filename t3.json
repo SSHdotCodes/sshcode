@@ -2,6 +2,7 @@
   "$schema": "https://t3.codes/schema/t3.json",
   "iconPath": "assets/dev/blueprint-web-apple-touch-180.png",
   "worktreeSetupCache": {
+    "copyOnWrite": true,
     "inputs": [
       "**/package.json",
       "**/pnpm-lock.yaml",
@@ -15,6 +16,8 @@
       "**/*.tgz",
       "patches/**",
       "scripts/setup-worktree.ts",
+      "scripts/clone-worktree-deps.ts",
+      "scripts/clone-worktree-deps.c",
       "scripts/configure-worktree-hooks.ts"
     ]
   },

@@ -1,5 +1,5 @@
 import type { DesktopSshEnvironmentTarget, EnvironmentId } from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import { decodePairingServerKey, resolveRemotePairingTarget } from "@t3tools/shared/remote";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -9,6 +9,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as HttpClient from "effect/http/HttpClient";
 
 import { bootstrapRemoteBearerSession } from "../authorization/remote.ts";
+import { E2eClient } from "../e2e/client.ts";
 import { deriveWsBaseUrl, normalizeHttpBaseUrl } from "../environment/endpoint.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
@@ -26,6 +27,7 @@ import { mapRemoteEnvironmentError } from "./errors.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
+  ConnectionTransientError,
   SshConnectionTarget,
   type ConnectionAttemptError,
 } from "./model.ts";
@@ -40,6 +42,8 @@ export interface PairingConnectionInput {
   readonly pairingUrl?: string;
   readonly host?: string;
   readonly pairingCode?: string;
+  /** With `host` and `pairingCode`: the server key of the scanned link they came from. */
+  readonly serverKey?: string;
   /**
    * Set when adding a route to a saved machine: the pairing must reach this
    * environment, or nothing is saved.
@@ -110,6 +114,77 @@ function differentMachineError(label: string) {
   });
 }
 
+/**
+ * The server key a pairing link carries (`sk`), made by the server itself and shown on its own
+ * screen, so it reaches this device without passing through T3 Connect. Checked against what
+ * this device already holds for the environment before the one-time code is spent; returns the
+ * step that remembers it once the pairing succeeds. T3 Connect's encrypted socket then checks
+ * the server against it before it sends anything (`sessionModeConnection`).
+ *
+ * It never replaces a key this device holds: a different one stops the pairing, and removing
+ * the environment from this device is the way to accept a server whose identity was reset.
+ */
+const checkPairedServerKey = Effect.fn("clientRuntime.connection.onboarding.checkPairedServerKey")(
+  function* (serverKey: string | undefined, environmentId: EnvironmentId, label: string) {
+    if (serverKey === undefined) return Effect.void;
+    const service = yield* Effect.serviceOption(E2eClient);
+    const primitives = Option.isSome(service) ? service.value.platform.primitives : undefined;
+    // A client that cannot run the handshake has nothing to check the key with.
+    if (Option.isNone(service) || primitives === undefined) return Effect.void;
+    const platform = service.value.platform;
+    // Unusable keys too (a small-order point), so the code is not spent on a key that could
+    // never be remembered.
+    const key = yield* Effect.try({
+      try: () => decodePairingServerKey(serverKey),
+      catch: () =>
+        new ConnectionBlockedError({
+          reason: "configuration",
+          detail: `This pairing code's encryption key is damaged. Show a new code on ${label}.`,
+        }),
+    });
+    const unreadable = () =>
+      new ConnectionTransientError({
+        reason: "transport",
+        detail: "This device's encryption keys can't be read right now.",
+      });
+    const [remembered, pin] = yield* Effect.tryPromise({
+      try: () =>
+        Promise.all([
+          platform.trust.readServerKey(environmentId),
+          platform.trust.readPin(environmentId),
+        ]),
+      catch: unreadable,
+    });
+    const held = [remembered, pin?.publicKey].filter((known) => known !== undefined);
+    if (held.some((known) => !primitives.equal(known, key))) {
+      return yield* new ConnectionBlockedError({
+        reason: "configuration",
+        detail: `The code from ${label} names a different encryption key than this device remembers for it. If ${label} was reset on purpose, remove this computer from this device, then add it again.`,
+      });
+    }
+    if (remembered !== undefined) return Effect.void;
+    return Effect.tryPromise(() =>
+      platform.trust.rememberServerKey(environmentId, key, platform.enrolledAt()),
+    ).pipe(
+      // Never paired without it: T3 Connect's first connection would then trust whoever
+      // answers. The code is spent by now, so the way on is a new one.
+      Effect.tapError((error) =>
+        Effect.logWarning("Could not remember the server key from a pairing code.", {
+          environmentId,
+          error,
+        }),
+      ),
+      Effect.mapError(
+        () =>
+          new ConnectionBlockedError({
+            reason: "configuration",
+            detail: `This device couldn't save ${label}'s encryption key, so ${label} wasn't added. The pairing code is used up: show a new code on ${label} and try again.`,
+          }),
+      ),
+    );
+  },
+);
+
 export const preparePairingRegistration = Effect.fn(
   "clientRuntime.connection.onboarding.preparePairingRegistration",
 )(function* (input: PairingConnectionInput) {
@@ -130,11 +205,18 @@ export const preparePairingRegistration = Effect.fn(
   if (compatibilityError !== null && compatibilityError.serverUpdateRequired !== true) {
     return yield* compatibilityError;
   }
+  const rememberServerKey = yield* checkPairedServerKey(
+    target.serverKey,
+    descriptor.environmentId,
+    descriptor.label,
+  );
   const access = yield* bootstrapRemoteBearerSession({
     httpBaseUrl: target.httpBaseUrl,
     credential: target.credential,
     clientMetadata: presentation.metadata,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
+  // Only a code the server accepted vouches for the address the key was checked against.
+  yield* rememberServerKey;
   const connectionId = bearerConnectionId(descriptor.environmentId, target.httpBaseUrl);
 
   return new BearerConnectionRegistration({
@@ -162,7 +244,9 @@ const registerPairingConnection = Effect.fn(
   const registration = yield* preparePairingRegistration(input);
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
   // A platform-managed environment belongs to the host, so pairing leaves it alone.
-  const registered = yield* registry.register(registration, input.renewingEntry);
+  const registered = yield* registry
+    .register(registration, input.renewingEntry)
+    .pipe(Effect.catchTags({ RelayAdditionRefusedError: Effect.die }));
   if (!registered || input.renewingEntry) return registration.target.environmentId;
   // Registering keeps a previous entry's switched-off flag and unsupported
   // reason, which is right for label or URL edits. A pairing is an explicit
@@ -202,7 +286,10 @@ const updateBearerConnection = Effect.fn(
     entry: Option.fromUndefinedOr(entry),
     credential,
   });
-  yield* registry.register(registration);
+  // Not a T3 Connect registration, so rule K never refuses it.
+  yield* registry
+    .register(registration)
+    .pipe(Effect.catchTags({ RelayAdditionRefusedError: Effect.die }));
 });
 
 export const prepareBearerConnectionUpdate = Effect.fn(
@@ -303,7 +390,10 @@ const registerSshConnection = Effect.fn(
     return yield* differentMachineError(registration.target.label);
   }
   const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-  yield* registry.register(registration);
+  // Not a T3 Connect registration, so rule K never refuses it.
+  yield* registry
+    .register(registration)
+    .pipe(Effect.catchTags({ RelayAdditionRefusedError: Effect.die }));
   return registration.target.environmentId;
 });
 
@@ -314,6 +404,9 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+  // Captured here: the caller's context need not carry it, and without it a link's server key
+  // would go unchecked and unremembered.
+  const e2e = yield* Effect.serviceOption(E2eClient);
 
   return ConnectionOnboarding.of({
     registerPairing: (input) =>
@@ -321,6 +414,8 @@ export const make = Effect.gen(function* () {
         Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
         Effect.provideService(ClientCapabilities.ClientPresentation, presentation),
         Effect.provideService(HttpClient.HttpClient, httpClient),
+        (effect) =>
+          Option.isSome(e2e) ? Effect.provideService(effect, E2eClient, e2e.value) : effect,
       ),
     registerSsh: (input) =>
       registerSshConnection(input).pipe(

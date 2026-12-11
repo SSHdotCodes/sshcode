@@ -146,6 +146,7 @@ const THREAD_SHELL_KEYS = new Set([
   "latestVisibleMessage",
   "createdChatPreview",
   "currentStep",
+  "antigravityCommandQuietSince",
   "replyAttention",
   "replyPreview",
   "latestRequest",
@@ -339,6 +340,8 @@ function tryFastHydrateThreadShell(raw: unknown): OrchestrationV2ThreadShell | n
       raw.usageLimitResetAt !== null &&
       typeof raw.usageLimitResetAt !== "string") ||
     (raw.createdChatPreview !== undefined && typeof raw.createdChatPreview !== "string") ||
+    (raw.antigravityCommandQuietSince !== undefined &&
+      typeof raw.antigravityCommandQuietSince !== "string") ||
     (raw.replyAttention !== undefined &&
       raw.replyAttention !== null &&
       (typeof raw.replyAttention !== "string" || !REPLY_ATTENTIONS.has(raw.replyAttention))) ||

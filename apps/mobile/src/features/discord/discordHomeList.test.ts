@@ -16,7 +16,6 @@ const row: ThreadListV2ListItem = {
   snoozeWakeLabelText: undefined,
   face: undefined,
   hasQueuedMessages: false,
-  showTrailingDivider: false,
   canMoveUp: false,
   canMoveDown: false,
 };

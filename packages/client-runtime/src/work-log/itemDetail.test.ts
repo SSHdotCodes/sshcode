@@ -141,6 +141,16 @@ describe("tool text output formatting", () => {
     output: { content: [{ type: "text", text }] },
   });
 
+  it("displays Codex dynamic tool text blocks as plain output", () => {
+    const item = {
+      ...screenshot,
+      toolName: "Read",
+      input: { file_path: "notes.txt" },
+      output: [{ type: "inputText", text: "draft\n  ready" }],
+    };
+    expect(turnItemOutputText(item)).toBe("draft\n  ready");
+  });
+
   it.each([
     '{"id":1234567890123456789,"name":"x"}',
     '{"id":1}\n{"id":-9007199254740993}',

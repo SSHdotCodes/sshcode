@@ -994,9 +994,33 @@ describe("CursorAdapterV2", () => {
       endpoint: "http://127.0.0.1:43123/mcp",
       authorizationHeader: "Bearer secret-cursor-mcp-token",
       browserToolsAvailable: true,
+      tools: {
+        servers: [
+          {
+            name: "reports",
+            transport: {
+              type: "http" as const,
+              url: "https://reports.invalid/mcp",
+              headers: [],
+              oauth: {
+                clientId: "public-client",
+                clientSecret: { value: "fixture-secret", sensitive: true },
+              },
+            },
+          },
+        ],
+        disabledSkills: [],
+        fingerprint: "fixture",
+      },
     };
 
     assert.deepEqual(cursorMcpServers(mcpSession), {
+      reports: {
+        type: "http",
+        url: "https://reports.invalid/mcp",
+        headers: {},
+        auth: { CLIENT_ID: "public-client", CLIENT_SECRET: "fixture-secret" },
+      },
       "t3-code": {
         type: "http",
         url: "http://127.0.0.1:43123/mcp",

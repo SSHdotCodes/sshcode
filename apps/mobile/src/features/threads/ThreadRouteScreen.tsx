@@ -8,6 +8,7 @@ import {
   pendingThreadSearchJumpAtom,
   searchJumpTarget,
 } from "@t3tools/client-runtime/state/thread-search";
+import { besideDraftAtom } from "./beside-draft";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   matchesTimelineJump,
@@ -502,6 +503,23 @@ function ThreadRouteContent(
   );
 
   const composer = useThreadComposerState({ subscribeToDraft: false });
+  useFocusEffect(
+    useCallback(() => {
+      if (
+        !layout.usesSplitView ||
+        !canOperateThread ||
+        !currentMediaThreadKey ||
+        composer.composerDraftKey !== currentMediaThreadKey
+      )
+        return;
+      const owner = { key: currentMediaThreadKey };
+      appAtomRegistry.set(besideDraftAtom, owner);
+      return () => {
+        if (appAtomRegistry.get(besideDraftAtom) === owner)
+          appAtomRegistry.set(besideDraftAtom, null);
+      };
+    }, [layout.usesSplitView, canOperateThread, currentMediaThreadKey, composer.composerDraftKey]),
+  );
   const switchPendingAccount = useAtomCommand(threadEnvironment.updateMetadata);
   const pendingAccountMove = selectedThreadDetail?.thread.pendingAccountMove;
   const selectedThreadGitTarget = useMemo(

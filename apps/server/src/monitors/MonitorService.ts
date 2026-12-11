@@ -1519,6 +1519,10 @@ const make = Effect.gen(function* () {
       yield* publishRoster();
       yield* notifySettled(threadId);
     }).pipe(Effect.uninterruptible);
+  // A volume or shell can be briefly unavailable after boot. Only retry
+  // pre-launch failures of explicitly restartable watchers. Each pass checks
+  // access, cancellation, the original deadline and ownership again.
+  const relaunchFailures = new WeakMap<object, number>();
   const recoveryRetries = new Set<string>();
   const recover: MonitorService["Service"]["recover"] = (access) =>
     Effect.gen(function* () {
@@ -1594,15 +1598,21 @@ const make = Effect.gen(function* () {
               requestNamespace: "restart",
               resume: saved,
             }).pipe(
-              Effect.as(true),
-              Effect.catch((error) =>
-                Effect.logWarning("Could not relaunch a monitor after restart", {
+              Effect.as("started" as const),
+              Effect.catch((error) => {
+                const attempts = (relaunchFailures.get(saved) ?? 0) + 1;
+                relaunchFailures.set(saved, attempts);
+                const retry =
+                  (error.reason === "spawn" || error.reason === "limit") && attempts < 4;
+                return Effect.logWarning("Could not relaunch a monitor after restart", {
                   monitorId: saved.monitorId,
+                  attempts,
+                  retry,
                   reason: error.reason,
-                }).pipe(Effect.as(false)),
-              ),
+                }).pipe(Effect.as(retry ? ("retry" as const) : ("failed" as const)));
+              }),
             );
-            if (relaunched) return;
+            if (relaunched !== "failed") return;
           }
           const summary = expired
             ? "ended: the server restarted, and its time limit passed while it was down"

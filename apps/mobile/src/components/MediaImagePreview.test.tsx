@@ -12,7 +12,10 @@ vi.mock("../state/mediaActions", () => ({
   }),
 }));
 vi.mock("react-native-safe-area-context", () => ({
-  useSafeAreaInsets: () => ({ top: 0, bottom: 0 }),
+  useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 84 }),
+  SafeAreaView: ({ children, edges }: { children: ReactNode; edges: string[] }) => (
+    <div data-safe-edges={edges.join(",")}>{children}</div>
+  ),
 }));
 vi.mock("./AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("./AppText", () => ({
@@ -125,6 +128,8 @@ it.each([false, true])(
           />,
         ),
       );
+      expect(button("Close image").closest('[data-safe-edges="left,right"]')).toBeTruthy();
+      expect(button("Markup").closest('[data-safe-edges="left,right"]')).toBeTruthy();
       act(() => button("Next image").click());
       act(() => button("Markup").click());
       act(() => button("Cancel markup").click());

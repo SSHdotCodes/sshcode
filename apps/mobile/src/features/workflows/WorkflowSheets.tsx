@@ -14,6 +14,7 @@ import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ControlPill, ControlPillMenu } from "../../components/ControlPill";
 import { buildModelOptions, groupByProvider } from "../../lib/modelOptions";
 import { useEnvironmentServerConfig } from "../../state/entities";
+import { NativeSheetContent } from "../../native/NativeSheetContent";
 import { ModelRow } from "../threads/ThreadSettingsRows";
 
 export function WorkflowButton({
@@ -68,20 +69,23 @@ export function WorkflowSheet({
       onRequestClose={onClose}
     >
       <View className="flex-1 bg-sheet-solid pt-4">
-        <View className="flex-row items-center justify-between px-5 pb-3">
-          <Text accessibilityRole="header" className="text-lg font-t3-semibold">
-            {title}
-          </Text>
-          <WorkflowButton title="Close" onPress={onClose} />
-        </View>
-        <ScrollView
-          keyboardShouldPersistTaps="handled"
-          automaticallyAdjustKeyboardInsets
-          contentContainerClassName="gap-4 p-5 pb-12"
-        >
-          {children}
-          {footer}
-        </ScrollView>
+        {/* A full-width sheet on the folded Duo reaches under the status capsule: keep its controls and text clear of it. */}
+        <NativeSheetContent>
+          <View className="flex-row items-center justify-between px-5 pb-3">
+            <Text accessibilityRole="header" className="text-lg font-t3-semibold">
+              {title}
+            </Text>
+            <WorkflowButton title="Close" onPress={onClose} />
+          </View>
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            automaticallyAdjustKeyboardInsets
+            contentContainerClassName="gap-4 p-5 pb-12"
+          >
+            {children}
+            {footer}
+          </ScrollView>
+        </NativeSheetContent>
       </View>
     </Modal>
   );

@@ -940,13 +940,15 @@ export function toFeedActivity(
       : null;
   const getFullDetail = memoizeValue(() =>
     readPaths
-      ? readPaths.join("\n") || null
+      ? readPaths.length === 1 && item.type === "dynamic_tool" && item.outputOmitted === true
+        ? null
+        : readPaths.join("\n") || null
       : item.type === "notification"
         ? item.detail?.trim() || null
         : formatItemFullDetail(row, item),
   );
   const getCopyText = memoizeValue(() =>
-    [summary, detail, getFullDetail()]
+    [summary, detail, readPaths?.join("\n") ?? getFullDetail()]
       .filter(
         (value, index, values): value is string =>
           Boolean(value) && values.indexOf(value) === index,
@@ -965,7 +967,7 @@ export function toFeedActivity(
       (readPaths
         ? readPaths.length > 0 || turnItemNeedsDetailFetch(item)
         : turnItemHasDetail(item) || workEntry.questionAnswer !== undefined),
-    // Read rows show their paths, then the fetched file contents.
+    // A single-file read already names its path in the heading.
     fetchesDetail: turnItemNeedsDetailFetch(item),
     getFullDetail,
     getCopyText,

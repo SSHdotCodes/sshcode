@@ -17,6 +17,7 @@ import {
 
 export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
+export const T3_PI_USER_MCP_ENV = "SSHC_APP_SESSION_MCP_FILE";
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
@@ -265,6 +266,27 @@ function createMcpClient(endpoint: string, token: string) {
 }
 
 export default async function t3McpExtension(pi: ExtensionAPI) {
+  // Remove the transport envelope from child process environments. Retain it on this
+  // Pi process so reloading extensions can register the same session configuration.
+  const envName = ${JSON.stringify(T3_PI_USER_MCP_ENV)};
+  const cache = Symbol.for("sshcode.sessionMcpServers");
+  const path = process.env[envName];
+  delete process.env[envName];
+  if (path) {
+    try {
+      Reflect.set(process, cache, JSON.parse(await NodeFSP.readFile(path, "utf8")));
+    } catch {
+      throw new Error("Could not read SSHCode's session MCP configuration.");
+    } finally {
+      await NodeFSP.unlink(path);
+    }
+  }
+  if (typeof pi.registerMcpServer === "function") {
+    const servers = Reflect.get(process, cache) as Record<string, Parameters<typeof pi.registerMcpServer>[1]> | undefined;
+    for (const [name, server] of Object.entries(servers ?? {})) {
+      if (name !== "t3-code" && name !== "t3-code-direct") pi.registerMcpServer(name, server);
+    }
+  }
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {

@@ -286,10 +286,10 @@ export const runLinkSocketSession = (
 
       const closeLocal = (code = 1000, reason = ""): Effect.Effect<void> =>
         Effect.gen(function* () {
+          pendingFrames.length = 0;
           if (closed) return;
           closed = true;
           closeResult = { closeCode: code, closeReason: reason };
-          pendingFrames.length = 0;
           notifyDrained();
           yield* Deferred.succeed(closedDeferred, closeResult);
           Queue.offerUnsafe(wakeup, undefined);
@@ -414,7 +414,6 @@ export const runLinkSocketSession = (
         if (closed) return;
         closed = true;
         closeResult = { closeCode: code, closeReason: reason };
-        pendingFrames.length = 0;
         notifyDrained();
         Deferred.doneUnsafe(closedDeferred, Exit.succeed(closeResult));
         Queue.offerUnsafe(wakeup, undefined);
@@ -496,13 +495,13 @@ export const runLinkSocketSession = (
       };
 
       const processLoop = Effect.gen(function* () {
-        while (!isClosed()) {
+        while (true) {
           while (pendingFrames.length === 0 && !isClosed()) {
             yield* Queue.take(wakeup);
           }
-          if (isClosed() || options.registry.get(options.linkId)?.id !== id) break;
+          if (options.registry.get(options.linkId)?.id !== id) break;
           const item = pendingFrames.shift();
-          if (!item) continue;
+          if (!item) break;
           if (inboundPaused && pendingFrames.length < inboundCap) {
             inboundPaused = false;
             notifyDrained();
@@ -530,6 +529,9 @@ export const runLinkSocketSession = (
 
           // 3. L2 frame validator.
           const verdict = decodeLinkFrame(item.data);
+          // A peer can close immediately after sending unlink. Honor that terminal frame
+          // from the bounded queue, with the same validation and role/state policy.
+          if (isClosed() && (verdict.kind !== "frame" || verdict.frame.t !== "unlink")) continue;
           if (verdict.kind === "ignored") {
             // Unknown frame type: ignored, never counts as malformed, still counted for rate/size.
             continue;
@@ -793,7 +795,6 @@ export const runLinkSocketSession = (
               break;
             }
           }
-          if (closed) break;
         }
       });
 

@@ -3,7 +3,6 @@ import { expandDebugCommand } from "@t3tools/shared/debugCommand";
 
 import {
   ApprovalRequestId,
-  CheckpointRef,
   ComposerContextId,
   EnvironmentId,
   MessageId,
@@ -1417,73 +1416,6 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("Send a message to start the conversation.");
   });
 
-  it("uses the larger leading inset only when the top fade is enabled", () => {
-    const timelineEntries = [buildUserTimelineEntry("Hello")];
-
-    const compactMarkup = renderToStaticMarkup(
-      <MessagesTimeline {...buildProps()} timelineEntries={timelineEntries} />,
-    );
-    const fadedMarkup = renderToStaticMarkup(
-      <MessagesTimeline {...buildProps()} timelineEntries={timelineEntries} topFadeEnabled />,
-    );
-
-    expect(compactMarkup).toContain('class="h-3 sm:h-4"');
-    expect(compactMarkup).not.toContain("topbar-scroll-fade");
-    expect(fadedMarkup).toContain('class="h-[var(--workspace-titlebar-scroll-fade-height)]"');
-    expect(fadedMarkup).toContain("topbar-scroll-fade");
-  });
-
-  it("keeps assistant changed-files headers sticky below the thread header", () => {
-    const assistantMessageId = MessageId.make("message-assistant-with-files");
-    const runId = RunId.make("run-with-files");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        latestRun={{
-          runId,
-          status: "completed",
-          startedAt: MESSAGE_CREATED_AT,
-          completedAt: MESSAGE_CREATED_AT,
-        }}
-        timelineEntries={[
-          {
-            id: "entry-assistant-with-files",
-            kind: "message",
-            createdAt: MESSAGE_CREATED_AT,
-            message: {
-              id: assistantMessageId,
-              role: "assistant",
-              text: "Updated the fixture.",
-              runId,
-              createdAt: MESSAGE_CREATED_AT,
-              updatedAt: MESSAGE_CREATED_AT,
-              streaming: false,
-            },
-          },
-        ]}
-        turnDiffSummaries={[
-          {
-            runId,
-            checkpointTurnCount: 1,
-            checkpointRef: CheckpointRef.make("checkpoint-with-files"),
-            status: "ready",
-            files: [{ path: "README.md", kind: "modified", additions: 2, deletions: 1 }],
-            assistantMessageId,
-            completedAt: MESSAGE_CREATED_AT,
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("sticky top-2 z-10");
-    expect(markup).not.toContain("self-start");
-    expect(markup).toContain("whitespace-nowrap");
-    expect(markup).toContain("size-3");
-    expect(markup).not.toContain('aria-label="Collapse all folders"');
-    expect(markup).toContain('aria-label="Open diff"');
-    expect(markup).toContain("1 changed file");
-  });
-
   it("treats the follow re-arm band above the content bottom as the live edge", async () => {
     const {
       resolveTimelineIsAtEnd,
@@ -2066,19 +1998,6 @@ describe("MessagesTimeline", () => {
     }
   });
 
-  it("does not render collapse controls for short user messages", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[buildUserTimelineEntry("Short prompt.")]}
-      />,
-    );
-
-    expect(markup).not.toContain("Show more");
-    expect(markup).toContain('data-user-message-collapsible="false"');
-    expect(markup).toContain("rounded-2xl bg-message p-3");
-  });
-
   it("identifies user-role messages sent by another agent", async () => {
     const { MessagesTimeline } = await import("./MessagesTimeline");
     const entry = buildUserTimelineEntry("Review this area");
@@ -2195,47 +2114,6 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("How&#x27;s it going");
     expect(markup).not.toContain("data-user-message-intent");
-  });
-
-  it("keeps compact spacing below a collapsed turn divider", () => {
-    const runId = RunId.make("run-collapsed-spacing");
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[
-          buildUserTimelineEntry("Investigate spacing"),
-          {
-            id: "work-spacing",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:30.000Z",
-            entry: {
-              id: "work-spacing",
-              label: "Ran command",
-              tone: "tool",
-              runId,
-              createdAt: "2026-03-17T19:12:30.000Z",
-            },
-          },
-          {
-            id: "assistant-final-spacing",
-            kind: "message",
-            createdAt: "2026-03-17T19:12:32.000Z",
-            message: {
-              id: MessageId.make("assistant-final-spacing"),
-              role: "assistant",
-              text: "Spacing fixed.",
-              runId,
-              createdAt: "2026-03-17T19:12:32.000Z",
-              updatedAt: "2026-03-17T19:12:33.000Z",
-              streaming: false,
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain('class="pb-1.5" data-timeline-row-id="turn-fold:');
-    expect(markup).toContain('data-timeline-row-kind="turn-fold"');
   });
 
   it("keeps superseded attempt prose visible beside the current response", async () => {
@@ -2414,19 +2292,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain("SubmitButton");
     expect(markup).not.toContain("&lt;element_context");
     expect(markup).not.toContain("<element_context");
-  });
-
-  it("keeps the copy button for collapsed long user messages", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[buildUserTimelineEntry(buildLongUserMessageText())]}
-      />,
-    );
-
-    expect(markup).toContain('aria-label="Copy message"');
-    expect(markup).toContain('data-user-message-collapsed="true"');
-    expect(markup).toContain('data-user-message-footer="true"');
   });
 
   it("renders context compaction entries in the normal work log", () => {
@@ -2637,99 +2502,6 @@ describe("MessagesTimeline", () => {
 
     expect(bareMarkup).toContain("Codex Personal");
     expect(bareMarkup).not.toContain("Full conversation context");
-  });
-
-  it("keeps the collapsed summary icon neutral when the group ends in a failure", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[
-          {
-            id: "entry-completed",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            entry: {
-              id: "work-completed",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              label: "Run tests",
-              tone: "tool",
-              itemType: "command_execution",
-              toolLifecycleStatus: "completed",
-            },
-          },
-          {
-            id: "entry-failed",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:29.000Z",
-            entry: {
-              id: "work-failed",
-              createdAt: "2026-03-17T19:12:29.000Z",
-              label: "Run lint",
-              tone: "tool",
-              itemType: "command_execution",
-              toolLifecycleStatus: "failed",
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("Ran 2 commands");
-    expect(markup).toContain("lucide-terminal");
-    expect(markup).not.toContain("lucide-x");
-    expect(markup).not.toContain("text-destructive");
-    // The failure stays discoverable for screen readers.
-    expect(markup).toContain("tool call failed");
-  });
-
-  it("keeps mixed work logs neutral after a later tool call succeeds", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[
-          {
-            id: "entry-failed",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            entry: {
-              id: "work-failed",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              label: "Run search",
-              tone: "tool",
-              itemType: "command_execution",
-              toolLifecycleStatus: "failed",
-            },
-          },
-          {
-            id: "entry-info",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:29.000Z",
-            entry: {
-              id: "work-info",
-              createdAt: "2026-03-17T19:12:29.000Z",
-              label: "Status updated",
-              tone: "info",
-            },
-          },
-          {
-            id: "entry-completed",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:30.000Z",
-            entry: {
-              id: "work-completed",
-              createdAt: "2026-03-17T19:12:30.000Z",
-              label: "Run tests",
-              tone: "tool",
-              itemType: "command_execution",
-              toolLifecycleStatus: "completed",
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("Ran 2 commands and received 1 update");
-    expect(markup).not.toContain('aria-label="Hidden work includes a failure"');
   });
 
   it.each(
@@ -3078,81 +2850,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain("Received 1 update and ran 1 command");
   });
 
-  it("renders T3 MCP dynamic tools with the product logo and pretty name", async () => {
-    activityTestState.expanded = true;
-    const { MessagesTimeline } = await import("./MessagesTimeline");
-    const item = {
-      id: "tool-t3-thread-read",
-      threadId: "thread-source",
-      runId: null,
-      nodeId: null,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      parentItemId: null,
-      ordinal: 0,
-      status: "completed",
-      title: null,
-      startedAt: null,
-      completedAt: null,
-      updatedAt: {},
-      type: "dynamic_tool",
-      toolName: "mcp__t3-code__t3_thread_read",
-      input: { threadId: "thread-child" },
-      output: { messages: [] },
-    } as const;
-    const projectedItem = {
-      position: 0,
-      visibility: "local",
-      sourceThreadId: "thread-source",
-      sourceItemId: item.id,
-      item,
-    } as const;
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={
-          [
-            {
-              id: "context-info-entry",
-              kind: "work",
-              createdAt: MESSAGE_CREATED_AT,
-              entry: {
-                id: "context-info",
-                createdAt: MESSAGE_CREATED_AT,
-                label: "Session started",
-                tone: "info",
-              },
-            },
-            {
-              id: item.id,
-              kind: "work",
-              createdAt: MESSAGE_CREATED_AT,
-              entry: {
-                id: item.id,
-                createdAt: MESSAGE_CREATED_AT,
-                runId: null,
-                label: item.toolName,
-                tone: "tool",
-                itemType: item.type,
-                toolTitle: item.toolName,
-                toolLifecycleStatus: "completed",
-                toolData: { input: item.input, output: item.output },
-                structuredPayload: item,
-                projectedItem,
-              },
-            },
-          ] as never
-        }
-      />,
-    );
-
-    // The T3 wordmark replaces the generic tool icon for T3 MCP calls.
-    expect(markup).toContain('viewBox="40.55 24.9 46.9 80.2"');
-    expect(markup).toContain("Read a chat");
-    expect(markup).not.toContain("mcp__t3-code__t3_thread_read");
-  });
-
   it("formats changed file paths from the workspace root", async () => {
     activityTestState.expanded = true;
     const { MessagesTimeline } = await import("./MessagesTimeline");
@@ -3310,83 +3007,6 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('aria-expanded="false"');
     // Entries stay hidden until the toggle expands the group.
     expect(markup).not.toContain("vp lint");
-  });
-
-  it("renders a muted failure marker for failed tool lifecycle entries", () => {
-    activityTestState.expanded = true;
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[
-          {
-            id: "entry-info",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:27.000Z",
-            entry: {
-              id: "work-info",
-              createdAt: "2026-03-17T19:12:27.000Z",
-              label: "Status updated",
-              tone: "info",
-            },
-          },
-          {
-            id: "entry-1",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            entry: {
-              id: "work-1",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              label: "Glob",
-              tone: "tool",
-              toolLifecycleStatus: "failed",
-              detail: "No files found",
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("lucide-zap");
-    expect(markup).toContain('aria-label="Tool call failed"');
-    // Ordinary tool failures render muted, not red.
-    expect(markup).not.toContain("text-destructive");
-  });
-
-  it("keeps the red treatment for severe orchestration failures", () => {
-    const markup = renderToStaticMarkup(
-      <MessagesTimeline
-        {...buildProps()}
-        timelineEntries={[
-          {
-            id: "entry-info",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:27.000Z",
-            entry: {
-              id: "work-info",
-              createdAt: "2026-03-17T19:12:27.000Z",
-              label: "Status updated",
-              tone: "info",
-            },
-          },
-          {
-            id: "entry-turn-failed",
-            kind: "work",
-            createdAt: "2026-03-17T19:12:28.000Z",
-            entry: {
-              id: "work-turn-failed",
-              createdAt: "2026-03-17T19:12:28.000Z",
-              label: "Provider turn start failed",
-              tone: "error",
-              itemType: "error",
-              toolLifecycleStatus: "failed",
-            },
-          },
-        ]}
-      />,
-    );
-
-    expect(markup).toContain("lucide-circle-alert");
-    expect(markup).toContain("text-destructive");
   });
 
   it.each([

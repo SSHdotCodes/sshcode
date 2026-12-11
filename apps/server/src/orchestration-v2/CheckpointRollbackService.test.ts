@@ -3,6 +3,7 @@ import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CheckpointScopeId,
+  NodeId,
   type OrchestrationV2ThreadProjection,
   ProjectId,
   ProviderInstanceId,
@@ -585,6 +586,9 @@ it.effect.each([
     checkpointStatus = "ready",
     interruptedRun = false,
   }) => {
+    const discardedRoots = (targetOrdinal === 0 ? [1, 2] : [2]).map((ordinal) =>
+      NodeId.make(`root-${ordinal}`),
+    );
     const restoresFiles = checkpointStatus === "ready" && restoreFiles !== false;
     const request = {
       threadId: ThreadId.make("rewind-files"),
@@ -646,7 +650,7 @@ it.effect.each([
           status: "completed",
         })),
       ],
-      nodes: [],
+      nodes: [1, 2, 3].map((ordinal) => ({ id: `root-${ordinal}` })),
       attempts: [1, 2, 3].map((ordinal) => ({ id: `attempt-${ordinal}`, runId: `run-${ordinal}` })),
       checkpoints: [
         {
@@ -666,7 +670,7 @@ it.effect.each([
             : ordinal === 2 && interruptedRun
               ? "interrupted"
               : "completed",
-        rootNodeId: null,
+        rootNodeId: `root-${ordinal}`,
         activeAttemptId: `attempt-${ordinal}`,
       })),
     } as unknown as OrchestrationV2ThreadProjection;
@@ -692,6 +696,14 @@ it.effect.each([
                       event.type === "run.updated" && event.payload.status === "rolled_back",
                   ),
                 );
+                assert.deepEqual(
+                  events.flatMap((event) =>
+                    event.type === "node.updated" && event.payload.status === "rolled_back"
+                      ? [event.nodeId]
+                      : [],
+                  ),
+                  discardedRoots,
+                );
                 const updated = events.find((event) => event.type === "provider-thread.updated");
                 assert.isNull(updated?.payload.contextUsage);
                 calls.push("projection");
@@ -700,7 +712,15 @@ it.effect.each([
           }),
           IdAllocator.layer,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThreadRecords: () => Effect.succeed(projection),
+            getThreadRecords: (_threadId, fields, filter) => {
+              if (!fields.some((field) => field === "nodes")) return Effect.succeed(projection);
+              // Large threads cannot afford a full history read to rewind a single turn.
+              assert.sameMembers([...(filter?.nodeIds ?? [])], discardedRoots);
+              return Effect.succeed({
+                ...projection,
+                nodes: projection.nodes.filter((node) => filter?.nodeIds?.includes(node.id)),
+              });
+            },
             getThreadProviderContext: () => Effect.succeed({ providerSessions: [] } as never),
             getCheckpointContext: () =>
               Effect.succeed({

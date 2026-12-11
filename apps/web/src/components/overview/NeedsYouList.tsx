@@ -55,7 +55,7 @@ import { Button } from "../ui/button";
 type EnvironmentSources = Pick<
   NeedsYouEnvironment,
   "items" | "scheduledTasks" | "outsideAgentSignIns"
->;
+> & { readonly ready: boolean };
 
 const NO_TASKS: ReadonlyArray<ScheduledTask> = [];
 const NO_SIGN_INS: ReadonlyArray<OutsideAgentSignIn> = [];
@@ -98,13 +98,15 @@ function NeedsYouSource(props: {
   const { pending } = useOutsideAgents(environmentId);
   // A server that predates the list fails the request; the rest still shows.
   const items: ReadonlyArray<NeedsYouItem> | null = query.data?.items ?? null;
+  const ready = query.isSuccess || query.error !== null;
   useEffect(() => {
     onChange(environmentId, {
       items,
+      ready,
       scheduledTasks,
       outsideAgentSignIns: pending.length === 0 ? NO_SIGN_INS : pending,
     });
-  }, [environmentId, items, onChange, pending, scheduledTasks]);
+  }, [environmentId, items, onChange, pending, ready, scheduledTasks]);
   return null;
 }
 
@@ -123,8 +125,8 @@ function actionFailure(
  * connected machine, with the buttons that resolve each one in place.
  */
 export function NeedsYouList(props: {
-  /** Tells the page whether the list is empty, which decides the ask box's suggestions. */
-  readonly onCountChange?: (count: number) => void;
+  readonly onRowsChange: (rows: ReadonlyArray<NeedsYouRow>, ready: boolean) => void;
+  readonly stuckRows: ReadonlyArray<React.ReactNode>;
 }) {
   const environmentIds = useConnectedEnvironmentIds();
   const shells = useThreadShells();
@@ -139,6 +141,7 @@ export function NeedsYouList(props: {
       const previous = current.get(environmentId);
       if (
         previous?.items === next.items &&
+        previous.ready === next.ready &&
         previous.scheduledTasks === next.scheduledTasks &&
         previous.outsideAgentSignIns === next.outsideAgentSignIns
       )
@@ -185,8 +188,9 @@ export function NeedsYouList(props: {
   );
   const rows = useMemo(() => withoutResolved(allRows, resolved), [allRows, resolved]);
 
-  const { onCountChange } = props;
-  useEffect(() => onCountChange?.(rows.length), [onCountChange, rows.length]);
+  const { onRowsChange } = props;
+  const ready = environmentIds.every((id) => sources.get(id)?.ready === true);
+  useEffect(() => onRowsChange(rows, ready), [onRowsChange, ready, rows]);
 
   const entriesByEnvironment = useMemo(() => {
     const map = new Map<EnvironmentId, ReadonlyMap<string, ProviderInstanceEntry>>();
@@ -329,7 +333,8 @@ export function NeedsYouList(props: {
   return (
     <section
       aria-labelledby="needs-you-heading"
-      className="@container/needs-you flex flex-col gap-3"
+      data-overview-section="needs"
+      className="scroll-mt-4 @container/needs-you flex flex-col gap-3 empty:hidden"
     >
       {environmentIds.map((environmentId) => (
         <NeedsYouSource
@@ -339,15 +344,16 @@ export function NeedsYouList(props: {
           onChange={onSourceChange}
         />
       ))}
-      {rows.length === 0 ? (
-        <p id="needs-you-heading" className="py-2 text-center text-sm text-muted-foreground">
-          Nothing needs you.
-        </p>
-      ) : (
+      {rows.length + props.stuckRows.length > 0 ? (
         <>
-          <h2 id="needs-you-heading" className="flex items-baseline gap-2 text-sm font-medium">
+          <h2
+            id="needs-you-heading"
+            className="flex items-baseline justify-between text-sm font-medium"
+          >
             Needs you
-            <span className="tabular-nums text-muted-foreground">{rows.length}</span>
+            <span className="tabular-nums text-muted-foreground">
+              {rows.length + props.stuckRows.length}
+            </span>
           </h2>
           <ul className="divide-y divide-border/60 overflow-hidden rounded-xl border border-border/60 bg-card/60 dark:bg-card">
             {rows.map((row) => (
@@ -367,9 +373,10 @@ export function NeedsYouList(props: {
                 onAction={act}
               />
             ))}
+            {props.stuckRows}
           </ul>
         </>
-      )}
+      ) : null}
       {reviewing !== null && reviewingSignIns.length > 0 ? (
         <OutsideAgentReview environmentId={reviewing} onDone={() => setReviewing(null)} />
       ) : null}

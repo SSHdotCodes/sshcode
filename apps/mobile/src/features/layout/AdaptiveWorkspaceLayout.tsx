@@ -419,6 +419,22 @@ export function AdaptiveWorkspaceLayout(props: {
     });
   }, [navigation]);
 
+  // The wide sidebar renders inside its own navigation tree, so its shortcuts open screens here.
+  const handleOpenOverview = useCallback(() => navigation.navigate("Overview"), [navigation]);
+  const handleOpenWorkflows = useCallback(() => navigation.navigate("Workflows"), [navigation]);
+  const handleOpenUsage = useCallback(() => {
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsUsage", initial: false },
+    });
+  }, [navigation]);
+  const handleOpenStatusSettings = useCallback(() => {
+    navigation.navigate("SettingsSheet", {
+      screen: "SettingsContent",
+      params: { screen: "SettingsStatusAccessory", initial: false },
+    });
+  }, [navigation]);
+
   const handleStartNewTask = useCallback(() => {
     navigation.navigate("NewTaskSheet", { screen: "NewTask" });
   }, [navigation]);
@@ -708,6 +724,10 @@ export function AdaptiveWorkspaceLayout(props: {
                       selectedThreadKey={selectedThreadKey}
                       onOpenSettings={handleOpenSettings}
                       onOpenEnvironmentSettings={handleOpenEnvironmentSettings}
+                      onOpenOverview={handleOpenOverview}
+                      onOpenWorkflows={handleOpenWorkflows}
+                      onOpenUsage={handleOpenUsage}
+                      onOpenStatusSettings={handleOpenStatusSettings}
                       onNewThreadInProject={handleNewThreadInProject}
                       onNewThreadOnBranch={handleNewThreadOnBranch}
                       onSelectThread={handleSelectThread}

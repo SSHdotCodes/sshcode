@@ -51,4 +51,22 @@ describe("createThreadProjectionCache", () => {
     cache("t", { rows: next });
     expect(reads).toBe(1);
   });
+
+  it("evicts idle threads past the idle TTL while keeping recently accessed threads warm", () => {
+    let clock = 1_000;
+    const derive = vi.fn((input: { value: number }) => ({ value: input.value }));
+    const cache = createThreadProjectionCache(derive, 8, {
+      idleTtlMs: 5 * 60_000,
+      now: () => clock,
+    });
+    const stale = cache("stale", { value: 1 });
+    clock += 4 * 60_000;
+    const recent = cache("recent", { value: 2 });
+    clock += 2 * 60_000;
+    // Active thread access at t=6m+1s evicts "stale" (age 6m > 5m) but keeps "recent" (age 2m).
+    cache("active", { value: 3 });
+    expect(cache("recent", { value: 2 })).toBe(recent);
+    expect(cache("stale", { value: 1 })).not.toBe(stale);
+    expect(derive).toHaveBeenCalledTimes(4);
+  });
 });

@@ -7,6 +7,13 @@ import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 export const MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES = 8;
 export const MAX_LAUNCH_HINT_BOOTSTRAP_FRAME_BYTES = 64 * 1024;
 
+/**
+ * Marks a hint this build wrote. The native side opens an unmarked hint that uses a relay-minted
+ * token (`remoteDpopTokens`) never: older builds wrote those for T3 Connect sockets, which now
+ * connect encrypted only. Change it only together with `T3EarlySocket.hintFormat` in Swift.
+ */
+export const LAUNCH_HINT_FORMAT = "sshcode-early-socket/2";
+
 const utf8Encoder = new TextEncoder();
 
 /**
@@ -14,6 +21,14 @@ const utf8Encoder = new TextEncoder();
  * secret: `credential` names the connection catalog entry in the Keychain that holds the token.
  */
 export interface LaunchHint {
+  readonly format: typeof LAUNCH_HINT_FORMAT;
+  /**
+   * `relay` is a T3 Connect route. This build writes none, since a T3 Connect route tries the
+   * encrypted socket first at every launch, and the native side opens only `direct` hints.
+   */
+  readonly route: "direct" | "relay";
+  /** `hostname:port` of `url`; the native side opens the hint only when they match. */
+  readonly address: string;
   readonly url: string;
   readonly protocols: ReadonlyArray<string>;
   readonly environmentId: string;
@@ -55,6 +70,18 @@ function isSafeEarlySocketUrl(socketUrl: string): boolean {
     return false;
   } catch {
     return false;
+  }
+}
+
+/** `hostname:port` of a socket address, the form the native side compares. */
+export function launchHintAddress(socketUrl: string): string | null {
+  try {
+    const url = new URL(socketUrl);
+    const port = url.port !== "" ? url.port : url.protocol === "wss:" ? "443" : "80";
+    const host = url.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+    return host.length === 0 ? null : `${host}:${port}`;
+  } catch {
+    return null;
   }
 }
 
@@ -111,6 +138,8 @@ export function validateBootstrapFrames(
 
 /**
  * The launch hint for a validated header socket, or null when it must not open early:
+ * - T3 Connect routes connect inside the encrypted socket, so their plaintext one never opens
+ *   before JavaScript has tried that.
  * - E2E routes (`prepared.e2e === true`) run an encrypted Noise handshake, not header RPC auth.
  * - Only an address that proves its host (TLS or loopback) may receive credentials or bootstrap
  *   frames without a preflight `GET /.well-known/t3/environment` check.
@@ -121,8 +150,11 @@ export function launchHintFor(
   options?: LaunchHintOptions,
 ): LaunchHint | null {
   const authorization = prepared.httpAuthorization;
+  const address = launchHintAddress(socketUrl);
   if (
     prepared.e2e === true ||
+    prepared.target._tag === "RelayConnectionTarget" ||
+    address === null ||
     authorization === null ||
     !addressKeepsItsHost(prepared.httpBaseUrl) ||
     !isSafeEarlySocketUrl(socketUrl)
@@ -144,6 +176,9 @@ export function launchHintFor(
   if (credential === null) return null;
   const bootstrapFrames = validateBootstrapFrames(options?.bootstrapFrames);
   return {
+    format: LAUNCH_HINT_FORMAT,
+    route: "direct",
+    address,
     url: socketUrl,
     protocols: options?.protocols !== undefined ? [...options.protocols] : [],
     environmentId: prepared.environmentId,

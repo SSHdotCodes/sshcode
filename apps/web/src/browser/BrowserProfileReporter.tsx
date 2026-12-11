@@ -1,5 +1,9 @@
-import { AuthPreviewOperateScope, type BrowserProfile } from "@t3tools/contracts";
-import { useEffect, useMemo } from "react";
+import {
+  AuthPreviewOperateScope,
+  type BrowserProfile,
+  type EnvironmentId,
+} from "@t3tools/contracts";
+import { useEffect, useRef } from "react";
 
 import { useClientSettings, useClientSettingsHydrated } from "~/hooks/useSettings";
 import { useServerConfigs } from "~/state/entities";
@@ -27,41 +31,40 @@ export function BrowserProfileReporter() {
   const serverConfigs = useServerConfigs();
   const operable = useEnvironmentsWithScope(environments, AuthPreviewOperateScope);
   const report = useAtomCommand(previewEnvironment.reportProfiles, { reportFailure: false });
-  // The report is best effort: a disconnected environment cannot host tabs,
-  // and its reconnect delivers a fresh server config that re-sends the report.
-  // Sending while it is disconnected only surfaces "not connected" again on
-  // every settings or config change.
-  const connectedEnvironmentIds = useMemo(
-    () =>
-      new Set(
-        [...presentationById]
-          .filter(([, presentation]) => presentation.connection.phase === "connected")
-          .map(([environmentId]) => environmentId),
-      ),
-    [presentationById],
-  );
+  // Track the last reported payload per connected environment so unrelated
+  // serverConfig updates (provider health/limits ticks) do not spam
+  // `preview.reportProfiles`, while disconnects/reconnects and profile edits resend.
+  const reportedKeyByEnvironmentRef = useRef<Map<EnvironmentId, string>>(new Map());
 
   useEffect(() => {
     if (!hydrated) return;
+    const payloadKey = JSON.stringify({ profiles, defaultProfileId });
+    const reported = reportedKeyByEnvironmentRef.current;
+    const eligible = new Set<EnvironmentId>();
+
     for (const [environmentId, config] of serverConfigs) {
+      const presentation = presentationById.get(environmentId);
       if (
         !config.environment.capabilities.serverBrowser ||
         !operable.has(environmentId) ||
-        !connectedEnvironmentIds.has(environmentId)
+        presentation?.connection.phase !== "connected"
       ) {
         continue;
       }
+      eligible.add(environmentId);
+      if (reported.get(environmentId) === payloadKey) {
+        continue;
+      }
+      reported.set(environmentId, payloadKey);
       void report({ environmentId, input: { profiles, defaultProfileId } });
     }
-  }, [
-    connectedEnvironmentIds,
-    defaultProfileId,
-    hydrated,
-    operable,
-    profiles,
-    report,
-    serverConfigs,
-  ]);
+
+    for (const environmentId of reported.keys()) {
+      if (!eligible.has(environmentId)) {
+        reported.delete(environmentId);
+      }
+    }
+  }, [defaultProfileId, hydrated, operable, presentationById, profiles, report, serverConfigs]);
 
   return null;
 }

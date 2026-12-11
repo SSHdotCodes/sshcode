@@ -486,9 +486,11 @@ describe("CloudManagedEndpointRuntime", () => {
             : Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status })));
         });
         // Advances the test clock until the watchdog checks readiness again.
+        let elapsedSeconds = 0;
         const nextCheck = Effect.gen(function* () {
           for (let second = 0; second < 60; second += 1) {
             yield* TestClock.adjust(Duration.seconds(1));
+            elapsedSeconds += 1;
             const check = yield* Queue.poll(checks);
             if (Option.isSome(check)) return check.value;
           }
@@ -505,22 +507,29 @@ describe("CloudManagedEndpointRuntime", () => {
           tunnelId: "tunnel-1",
         });
 
-        // Five 503s, a failed request that does not count, a ready answer that
-        // clears the streak, then six 503s in a row.
-        answers.push(503, 503, 503, 503, 503, "refused", 200);
-        for (let check = 0; check < 13; check += 1) {
+        // Two 503s, a failed request that does not count, a ready answer that
+        // clears the streak, then three 503s in a row (30 seconds of unready).
+        answers.push(503, 503, "refused", 200);
+        for (let check = 0; check < 4; check += 1) {
           expect(yield* nextCheck).toEqual({ url: "http://127.0.0.1:40000/ready", killed: "" });
         }
+        const streakStartedAt = elapsedSeconds;
+        for (let check = 0; check < 3; check += 1) {
+          expect(yield* nextCheck).toEqual({ url: "http://127.0.0.1:40000/ready", killed: "" });
+        }
+        expect(elapsedSeconds - streakStartedAt).toBe(30);
         yield* TestClock.adjust(Duration.seconds(5));
         expect(yield* Deferred.isDone(secondSpawned)).toBe(true);
         expect(killed).toEqual([1000]);
         expect(spawned).toEqual([1000, 1001]);
 
         // The replacement follows a restart that never got a ready answer, so
-        // it is killed only after twelve 503s.
-        for (let check = 0; check < 12; check += 1) {
+        // it is killed only after six 503s (60 seconds).
+        const secondStreakStartedAt = elapsedSeconds;
+        for (let check = 0; check < 6; check += 1) {
           expect(yield* nextCheck).toEqual({ url: "http://127.0.0.1:40001/ready", killed: "1000" });
         }
+        expect(elapsedSeconds - secondStreakStartedAt).toBe(60);
         yield* TestClock.adjust(Duration.seconds(5));
         expect(yield* Deferred.isDone(exits[1]!)).toBe(true);
         expect(killed).toEqual([1000, 1001]);

@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { startTransition, useEffect, useMemo, useOptimistic, useState } from "react";
+import { memo, startTransition, useEffect, useMemo, useOptimistic, useState } from "react";
 import { Alert, Pressable, View } from "react-native";
 import { ProviderInstanceId, type ServerProvider, type ServerSettings } from "@t3tools/contracts";
 import { betterPlanTip, type PlanTip as PlanTipData } from "@t3tools/shared/planTip";
@@ -42,7 +42,7 @@ function usePlanTip(chatKey: string, tip: PlanTipData | null, blocked: boolean) 
   return { visible, dismiss: () => setActive(null) };
 }
 
-export function PlanTip(props: {
+export const PlanTip = memo(function PlanTip(props: {
   chatKey: string;
   providers: ReadonlyArray<ServerProvider>;
   selection: { instanceId: string; model: string };
@@ -149,4 +149,4 @@ export function PlanTip(props: {
       </Pressable>
     </View>
   );
-}
+});

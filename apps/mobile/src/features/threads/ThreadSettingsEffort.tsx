@@ -5,7 +5,7 @@ import {
 } from "@t3tools/client-runtime/composer-model-display";
 import * as Haptics from "expo-haptics";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { StyleSheet, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
   Easing,
@@ -73,7 +73,8 @@ export function ThreadSettingsEffort(props: {
   if (pendingIndex !== null && pendingIndex === selectedIndex) setPendingIndex(null);
   const restingIndex = pendingIndex ?? selectedIndex;
   const activeIndex = dragIndex ?? restingIndex;
-  const showSlider = selectedIndex >= 0;
+  const { fontScale } = useWindowDimensions();
+  const showSlider = selectedIndex >= 0 && fontScale < 1.5;
   const rows = showSlider ? otherChoices : [...levels, ...otherChoices];
   const active = showSlider ? levels[activeIndex] : undefined;
   const currentChoice = active ?? options.find((option) => option.id === value);
@@ -247,7 +248,7 @@ export function ThreadSettingsEffort(props: {
   return (
     <View className={cn(!props.isLast && "android:border-b android:border-border-subtle")}>
       <View className={cn("px-4 pt-2 pb-1", disabled && "opacity-50")}>
-        <View className="flex-row items-center justify-between gap-2">
+        <View className="flex-row flex-wrap items-center justify-between gap-2">
           <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
           {currentLabel ? (
             <Text className="text-sm text-foreground-muted">{currentLabel}</Text>

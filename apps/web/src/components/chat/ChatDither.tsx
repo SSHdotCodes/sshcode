@@ -51,31 +51,6 @@ const cloudCache = new Map<string, Uint8Array>();
 const emberCache = new Map<string, EmberField>();
 const orderCache = new Map<string, Float32Array>();
 
-let gapTile: { pitch: number; gap: number; canvas: HTMLCanvasElement } | null = null;
-/**
- * The lines between mosaic tiles, as a pattern that clears them: one tile's square with
- * its right and bottom `gap` device pixels opaque, repeated every `pitch`.
- */
-function gapPattern(
-  context: CanvasRenderingContext2D,
-  pitch: number,
-  gap: number,
-): CanvasPattern | string {
-  if (gapTile === null || gapTile.pitch !== pitch || gapTile.gap !== gap) {
-    const canvas = document.createElement("canvas");
-    canvas.width = pitch;
-    canvas.height = pitch;
-    const tile = canvas.getContext("2d");
-    if (tile !== null) {
-      tile.fillStyle = "#000";
-      tile.fillRect(pitch - gap, 0, gap, pitch);
-      tile.fillRect(0, pitch - gap, pitch, gap);
-    }
-    gapTile = { pitch, gap, canvas };
-  }
-  return context.createPattern(gapTile.canvas, "repeat") ?? "transparent";
-}
-
 let swatch: CanvasRenderingContext2D | null = null;
 /**
  * A CSS colour (a variable, hex, oklch, anything the page can resolve) as sRGB bytes. The
@@ -224,7 +199,7 @@ export function ChatDither(props: {
 }) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const gapsRef = useRef<HTMLCanvasElement | null>(null);
+  const gapsRef = useRef<HTMLDivElement | null>(null);
   const propsRef = useRef(props);
   const changeRef = useRef<(from: ChatDitherMode) => void>(() => {});
   const redrawRef = useRef<() => void>(() => {});
@@ -244,8 +219,7 @@ export function ChatDither(props: {
     )
       return;
     const context = canvas.getContext("2d");
-    const gapContext = gaps.getContext("2d");
-    if (context === null || gapContext === null) return;
+    if (context === null) return;
     let painted = "";
     let gapsPainted = "";
     let animation = 0;
@@ -290,13 +264,13 @@ export function ChatDither(props: {
     /**
      * The tiles live on a canvas of one pixel per tile, which the GPU scales up by whole device
      * pixels (`pixelated`), so every tile is the same size and edge. The lines between tiles sit
-     * on a second canvas, in the background colour, painted only when the size or theme changes.
-     * The wave then touches a small canvas ten times a second instead of redrawing the window.
+     * on a CSS gradient overlay in the background colour, avoiding a full-viewport device-pixel
+     * canvas backing store (tens of MB of GPU IOSurface memory per chat view).
      */
     const place = (scene: Scene) => {
       const pitch = Math.max(2, Math.round(CELL * scene.ratio));
       const gap = Math.max(1, Math.round(MOSAIC_GAP * scene.ratio));
-      // Both canvases cover whole tiles at one canvas pixel per device pixel of lines.
+      // Both layers cover whole tiles aligned to device pixels.
       const deviceWidth = scene.columns * pitch;
       const deviceHeight = scene.rows * pitch;
       const width = `${deviceWidth / scene.ratio}px`;
@@ -305,19 +279,16 @@ export function ChatDither(props: {
         if (layer.style.width !== width) layer.style.width = width;
         if (layer.style.height !== height) layer.style.height = height;
       }
-      const key = [deviceWidth, deviceHeight, pitch, gap, ...scene.background].join(",");
+      const key = `${pitch},${gap},${scene.ratio}`;
       if (key === gapsPainted) return;
       gapsPainted = key;
-      gaps.width = deviceWidth;
-      gaps.height = deviceHeight;
-      gapContext.clearRect(0, 0, deviceWidth, deviceHeight);
-      gapContext.fillStyle = gapPattern(gapContext, pitch, gap);
-      gapContext.fillRect(0, 0, deviceWidth, deviceHeight);
-      // The pattern's opaque lines take the background's colour.
-      gapContext.globalCompositeOperation = "source-in";
-      gapContext.fillStyle = `rgb(${scene.background.join(" ")})`;
-      gapContext.fillRect(0, 0, deviceWidth, deviceHeight);
-      gapContext.globalCompositeOperation = "source-over";
+      const pitchCss = `${pitch / scene.ratio}px`;
+      const tileCss = `${(pitch - gap) / scene.ratio}px`;
+      gaps.style.backgroundImage =
+        `linear-gradient(to right, transparent ${tileCss}, var(--background) ${tileCss}), ` +
+        `linear-gradient(to bottom, transparent ${tileCss}, var(--background) ${tileCss})`;
+      gaps.style.backgroundSize = `${pitchCss} ${pitchCss}`;
+      gaps.style.backgroundRepeat = "repeat";
     };
 
     /** The whole grid; `region` (in cells) limits the upload to what changed. */
@@ -351,6 +322,10 @@ export function ChatDither(props: {
       pulse = 0;
       const scene = lastScene;
       if (animation !== 0 || shownRef.current !== "embers" || scene === null) return;
+      if (document.hidden) {
+        pulseAt = 0;
+        return;
+      }
       const elapsed = pulseAt === 0 ? 1000 / PULSE_FPS : Math.min(250, now - pulseAt);
       pulseAt = now;
       const target = propsRef.current.activity === "working" ? PULSE_SWELL : 0;
@@ -385,7 +360,13 @@ export function ChatDither(props: {
 
     /** Starts the wave if the agent works or a flare is due, unless motion is reduced. */
     const kick = () => {
-      if (pulse !== 0 || pulseTimer !== 0 || animation !== 0 || shownRef.current !== "embers")
+      if (
+        pulse !== 0 ||
+        pulseTimer !== 0 ||
+        animation !== 0 ||
+        shownRef.current !== "embers" ||
+        document.hidden
+      )
         return;
       if (propsRef.current.activity !== "working" && swell === 0 && flareAt === null) return;
       if (reduceMotion()) {
@@ -513,12 +494,25 @@ export function ChatDither(props: {
       attributes: true,
       attributeFilter: ["class", "style", "data-theme", "data-theme-id"],
     });
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopPulse();
+        pulseAt = 0;
+      } else {
+        kick();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       stopResize();
       themeObserver.disconnect();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (queued !== 0) cancelAnimationFrame(queued);
       if (animation !== 0) cancelAnimationFrame(animation);
       stopPulse();
+      // Release the backing store immediately so Chromium drops the GPU surface on unmount.
+      canvas.width = 0;
+      canvas.height = 0;
     };
   }, []);
 
@@ -555,11 +549,7 @@ export function ChatDither(props: {
         className="absolute top-0 left-0"
         style={{ imageRendering: "pixelated" }}
       />
-      <canvas
-        ref={gapsRef}
-        className="absolute top-0 left-0"
-        style={{ imageRendering: "pixelated" }}
-      />
+      <div ref={gapsRef} className="pointer-events-none absolute top-0 left-0" />
     </div>
   );
 }

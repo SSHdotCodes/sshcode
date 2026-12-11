@@ -20,6 +20,7 @@ import {
   type OrchestrationV2WorkspacePreparation,
   type ProviderDriverKind,
   type ProviderInteractionMode,
+  type ThreadToolOverrides,
   ProjectId,
   type RunId,
   type RuntimeMode,
@@ -109,6 +110,7 @@ export interface ThreadLaunchInput {
   readonly preferAccountWithRoom?: boolean;
   readonly runtimeMode: RuntimeMode;
   readonly interactionMode: ProviderInteractionMode;
+  readonly toolOverrides?: ThreadToolOverrides;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   readonly initialMessage?: ThreadLaunchInitialMessage;
   readonly importedNativeThread?: {
@@ -125,6 +127,7 @@ export interface ThreadLaunchInput {
 
 /** What workspace preparation reads from a launch; a retry rebuilds it from the run. */
 type PreparationInput = Pick<ThreadLaunchInput, "commandId" | "projectId" | "initialMessage"> & {
+  readonly requestedAtMs: number;
   readonly workspaceStrategy: OrchestrationV2WorkspacePreparation;
   /**
    * Set when a retry reuses the worktree its failed attempt created and
@@ -140,6 +143,7 @@ export interface ThreadLaunchPreparationInput {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly runId: RunId;
+  readonly requestedAtMs?: number;
 }
 
 export interface ThreadLaunchResult {
@@ -265,13 +269,6 @@ function errorText(error: unknown): string {
 
 /** How long a subagent waits for its worktree's setup before starting anyway. */
 const SUBAGENT_SETUP_TIMEOUT = "10 minutes";
-/**
- * Subagent setups of one repository share its disk and CPU, so concurrent installs all
- * finish together: on 2026-11-25 six took 205-230 s each where one alone took about 40 s,
- * and no child started for four minutes. Two at a time starts the first children in about
- * a minute without one stuck setup holding up the rest.
- */
-const SUBAGENT_SETUPS_PER_REPOSITORY = 2;
 
 /** Told to the subagent on its first prompt, so missing dependencies are no surprise. */
 const setupFailureNotice = (reason: string) =>
@@ -299,7 +296,7 @@ const make = Effect.gen(function* () {
   const subagentSetupGate = (repository: string) => {
     let gate = subagentSetupGates.get(repository);
     if (gate === undefined) {
-      gate = Semaphore.makeUnsafe(SUBAGENT_SETUPS_PER_REPOSITORY);
+      gate = Semaphore.makeUnsafe(WarmWorktreePool.WORKTREE_SETUP_CONCURRENCY);
       subagentSetupGates.set(repository, gate);
     }
     return gate;
@@ -307,7 +304,7 @@ const make = Effect.gen(function* () {
 
   const mapError =
     (
-      input: PreparationInput,
+      input: Pick<PreparationInput, "commandId" | "projectId">,
       operation: ThreadLaunchError["operation"],
       threadId?: ThreadId,
       notAccepted?: true,
@@ -844,7 +841,7 @@ const make = Effect.gen(function* () {
       const holdForSetup = input.holdForSetup === true && tracked;
       let setupNotice: string | undefined;
       if (holdForSetup && warmLease?.setupReady !== true) {
-        const gate = subagentSetupGate(sourceCwd);
+        const gate = subagentSetupGate(input.projectId);
         // Only the wait for a free slot can be interrupted. Taking the slot and
         // arming its release happen in one uninterruptible step, so a
         // cancelled launch never strands a permit.
@@ -861,7 +858,7 @@ const make = Effect.gen(function* () {
                   "Waiting for other subagent setups",
                 );
               }
-              yield* restore(Semaphore.withPermits(gate, 1)(Effect.void));
+              yield* restore(gate.withPermit(Effect.void));
             }
             let held = true;
             releaseSetupGate = Effect.suspend(() => {
@@ -981,6 +978,16 @@ const make = Effect.gen(function* () {
       }
       yield* releaseSetupGate;
       yield* setupTracker.markUncancellable(threadId);
+      if (input.workspaceStrategy.type === "worktree") {
+        const readyAt = yield* Clock.currentTimeMillis;
+        yield* Effect.logInfo("Worktree ready", {
+          threadId,
+          subagent: holdForSetup,
+          spareClaim: warmLease ? "hit" : missReason,
+          readySeconds: Math.max(0, readyAt - input.requestedAtMs) / 1_000,
+          setupWarning: setupNotice !== undefined,
+        });
+      }
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       if (runId !== null) {
         yield* threads
@@ -1169,6 +1176,7 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (requested) {
+      const requestedAtMs = yield* Clock.currentTimeMillis;
       const input = yield* withAccountWithRoom(requested);
       const launchReceipt = yield* readReceipt(input, input.commandId);
       const claim = Option.getOrUndefined(launchReceipt);
@@ -1301,6 +1309,9 @@ const make = Effect.gen(function* () {
                 interactionMode: input.interactionMode,
                 branch: initialBranch,
                 worktreePath: initialWorktreePath,
+                ...(input.toolOverrides === undefined
+                  ? {}
+                  : { toolOverrides: input.toolOverrides }),
                 ...(input.importedNativeThread === undefined
                   ? {}
                   : { importedNativeThread: input.importedNativeThread }),
@@ -1412,7 +1423,7 @@ const make = Effect.gen(function* () {
                     );
               if (preparationStillRequired) {
                 yield* schedulePreparation(
-                  { ...input, workspaceStrategy: preparationStrategy },
+                  { ...input, requestedAtMs, workspaceStrategy: preparationStrategy },
                   threadId,
                   runId,
                 );
@@ -1455,13 +1466,14 @@ const make = Effect.gen(function* () {
   const retryPreparation: ThreadLaunchService["Service"]["retryPreparation"] = Effect.fn(
     "ThreadLaunchService.retryPreparation",
   )(function* (input) {
+    const requestedAtMs = yield* Clock.currentTimeMillis;
     const dispatched = yield* threads.dispatch({
       type: "prepared-run.retry",
       commandId: input.commandId,
       threadId: input.threadId,
       runId: input.runId,
     });
-    yield* prepareRun(input);
+    yield* prepareRun({ ...input, requestedAtMs });
     return dispatched;
   });
 
@@ -1498,6 +1510,7 @@ const make = Effect.gen(function* () {
       {
         commandId: input.commandId,
         projectId: thread.projectId,
+        requestedAtMs: input.requestedAtMs ?? DateTime.toEpochMillis(run.requestedAt),
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),
         ...(thread.lineage.relationshipToParent === "subagent" ? { holdForSetup: true } : {}),
@@ -1519,6 +1532,7 @@ const make = Effect.gen(function* () {
   const startUserSubagent: ThreadLaunchService["Service"]["startUserSubagent"] = Effect.fn(
     "ThreadLaunchService.startUserSubagent",
   )(function* (input) {
+    const requestedAtMs = yield* Clock.currentTimeMillis;
     const refuse = (message: string, cause?: unknown) =>
       new OrchestrationV2StartSubagentError({
         threadId: input.threadId,
@@ -1633,6 +1647,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         threadId: childThreadId,
         runId: childRun.id,
+        requestedAtMs,
       });
     }
     return {

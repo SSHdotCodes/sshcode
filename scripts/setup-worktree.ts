@@ -9,18 +9,25 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import { configureWorktreeHooks } from "./configure-worktree-hooks.ts";
+import { cloneWorktreeDeps } from "./clone-worktree-deps.ts";
+import { prepareWorktreeHooks, reuseWorktreeHooks } from "./configure-worktree-hooks.ts";
 
 const ENV_FILES = [".env", NodePath.join("infra", "relay", ".env")];
 const worktree = NodePath.dirname(import.meta.dirname);
 const cachePhase = process.env.T3CODE_WORKTREE_SETUP_CACHE;
+const timings = process.env.T3CODE_WORKTREE_TIMINGS === "1";
+const recordTiming = (phase: string, ms: number) => {
+  if (timings) process.stdout.write(`worktree.${phase}_ms ${ms.toFixed(2)}\n`);
+};
 
 const projectRoot = process.env.T3CODE_PROJECT_ROOT;
 if (!projectRoot) {
   throw new Error("T3CODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
 }
 if (cachePhase === "reuse") {
-  const hooks = await configureWorktreeHooks();
+  const started = performance.now();
+  const hooks = await reuseWorktreeHooks();
+  recordTiming("hooks", performance.now() - started);
   if (hooks !== 0) process.exit(hooks);
 }
 
@@ -31,20 +38,41 @@ if (cachePhase === "reuse") {
 if (cachePhase !== "reuse") {
   const hasVp =
     NodeChildProcess.spawnSync("vp --version", { shell: true, stdio: "ignore" }).status === 0;
-  const install = NodeChildProcess.spawnSync(
-    hasVp ? "vp i -- --yes" : "pnpm install --frozen-lockfile --prefer-offline",
-    {
-      cwd: worktree,
-      shell: true,
-      stdio: ["ignore", "inherit", "inherit"],
-      // The install lifecycle normally configures Git hooks, including shared
-      // Git config. Do that at claim time, after the branch has been checked out.
-      ...(cachePhase === "prepare" ? { env: { ...process.env, VP_GIT_HOOKS: "0" } } : {}),
-    },
+  const install = () =>
+    NodeChildProcess.spawnSync(
+      hasVp ? "vp i -- --yes" : "pnpm install --frozen-lockfile --prefer-offline",
+      {
+        cwd: worktree,
+        shell: true,
+        stdio: ["ignore", "inherit", "inherit"],
+        // The install lifecycle normally configures Git hooks, including shared
+        // Git config. Do that at claim time, after the branch has been checked out.
+        ...(cachePhase === "prepare" ? { env: { ...process.env, VP_GIT_HOOKS: "0" } } : {}),
+      },
+    );
+  const cloneStarted = performance.now();
+  const discardClones = cloneWorktreeDeps(
+    projectRoot,
+    worktree,
+    timings ? (ms) => recordTiming("apfs_clone", ms) : undefined,
   );
-  if (install.status !== 0) process.exit(install.status ?? 1);
+  recordTiming("dependency_seed", performance.now() - cloneStarted);
+  const cloneOnly =
+    cachePhase === "prepare" && process.env.T3CODE_WORKTREE_SETUP_CLONE_ONLY === "1";
+  if (cloneOnly && !discardClones) process.exit(1);
+  const installStarted = performance.now();
+  let result = install();
+  if (result.status !== 0 && discardClones) {
+    discardClones();
+    if (!cloneOnly) result = install();
+  }
+  recordTiming("install", performance.now() - installStarted);
+  if (result.status !== 0) process.exit(result.status ?? 1);
 }
-if (cachePhase === "prepare") process.exit(0);
+if (cachePhase === "prepare") {
+  await prepareWorktreeHooks().catch(() => {});
+  process.exit(0);
+}
 
 // Env files live as real files in the main checkout; worktrees only get
 // symlinks to them. Only a symlink is ever replaced, so a real env file is

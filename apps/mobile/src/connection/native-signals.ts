@@ -30,6 +30,7 @@ export const make = Effect.gen(function* () {
         Effect.sync(() => {
           let active = true;
           let revision = 0;
+          let pendingReadRevision: number | undefined;
           let previous: Network.NetworkState | undefined;
           let backgroundedAtMs = AppState.currentState === "background" ? Date.now() : null;
           const record = (state: Network.NetworkState) => {
@@ -43,13 +44,18 @@ export const make = Effect.gen(function* () {
             previous = state;
           };
           const refresh = () => {
+            if (pendingReadRevision === revision) return;
             const started = ++revision;
+            pendingReadRevision = started;
             void Network.getNetworkStateAsync()
               .then((state) => {
-                // A listener update or a later foreground read supersedes this sample.
+                // A native event or a new background cycle invalidates the pending sample.
                 if (revision === started) record(state);
               })
-              .catch(() => undefined);
+              .catch(() => undefined)
+              .finally(() => {
+                if (pendingReadRevision === started) pendingReadRevision = undefined;
+              });
           };
           const network = Network.addNetworkStateListener(record);
           const appState = AppState.addEventListener("change", (state) => {
@@ -59,16 +65,17 @@ export const make = Effect.gen(function* () {
             }
             if (state !== "active") return;
             refresh();
-            PubSub.publishUnsafe(
-              wakeups,
-              mobileApplicationActiveWakeup(backgroundedAtMs, Date.now()),
-            );
             // A cached offline sample from before suspension must not block
-            // reconnects while iOS starts its foreground path monitor.
+            // reconnects while iOS starts its foreground path monitor, so clear
+            // it before publishing the wakeup edge.
             if (backgroundedAtMs !== null && status === "offline") {
               status = "unknown";
               PubSub.publishUnsafe(paths, status);
             }
+            PubSub.publishUnsafe(
+              wakeups,
+              mobileApplicationActiveWakeup(backgroundedAtMs, Date.now()),
+            );
             backgroundedAtMs = null;
           });
           if (previous === undefined) refresh();

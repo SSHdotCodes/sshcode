@@ -44,6 +44,7 @@ export function makeThreadSearchTitleStrength(query: string): (title: string) =>
 }
 
 type ThreadSearchOrder = {
+  readonly literal?: boolean | undefined;
   readonly about?: boolean;
   readonly matchStrength?: number | undefined;
   readonly activityAt?: string | null;
@@ -54,6 +55,8 @@ export function compareThreadSearchOrder(
   right: ThreadSearchOrder,
 ): number {
   return (
+    Number(right.literal === true) - Number(left.literal === true) ||
+    Number(right.matchStrength !== 0) - Number(left.matchStrength !== 0) ||
     Number(right.about === true) - Number(left.about === true) ||
     (right.matchStrength ?? 0) - (left.matchStrength ?? 0) ||
     (right.activityAt ?? "").localeCompare(left.activityAt ?? "")

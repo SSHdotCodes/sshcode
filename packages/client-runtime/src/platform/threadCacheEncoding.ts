@@ -1,5 +1,8 @@
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
+
+const WORK_SLICE_MS = 2;
 
 const yieldToHost = Effect.callback<void>((resume) => {
   // @effect-diagnostics-next-line globalTimersInEffect:off - Hermes setImmediate only yields to microtasks.
@@ -19,17 +22,23 @@ export function makeThreadCacheRowEncoder(
   return () => {
     let length = 0;
     let worked = false;
+    let sliceStartedMs: number | undefined;
     return Effect.fnUntraced(function* <Row extends object>(
       rows: ReadonlyArray<Row>,
       encodeChunk: (chunk: ReadonlyArray<Row>) => Effect.Effect<unknown, Schema.SchemaError>,
     ) {
       const result: unknown[] = [];
+      sliceStartedMs ??= yield* Clock.currentTimeMillis;
       for (let offset = 0; offset < rows.length; offset += 32) {
-        if (worked) yield* options.yieldToHost ?? yieldToHost;
-        worked = true;
         const chunk = rows.slice(offset, offset + 32);
         const missing = chunk.filter((row) => !cache.has(row));
         if (missing.length > 0) {
+          // A host timer per 32 cheap rows can cost more than encoding them; batch within a 2 ms slice.
+          if (worked && (yield* Clock.currentTimeMillis) - sliceStartedMs >= WORK_SLICE_MS) {
+            yield* options.yieldToHost ?? yieldToHost;
+            sliceStartedMs = yield* Clock.currentTimeMillis;
+          }
+          worked = true;
           // toCodecJson types its encoded output as Json even for an array codec.
           const encoded = (yield* encodeChunk(missing)) as ReadonlyArray<unknown>;
           encoded.forEach((row, index) =>

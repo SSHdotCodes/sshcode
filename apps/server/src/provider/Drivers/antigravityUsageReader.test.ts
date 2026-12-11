@@ -15,7 +15,12 @@ import * as Tracer from "effect/Tracer";
 
 import { parseRateTable, priceUsage } from "../../usage/usagePricing.ts";
 
-import { makeAntigravityUsageCache, readAntigravityUsage } from "./antigravityUsageReader.ts";
+import {
+  loadAntigravityUsageDiskCache,
+  makeAntigravityUsageCache,
+  readAntigravityUsage,
+  saveAntigravityUsageDiskCache,
+} from "./antigravityUsageReader.ts";
 
 /** A writable connection that stays open until the enclosing scope closes. */
 const openDatabase = Effect.fn("openDatabase")(function* (filename: string) {
@@ -960,6 +965,196 @@ describe("readAntigravityUsage", () => {
         assert.deepStrictEqual(
           records(afterRemove).map((record) => record.dedupeKey),
           ["antigravity:11:r-new", "antigravity:11:r-latest"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "persists parsed databases on disk across restarts and avoids blocking when uncached files exceed maxUncachedReads",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const cacheDir = yield* fs.makeTempDirectoryScoped();
+        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v1.json");
+        const genAt = (responseId: string, seconds: number) =>
+          Uint8Array.from(
+            protoBytes(1, [
+              ...protoBytes(4, [
+                ...protoNumber(2, 100),
+                ...protoNumber(3, 40),
+                ...protoText(11, responseId),
+              ]),
+              ...protoText(19, "Gemini 3 Pro"),
+              ...protoBytes(9, protoBytes(4, protoNumber(1, seconds))),
+            ]),
+          );
+        const firstDb = path.join(dir, "session-a.db");
+        const secondDb = path.join(dir, "session-b.db");
+        yield* seedDatabase(firstDb, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, genAt("r-a", 1780000100)]);
+          }),
+        );
+        yield* seedDatabase(secondDb, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, genAt("r-b", 1780000200)]);
+          }),
+        );
+
+        // Cold non-blocking read with maxUncachedReads: 0 does not decode uncached DBs.
+        const coldCache = makeAntigravityUsageCache();
+        const nonBlocking = yield* readAntigravityUsage(dir, 0, coldCache, {
+          maxUncachedReads: 0,
+        });
+        assert.strictEqual(nonBlocking.needsRefresh, true);
+        assert.deepStrictEqual(records(nonBlocking), []);
+
+        // Full read populates cache and saves to disk.
+        const full = yield* readAntigravityUsage(dir, 0, coldCache);
+        assert.strictEqual(full.needsRefresh, false);
+        assert.strictEqual(full.changed, true);
+        assert.deepStrictEqual(
+          records(full).map((r) => r.dedupeKey),
+          ["antigravity:11:r-a", "antigravity:11:r-b"],
+        );
+        yield* saveAntigravityUsageDiskCache(cachePath, coldCache);
+
+        // Simulate restart with a brand-new cache loaded from disk:
+        // zero uncached reads needed, returns full records immediately.
+        const restartedCache = makeAntigravityUsageCache();
+        yield* loadAntigravityUsageDiskCache(cachePath, restartedCache);
+        const warmAfterRestart = yield* readAntigravityUsage(dir, 0, restartedCache, {
+          maxUncachedReads: 0,
+        });
+        assert.strictEqual(warmAfterRestart.needsRefresh, false);
+        assert.strictEqual(warmAfterRestart.changed, false);
+        assert.deepStrictEqual(
+          records(warmAfterRestart).map((r) => r.dedupeKey),
+          ["antigravity:11:r-a", "antigravity:11:r-b"],
+        );
+
+        // Modifying only one DB invalidates only that file (1 uncached read <= limit 1).
+        yield* seedDatabase(secondDb, (db) =>
+          db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, genAt("r-b2", 1780000300)]),
+        );
+        const incremental = yield* readAntigravityUsage(dir, 0, restartedCache, {
+          maxUncachedReads: 1,
+        });
+        assert.strictEqual(incremental.needsRefresh, false);
+        assert.strictEqual(incremental.changed, true);
+        assert.deepStrictEqual(
+          records(incremental).map((r) => r.dedupeKey),
+          ["antigravity:11:r-a", "antigravity:11:r-b", "antigravity:11:r-b2"],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "discards malformed disk cache entries, detects inode replacement, and merges concurrent writers without clobbering other roots",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dirA = yield* fs.makeTempDirectoryScoped();
+        const dirB = yield* fs.makeTempDirectoryScoped();
+        const cacheDir = yield* fs.makeTempDirectoryScoped();
+        const cachePath = path.join(cacheDir, "usage-antigravity-cache-v1.json");
+        const genAt = (responseId: string, tokens: number, seconds: number) =>
+          Uint8Array.from(
+            protoBytes(1, [
+              ...protoBytes(4, [
+                ...protoNumber(2, tokens),
+                ...protoNumber(3, 40),
+                ...protoText(11, responseId),
+              ]),
+              ...protoText(19, "Gemini 3 Pro"),
+              ...protoBytes(9, protoBytes(4, protoNumber(1, seconds))),
+            ]),
+          );
+        const dbA = path.join(dirA, "session-a.db");
+        const dbB = path.join(dirB, "session-b.db");
+        yield* seedDatabase(dbA, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              genAt("r-a", 100, 1780000100),
+            ]);
+          }),
+        );
+        yield* seedDatabase(dbB, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              genAt("r-b", 200, 1780000200),
+            ]);
+          }),
+        );
+
+        // Writer 1 saves root A; Writer 2 saves root B to the same cache file.
+        const cacheA = makeAntigravityUsageCache();
+        yield* readAntigravityUsage(dirA, 0, cacheA);
+        yield* saveAntigravityUsageDiskCache(cachePath, cacheA);
+
+        const cacheB = makeAntigravityUsageCache();
+        yield* readAntigravityUsage(dirB, 0, cacheB);
+        yield* saveAntigravityUsageDiskCache(cachePath, cacheB);
+
+        // Reloading must contain BOTH root A and root B entries.
+        const mergedCache = makeAntigravityUsageCache();
+        const loadedCount = yield* loadAntigravityUsageDiskCache(cachePath, mergedCache);
+        assert.strictEqual(loadedCount, 2);
+
+        // Corrupt dbA's entry in the cache file with candidates: [null] while keeping its real fingerprint.
+        const canonicalA = yield* fs.realPath(dbA);
+        const rawJson = yield* fs.readFileString(cachePath);
+        const parsed = JSON.parse(rawJson) as {
+          version: number;
+          entries: Array<[string, { fingerprint: string; data: unknown }]>;
+        };
+        assert.isFalse(rawJson.includes('"reportedCostUsd"'));
+        const entryA = parsed.entries.find(([k]) => k === canonicalA);
+        assert.isDefined(entryA);
+        entryA![1].data = { candidates: [null], models: [] };
+        yield* fs.writeFileString(cachePath, JSON.stringify(parsed));
+
+        // Loading must reject the corrupt dbA entry while preserving valid dbB, and reading re-reads dbA from SQLite.
+        const recoveredCache = makeAntigravityUsageCache();
+        const validLoaded = yield* loadAntigravityUsageDiskCache(cachePath, recoveredCache);
+        assert.strictEqual(validLoaded, 1);
+        const recovered = yield* readAntigravityUsage([dirA, dirB], 0, recoveredCache);
+        assert.deepStrictEqual(recovered.errors, []);
+        assert.deepStrictEqual(
+          records(recovered).map((r) => r.totals.uncachedInputTokens),
+          [100, 200],
+        );
+
+        // Atomic file replacement with a new inode and restored mtime/size must invalidate the cached entry.
+        const statBefore = yield* fs.stat(dbA);
+        const replacement = path.join(dirA, "session-a.replacement.db");
+        yield* seedDatabase(replacement, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              0,
+              genAt("r-a", 333, 1780000100),
+            ]);
+          }),
+        );
+        if (statBefore.mtime._tag === "Some") {
+          const secs = Math.floor(statBefore.mtime.value.getTime() / 1000);
+          yield* fs.utimes(replacement, secs, secs);
+        }
+        yield* fs.rename(replacement, dbA);
+        const afterReplace = yield* readAntigravityUsage(dirA, 0, recoveredCache);
+        assert.deepStrictEqual(
+          records(afterReplace).map((r) => r.totals.uncachedInputTokens),
+          [333],
         );
       }).pipe(Effect.provide(NodeServices.layer)),
   );

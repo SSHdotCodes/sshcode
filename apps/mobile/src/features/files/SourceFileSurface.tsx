@@ -15,6 +15,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/AppText";
 import { LoadingStrip } from "../../components/LoadingStrip";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
+import { usableHorizontalWidth } from "../../lib/reserved-regions";
 import {
   type NativeReviewDiffViewProps,
   resolveNativeReviewDiffView,
@@ -209,8 +210,9 @@ function NativeSourceFileSurface(
     [appTheme, themeAppearance, themeId],
   );
   const styleJson = useMemo(() => JSON.stringify(nativeSourceStyle), [nativeSourceStyle]);
+  const usableWidth = usableHorizontalWidth(columnMetrics?.width ?? viewportWidth, safeArea);
   const contentWidth = codeWordBreak
-    ? Math.max(240, viewportWidth - codeSurface.gutterWidth - 24)
+    ? Math.max(240, usableWidth - codeSurface.gutterWidth - 24)
     : NATIVE_SOURCE_CONTENT_WIDTH;
 
   return (

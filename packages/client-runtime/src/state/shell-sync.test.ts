@@ -858,7 +858,12 @@ describe("environment shell synchronization", () => {
         afterSequence: 40,
         decorationCursor: decorationCursor(3),
       });
-      yield* Queue.offer(events, { kind: "synchronized", decorationCursor: decorationCursor(4) });
+      // Replay contained only events that were filtered out of the shell.
+      yield* Queue.offer(events, {
+        kind: "synchronized",
+        decorationCursor: decorationCursor(4),
+        throughSequence: 44,
+      });
       yield* SubscriptionRef.changes(shellState).pipe(
         Stream.filter(
           (value) => Option.getOrNull(value.snapshot)?.decorationCursor?.revision === 4,
@@ -869,7 +874,7 @@ describe("environment shell synchronization", () => {
       yield* TestClock.adjust("3 seconds");
       yield* Queue.offer(wakeups, "network-changed");
       expect(yield* Queue.take(inputs)).toMatchObject({
-        afterSequence: 40,
+        afterSequence: 44,
         decorationCursor: decorationCursor(4),
       });
 
@@ -878,7 +883,7 @@ describe("environment shell synchronization", () => {
       yield* TestClock.adjust("3 seconds");
       yield* Queue.offer(wakeups, "application-active-reconnect");
       expect(yield* Queue.take(inputs)).toMatchObject({
-        afterSequence: 40,
+        afterSequence: 44,
         decorationCursor: decorationCursor(4),
       });
       expect(yield* Ref.get(loaderCalls)).toBe(1);
@@ -887,18 +892,18 @@ describe("environment shell synchronization", () => {
       // cursor too, instead of downloading the whole list again.
       yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
       expect(yield* Queue.take(inputs)).toMatchObject({
-        afterSequence: 40,
+        afterSequence: 44,
         decorationCursor: decorationCursor(4),
       });
       expect(yield* Ref.get(loaderCalls)).toBe(1);
       yield* Queue.offer(events, {
         kind: "thread.updated",
-        sequence: 41,
+        sequence: 45,
         location: "active",
         thread: { ...v2ThreadShell, title: "changed while disconnected" },
       });
       const updated = yield* SubscriptionRef.changes(shellState).pipe(
-        Stream.filter((value) => Option.getOrNull(value.snapshot)?.snapshotSequence === 41),
+        Stream.filter((value) => Option.getOrNull(value.snapshot)?.snapshotSequence === 45),
         Stream.runHead,
         Effect.map(Option.getOrThrow),
       );

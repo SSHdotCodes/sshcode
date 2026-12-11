@@ -149,6 +149,37 @@ describe("new chat activity", () => {
     expect(activity.activeDays).toBe(2);
   });
 
+  it("reuses cached activity on the same local day and recomputes at midnight", () => {
+    const threads = [
+      chat("before-midnight", "2026-11-07T04:59:59Z"),
+      chat("at-midnight", "2026-11-07T05:00:00Z"),
+    ];
+    const morning = buildNewChatActivity(
+      threads,
+      environmentId,
+      Date.parse("2026-11-07T14:00:00Z"),
+      "all",
+    );
+    const minuteLater = buildNewChatActivity(
+      threads,
+      EnvironmentId.make("machine-b"),
+      Date.parse("2026-11-07T14:01:00Z"),
+      "all",
+    );
+    expect(minuteLater).toBe(morning);
+    expect(morning.days.find((day) => day.date === "2026-11-06")?.count).toBe(1);
+    expect(morning.days.find((day) => day.date === "2026-11-07")?.count).toBe(1);
+
+    const nextDay = buildNewChatActivity(
+      threads,
+      environmentId,
+      Date.parse("2026-11-08T05:00:00Z"),
+      "all",
+    );
+    expect(nextDay).not.toBe(morning);
+    expect(nextDay.days.find((day) => day.date === "2026-11-08")?.future).toBe(false);
+  });
+
   it("counts a chat once and excludes empty, deleted, child-agent and other-machine shells", () => {
     const valid = chat("valid", "2026-11-03T14:00:00Z");
     const activity = buildNewChatActivity(
@@ -642,12 +673,14 @@ describe("newChatAccounts", () => {
         instanceId: "claudeAgent_work",
         name: "Max 2",
         limit: { label: "Weekly", usedPercent: 9, resetsAt: "2026-11-09T16:00:00Z" },
+        limitsUnknown: false,
         current: true,
       },
       {
         instanceId: "claudeAgent",
         name: "Max 1",
         limit: { label: "Weekly", usedPercent: 94, resetsAt: "2026-11-09T16:00:00Z" },
+        limitsUnknown: false,
         current: false,
       },
     ]);
@@ -661,6 +694,38 @@ describe("newChatAccounts", () => {
       ["Max 1", true],
     ]);
     expect(onFirst?.note).toBe(onSecond?.note);
+  });
+
+  it("keeps an older reading and tells unknown limits from none", () => {
+    // A reading marked as older still counts.
+    const [first, second] = config!.providers;
+    const older = {
+      ...first!,
+      usageLimits: { ...first!.usageLimits!, unavailable: { reason: "probeFailed" } },
+    };
+    const unread = {
+      ...second!,
+      usageLimits: {
+        checkedAt: "2026-11-07T12:00:00Z",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      },
+    };
+    const noLimits = { ...second!, instanceId: "claudeAgent_key", usageLimits: undefined };
+    const rows = newChatAccounts(
+      { providers: [older, unread, noLimits] } as typeof config,
+      { instanceId: "claudeAgent", model },
+      now,
+    )?.rows;
+    expect(
+      rows?.map((row) => [row.name, row.limit?.usedPercent ?? null, row.limitsUnknown]),
+    ).toEqual(
+      expect.arrayContaining([
+        ["Max 1", 94, false],
+        ["Max 2", null, true],
+        ["Max 2", null, false],
+      ]),
+    );
   });
 
   it("is null for a model on a single account", () => {

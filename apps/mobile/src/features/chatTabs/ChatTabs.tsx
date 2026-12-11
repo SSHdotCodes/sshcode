@@ -18,6 +18,10 @@ import { Alert, Platform, Pressable, ScrollView, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
 import { showTextInputDialog } from "../../components/ConfirmDialogHost";
+import {
+  TrailingFadeScroll,
+  type TrailingFadeScrollHandlers,
+} from "../../components/TrailingFadeScroll";
 import { cn } from "../../lib/cn";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
@@ -103,8 +107,9 @@ export function HomeChatTabs(props: {
     { key: CLAUDE_RC_TAB, name: "Terminal", status: null as "attention" | "working" | null },
   ];
   const pinned = props.trailing != null;
-  const list = (
+  const renderList = (fade?: TrailingFadeScrollHandlers) => (
     <ScrollView
+      {...fade}
       horizontal
       showsHorizontalScrollIndicator={false}
       // A scroll view grows by default: above an empty list it took half the screen, pushing
@@ -155,11 +160,11 @@ export function HomeChatTabs(props: {
       })}
     </ScrollView>
   );
-  if (!pinned) return list;
+  if (!pinned) return renderList();
   // Shortcuts (Overview) stay pinned at the trailing edge; the chips scroll under them.
   return (
     <View className="flex-row items-start">
-      {list}
+      <TrailingFadeScroll>{renderList}</TrailingFadeScroll>
       <View className="h-8 flex-row items-center gap-1.5 pr-4 mt-1">{props.trailing}</View>
     </View>
   );

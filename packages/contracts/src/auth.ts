@@ -339,6 +339,11 @@ export const AuthPairingCredentialResult = Schema.Struct({
   credential: TrimmedNonEmptyString,
   label: Schema.optionalKey(TrimmedNonEmptyString),
   expiresAt: Schema.DateTimeUtc,
+  /**
+   * The server's end-to-end static public key (base64url), for the link's `sk` parameter: a
+   * device that pairs with it checks the server's first encrypted connection against it.
+   */
+  e2eServerKey: Schema.optionalKey(TrimmedNonEmptyString),
 });
 export type AuthPairingCredentialResult = typeof AuthPairingCredentialResult.Type;
 

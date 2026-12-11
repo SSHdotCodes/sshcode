@@ -22,9 +22,13 @@ const capabilityKeys = [
   "threadTitleRegeneration",
 ] as const;
 
-function selectEnvironment(config: ServerConfig, isConnected: boolean) {
+function selectEnvironment(config: ServerConfig, connected: boolean) {
+  const { capabilities } = config.environment;
   return {
-    isConnected,
+    // Only reorder uses live reachability; other capabilities are retained offline.
+    isConnected:
+      connected &&
+      (capabilities.threadPinReorder === true || capabilities.threadActiveReorder === true),
     providers: config.providers.map(
       ({
         instanceId,
@@ -46,7 +50,7 @@ function selectEnvironment(config: ServerConfig, isConnected: boolean) {
         continuation,
       }),
     ),
-    capabilities: config.environment.capabilities,
+    capabilities,
   };
 }
 

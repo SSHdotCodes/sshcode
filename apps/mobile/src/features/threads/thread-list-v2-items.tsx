@@ -1,3 +1,5 @@
+import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import { usePrivacyLabel, usePrivacyMode } from "../../state/use-privacy-mode";
 import { threadHasUnreadOutput } from "../discord/homeMachineModel";
 import { useUiMode } from "../discord/useUiMode";
@@ -6,11 +8,12 @@ import { threadRowInstanceId, type ThreadRowProviderInstance } from "./thread-pr
 import {
   THREAD_LIST_V2_MONO_FONT as MONO_FONT,
   THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME,
-  THREAD_LIST_V2_ROW_DIVIDERS,
   selectedThreadRowColors,
   getThreadListV2NewBranchMenuTitle,
   getThreadListV2RowAppearance,
+  threadListV2AuraFrame,
 } from "./thread-list-v2-row-appearance";
+import { ThreadRowStateFill } from "./ThreadRowStateFill";
 import { RowPressable } from "../../components/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -21,14 +24,25 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell
 import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { resolveSnoozePresets } from "@t3tools/client-runtime/state/thread-settled";
-import { threadRowPreview } from "@t3tools/client-runtime/state/thread-row-preview";
+import {
+  pendingQuestionLine,
+  threadRowPreview,
+} from "@t3tools/client-runtime/state/thread-row-preview";
 import type { MenuAction } from "@react-native-menu/menu";
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
-import { Alert, Platform, Pressable, useWindowDimensions, View } from "react-native";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+} from "react";
+import { Alert, Pressable, StyleSheet, useWindowDimensions, View } from "react-native";
 import type { SwipeableMethods } from "react-native-gesture-handler/ReanimatedSwipeable";
 
 import type { ThreadListProvider } from "../../state/thread-list-environments";
-import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
+import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPillMenu } from "../../components/ControlPill";
 import { ProviderInstanceIcon } from "../../components/ProviderIcon";
@@ -49,17 +63,27 @@ import {
   sessionBoxConnectionPresentation,
 } from "@t3tools/client-runtime/state/session-boxes";
 import type { SessionBoxIconId } from "@t3tools/shared/sessionBoxes";
+import { auraLookProps, RowAura, rowAuraBase } from "../sessionAura/RowAura";
+import { ChatLookSheet } from "../sessionAura/ChatLookSheet";
+import { SessionAvatar } from "../sessionAura/SessionAvatar";
 import { SessionBoxPainting } from "../sessionBoxes/SessionBoxTile";
+import { auraTextShadow } from "../sessionAura/auraTextShadow";
+import { useThreadAppearance } from "../../state/threadAppearance";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { supportsRemoteThreadLinks, threadLinksOf } from "@t3tools/client-runtime/thread-links";
 import { useThreadLinkMenu } from "./useThreadLinkMenu";
 
-/** The chat's painting at the start of a list row: big enough to read, unlike in the boxes. */
-const ROW_PAINTING_SIZE = 36;
+/** The chat's picture at the start of a list row: big enough to read, unlike in the boxes. */
+const ROW_PAINTING_SIZE = 38;
+const TITLE_STYLE = { lineHeight: 21 } as const;
+/** The open chat's own effect, faint: the row is chosen, not in any state. */
+const OPEN_ROW_EFFECT_STYLE = { opacity: 0.55 } as const;
 import {
   resolveThreadListV2SnoozeMenuSelection,
   threadHasUnseenCompletion,
   resolveThreadListV2Status,
   resolveThreadListV2DisplayStatus,
+  resolveThreadListV2RowState,
   resolveThreadListV2SwipeActions,
   threadListV2SwipeResetKey,
   type ThreadListV2Status,
@@ -80,6 +104,7 @@ import {
   threadRowAccessibilityActions,
   threadRowAccessibilityLabel,
 } from "./threadRowAccessibility";
+import { useChatRowDetails, useChatRowLook } from "./useNewChatDashboard";
 
 /**
  * Only working rows tick, and only while the list can be seen. A turn that has shown nothing
@@ -110,7 +135,7 @@ function WorkingThreadRowStatus(props: {
             ? selectedThreadRowColors.iconTintClassName
             : quiet
               ? "accent-foreground-muted"
-              : "accent-primary"
+              : "accent-adaptive-blue-600-400"
         }
       />
       <ThreadRowStatusText
@@ -121,7 +146,7 @@ function WorkingThreadRowStatus(props: {
             ? selectedThreadRowColors.foregroundClassName
             : quiet
               ? "text-foreground-muted"
-              : "text-primary",
+              : "text-adaptive-blue-600-400",
         )}
         status={
           quietLabel ??
@@ -139,78 +164,23 @@ function WorkingThreadRowStatus(props: {
 }
 
 /**
- * Thread List v2 renders one flat native list of equal-weight rows with
- * native swipe and long-press actions. State reads through colored status
- * labels and an unread dot rather than card fills or dimming.
+ * Thread List v2 renders one native list of quiet rounded rows with native swipe and long-press
+ * actions. State reads through words on each row's second line and an unread dot; color and
+ * motion mean state (one shared glow while working, an amber tint when a chat needs you), never
+ * which chat it is.
  */
-
-// Status hues follow the system-wide convention set by sidebar v1 and the
-// Live Activity/widgets (amber approval, indigo input, sky working) so a
-// thread reads the same color everywhere it surfaces.
-// Icons match the web sidebar's status glyphs.
-interface StatusLabel {
-  readonly label: string;
-  readonly icon: AppSymbolName;
-  readonly className: string;
-  readonly iconTintClassName: string;
-}
 const STATUS_LABEL_BY_STATUS: Partial<
-  Record<ThreadListV2Status | "connecting" | "reconnecting" | "offline", StatusLabel>
+  Record<ThreadListV2Status | "connecting" | "reconnecting" | "offline", string>
 > = {
-  connecting: {
-    label: "Connecting",
-    icon: "circle.dashed",
-    className: "text-foreground-muted",
-    iconTintClassName: "accent-foreground-muted",
-  },
-  reconnecting: {
-    label: "Reconnecting",
-    icon: "circle.dashed",
-    className: "text-foreground-muted",
-    iconTintClassName: "accent-foreground-muted",
-  },
-  offline: {
-    label: "Offline",
-    icon: "circle.dashed",
-    className: "text-foreground-muted",
-    iconTintClassName: "accent-foreground-muted",
-  },
-  approval: {
-    label: "Approval",
-    icon: "exclamationmark.shield",
-    className: "text-warning-foreground",
-    iconTintClassName: "accent-warning-foreground",
-  },
-  input: {
-    label: "Input",
-    icon: "questionmark.bubble",
-    className: "text-adaptive-indigo-600-300",
-    iconTintClassName: "accent-adaptive-indigo-600-300",
-  },
-  working: {
-    label: "Working",
-    icon: "circle.dashed",
-    className: "text-adaptive-sky-600-400",
-    iconTintClassName: "accent-adaptive-sky-600-400",
-  },
-  waiting: {
-    label: "Waiting",
-    icon: "circle.dashed.inset.filled",
-    className: "text-foreground-muted",
-    iconTintClassName: "accent-foreground-muted",
-  },
-  failed: {
-    label: "Failed",
-    icon: "exclamationmark.circle",
-    className: "text-danger-foreground",
-    iconTintClassName: "accent-danger-foreground",
-  },
-  limited: {
-    label: "Limited",
-    icon: "exclamationmark.circle",
-    className: "text-warning-foreground",
-    iconTintClassName: "accent-warning-foreground",
-  },
+  connecting: "Connecting",
+  reconnecting: "Reconnecting",
+  offline: "Offline",
+  approval: "Approval",
+  input: "Input",
+  working: "Working",
+  waiting: "Waiting",
+  failed: "Failed",
+  limited: "Limited",
 };
 
 // Settlement keeps history reachable; Archive remains a separate action.
@@ -226,11 +196,36 @@ const DELETE_MENU_ACTION: MenuAction = {
   attributes: { destructive: true },
 };
 const WAKE_MENU_ACTION: MenuAction = { id: "unsnooze", title: "Wake chat", image: "clock" };
+const CHANGE_LOOK_MENU_ACTION: MenuAction = {
+  id: "change-look",
+  title: "Change look…",
+  image: "paintpalette",
+};
 
-/** Rounded-row radius shared with the v1 sidebar rows. */
-const SIDEBAR_V2_ROW_RADIUS = 12;
+/** A small dim label over the pinned chats and over the rest; no pin glyphs on the rows. */
+export const ThreadListV2SectionLabel = memo(function ThreadListV2SectionLabel(props: {
+  readonly label: string;
+  readonly pane?: "screen" | "sidebar";
+}) {
+  const sidebarPane = props.pane === "sidebar";
+  return (
+    <View
+      accessibilityRole="header"
+      className={cn("h-[30px] justify-end pb-1.5", sidebarPane ? "pl-2.5" : "pl-[18px]")}
+    >
+      <Text
+        className={cn(
+          "text-xs font-t3-semibold",
+          sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-tertiary",
+        )}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+});
 
-/** Shared disclosure for snoozed and settled history. */
+/** Snoozed and settled history close the list as plain rows: a label, its count, a chevron. */
 export const ThreadListV2SnoozedShelfHeader = memo(function ThreadListV2SnoozedShelfHeader(props: {
   readonly count: number;
   readonly label?: "Snoozed" | "Settled";
@@ -258,11 +253,11 @@ export const ThreadListV2SnoozedShelfHeader = memo(function ThreadListV2SnoozedS
       accessibilityState={
         searchExpanded ? undefined : { disabled: props.disabled, expanded: props.expanded }
       }
-      // Padding rather than margin, and a 44pt floor: the label is the only
-      // way to open settled history, so the whole band must take the tap.
+      // A 44 pt band: the label is the only way to open settled history, so the whole band
+      // takes the tap. Its text lines up with the titles of the rows above.
       className={cn(
-        "min-h-[44px] flex-row items-center gap-2.5 pt-4 pb-1.5",
-        sidebarPane ? "px-3" : "px-5",
+        "mt-0.5 min-h-[44px] flex-row items-center justify-between",
+        sidebarPane ? "pl-2.5 pr-3" : "pl-[18px] pr-5",
       )}
       disabled={props.disabled || searchExpanded}
       onPress={props.onToggle}
@@ -270,41 +265,40 @@ export const ThreadListV2SnoozedShelfHeader = memo(function ThreadListV2SnoozedS
     >
       <Text
         className={cn(
-          "text-xs font-t3-medium",
-          sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-secondary",
+          "text-[13.5px] font-t3-medium",
+          sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-tertiary",
         )}
       >
-        {label === "Snoozed"
-          ? props.expanded
-            ? label
-            : `${label} (${props.count})`
-          : `${label} · ${props.count}`}
+        {label}
+        <Text className={sidebarPane ? "text-drawer-foreground-muted" : "text-foreground-muted"}>
+          {`  ${props.count}`}
+        </Text>
       </Text>
-      <View className="h-px flex-1 bg-primary/20" />
       {searchExpanded ? null : (
         <SymbolView
-          name="chevron.down"
-          size={10}
+          name="chevron.right"
+          size={11}
           tintColorClassName={sidebarPane ? "accent-drawer-foreground-muted" : "accent-icon-muted"}
           type="monochrome"
-          style={{ transform: [{ rotate: props.expanded ? "180deg" : "0deg" }] }}
+          style={{ transform: [{ rotate: props.expanded ? "90deg" : "0deg" }] }}
         />
       )}
     </Pressable>
   );
 });
 
-/** Small accent dot beside the time on rows with a completion the user has
-    not opened yet. */
+/** A small blue dot before the title of a chat with a reply the user has not opened yet. */
 function UnreadDot() {
   return (
     <View
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      className="size-2 rounded-full bg-primary"
+      className="mr-2 rounded-full bg-adaptive-blue-600-400"
+      style={UNREAD_DOT_STYLE}
     />
   );
 }
+const UNREAD_DOT_STYLE = { width: 7, height: 7 } as const;
 
 const PENDING_TASK_MENU_ACTIONS: MenuAction[] = [
   { id: "delete", title: "Delete", image: "trash", attributes: { destructive: true } },
@@ -316,22 +310,22 @@ const DRAFT_TASK_MENU_ACTIONS: MenuAction[] = [
 
 /**
  * Unsent work, in the same idiom as a thread row: it is work the user wrote,
- * so it reads like the thread it will become. The status slot says what
- * happens next: "Sends on reconnect" stays uncolored because nothing is asked
- * of the user; "Draft" takes the amber the web sidebar uses for drafts,
+ * so it reads like the thread it will become. The second line says what
+ * happens next: "Sends when you reconnect" stays uncolored because nothing is
+ * asked of the user; "Draft" takes the amber the web sidebar uses for drafts,
  * because this one waits on the user.
  */
 export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props: {
   readonly pendingTask: PendingNewTask;
   readonly pane?: "screen" | "sidebar";
-  /** Keeps row hairlines inside a section; section headers draw their own rule. */
-  readonly showTrailingDivider?: boolean;
   readonly onSelectPendingTask: (pendingTask: PendingNewTask) => void;
   readonly onDeletePendingTask: (pendingTask: PendingNewTask) => void;
 }) {
   const { pendingTask, onSelectPendingTask, onDeletePendingTask } = props;
   const sidebarPane = props.pane === "sidebar";
   const isDraft = pendingTask.kind === "draft";
+  const theme = useUniwindTheme();
+  const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, false);
 
   const handleMenuAction = useCallback(
     ({ nativeEvent }: { readonly nativeEvent: { readonly event: string } }) => {
@@ -341,109 +335,83 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
   );
 
   const rowContent = (
-    <View className={cn("flex-row gap-2", sidebarPane ? "items-start" : "items-center gap-3")}>
-      {sidebarPane ? null : (
-        // Stands where a chat's painting does, so unsent work lines up with the chats under it.
-        <View
-          accessibilityElementsHidden
-          importantForAccessibility="no-hide-descendants"
-          className="items-center justify-center rounded-xl bg-subtle"
-          style={{ width: ROW_PAINTING_SIZE, height: ROW_PAINTING_SIZE }}
-        >
-          <SymbolView
-            name={isDraft ? "square.and.pencil" : "arrow.up"}
-            size={16}
-            tintColorClassName={isDraft ? "accent-adaptive-amber-700-300" : "accent-icon-muted"}
-            type="monochrome"
-          />
-        </View>
-      )}
-      {/* One line, unlike the two a thread row allows: a queued title is
-          derived from the whole prompt rather than written as a title, so the
-          second line is usually a stray word or emoji rather than meaning. */}
-      <Text
-        className={cn(
-          "min-w-0 flex-1 text-base font-t3-medium text-foreground",
-          sidebarPane && "text-drawer-foreground",
-        )}
-        numberOfLines={1}
+    <View className="flex-row items-center gap-3">
+      {/* Stands where a chat's picture does, so unsent work lines up with the chats around it. */}
+      <View
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        className="items-center justify-center bg-subtle"
+        style={PENDING_TILE_STYLE}
       >
-        {pendingTask.title}
-      </Text>
-      <View className={cn("flex-row items-center gap-1", sidebarPane && "pt-[3px]")}>
-        {isDraft ? (
-          <>
-            {sidebarPane ? (
-              <SymbolView
-                name="square.and.pencil"
-                size={10}
-                tintColorClassName="accent-adaptive-amber-700-300"
-                type="monochrome"
-              />
-            ) : null}
-            <Text className="text-xs text-adaptive-amber-700-300">Draft</Text>
-          </>
-        ) : (
-          <Text
-            className={cn(
-              "text-xs text-foreground-tertiary",
-              sidebarPane && "text-drawer-foreground-muted",
-            )}
-          >
-            Sends on reconnect
-          </Text>
-        )}
+        <SymbolView
+          name={isDraft ? "square.and.pencil" : "arrow.up"}
+          size={16}
+          tintColorClassName={isDraft ? "accent-adaptive-amber-700-300" : "accent-icon-muted"}
+          type="monochrome"
+        />
+      </View>
+      <View className="min-w-0 flex-1">
+        {/* One line, unlike the two a thread row allows: a queued title is
+            derived from the whole prompt rather than written as a title, so a
+            second title line is usually a stray word or emoji rather than meaning. */}
+        <Text
+          className={cn("text-base font-t3-medium", rowAppearance.foregroundClassName)}
+          numberOfLines={1}
+          style={TITLE_STYLE}
+        >
+          {pendingTask.title}
+        </Text>
+        <Text
+          className={cn(
+            "mt-px text-[13px] leading-[18px]",
+            isDraft ? "text-adaptive-amber-700-300" : rowAppearance.mutedForegroundClassName,
+          )}
+          numberOfLines={1}
+        >
+          {isDraft ? "Draft" : "Sends when you reconnect"}
+        </Text>
       </View>
     </View>
   );
 
   return (
-    <ControlPillMenu
-      actions={isDraft ? DRAFT_TASK_MENU_ACTIONS : PENDING_TASK_MENU_ACTIONS}
-      onPressAction={handleMenuAction}
-      shouldOpenOnLongPress
-    >
-      <RowPressable
-        accessibilityHint={
-          isDraft
-            ? "Opens the draft"
-            : "Sends when the environment reconnects. Opens it for editing"
-        }
-        accessibilityLabel={pendingTask.title}
-        accessibilityRole="button"
-        key={pendingTask.key}
-        className={sidebarPane ? "bg-drawer" : "bg-screen"}
-        interactionClassName={sidebarPane ? "bg-thread-hover" : "bg-row-hover"}
-        onPress={() => onSelectPendingTask(pendingTask)}
-        style={
-          sidebarPane
-            ? {
-                borderRadius: SIDEBAR_V2_ROW_RADIUS,
-                paddingHorizontal: 12,
-                paddingVertical: 10,
-              }
-            : undefined
-        }
+    <View style={rowAppearance.swipeContainerStyle}>
+      <ControlPillMenu
+        actions={isDraft ? DRAFT_TASK_MENU_ACTIONS : PENDING_TASK_MENU_ACTIONS}
+        onPressAction={handleMenuAction}
+        shouldOpenOnLongPress
       >
-        {sidebarPane ? (
-          rowContent
-        ) : (
-          <View>
+        <RowPressable
+          accessibilityHint={
+            isDraft
+              ? "Opens the draft"
+              : "Sends when the environment reconnects. Opens it for editing"
+          }
+          accessibilityLabel={pendingTask.title}
+          accessibilityRole="button"
+          key={pendingTask.key}
+          className={rowAppearance.className}
+          interactionClassName={rowAppearance.interactionClassName}
+          onPress={() => onSelectPendingTask(pendingTask)}
+          style={rowAppearance.cardStyle}
+        >
+          {sidebarPane ? (
+            rowContent
+          ) : (
             <View className={THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}>{rowContent}</View>
-            {props.showTrailingDivider !== false ? (
-              <View
-                className={cn(
-                  "h-px bg-border-subtle",
-                  Platform.OS === "android" ? "ml-[60px]" : "ml-[68px]",
-                )}
-              />
-            ) : null}
-          </View>
-        )}
-      </RowPressable>
-    </ControlPillMenu>
+          )}
+        </RowPressable>
+      </ControlPillMenu>
+    </View>
   );
 });
+
+const PENDING_TILE_STYLE = {
+  width: ROW_PAINTING_SIZE,
+  height: ROW_PAINTING_SIZE,
+  borderRadius: 10,
+  borderCurve: "continuous",
+} as const;
 
 /** The minute snooze presets are computed for; a row refreshes them when this moves. */
 function currentSnoozePresetMinute(): string {
@@ -496,13 +464,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       into the drawer surface, selection filled with the accent color —
       matching the v1 sidebar rows. */
   readonly pane?: "screen" | "sidebar";
-  /** Keeps row hairlines inside a section; section headers draw their own rule. */
-  readonly showTrailingDivider?: boolean;
   /** Highlights the thread open in the detail pane (iPad split view). The
       compact Home list never sets it — phones navigate away on select. */
   readonly selected?: boolean;
   /** Override for narrow panes (iPad sidebar); defaults to window width. */
   readonly fullSwipeWidth?: number;
+  readonly onOpenBeside?: ((thread: EnvironmentThreadShell) => void) | undefined;
   readonly onSelectThread: (thread: EnvironmentThreadShell) => void;
   readonly onDeleteThread: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
@@ -588,12 +555,16 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         showBadge: providerInstance.showBadge,
       })
     : null;
-  const pr = useThreadPr(thread);
+  const threadPr = useThreadPr(thread);
+  // Settings › Appearance › Chat rows turns each extra off on this device.
+  const [rowDetails] = useChatRowDetails();
+  const pr = rowDetails.pullRequest ? threadPr : null;
 
   const theme = useUniwindTheme();
   const sidebarPane = props.pane === "sidebar";
   const selected = props.selected === true;
-  const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected);
+  const dark = useAppearancePreferences().themeAppearance === "dark";
+  const rowAppearance = getThreadListV2RowAppearance(theme, sidebarPane, selected, dark);
 
   const connection = useRemoteEnvironmentRuntime(thread.environmentId);
   const status = resolveThreadListV2DisplayStatus(
@@ -617,19 +588,104 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       ),
     [thread, isUnread, props.face, connection?.connectionState],
   );
+  // The chat's look (picture and animated background), stored for it and never seen by agents.
+  const appearance = useThreadAppearance(thread.environmentId, thread.id);
+  const auraBase = rowAuraBase(thread, paint);
+  const [rowLook] = useChatRowLook();
+  // Settings › Appearance › Chat rows › Chat backgrounds. Off: no glow or tint anywhere, and
+  // state reads from the words and the unread dot alone.
+  const backgrounds = !discord && rowLook !== "classic";
+  const showAura = backgrounds && auraBase !== undefined;
+  const auraFrame = threadListV2AuraFrame(sidebarPane);
+  const auraSurface = rowAppearance.surfaceColor;
+  const pictureKind = appearance.picture.kind;
+  const {
+    effectSetting,
+    color: lookColor,
+    picture: lookPicture,
+    showEmblem,
+  } = auraLookProps(appearance);
+  // Rebuilt only when a value changes, so the memoized aura doesn't re-render.
+  const rowAuraLook = useMemo(
+    () => ({ effectSetting, color: lookColor, picture: lookPicture, showEmblem }),
+    [effectSetting, lookColor, lookPicture, showEmblem],
+  );
+  // Color and motion in the list mean state, never which chat it is: a chat's own effect shows
+  // only on the open chat (the selected row of the two-column layout), faint, at the right.
+  const auraLive = showAura && sidebarPane && selected;
+  const rowAura = auraLive ? (
+    <View pointerEvents="none" style={[StyleSheet.absoluteFill, OPEN_ROW_EFFECT_STYLE]}>
+      <RowAura
+        base={auraBase}
+        seed={thread.id}
+        look={rowAuraLook}
+        surface={auraSurface}
+        radius={auraFrame.radius}
+        active={!dormant}
+        style={auraFrame.inset}
+      />
+    </View>
+  ) : null;
+  // A real picture (found logo or upload) wins; otherwise the chat's painting. A chat set to no
+  // picture shows neither; with chat backgrounds off the original paintings stay.
+  const rowPicture =
+    !rowDetails.picture || pictureKind === "none" ? null : rowAuraLook.picture &&
+      rowLook !== "classic" ? (
+      <SessionAvatar picture={rowAuraLook.picture} size={ROW_PAINTING_SIZE} dark={dark} />
+    ) : (
+      <SessionBoxPainting box={paint} size={ROW_PAINTING_SIZE} />
+    );
+  const glassShadow = auraLive ? auraTextShadow(dark) : undefined;
   // The row's second line: what a working agent last said (or the kind of step it is on),
   // else how its latest reply opens. Private mode hides titles, so it hides these words too.
+  const questionId =
+    !privacy &&
+    rowDetails.preview &&
+    thread.hasPendingUserInput &&
+    status === "input" &&
+    !props.searchMatch
+      ? thread.source.pendingRuntimeRequest?.id
+      : undefined;
+  const {
+    data: requests,
+    refresh: refreshRequests,
+    isPending: readingRequests,
+  } = useEnvironmentQuery(
+    useMemo(
+      () =>
+        questionId
+          ? serverEnvironment.needsYou({ environmentId: thread.environmentId, input: {} })
+          : null,
+      [thread.environmentId, questionId],
+    ),
+  );
+  const question = pendingQuestionLine(requests?.items, thread.id, questionId);
+  // The shared query may already be mounted for another chat. Revalidate a
+  // cache miss once for a new request, never on every token or reconnect.
+  const checkedQuestion = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (
+      !questionId ||
+      question ||
+      !requests ||
+      readingRequests ||
+      checkedQuestion.current === questionId
+    )
+      return;
+    checkedQuestion.current = questionId;
+    refreshRequests();
+  }, [questionId, question, requests, readingRequests, refreshRequests]);
   const replyPreview = thread.source.replyPreview;
   const preview = useMemo(
     () =>
-      privacy
+      privacy || !rowDetails.preview
         ? null
         : threadRowPreview({
-            stepText: paint.activity !== null ? paint.status : null,
-            asking: paint.tone === "asking",
+            stepText: question ?? (paint.activity !== null ? paint.status : null),
+            asking: !!question || paint.tone === "asking",
             replyPreview,
           }),
-    [privacy, paint.activity, paint.status, paint.tone, replyPreview],
+    [privacy, rowDetails.preview, question, paint.activity, paint.status, paint.tone, replyPreview],
   );
   const statusLabel = STATUS_LABEL_BY_STATUS[status];
   const disconnected = status === "connecting" || status === "reconnecting" || status === "offline";
@@ -638,14 +694,32 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     (status === "approval" || status === "input" || props.longRunningStatus === "Needs you");
   const waitingLabel = privacy ? null : props.longRunningStatus;
   const rowStatusText = disconnected
-    ? statusLabel?.label
+    ? statusLabel
     : needsYou
       ? "Needs you"
-      : (waitingLabel ?? statusLabel?.label);
+      : (waitingLabel ?? statusLabel);
   const snoozeWakeLabelText = snoozedRow ? props.snoozeWakeLabelText : undefined;
   // The timestamp is precomputed on the list item (the same stamp the list
   // sorts by) so a minute tick only re-renders rows that draw it.
   const timeLabel = props.timeLabel;
+  // One shared glow on every working row and one amber tint on every row that needs the user;
+  // the open row keeps its neutral fill instead of the tint.
+  const rowState = resolveThreadListV2RowState({
+    backgrounds,
+    disconnected,
+    working: status === "working",
+    needsYou,
+    selected,
+  });
+  const rowBackground =
+    rowState !== null || rowAura !== null ? (
+      <>
+        {rowState === null ? null : (
+          <ThreadRowStateFill state={rowState} active={!dormant} dark={dark} />
+        )}
+        {rowAura}
+      </>
+    ) : null;
 
   const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
   const handleRename = useCallback(() => {
@@ -663,6 +737,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     [onRegenerateThreadTitle, thread],
   );
   const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
+  const [lookOpen, setLookOpen] = useState(false);
   // A recycled cell reassigns this mounted row to a different thread without
   // remounting it, and the render closure stops running while list equality
   // says the item is unchanged — so any row-local UI state must be dismissed
@@ -675,6 +750,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   if (boundIdentity !== rowIdentity) {
     setBoundIdentity(rowIdentity);
     setCustomSnoozeOpen(false);
+    setLookOpen(false);
   }
   const handleSnooze = useCallback(
     (snoozedUntil: string) => onSnoozeThread(thread, snoozedUntil),
@@ -772,6 +848,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [props.titleRegenerationSupported, thread.titleRegeneration],
   );
+  const openBeside = selected || privacy ? undefined : props.onOpenBeside;
+  const canChangeLook = appearance.canEdit && !discord;
   const chatTabMenu = useChatTabRowMenu(thread);
   const linkMenu = useThreadLinkMenu(thread, onSelectThread);
   const linkMenuActionList = useMemo<MenuAction[]>(
@@ -780,6 +858,9 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
   const menuActions = useMemo<MenuAction[]>(
     () => [
+      ...(openBeside
+        ? [{ id: "open-beside", title: "Open beside current chat", image: "rectangle.split.2x1" }]
+        : []),
       ...(readMenuAction ? [readMenuAction] : []),
       ...(thread.branch
         ? [
@@ -791,6 +872,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           ]
         : []),
       { id: "copy-thread-id", title: "Copy chat ID", image: "doc.on.doc" },
+      ...(canChangeLook ? [CHANGE_LOOK_MENU_ACTION] : []),
       ...linkMenuActionList,
       ...(snoozedRow
         ? [WAKE_MENU_ACTION]
@@ -827,6 +909,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [
       readMenuAction,
+      openBeside,
+      canChangeLook,
       linkMenuActionList,
       chatTabMenu.action,
       arrangementMenuItems,
@@ -845,6 +929,10 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         void changeReadState(thread, nativeEvent.event);
         return;
       }
+      if (nativeEvent.event === "open-beside") {
+        openBeside?.(thread);
+        return;
+      }
       if (chatTabMenu.handle(nativeEvent.event)) return;
       if (linkMenu.handle(nativeEvent.event)) return;
       if (nativeEvent.event === "new-thread-on-branch") onNewThreadOnBranch(thread);
@@ -859,6 +947,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       if (nativeEvent.event === "unsettle") handleUnsettle();
       if (nativeEvent.event === "rename") handleRename();
       if (nativeEvent.event === "regenerate-title") handleRegenerateTitle();
+      if (nativeEvent.event === "change-look") setLookOpen(true);
       if (nativeEvent.event === "copy-thread-id") {
         copyTextWithHaptic(thread.id, { target: "thread-id" });
       }
@@ -880,6 +969,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     },
     [
       changeReadState,
+      openBeside,
       linkMenu,
       chatTabMenu,
       onNewThreadOnBranch,
@@ -897,6 +987,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       handleUnpin,
       handleUnsnooze,
       setCustomSnoozeOpen,
+      setLookOpen,
       snoozePresets,
     ],
   );
@@ -993,7 +1084,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     needsYou
       ? selected
         ? selectedThreadRowColors.foregroundClassName
-        : (statusLabel?.className ?? "text-warning-foreground")
+        : "text-adaptive-amber-700-400"
       : trailingTextClassName,
     statusOnDetailLine ? "min-w-0 flex-1 text-[13px] leading-[18px]" : "text-xs tabular-nums",
   );
@@ -1008,6 +1099,25 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         preview={statusOnDetailLine ? preview?.text : undefined}
         previewClassName={previewClassName}
       />
+    ) : rowStatusText && needsYou && backgrounds ? (
+      // With chat backgrounds on, a chat that wants the user carries an amber mark before the
+      // words (pictures carry no status badge).
+      <View className={cn("flex-row items-center gap-1", statusOnDetailLine && "min-w-0 flex-1")}>
+        <SymbolView
+          name={status === "approval" ? "exclamationmark.shield" : "questionmark.bubble"}
+          size={12}
+          tintColorClassName={
+            selected ? selectedThreadRowColors.iconTintClassName : "accent-adaptive-amber-700-400"
+          }
+          type="monochrome"
+        />
+        <ThreadRowStatusText
+          className={statusClassName}
+          status={question && statusOnDetailLine ? question : rowStatusText}
+          preview={statusOnDetailLine && !question ? preview?.text : undefined}
+          previewClassName={previewClassName}
+        />
+      </View>
     ) : rowStatusText ? (
       <ThreadRowStatusText
         className={statusClassName}
@@ -1016,6 +1126,52 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         previewClassName={previewClassName}
       />
     ) : null;
+  // With nothing to say on the second line (no reply, status or error), the title takes two.
+  const showsPreviewLine = Boolean(rowDetails.preview && preview && !props.searchMatch);
+  const titleWraps = statusOnDetailLine && !rowError && !rowStatus && !showsPreviewLine;
+  const hasDetailMarks = Boolean(pr) || Boolean(providerInstance && rowDetails.agent);
+  const renderDetailMarks = () => (
+    <>
+      {pr ? (
+        <View className="flex-row items-center gap-1" accessibilityLabel={pr.accessibilityLabel}>
+          <SymbolView
+            name={pr.kind === "stack" ? "square.3.layers.3d" : "arrow.triangle.pull"}
+            size={12}
+            tintColorClassName={
+              pr.state === null || pr.isDraft
+                ? rowAppearance.mutedIconTintClassName
+                : pr.state === "open"
+                  ? "accent-adaptive-emerald-600-400"
+                  : pr.state === "closed"
+                    ? "accent-adaptive-rose-600-400"
+                    : "accent-adaptive-violet-600-400"
+            }
+          />
+          <Text
+            accessibilityLabel={pr.accessibilityLabel}
+            className={cn("text-xs", pr.textClassName)}
+            style={{ fontFamily: MONO_FONT }}
+          >
+            {pr.label}
+          </Text>
+        </View>
+      ) : null}
+      {providerInstance && rowDetails.agent ? (
+        // Only the provider the chat is on now: an earlier one drawn behind it read as if both
+        // were running. The account badge keeps same-driver instances distinct; the row's
+        // spoken label carries the instance name.
+        <ProviderInstanceIcon
+          iconUrl={providerIconUrl}
+          provider={providerInstance.driverKind}
+          size={14}
+          displayName={providerInstance.displayName}
+          accentColor={providerInstance.accentColor}
+          showBadge={providerInstance.showBadge}
+          surfaceColor={rowAppearance.providerIconSurfaceColor}
+        />
+      ) : null}
+    </>
+  );
   const rowBody = discord ? (
     <View
       style={{
@@ -1094,9 +1250,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
           accessibilityLabel="Working"
         />
       ) : status === "connecting" || status === "reconnecting" || status === "offline" ? (
-        <Text className="text-xs text-foreground-muted">
-          {STATUS_LABEL_BY_STATUS[status]?.label}
-        </Text>
+        <Text className="text-xs text-foreground-muted">{STATUS_LABEL_BY_STATUS[status]}</Text>
       ) : waitingLabel && (status === "ready" || status === "waiting") ? (
         <Text numberOfLines={1} className="max-w-[48%] truncate text-xs text-foreground-muted">
           {waitingLabel}
@@ -1134,90 +1288,31 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </View>
   ) : (
     <View className="flex-row items-center gap-3">
-      {paint ? <SessionBoxPainting box={paint} size={ROW_PAINTING_SIZE} /> : null}
+      {rowPicture}
       <View className="min-w-0 flex-1">
-        <View className={cn("flex-row gap-2", statusOnDetailLine ? "items-center" : "items-start")}>
+        <View className="flex-row items-center">
+          {isUnread ? <UnreadDot /> : null}
           <Text
             className={cn(
-              "min-w-0 flex-1 text-base font-t3-medium",
+              "min-w-0 flex-1 text-base",
+              isUnread ? "font-t3-semibold" : "font-t3-medium",
               selected
                 ? selectedThreadRowColors.foregroundClassName
                 : rowAppearance.foregroundClassName,
             )}
-            numberOfLines={statusOnDetailLine ? 1 : 2}
+            // A row with nothing on its second line lets the title take two.
+            numberOfLines={titleWraps ? 2 : 1}
+            style={[TITLE_STYLE, glassShadow]}
           >
             {searchTitle}
           </Text>
-          <View className={cn("flex-row items-center gap-1.5", !statusOnDetailLine && "pt-[3px]")}>
-            {thread.source.comparison ? (
-              <Text
-                className="text-xs text-foreground-muted"
-                accessibilityLabel={`${thread.source.comparison.threadIds.length} ${thread.source.comparison.threadIds.length === 1 ? "model" : "models"}`}
-              >
-                {thread.source.comparison.threadIds.length}{" "}
-                {thread.source.comparison.threadIds.length === 1 ? "model" : "models"}
-              </Text>
-            ) : null}
-            {linked ? (
-              <View
-                accessible
-                accessibilityLabel={linkedCount > 1 ? `${linkedCount} linked chats` : "Linked chat"}
-                className="flex-row items-center gap-0.5"
-              >
-                <SymbolView
-                  name="link"
-                  size={11}
-                  tintColorClassName={rowAppearance.mutedIconTintClassName}
-                  type="monochrome"
-                />
-                {linkedCount > 1 ? (
-                  <Text className="text-[10px] font-t3-bold text-foreground-muted">
-                    {linkedCount}
-                  </Text>
-                ) : null}
-              </View>
-            ) : null}
-            {props.hasQueuedMessages ? <QueuedMessageIcon selected={selected} /> : null}
-            {pinnedRow ? (
-              <SymbolView
-                name="pin"
-                size={11}
-                tintColorClassName={rowAppearance.mutedIconTintClassName}
-                type="monochrome"
-              />
-            ) : null}
-            {snoozeWakeLabelText !== undefined ? (
-              <View className="flex-row items-center gap-1">
-                <SymbolView
-                  name="clock"
-                  size={11}
-                  tintColorClassName={
-                    selected
-                      ? selectedThreadRowColors.iconTintClassName
-                      : rowAppearance.tertiaryIconTintClassName
-                  }
-                  type="monochrome"
-                />
-                <Text className={cn("text-xs", trailingTextClassName)}>{snoozeWakeLabelText}</Text>
-              </View>
-            ) : !statusOnDetailLine && rowStatus ? (
-              rowStatus
-            ) : (
-              <>
-                {isUnread && !rowStatus ? <UnreadDot /> : null}
-                {timeLabel ? (
-                  <Text className={cn("text-xs", trailingTextClassName)}>{timeLabel}</Text>
-                ) : null}
-              </>
-            )}
-          </View>
         </View>
         {props.searchMatch &&
         !privacy &&
         (props.searchMatch.messageId !== null ||
           props.searchMatch.matchedModel ||
           props.searchMatch.matchedHarness) ? (
-          <View className="mt-1">
+          <View className="mt-0.5">
             <ThreadSearchMatchExcerpt
               sidebar={sidebarPane}
               match={props.searchMatch}
@@ -1226,125 +1321,107 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             />
           </View>
         ) : null}
-        <View
-          className={cn(
-            "flex-row items-center gap-2",
-            statusOnDetailLine ? "mt-0.5 min-h-[18px]" : "mt-1",
-          )}
-        >
-          {rowError ? (
-            <ThreadRowStatusText
-              className={cn(
-                "min-w-0 flex-1",
-                statusOnDetailLine ? "text-[13px] leading-[18px]" : "text-xs",
-                selected
-                  ? selectedThreadRowColors.mutedForegroundClassName
-                  : status === "limited"
-                    ? "text-warning-foreground"
-                    : "text-danger-foreground",
-              )}
-              status={statusOnDetailLine ? rowStatusText : undefined}
-              preview={preview?.text}
-              error={rowError}
-            />
-          ) : statusOnDetailLine && rowStatus ? (
-            rowStatus
-          ) : preview && !props.searchMatch ? (
+        {titleWraps ? null : (
+          <View className="mt-px min-h-[18px] flex-row items-center">
+            {rowError ? (
+              <ThreadRowStatusText
+                className={cn(
+                  "min-w-0 flex-1",
+                  statusOnDetailLine ? "text-[13px] leading-[18px]" : "text-xs",
+                  selected
+                    ? selectedThreadRowColors.mutedForegroundClassName
+                    : status === "limited"
+                      ? "text-warning-foreground"
+                      : "text-danger-foreground",
+                )}
+                status={statusOnDetailLine ? rowStatusText : undefined}
+                preview={preview?.text}
+                error={rowError}
+              />
+            ) : statusOnDetailLine && rowStatus ? (
+              rowStatus
+            ) : rowDetails.preview && preview && !props.searchMatch ? (
+              <Text
+                className={cn("min-w-0 flex-1 text-[13px] leading-[18px]", previewClassName)}
+                numberOfLines={1}
+                style={glassShadow}
+              >
+                {preview.text}
+              </Text>
+            ) : (
+              <View className="flex-1" />
+            )}
+          </View>
+        )}
+      </View>
+      {/* Time above, the agent (and pull request) below; while searching, the status takes
+          the time's place. */}
+      <View className="items-end gap-1">
+        <View className="flex-row items-center gap-1.5">
+          {thread.source.comparison ? (
             <Text
-              className={cn(
-                "min-w-0 flex-1 text-[13px]",
-                statusOnDetailLine && "leading-[18px]",
-                previewClassName,
-              )}
-              numberOfLines={1}
+              className="text-xs text-foreground-muted"
+              accessibilityLabel={`${thread.source.comparison.threadIds.length} ${thread.source.comparison.threadIds.length === 1 ? "model" : "models"}`}
             >
-              {preview.text}
+              {thread.source.comparison.threadIds.length}{" "}
+              {thread.source.comparison.threadIds.length === 1 ? "model" : "models"}
             </Text>
-          ) : (
-            <View className="flex-1" />
-          )}
-          {pr ? (
+          ) : null}
+          {linked ? (
             <View
-              className="flex-row items-center gap-1"
-              accessibilityLabel={pr.accessibilityLabel}
+              accessible
+              accessibilityLabel={linkedCount > 1 ? `${linkedCount} linked chats` : "Linked chat"}
+              className="flex-row items-center gap-0.5"
             >
               <SymbolView
-                name={pr.kind === "stack" ? "square.3.layers.3d" : "arrow.triangle.pull"}
-                size={12}
-                tintColorClassName={
-                  pr.state === null || pr.isDraft
-                    ? rowAppearance.mutedIconTintClassName
-                    : pr.state === "open"
-                      ? "accent-adaptive-emerald-600-400"
-                      : pr.state === "closed"
-                        ? "accent-adaptive-rose-600-400"
-                        : "accent-adaptive-violet-600-400"
-                }
+                name="link"
+                size={11}
+                tintColorClassName={rowAppearance.mutedIconTintClassName}
+                type="monochrome"
               />
-              <Text
-                accessibilityLabel={pr.accessibilityLabel}
-                className={cn("text-xs", pr.textClassName)}
-                style={{ fontFamily: MONO_FONT }}
-              >
-                {pr.label}
-              </Text>
-            </View>
-          ) : null}
-          {providerInstance ? (
-            // Only the provider the chat is on now: an earlier one drawn behind it read as
-            // if both were running. The account badge keeps same-driver instances distinct.
-            <View
-              className="min-w-0 flex-row items-center"
-              style={statusOnDetailLine ? { maxWidth: "35%" } : undefined}
-            >
-              <ProviderInstanceIcon
-                iconUrl={providerIconUrl}
-                provider={providerInstance.driverKind}
-                size={14}
-                displayName={providerInstance.displayName}
-                accentColor={providerInstance.accentColor}
-                showBadge={providerInstance.showBadge}
-                surfaceColor={rowAppearance.providerIconSurfaceColor}
-              />
-              {providerNameLabel ? (
-                <Text
-                  className={cn(
-                    "ml-1.5 min-w-0 text-xs",
-                    statusOnDetailLine && "shrink",
-                    selected
-                      ? selectedThreadRowColors.mutedForegroundClassName
-                      : rowAppearance.tertiaryForegroundClassName,
-                  )}
-                  ellipsizeMode="middle"
-                  numberOfLines={1}
-                  style={{ maxWidth: 140 }}
-                >
-                  {providerNameLabel}
+              {linkedCount > 1 ? (
+                <Text className="text-[10px] font-t3-bold text-foreground-muted">
+                  {linkedCount}
                 </Text>
               ) : null}
             </View>
           ) : null}
+          {props.hasQueuedMessages ? <QueuedMessageIcon selected={selected} /> : null}
+          {snoozeWakeLabelText !== undefined ? (
+            <View className="flex-row items-center gap-1">
+              <SymbolView
+                name="clock"
+                size={11}
+                tintColorClassName={
+                  selected
+                    ? selectedThreadRowColors.iconTintClassName
+                    : rowAppearance.tertiaryIconTintClassName
+                }
+                type="monochrome"
+              />
+              <Text className={cn("text-xs", trailingTextClassName)}>{snoozeWakeLabelText}</Text>
+            </View>
+          ) : !statusOnDetailLine && rowStatus ? (
+            rowStatus
+          ) : timeLabel ? (
+            <Text className={cn("text-[12.5px] tabular-nums", trailingTextClassName)}>
+              {timeLabel}
+            </Text>
+          ) : null}
         </View>
+        {hasDetailMarks ? (
+          <View className="flex-row items-center gap-1.5">{renderDetailMarks()}</View>
+        ) : null}
       </View>
     </View>
   );
 
-  // A saved row of a machine that is offline is laid out exactly like a live one: it
-  // used to lose this inset and its divider, so its icon ran off the screen's edge.
+  // Rows are rounded cards: the phone's list insets them, the wide sidebar's list already does.
   const rowInner =
     discord || sidebarPane ? (
       rowBody
     ) : (
-      /* Flat native list rows: no tonal containers — colored status
-         labels and text hierarchy carry state, an inset hairline
-         separates rows. The opaque screen background stays so swipe
-         actions reveal behind the row. */
-      <View>
-        <View className={THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}>{rowBody}</View>
-        {THREAD_LIST_V2_ROW_DIVIDERS && props.showTrailingDivider !== false ? (
-          <View className="ml-[68px] h-px bg-border-subtle" />
-        ) : null}
-      </View>
+      <View className={THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME}>{rowBody}</View>
     );
 
   const rowContent = (close: () => void) => (
@@ -1352,12 +1429,14 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       key={`${thread.environmentId}:${thread.id}`}
       interactionClassName={rowAppearance.interactionClassName}
       interactionOpacity={rowAppearance.interactionOpacity}
+      background={rowBackground}
       className={discord ? "mx-2 my-px" : rowAppearance.className}
       accessibilityHint="Opens the chat"
       accessibilityLabel={threadRowAccessibilityLabel({
         title: displayTitle,
         ...(providerNameLabel ? { providerName: providerNameLabel } : {}),
         status,
+        question,
         goalActive: thread.goal?.status === "active",
         unread: isUnread,
         queued: props.hasQueuedMessages === true,
@@ -1392,26 +1471,45 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     </RowPressable>
   );
 
+  // Rows without a swipe still sit in the same rounded, spaced frame as the rest.
   if (props.readOnly)
     return (
-      <View
-        accessible
-        accessibilityLabel={
-          providerNameLabel ? `${displayTitle}, ${providerNameLabel}` : displayTitle
-        }
-        accessibilityState={{ disabled: true }}
-        className={discord ? "mx-2 my-px" : rowAppearance.className}
-        style={discord ? { backgroundColor: theme["--color-drawer"] } : rowAppearance.cardStyle}
-      >
-        {rowInner}
+      <View style={discord ? undefined : rowAppearance.swipeContainerStyle}>
+        <View
+          accessible
+          accessibilityLabel={
+            providerNameLabel ? `${displayTitle}, ${providerNameLabel}` : displayTitle
+          }
+          accessibilityState={{ disabled: true }}
+          className={discord ? "mx-2 my-px" : rowAppearance.className}
+          style={discord ? { backgroundColor: theme["--color-drawer"] } : rowAppearance.cardStyle}
+        >
+          {rowBackground}
+          {rowInner}
+        </View>
       </View>
     );
-  if (!canOperateThread) return rowContent(() => {});
+  if (!canOperateThread)
+    return (
+      <View style={discord ? undefined : rowAppearance.swipeContainerStyle}>
+        {rowContent(() => {})}
+      </View>
+    );
 
   return (
     <View collapsable={false}>
       {customSnoozeOpen && (
         <CustomSnoozeSheet onClose={() => setCustomSnoozeOpen(false)} onSnooze={handleSnooze} />
+      )}
+      {lookOpen && auraBase !== undefined && (
+        <ChatLookSheet
+          title={displayTitle}
+          seed={thread.id}
+          base={auraBase}
+          painting={paint}
+          look={appearance}
+          onClose={() => setLookOpen(false)}
+        />
       )}
       <ThreadSwipeable
         dormant={dormant}

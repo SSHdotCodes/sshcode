@@ -1,4 +1,5 @@
 import type { EnvironmentId, PullRequestLinkedThreadsResult } from "@t3tools/contracts";
+import { useLayoutEffect } from "react";
 
 export interface CommandPaletteLinkedThreads {
   readonly environmentId: EnvironmentId;
@@ -31,9 +32,20 @@ export function onOpenCommandPalette(
   return () => window.removeEventListener(COMMAND_PALETTE_OPEN_EVENT, handler);
 }
 
-/** Read at event time so consumers do not subscribe to transient dialog state. */
+let mountedPopups = 0;
+
+/** Called from inside the popup, so it counts exactly while the popup element is in the DOM. */
+export function useCommandPalettePopupMount(): void {
+  // Every keydown listener asks whether the popup is on screen; a counter kept at commit time spares them a document query per keystroke.
+  useLayoutEffect(() => {
+    mountedPopups += 1;
+    return () => {
+      mountedPopups -= 1;
+    };
+  }, []);
+}
+
+/** True while the palette popup is on screen, including its closing animation. */
 export function isCommandPaletteOpen(): boolean {
-  return (
-    typeof document !== "undefined" && document.querySelector("[data-command-palette]") !== null
-  );
+  return mountedPopups > 0;
 }

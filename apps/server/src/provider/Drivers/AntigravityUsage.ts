@@ -20,13 +20,21 @@ import type {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 
 import { resolveAntigravityInstanceDirectories } from "../antigravityAuthSupport.ts";
-import { makeAntigravityUsageCache, readAntigravityUsage } from "./antigravityUsageReader.ts";
+import {
+  ANTIGRAVITY_USAGE_CACHE_FILE_NAME,
+  loadAntigravityUsageDiskCache,
+  makeAntigravityUsageCache,
+  readAntigravityUsage,
+  saveAntigravityUsageDiskCache,
+} from "./antigravityUsageReader.ts";
 
 export class AntigravityUsage extends Context.Service<
   AntigravityUsage,
@@ -37,6 +45,8 @@ export class AntigravityUsage extends Context.Service<
       readonly windowStartMs: number;
       /** Names the instance a folder belongs to. */
       readonly settings?: ServerSettings;
+      /** When false, never block on a full uncached rescan; return cached data and refresh in background. */
+      readonly awaitRefresh?: boolean;
     }) => Effect.Effect<ReadonlyArray<ProviderUsageScan>, UsageReadError>;
   }
 >()("t3/provider/Drivers/AntigravityUsage") {}
@@ -47,6 +57,65 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
   const cache = makeAntigravityUsageCache();
+  const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_USAGE_CACHE_FILE_NAME);
+  const loadLock = yield* Semaphore.make(1);
+  const saveLock = yield* Semaphore.make(1);
+  const refreshLock = yield* Semaphore.make(1);
+  let diskCacheLoaded = false;
+
+  const ensureDiskCacheLoaded = loadLock.withPermit(
+    Effect.suspend(() => {
+      if (diskCacheLoaded) return Effect.void;
+      return loadAntigravityUsageDiskCache(cachePath, cache).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            diskCacheLoaded = true;
+          }),
+        ),
+        Effect.asVoid,
+      );
+    }),
+  );
+
+  const persistDiskCache = (ownedRoots: readonly string[]) =>
+    saveLock.withPermit(saveAntigravityUsageDiskCache(cachePath, cache, { ownedRoots }));
+
+  // Deduplicate concurrent full scans for the same canonical root set so a cold
+  // startup never decodes the same databases twice while still always awaiting
+  // authoritative totals (never returning partial totals).
+  const inFlightScans = new Map<string, Deferred.Deferred<void>>();
+
+  const ensureRootsLoaded = (dirs: readonly string[]) =>
+    Effect.gen(function* () {
+      const key = [...dirs].sort().join("\0");
+      const active = yield* refreshLock.withPermit(
+        Effect.gen(function* () {
+          const existing = inFlightScans.get(key);
+          if (existing !== undefined) {
+            return { leader: false as const, done: existing };
+          }
+          const created = yield* Deferred.make<void>();
+          inFlightScans.set(key, created);
+          return { leader: true as const, done: created };
+        }),
+      );
+      if (!active.leader) {
+        yield* Deferred.await(active.done);
+        return false;
+      }
+      let changed = false;
+      try {
+        const result = yield* readAntigravityUsage(dirs, 0, cache).pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, path),
+        );
+        changed = result.changed;
+      } finally {
+        inFlightScans.delete(key);
+        yield* Deferred.succeed(active.done, undefined);
+      }
+      return changed;
+    });
 
   /** `ANTIGRAVITY_DATA_DIR` (comma-separated) or the defaults, canonicalized. */
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
@@ -78,6 +147,7 @@ const make = Effect.gen(function* () {
     windowStartMs,
     settings,
   }) {
+    yield* ensureDiskCacheLoaded;
     const roots: Array<string> = [];
     // Which instance's work a folder holds, so plans count their own usage. An instance set to
     // the user's own agy CLI (or given its own data folder) writes there; one on the bundled
@@ -141,10 +211,19 @@ const make = Effect.gen(function* () {
         dirOwners.set(canonical, (dirOwners.get(canonical) ?? new Set()).add(owner));
       }
     }
-    const result = yield* readAntigravityUsage([...conversationDirs], windowStartMs, cache).pipe(
+    const dirs = [...conversationDirs];
+    // Always return authoritative totals: warm restarts hit the disk cache in
+    // milliseconds, while cold starts or large deltas await one deduplicated scan
+    // per root set instead of returning partial totals.
+    const refreshedChanged = yield* ensureRootsLoaded(dirs);
+    const result = yield* readAntigravityUsage(dirs, windowStartMs, cache).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
     );
+    if (refreshedChanged || result.changed) {
+      yield* persistDiskCache(dirs).pipe(Effect.forkDetach);
+    }
+    const refreshing = false;
     const scanned: ProviderUsageScan[] = [];
     for (const dir of conversationDirs) {
       const exists = yield* fileSystem
@@ -166,6 +245,7 @@ const make = Effect.gen(function* () {
         ...(displayName === undefined ? {} : { displayName }),
         files: !exists && !failed ? null : result.files.filter((file) => file.root === dir),
         status: failed ? "partial" : "ok",
+        ...(refreshing ? { refreshing: true } : {}),
         ...(failed ? { message: "Some Antigravity history could not be read." } : {}),
       });
     }
@@ -180,8 +260,8 @@ export const layer = Layer.effect(AntigravityUsage, make);
 export const antigravityUsageReader: ProviderUsageReader<AntigravitySettings, AntigravityUsage> = {
   kind: "scan",
   provider: "antigravity",
-  scan: ({ instances, windowStartMs, settings }) =>
+  scan: ({ instances, windowStartMs, settings, awaitRefresh }) =>
     AntigravityUsage.pipe(
-      Effect.flatMap((usage) => usage.scan({ instances, windowStartMs, settings })),
+      Effect.flatMap((usage) => usage.scan({ instances, windowStartMs, settings, awaitRefresh })),
     ),
 };

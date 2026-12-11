@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2Subagent,
+  type ProviderTurnId,
 } from "@t3tools/contracts";
 
 import { seenLineForLead } from "./SubagentSeen.ts";
@@ -403,15 +404,21 @@ export function appOwnedMonitorGeneration(
 export function isUndeliveredMailboxSteer(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
   messageId: MessageId,
+  refusedTurnId?: ProviderTurnId,
 ): boolean {
   const message = projection.messages.find((candidate) => candidate.id === messageId);
   if (message?.delegatedCompletion === undefined) return false;
   const run = projection.runs.find((candidate) => candidate.id === message.runId);
+  const turn =
+    run === undefined
+      ? undefined
+      : latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId);
   return (
     run !== undefined &&
     run.userMessageId !== message.id &&
     (["completed", "failed", "interrupted", "cancelled", "rolled_back"].includes(run.status) ||
-      latestProviderTurnForAttempt(projection.providerTurns, run.activeAttemptId)?.status ===
-        "completed")
+      turn?.status === "completed" ||
+      // The turn refused the steer, so the message never reached it.
+      (refusedTurnId !== undefined && turn?.id === refusedTurnId))
   );
 }

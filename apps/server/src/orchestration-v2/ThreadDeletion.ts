@@ -1,3 +1,4 @@
+import { threadPictureAssetIds } from "../assets/threadPictureIds.ts";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -232,7 +233,9 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     threadId: command.threadId,
     request: { type: "preview.cleanup" },
   });
-  const attachmentIds = Array.from(new Set(input.attachmentIds));
+  const attachmentIds = Array.from(
+    new Set([...input.attachmentIds, ...threadPictureAssetIds(projection.thread)]),
+  );
   if (attachmentIds.length > 0) {
     effects.push({
       id: `effect:${command.commandId}:attachment.cleanup`,

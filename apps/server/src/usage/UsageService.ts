@@ -126,6 +126,14 @@ const CACHE_RETENTION_DAYS = 92;
 export const THREAD_RECORDS_FRESH_MS = 3 * 60_000;
 /** Past this age a corpus is not shown while its refresh runs. */
 export const THREAD_RECORDS_MAX_STALE_MS = 30 * 60_000;
+/**
+ * How long the in-memory parsed transcript corpus (`fileCache` and
+ * `latestThreadRecords`) stays resident after the last scan or chat-usage read.
+ * Once flushed to disk, releasing it reclaims hundreds of megabytes on
+ * transcript-heavy machines; the next read reloads the compact JSON cache lazily.
+ */
+export const USAGE_CORPUS_IDLE_TTL_MS = 10 * 60_000;
+const EMPTY_DETAILS = [] as const;
 
 /** Transcripts parsed at once. More gains little once the disk stays busy. */
 const TRANSCRIPT_READ_CONCURRENCY = 4;
@@ -277,6 +285,8 @@ export class UsageService extends Context.Service<
     >;
     /** Refetches the rate table ahead of its TTL. See `ensureRates`. */
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    /** Monotonic counter bumped whenever a full usage refresh completes, invalidating downstream caches. */
+    readonly threadUsageCacheVersion?: Effect.Effect<number>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -329,6 +339,51 @@ export const make = Effect.gen(function* () {
   const fileCache: ScanCache = new Map();
   const sourceCache = new Map<string, typeof CachedSource.Type>();
   let cacheDirty = false;
+  const serviceScope = yield* Effect.scope;
+  const scanCacheLoadLock = yield* Semaphore.make(1);
+  let scanCacheLoaded = false;
+  let activeCorpusUsers = 0;
+  let corpusGeneration = 0;
+  let idleReleaseFiber: Fiber.Fiber<void> | undefined;
+  let releaseCorpusMemory: Effect.Effect<void> = Effect.void;
+  const cancelIdleRelease = Effect.suspend(() => {
+    const fiber = idleReleaseFiber;
+    idleReleaseFiber = undefined;
+    return fiber === undefined ? Effect.void : Fiber.interrupt(fiber).pipe(Effect.ignore);
+  });
+  const scheduleIdleRelease = Effect.gen(function* () {
+    yield* cancelIdleRelease;
+    if (activeCorpusUsers > 0) return;
+    const generation = corpusGeneration;
+    const fiber = yield* Effect.sleep(Duration.millis(USAGE_CORPUS_IDLE_TTL_MS)).pipe(
+      Effect.andThen(
+        Effect.suspend(() =>
+          activeCorpusUsers === 0 && corpusGeneration === generation
+            ? releaseCorpusMemory
+            : Effect.void,
+        ),
+      ),
+      Effect.ignoreCause,
+      Effect.forkIn(serviceScope),
+    );
+    idleReleaseFiber = fiber;
+  });
+  const withCorpusUse = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        activeCorpusUsers += 1;
+        corpusGeneration += 1;
+        yield* cancelIdleRelease;
+        return yield* restore(effect).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              activeCorpusUsers = Math.max(0, activeCorpusUsers - 1);
+              return activeCorpusUsers === 0 ? scheduleIdleRelease : Effect.void;
+            }),
+          ),
+        );
+      }),
+    );
   const isWithinDirectory = (filePath: string, dir: string) => {
     const relative = path.relative(dir, filePath);
     return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
@@ -609,14 +664,14 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Loads the persisted scan cache exactly once per process.
-   *
-   * `Effect.cached` makes concurrent first readers await the same load rather
-   * than each seeing a "loaded" flag set before the read finished and cold
-   * scanning against an empty cache.
+   * Loads the persisted scan cache whenever the in-memory corpus is cold (at
+   * startup or after an idle release). Serialized with `scanCacheLoadLock` so
+   * concurrent readers await a single load instead of cold-scanning against an
+   * empty cache.
    */
-  const ensureScanCacheLoaded = yield* Effect.cached(
+  const ensureScanCacheLoaded = scanCacheLoadLock.withPermit(
     Effect.gen(function* () {
+      if (scanCacheLoaded) return;
       const readDocument = (filePath: string) =>
         fileSystem.readFileString(filePath).pipe(
           Effect.flatMap((raw) => decodeScanCacheFile(raw)),
@@ -631,15 +686,17 @@ export const make = Effect.gen(function* () {
         // Write the migrated cache to its own file on the next scan.
         cacheDirty = document !== null;
       }
-      if (document === null) return;
-      for (const [path, entry] of decodeScanCache(document, transcriptFormats)) {
-        fileCache.set(path, entry);
+      if (document !== null) {
+        for (const [path, entry] of decodeScanCache(document, transcriptFormats)) {
+          fileCache.set(path, entry);
+        }
+        const sources = decodeCachedSources(document);
+        if (Option.isSome(sources)) {
+          for (const [key, source] of Object.entries(sources.value.sources))
+            sourceCache.set(key, source);
+        }
       }
-      const sources = decodeCachedSources(document);
-      if (Option.isSome(sources)) {
-        for (const [key, source] of Object.entries(sources.value.sources))
-          sourceCache.set(key, source);
-      }
+      scanCacheLoaded = true;
     }),
   );
 
@@ -1404,6 +1461,8 @@ export const make = Effect.gen(function* () {
    * the same corpus twice. Readers read settings of their own, so a scan is
    * shared only under the same settings snapshot.
    */
+  let threadUsageVersion = 0;
+  let invalidateThreadRecordsCache: Effect.Effect<void> = Effect.void;
   const inflightScans = new Map<string, Deferred.Deferred<UsageSummary, UsageReadError>>();
 
   const scanKey = (input: UsageSummaryInput, settings: ServerSettingsValue): string =>
@@ -1433,7 +1492,7 @@ export const make = Effect.gen(function* () {
     const created = Deferred.makeUnsafe<UsageSummary, UsageReadError>();
     inflightScans.set(key, created);
     const scanId = ++nextSummaryScanId;
-    yield* scanSummary(input, settings).pipe(
+    yield* withCorpusUse(scanSummary(input, settings)).pipe(
       Effect.onExit((exit) =>
         Effect.gen(function* () {
           if (Exit.isSuccess(exit)) {
@@ -1453,6 +1512,8 @@ export const make = Effect.gen(function* () {
               ) {
                 latestCompleteScanId = scanId;
                 pendingUsageSummary = { key: summaryKey, summary: exit.value };
+                threadUsageVersion += 1;
+                yield* invalidateThreadRecordsCache;
               }
             }
             // Register the cache write before the waiters resume.
@@ -1526,92 +1587,114 @@ export const make = Effect.gen(function* () {
   // server's own thread: about 4 s with one 1 GB chat transcript growing. So a result
   // stays current for `THREAD_RECORDS_FRESH_MS`, and an older one still answers at once
   // while its replacement is built.
-  const loadThreadRecords = Effect.gen(function* () {
-    yield* ensureScanCacheLoaded;
-    const settings = yield* readSettings;
-    const now = yield* Clock.currentTimeMillis;
-    const [, scanned] = yield* Effect.all(
-      [
-        ensureRates(false),
-        collectDirs(0, settings, now - CACHE_RETENTION_DAYS * 86_400_000, false),
-      ],
-      { concurrency: 2 },
-    );
-    const accountBindings = yield* readAccountBindings(scanned);
-    const sources = scanned.map((source) => {
-      const files = [...(source.files ?? [])];
-      const live = new Set(files.map((file) => file.path));
-      for (const [filePath, entry] of fileCache) {
-        if (
-          entry.provider === source.provider &&
-          !live.has(filePath) &&
-          isWithinDirectory(filePath, source.dir)
-        )
-          files.push({
-            path: filePath,
-            records:
-              entry.tailRecords.length === 0
-                ? entry.records
-                : dedupeWithinFile([...entry.records, ...entry.tailRecords]),
-          });
-      }
-      return {
-        instanceId: source.instanceId,
-        instanceIds: source.instanceIds,
-        files: files.map((file) => {
-          const cached = fileCache.get(file.path);
-          return {
-            ...file,
-            details: [...(cached?.details ?? []), ...(cached?.tailDetails ?? [])],
-          };
-        }),
-      };
-    });
-    const shared = sharedSessions(sources.flatMap((source) => source.files));
-    const normalized = sources.map((source) => ({
-      ...source,
-      ...((source.instanceIds?.length ?? 0) > 1
-        ? {
-            accountFor: createUsageAttribution(
-              accountBindings,
-              source.instanceIds ?? [],
-              source.files,
-            ),
-          }
-        : {}),
-      files: source.files.map((file) => {
-        const occurrences = new Map<string, number>();
+  const loadThreadRecords = withCorpusUse(
+    Effect.gen(function* () {
+      yield* ensureScanCacheLoaded;
+      const settings = yield* readSettings;
+      const now = yield* Clock.currentTimeMillis;
+      const [, scanned] = yield* Effect.all(
+        [
+          ensureRates(false),
+          collectDirs(0, settings, now - CACHE_RETENTION_DAYS * 86_400_000, false),
+        ],
+        { concurrency: 2 },
+      );
+      const accountBindings = yield* readAccountBindings(scanned);
+      const sources = scanned.map((source) => {
+        const files = [...(source.files ?? [])];
+        const live = new Set(files.map((file) => file.path));
+        for (const [filePath, entry] of fileCache) {
+          if (
+            entry.provider === source.provider &&
+            !live.has(filePath) &&
+            isWithinDirectory(filePath, source.dir)
+          )
+            files.push({
+              path: filePath,
+              records:
+                entry.tailRecords.length === 0
+                  ? entry.records
+                  : dedupeWithinFile([...entry.records, ...entry.tailRecords]),
+            });
+        }
         return {
-          ...file,
-          records: file.records.map((record) => {
-            if (!sharedSessionProviders.has(record.provider) || !shared.has(record.sessionId))
-              return record;
-            const key = encodeUsageRecordKey([
-              record.provider,
-              record.sessionId,
-              record.timestampMs,
-              record.model,
-              record.totals,
-            ]);
-            const occurrence = (occurrences.get(key) ?? 0) + 1;
-            occurrences.set(key, occurrence);
-            return { ...record, dedupeKey: key + ":" + occurrence };
+          instanceId: source.instanceId,
+          instanceIds: source.instanceIds,
+          files: files.map((file) => {
+            const cached = fileCache.get(file.path);
+            const details =
+              cached === undefined
+                ? EMPTY_DETAILS
+                : cached.tailDetails === undefined || cached.tailDetails.length === 0
+                  ? (cached.details ?? EMPTY_DETAILS)
+                  : [...(cached.details ?? EMPTY_DETAILS), ...cached.tailDetails];
+            return {
+              ...file,
+              details,
+            };
           }),
         };
-      }),
-    }));
-    yield* schedulePersist;
-    return {
-      sources: normalized,
-      rates,
-      priceOverrides: createOverrideRateTable(settings.usagePriceOverrides),
-      modelAliases: resolveModelAliases(settings.usageModelAliases),
-      partial: scanned.some(
-        (source) =>
-          source.status === "partial" || source.status === "failed" || source.refreshing === true,
-      ),
-    };
-  });
+      });
+      const shared = sharedSessions(sources.flatMap((source) => source.files));
+      const normalized = sources.map((source) => ({
+        ...source,
+        ...((source.instanceIds?.length ?? 0) > 1
+          ? {
+              accountFor: createUsageAttribution(
+                accountBindings,
+                source.instanceIds ?? [],
+                source.files,
+              ),
+            }
+          : {}),
+        files:
+          shared.size === 0
+            ? source.files
+            : source.files.map((file) => {
+                let hasShared = false;
+                for (const record of file.records) {
+                  if (sharedSessionProviders.has(record.provider) && shared.has(record.sessionId)) {
+                    hasShared = true;
+                    break;
+                  }
+                }
+                if (!hasShared) return file;
+                const occurrences = new Map<string, number>();
+                return {
+                  ...file,
+                  records: file.records.map((record) => {
+                    if (
+                      !sharedSessionProviders.has(record.provider) ||
+                      !shared.has(record.sessionId)
+                    )
+                      return record;
+                    const key = encodeUsageRecordKey([
+                      record.provider,
+                      record.sessionId,
+                      record.timestampMs,
+                      record.model,
+                      record.totals,
+                    ]);
+                    const occurrence = (occurrences.get(key) ?? 0) + 1;
+                    occurrences.set(key, occurrence);
+                    return { ...record, dedupeKey: key + ":" + occurrence };
+                  }),
+                };
+              }),
+      }));
+      yield* schedulePersist;
+      return {
+        sources: normalized,
+        rates,
+        priceOverrides: createOverrideRateTable(settings.usagePriceOverrides),
+        modelAliases: resolveModelAliases(settings.usageModelAliases),
+        partial: scanned.some(
+          (source) =>
+            source.status === "partial" || source.status === "failed" || source.refreshing === true,
+        ),
+      };
+    }),
+  );
   let latestThreadRecords:
     | { readonly at: number; readonly value: Effect.Success<typeof loadThreadRecords> }
     | undefined;
@@ -1627,15 +1710,47 @@ export const make = Effect.gen(function* () {
         ),
       ),
   });
+  invalidateThreadRecordsCache = Effect.suspend(() => {
+    latestThreadRecords = undefined;
+    return Cache.invalidateAll(threadRecords);
+  });
+  releaseCorpusMemory = Effect.gen(function* () {
+    const startedGeneration = corpusGeneration;
+    if (pendingPersists.size > 0) yield* awaitPersisted;
+    if (cacheDirty && activeCorpusUsers === 0 && corpusGeneration === startedGeneration) {
+      yield* persistCaches;
+    }
+    yield* scanCacheLoadLock.withPermit(
+      Effect.gen(function* () {
+        if (activeCorpusUsers > 0 || corpusGeneration !== startedGeneration) return;
+        latestThreadRecords = undefined;
+        yield* Cache.invalidateAll(threadRecords);
+        // Only drop the raw scan cache if every parsed entry is safely on disk.
+        if (!cacheDirty && pendingPersists.size === 0) {
+          fileCache.clear();
+          sourceCache.clear();
+          scanCacheLoaded = false;
+        }
+      }),
+    );
+  });
   const refreshThreadRecords = Cache.get(threadRecords, "all");
   const pendingThreadRecordRefreshes = new Set<Fiber.Fiber<void>>();
   const readThreadRecords = Effect.gen(function* () {
     const latest = latestThreadRecords;
     if (latest === undefined) return yield* refreshThreadRecords;
     const age = (yield* Clock.currentTimeMillis) - latest.at;
-    if (age < THREAD_RECORDS_FRESH_MS) return latest.value;
-    // Too old to show: wait, as on a first read.
-    if (age >= THREAD_RECORDS_MAX_STALE_MS) return yield* refreshThreadRecords;
+    if (age < THREAD_RECORDS_FRESH_MS) {
+      corpusGeneration += 1;
+      if (activeCorpusUsers === 0) yield* scheduleIdleRelease;
+      return latest.value;
+    }
+    // Too old to show: drop the stale corpus before allocating its replacement.
+    if (age >= THREAD_RECORDS_MAX_STALE_MS) {
+      latestThreadRecords = undefined;
+      yield* Cache.invalidateAll(threadRecords);
+      return yield* refreshThreadRecords;
+    }
     // Detached, like the scans above: a caller that leaves must not cancel the
     // refresh the next caller is counting on. The cache keeps it to one at a time.
     const fiber = yield* refreshThreadRecords.pipe(Effect.ignore, Effect.forkDetach);
@@ -1647,12 +1762,19 @@ export const make = Effect.gen(function* () {
   const awaitThreadRecordsRefreshed = Effect.suspend(() =>
     Fiber.awaitAll([...pendingThreadRecordRefreshes]),
   ).pipe(Effect.asVoid);
+  /** In-memory corpus residency counts for memory-release tests. */
+  const inMemoryCorpusStats = Effect.sync(() => ({
+    cachedFiles: fileCache.size,
+    hasLatestThreadRecords: latestThreadRecords !== undefined,
+  }));
   return {
     readSummary,
     readThreadRecords,
     refreshRates,
+    threadUsageCacheVersion: Effect.sync(() => threadUsageVersion),
     awaitPersisted,
     awaitThreadRecordsRefreshed,
+    inMemoryCorpusStats,
   } as const;
 });
 

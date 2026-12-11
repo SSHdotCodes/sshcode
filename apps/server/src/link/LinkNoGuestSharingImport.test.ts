@@ -18,6 +18,7 @@ export const LINK_WITHOUT_GUEST_SHARING_TARGETS = [
   // Link MCP tools and access checks
   { kind: "file", path: "apps/server/src/mcp/toolkits/orchestrator/tools.ts" },
   { kind: "file", path: "apps/server/src/mcp/toolkits/orchestrator/handlers.ts" },
+  { kind: "file", path: "apps/server/src/mcp/toolkits/environment/handlers.ts" },
   { kind: "file", path: "apps/server/src/mcp/McpToolAccess.ts" },
   { kind: "file", path: "apps/server/src/mcp/threadAccess.ts" },
   // Web Link screens

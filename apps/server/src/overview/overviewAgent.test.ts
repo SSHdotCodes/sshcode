@@ -32,15 +32,12 @@ describe("Overview agent", () => {
     assert.deepEqual(OVERVIEW_T3_MCP_TOOLS, [
       "mcp__t3-code__t3_thread_read",
       "mcp__t3-code__t3_thread_list",
-      "mcp__t3-code__t3_pending_request_list",
-      "mcp__t3-code__t3_pending_request_read",
-      "mcp__t3-code__usage_limits",
-      "mcp__t3-code__list_scheduled_tasks",
+      "mcp__t3-code__overview_offer_action",
     ]);
     for (const tool of OVERVIEW_T3_MCP_TOOLS) assert.include(registered, tool);
   });
 
-  it("runs on its own prompt with read tools only and none of the user's settings", () => {
+  it("runs on its own prompt with read and offer tools only and none of the user's settings", () => {
     const base = ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -75,21 +72,13 @@ describe("Overview agent", () => {
     );
   });
 
-  it("checks chat content before giving up and labels general knowledge", () => {
+  it("asks for small, bounded chat reads and links specific findings", () => {
     assert.include(OVERVIEW_SYSTEM_PROMPT, "fromEnd=true");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "search for the topic with query");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "beforePosition");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "Read relevant matches in full with itemId");
-    assert.include(
-      OVERVIEW_SYSTEM_PROMPT,
-      "Only say you don't know after checking the chat's latest messages and searching",
-    );
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "answer briefly from general knowledge");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "not something from the chats");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "can't browse the web");
-    assert.include(OVERVIEW_SYSTEM_PROMPT, "You can only look");
+    assert.include(OVERVIEW_SYSTEM_PROMPT, "limit=4");
+    assert.include(OVERVIEW_SYSTEM_PROMPT, "at most three reads");
+    assert.include(OVERVIEW_SYSTEM_PROMPT, "general knowledge");
+    assert.include(OVERVIEW_SYSTEM_PROMPT, "only when the user confirms");
     assert.include(OVERVIEW_SYSTEM_PROMPT, "t3-thread://v1/<id>");
-    assert.notInclude(OVERVIEW_SYSTEM_PROMPT, "If the status and tools don't tell you");
   });
 
   it("puts the live status ahead of an Overview question only", () => {

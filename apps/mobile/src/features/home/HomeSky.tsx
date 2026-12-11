@@ -179,7 +179,14 @@ function RippleRing({
   );
 }
 
-export const HomeSky = memo(function HomeSky({ top = 0 }: { top?: number }) {
+/** `bleedRight` carries the sky past the list's right padding, under a side strip (iPhone Duo). */
+export const HomeSky = memo(function HomeSky({
+  top = 0,
+  bleedRight = 0,
+}: {
+  top?: number;
+  bleedRight?: number;
+}) {
   const { width: screenWidth } = useWindowDimensions();
   const width = snapToDots(screenWidth);
   const { themeAppearance } = useAppearancePreferences();
@@ -294,7 +301,7 @@ export const HomeSky = memo(function HomeSky({ top = 0 }: { top?: number }) {
       accessible={false}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={[styles.sky, { width, top }]}
+      style={[styles.sky, { width, top, right: -bleedRight }]}
       testID="home-sky"
     >
       <Animated.View

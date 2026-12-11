@@ -24,17 +24,28 @@ import {
   limitPoolIconUrl,
 } from "@t3tools/shared/usageLimits";
 import { formatUsd, makeWindow } from "@t3tools/shared/usageFormat";
-import { AsyncResult } from "effect/reactivity";
 import { chatBackdropPalette } from "@t3tools/client-runtime/new-chat-dashboard";
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   PixelRatio,
   Pressable,
   StyleSheet,
   useWindowDimensions,
   View,
+  type StyleProp,
+  type TextStyle,
   type ViewInstance,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Animated, {
   Easing,
   ReduceMotion,
@@ -48,6 +59,7 @@ import Animated, {
 import { AppText as Text } from "../../components/AppText";
 import { HarnessMascot } from "../../components/HarnessMascot";
 import { ProviderIcon } from "../../components/ProviderIcon";
+import { usableHorizontalWidth } from "../../lib/reserved-regions";
 // oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- SVG paths take their colours as props.
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useThreadShells } from "../../state/entities";
@@ -210,10 +222,35 @@ function useCard() {
   return { ref, arrived: useArrived(ref) };
 }
 
-/** Counts up from zero once `arrived`. */
-function useArrivalCount(target: number, arrived: boolean): number {
-  return useCountUp(arrived ? target : 0, true);
-}
+const formatRoundedCount = (value: number) => Math.round(value).toLocaleString();
+const formatRoundedPercent = (value: number) => `${Math.round(value)}%`;
+
+/**
+ * Leaf number that eases from zero once its card arrives. Isolating `useCountUp` here keeps
+ * count-up state commits from re-rendering sibling icons, Reanimated bars, or SVG charts.
+ */
+const ArrivalNumber = memo(function ArrivalNumber({
+  value,
+  arrived,
+  step = 1,
+  format = formatRoundedCount,
+  className,
+  style,
+}: {
+  readonly value: number;
+  readonly arrived: boolean;
+  readonly step?: number;
+  readonly format?: (value: number) => string;
+  readonly className?: string | undefined;
+  readonly style?: StyleProp<TextStyle>;
+}) {
+  const counted = useCountUp(arrived ? value : 0, true, { step });
+  return (
+    <Text className={className} style={style}>
+      {format(counted)}
+    </Text>
+  );
+});
 
 /** 0 to 1 once `arrived`, after `delay`, for one thing inside a card. */
 function useArrivalProgress(arrived: boolean, delay: number, duration = 700) {
@@ -318,7 +355,7 @@ function CardTitle({ title, caption }: { title: string; caption?: string }) {
   );
 }
 
-function Figure({
+const Figure = memo(function Figure({
   value,
   label,
   detail,
@@ -331,7 +368,6 @@ function Figure({
   arrived: boolean;
   accent?: string;
 }) {
-  const counted = useArrivalCount(value, arrived);
   return (
     <View
       style={{ flex: 1 }}
@@ -341,12 +377,12 @@ function Figure({
       <Text className="text-foreground-muted" style={styles.caption}>
         {label}
       </Text>
-      <Text
+      <ArrivalNumber
+        value={value}
+        arrived={arrived}
         className={accent ? undefined : "text-foreground"}
         style={[styles.figure, accent ? { color: accent } : null]}
-      >
-        {Math.round(counted).toLocaleString()}
-      </Text>
+      />
       {detail ? (
         <Text className="text-foreground-tertiary" numberOfLines={1} style={styles.small}>
           {detail}
@@ -354,10 +390,16 @@ function Figure({
       ) : null}
     </View>
   );
-}
+});
 
 /** Today, this week and the streak, the streak lit in your harness's colour while it runs. */
-function TodayCard({ insights, tint }: { insights: Insights; tint: string }) {
+const TodayCard = memo(function TodayCard({
+  insights,
+  tint,
+}: {
+  insights: Insights;
+  tint: string;
+}) {
   const { ref, arrived } = useCard();
   return (
     <Card cardRef={ref} arrived={arrived}>
@@ -384,7 +426,7 @@ function TodayCard({ insights, tint }: { insights: Insights; tint: string }) {
       </View>
     </Card>
   );
-}
+});
 
 /**
  * Weeks back to the first chat loaded and one more, at least 8 so a new phone still has a
@@ -398,7 +440,7 @@ function activityWeeks(insights: Insights): number {
 }
 
 /** Recent weeks of chats: each day in the colour of the harness it used most, as full as it was busy. */
-function ActivityCard({
+const ActivityCard = memo(function ActivityCard({
   insights,
   harnesses,
 }: {
@@ -420,7 +462,6 @@ function ActivityCard({
       })),
     [harnesses, insights.days, weeks],
   );
-  const total = useArrivalCount(insights.total, arrived);
   return (
     <Card cardRef={ref} arrived={arrived}>
       <CardTitle title="Activity" caption={`${weeks} weeks`} />
@@ -432,12 +473,13 @@ function ActivityCard({
         accessibilityLabel={`${insights.total} ${insights.total === 1 ? "chat" : "chats"} started across ${insights.activeDays} active ${insights.activeDays === 1 ? "day" : "days"} in the last ${weeks} weeks`}
       />
       <Text className="text-foreground-muted" style={[styles.caption, { marginTop: 12 }]}>
-        {Math.round(total).toLocaleString()} {insights.total === 1 ? "chat" : "chats"} ·{" "}
-        {insights.activeDays} active {insights.activeDays === 1 ? "day" : "days"}
+        <ArrivalNumber value={insights.total} arrived={arrived} />{" "}
+        {insights.total === 1 ? "chat" : "chats"} · {insights.activeDays} active{" "}
+        {insights.activeDays === 1 ? "day" : "days"}
       </Text>
     </Card>
   );
-}
+});
 
 /** One harness's part of a bar, growing in from the left once its card arrives. */
 function GrowSegment({
@@ -466,7 +508,7 @@ function GrowSegment({
 }
 
 /** The last 30 days by harness: one bar of the top four and the rest, and the pets behind it. */
-function HarnessCard({
+const HarnessCard = memo(function HarnessCard({
   insights,
   harnesses,
 }: {
@@ -552,20 +594,22 @@ function HarnessCard({
       </View>
     </Card>
   );
-}
+});
 
 /** This month's running total against last month's, the line drawing itself over its light. */
-function PaceCard({ insights, tint }: { insights: Insights; tint: string }) {
+const PaceCard = memo(function PaceCard({ insights, tint }: { insights: Insights; tint: string }) {
   const { ref, arrived } = useCard();
   const progress = useArrivalProgress(arrived, 260, 1300);
-  const counted = useArrivalCount(insights.month.chats, arrived);
   return (
     <Card cardRef={ref} arrived={arrived} flex>
       <CardTitle title="This month" />
       <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
-        <Text className="text-foreground" style={styles.figure}>
-          {Math.round(counted).toLocaleString()}
-        </Text>
+        <ArrivalNumber
+          value={insights.month.chats}
+          arrived={arrived}
+          className="text-foreground"
+          style={styles.figure}
+        />
         <Text
           className="text-foreground-tertiary"
           numberOfLines={1}
@@ -582,7 +626,7 @@ function PaceCard({ insights, tint }: { insights: Insights; tint: string }) {
       </Text>
     </Card>
   );
-}
+});
 
 /** One hour's bar, rising from the floor after its neighbours to its left. */
 function HourBar({
@@ -619,7 +663,13 @@ function HourBar({
 }
 
 /** The hours you start chats in, over 30 days, the busiest lit in your harness's colour. */
-function HoursCard({ insights, tint }: { insights: Insights; tint: string }) {
+const HoursCard = memo(function HoursCard({
+  insights,
+  tint,
+}: {
+  insights: Insights;
+  tint: string;
+}) {
   const { ref, arrived } = useCard();
   const progress = useArrivalProgress(arrived, 320, 1100);
   const peak = busiestHour(insights.hours);
@@ -655,7 +705,7 @@ function HoursCard({ insights, tint }: { insights: Insights; tint: string }) {
       </View>
     </Card>
   );
-}
+});
 
 /** One line of the Plan limits card: a plan's tightest window, or its note when it has none. */
 type PlanLine =
@@ -679,13 +729,14 @@ type PlanLine =
  * choices (hidden, combined) don't apply here. A plan its probe can't read keeps a line
  * with its note.
  */
-function usePlanLimits() {
+function usePlanLimits(active: boolean) {
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
+    if (!active) return;
     const interval = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(interval);
-  }, []);
+  }, [active]);
   const lines = useMemo(() => {
     const pools = collectLimitPools(
       collectLimitAccounts(presentations, { withNotices: true }),
@@ -761,7 +812,7 @@ function LimitBar({
   );
 }
 
-function LimitRow({
+const LimitRow = memo(function LimitRow({
   name,
   driver,
   iconUrl,
@@ -782,7 +833,6 @@ function LimitRow({
   index: number;
   accessibilityLabel: string;
 }) {
-  const counted = useArrivalCount(Math.round(usedPercent), arrived);
   return (
     <Stagger index={index} arrived={arrived}>
       <View accessible accessibilityLabel={accessibilityLabel}>
@@ -798,7 +848,10 @@ function LimitRow({
           >
             {detail}
           </Text>
-          <Text
+          <ArrivalNumber
+            value={Math.round(usedPercent)}
+            arrived={arrived}
+            format={formatRoundedPercent}
             className={
               usedPercent >= 90
                 ? "text-danger-foreground"
@@ -807,9 +860,7 @@ function LimitRow({
                   : "text-foreground"
             }
             style={[styles.caption, styles.share, { fontWeight: "600" }]}
-          >
-            {Math.round(counted)}%
-          </Text>
+          />
         </View>
         <LimitBar
           usedPercent={usedPercent}
@@ -820,12 +871,12 @@ function LimitRow({
       </View>
     </Stagger>
   );
-}
+});
 
 /** Each plan's limit closest to running out, with names and resets; every plan, as on Usage. */
-function LimitsCard({ onOpen }: { onOpen: () => void }) {
+const LimitsCard = memo(function LimitsCard({ onOpen }: { onOpen: () => void }) {
   const { ref, arrived } = useCard();
-  const { lines, now } = usePlanLimits();
+  const { lines, now } = usePlanLimits(arrived);
   if (lines.length === 0) return null;
   return (
     <Card
@@ -880,7 +931,7 @@ function LimitsCard({ onOpen }: { onOpen: () => void }) {
       </View>
     </Card>
   );
-}
+});
 
 function localDayKey(ordinal: number) {
   const date = new Date(ordinal * 86_400_000);
@@ -937,12 +988,40 @@ function WorkColumn({
 }
 
 /** The week's work at API prices by day and provider, and the month's top models. */
-function WorkCard({ onOpen }: { onOpen: () => void }) {
+/** Usage keeps a model per account; the card names models, so one row per model. */
+function topModels(
+  rows: ReadonlyArray<{ provider: UsageProviderKind; model: string; costUsd: number }>,
+) {
+  const byModel = new Map<
+    string,
+    { provider: UsageProviderKind; model: string; costUsd: number }
+  >();
+  for (const { provider, model, costUsd } of rows) {
+    const key = `${provider}:${model}`;
+    const row = byModel.get(key);
+    if (row) row.costUsd += costUsd;
+    else byModel.set(key, { provider, model, costUsd });
+  }
+  return [...byModel.values()]
+    .filter((row) => row.costUsd > 0)
+    .sort((left, right) => right.costUsd - left.costUsd)
+    .slice(0, 3);
+}
+
+const WorkCard = memo(function WorkCard({
+  onOpen,
+  today,
+}: {
+  onOpen: () => void;
+  /** From the parent, which renders as chats change: memo alone would keep yesterday. */
+  today: number;
+}) {
   const { ref, arrived } = useCard();
   const theme = useUniwindTheme();
   const quiet = String(theme["--color-foreground-tertiary"]);
-  const today = localDayOrdinal(Date.now());
   // The Usage page's own 30-day window, so the two share one answer from the server.
+  // Fetch when Insights reveals rather than on viewport arrival so data is ready on arrival
+  // and the card never swaps a placeholder height under the user's scroll.
   const window = useMemo(() => makeWindow(30), [today]);
   const { merged, isPending } = useUsage(window);
   const height = 78;
@@ -955,7 +1034,6 @@ function WorkCard({ onOpen }: { onOpen: () => void }) {
     });
   }, [merged.daily, today]);
   const week = days.reduce((sum, day) => sum + (day.totals?.costUsd ?? 0), 0);
-  const counted = useArrivalCount(week, arrived && !isPending);
   const order = useMemo(() => {
     const totals = new Map<UsageProviderKind, number>();
     for (const day of days)
@@ -981,8 +1059,9 @@ function WorkCard({ onOpen }: { onOpen: () => void }) {
       return { ordinal: day.ordinal, parts };
     });
   }, [days, order, quiet]);
-  const models = merged.models.filter((model) => model.costUsd > 0).slice(0, 3);
-  if (!isPending && merged.records === 0) return null;
+  const models = useMemo(() => topModels(merged.models), [merged.models]);
+  // Nothing to show hides the card, but never once it is on screen: that would pull the list.
+  if (!isPending && merged.records === 0 && !arrived) return null;
   return (
     <Card
       cardRef={ref}
@@ -991,9 +1070,20 @@ function WorkCard({ onOpen }: { onOpen: () => void }) {
       accessibilityLabel={`Work this week at API prices: ${formatUsd(week)}. Opens Usage.`}
     >
       <CardTitle title="Work this week" caption="at API prices" />
-      <Text className="text-foreground" style={styles.figure}>
-        {isPending ? "Counting…" : formatUsd(counted)}
-      </Text>
+      {isPending ? (
+        <Text className="text-foreground" style={styles.figure}>
+          Counting…
+        </Text>
+      ) : (
+        <ArrivalNumber
+          value={week}
+          arrived={arrived}
+          step={0.01}
+          format={formatUsd}
+          className="text-foreground"
+          style={styles.figure}
+        />
+      )}
       <View
         style={{ flexDirection: "row", gap: 8, height, marginTop: 12 }}
         accessibilityElementsHidden
@@ -1068,7 +1158,7 @@ function WorkCard({ onOpen }: { onOpen: () => void }) {
       ) : null}
     </Card>
   );
-}
+});
 
 /* ─── Section ───────────────────────────────────────────────────────── */
 
@@ -1078,7 +1168,7 @@ const DAWN_HEIGHT = 150;
  * Where Insights begin: a bank of fog in the colours of the month's harnesses, the same
  * light as the sky over the chats, dissolving in as the section comes into view.
  */
-function InsightsHeader({
+const InsightsHeader = memo(function InsightsHeader({
   insights,
   harnesses,
 }: {
@@ -1087,7 +1177,8 @@ function InsightsHeader({
 }) {
   const { ref, arrived } = useCard();
   const { width: screenWidth } = useWindowDimensions();
-  const width = snapToDots(screenWidth);
+  const insets = useSafeAreaInsets();
+  const width = snapToDots(usableHorizontalWidth(screenWidth, insets));
   const { themeAppearance } = useAppearancePreferences();
   const dark = themeAppearance === "dark";
   const progress = useArrivalProgress(arrived, 0, 1500);
@@ -1117,7 +1208,7 @@ function InsightsHeader({
         };
       });
     if (tones.length === 0) return null;
-    return skyLayers(width, DAWN_HEIGHT, tones, 0.5, gap);
+    return skyLayers(width, DAWN_HEIGHT, tones, 0.5, gap, false);
   }, [arrived, dark, gap, harnesses, toneKey, width]);
   const first = insights.days.find((day) => day.count > 0);
   const since = first
@@ -1166,31 +1257,29 @@ function InsightsHeader({
       </Animated.View>
     </View>
   );
-}
+});
 
-/**
- * Past the end of the chat list. `revealed` turns on once the section is near; each card
- * then rises in as it scrolls into view, and its charts draw themselves.
- */
-export const HomeInsights = memo(function HomeInsights({ revealed }: { revealed: boolean }) {
+const HomeInsightsBody = memo(function HomeInsightsBody() {
   const navigation = useNavigation();
   const { insights, harnesses } = useHomeInsights();
   const lead = insights.harnesses[0]?.key;
   const tint = (lead ? harnesses.get(lead)?.tint : undefined) ?? "#d97757";
-  const openUsage = (tab: "usage" | "limits") =>
-    navigation.navigate(
-      ...([
-        "SettingsSheet",
-        {
-          screen: "SettingsContent",
-          params: { screen: "SettingsUsage", initial: false, params: { tab } },
-        },
-      ] as never),
-    );
-  if (!revealed) {
-    // Room for the cards, so the list does not jump when they mount.
-    return <View style={{ height: 320 }} testID="home-insights" />;
-  }
+  const openUsageTab = useCallback(
+    (tab: "usage" | "limits") =>
+      navigation.navigate(
+        ...([
+          "SettingsSheet",
+          {
+            screen: "SettingsContent",
+            params: { screen: "SettingsUsage", initial: false, params: { tab } },
+          },
+        ] as never),
+      ),
+    [navigation],
+  );
+  const openLimits = useCallback(() => openUsageTab("limits"), [openUsageTab]);
+  const openUsage = useCallback(() => openUsageTab("usage"), [openUsageTab]);
+  const today = localDayOrdinal(Date.now());
   return (
     <View style={styles.section} testID="home-insights">
       <InsightsHeader insights={insights} harnesses={harnesses} />
@@ -1202,8 +1291,8 @@ export const HomeInsights = memo(function HomeInsights({ revealed }: { revealed:
           <PaceCard insights={insights} tint={tint} />
           <HoursCard insights={insights} tint={tint} />
         </View>
-        <LimitsCard onOpen={() => openUsage("limits")} />
-        <WorkCard onOpen={() => openUsage("usage")} />
+        <LimitsCard onOpen={openLimits} />
+        <WorkCard onOpen={openUsage} today={today} />
         <Text
           className="text-foreground-tertiary"
           style={[styles.small, { textAlign: "center", marginTop: 6 }]}
@@ -1213,6 +1302,19 @@ export const HomeInsights = memo(function HomeInsights({ revealed }: { revealed:
       </View>
     </View>
   );
+});
+
+/**
+ * Past the end of the chat list. `revealed` turns on once the section is near; each card
+ * then rises in as it scrolls into view, and its charts draw themselves. Keeping the body
+ * unmounted while `revealed` is false avoids running Insights subscriptions on launch.
+ */
+export const HomeInsights = memo(function HomeInsights({ revealed }: { revealed: boolean }) {
+  if (!revealed) {
+    // Room for the cards, so the list does not jump when they mount.
+    return <View style={{ height: 320 }} testID="home-insights" />;
+  }
+  return <HomeInsightsBody />;
 });
 
 const styles = StyleSheet.create({

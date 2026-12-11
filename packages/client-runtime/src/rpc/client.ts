@@ -61,6 +61,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.harnessDefaultsSubscribe
   | typeof WS_METHODS.outsideAgentsSubscribe
   | typeof WS_METHODS.workflowsSubscribe
+  | typeof WS_METHODS.draftsSubscribe
   | typeof WS_METHODS.notesSubscribe
   | typeof WS_METHODS.workflowsSubscribe
   | typeof WS_METHODS.botsSubscribe

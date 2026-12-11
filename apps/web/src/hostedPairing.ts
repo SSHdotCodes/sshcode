@@ -1,11 +1,17 @@
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 
+import { getPairingServerKeyFromUrl } from "@t3tools/shared/remote";
+
 import { getPairingTokenFromUrl, setPairingTokenOnUrl } from "./pairingUrl";
 
 export interface HostedPairingRequest {
   readonly host: string;
   readonly token: string;
   readonly label: string;
+  /** The server's end-to-end key the link carries (`sk`). */
+  readonly serverKey?: string;
+  /** The link carries a key that is not usable: it must fail, never pair without the key. */
+  readonly serverKeyDamaged?: true;
 }
 
 export type HostedAppChannel = "latest" | "nightly";
@@ -55,6 +61,13 @@ export function readHostedPairingRequest(url: URL = new URL(window.location.href
   const host = url.searchParams.get("host")?.trim() ?? "";
   const token = getPairingTokenFromUrl(url)?.trim() ?? "";
   const label = url.searchParams.get("label")?.trim() ?? "";
+  let serverKey: string | undefined;
+  let serverKeyDamaged = false;
+  try {
+    serverKey = getPairingServerKeyFromUrl(url);
+  } catch {
+    serverKeyDamaged = true;
+  }
 
   if (!host || !token) {
     return null;
@@ -64,6 +77,8 @@ export function readHostedPairingRequest(url: URL = new URL(window.location.href
     host,
     token,
     label,
+    ...(serverKey === undefined ? {} : { serverKey }),
+    ...(serverKeyDamaged ? { serverKeyDamaged: true as const } : {}),
   } satisfies HostedPairingRequest;
 }
 
@@ -75,6 +90,7 @@ export function buildHostedPairingUrl(input: {
   readonly host: string;
   readonly token: string;
   readonly label?: string | null;
+  readonly serverKey?: string;
 }): string {
   const url = new URL("/pair", configuredHostedAppUrl());
   url.searchParams.set("host", input.host);
@@ -84,7 +100,7 @@ export function buildHostedPairingUrl(input: {
     url.searchParams.set("label", label);
   }
 
-  return setPairingTokenOnUrl(url, input.token).toString();
+  return setPairingTokenOnUrl(url, input.token, input.serverKey).toString();
 }
 
 export function buildHostedChannelSelectionUrl(input: {

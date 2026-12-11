@@ -2770,7 +2770,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     ) => {
       const from = { ...account(codexInstanceId, 94), ...input.from };
       const sibling = { ...account(peerId, 4), ...input.sibling };
-      const thirdId = ProviderInstanceId.make("codex_3");
+      const thirdId = ProviderInstanceId.make("codex_home");
       const providers = [from, sibling, ...(input.extraSibling ? [account(thirdId, 5)] : [])];
       const commands: OrchestrationV2ServerCommand[] = [];
       const selection = input.parentSelection ?? {
@@ -3445,7 +3445,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             mode: "async",
             clientRequestId: "third-account",
           });
-          assert.equal(result.providerInstanceId, "codex_3");
+          assert.equal(result.providerInstanceId, "codex_home");
           assert.equal(
             result.notice,
             "Started on Plus-2: it has the most left to use before its reset.",
@@ -4070,7 +4070,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                       model: "gpt-5.4",
                       family: "codex",
                       yourRuns,
-                      byKind: [],
+                      byKind: [{ kind: "ui", yourRuns: "3 runs · 3 rated · 10/10" }],
                     },
                   ]
                 : [],
@@ -4099,6 +4099,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           [["gpt-5.4"], ["gpt-5.4"]],
         );
         assert.equal(result.providers[0]!.models[0]!.yourRuns, yourRuns);
+        const ui = yield* service.capabilities(scope, { taskKind: "ui" });
+        assert.equal(ui.providers[0]!.models[0]!.yourRuns, "ui · 3 runs · 3 rated · 10/10");
+        assert.deepEqual(ui.providers[1], result.providers[1]);
+        const review = yield* service.capabilities(scope, { taskKind: "review" });
+        assert.equal(
+          review.providers[0]!.models[0]!.yourRuns,
+          "No review runs · overall " + yourRuns,
+        );
         assert.deepEqual(result.providers[1]!.models, empty.providers[1]!.models);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
@@ -8761,3 +8769,1147 @@ it.effect(
       Effect.provide(ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
     ),
 );
+
+it.effect(
+  "taskStatus falls back past silent wake turns with run labels, excluding monitor-progress runs and preserving council silence",
+  () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("parent-silent-wake");
+      const childThreadId = ThreadId.make("child-silent-wake");
+      const parentRunId = RunId.make("parent-run-silent-wake");
+      const taskId = NodeId.make("task-silent-wake");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.3-codex" };
+      const at = (minute: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 4, 3, minute, 0));
+
+      const makeRun = (ordinal: number, userMessageId: MessageId, minute: number) =>
+        ({
+          id: RunId.make(`child-run-${ordinal}`),
+          threadId: childThreadId,
+          ordinal,
+          userMessageId,
+          rootNodeId: NodeId.make(`root-${ordinal}`),
+          providerInstanceId: instanceId,
+          status: "completed" as const,
+          requestedAt: at(minute),
+          startedAt: at(minute),
+          completedAt: at(minute + 1),
+        }) as unknown as OrchestrationV2ThreadProjection["runs"][number];
+
+      const run1 = makeRun(1, MessageId.make("msg-1"), 0);
+      const run4 = makeRun(4, MessageId.make("msg-4"), 5);
+      const run6 = makeRun(6, MessageId.make("msg-6"), 10);
+      const run7MonitorProgress = makeRun(7, MessageId.make("msg-7-monitor"), 15);
+      const run8Silent = makeRun(8, MessageId.make("msg-8"), 20);
+
+      const makeAssistantMsg = (
+        run: OrchestrationV2ThreadProjection["runs"][number],
+        text: string,
+      ) => ({
+        id: MessageId.make(`asst-${run.ordinal}`),
+        threadId: childThreadId,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        role: "assistant" as const,
+        text,
+        attachments: [],
+        streaming: false,
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+        createdAt: run.completedAt!,
+        updatedAt: run.completedAt!,
+      });
+
+      const userMessages = [
+        {
+          id: MessageId.make("msg-7-monitor"),
+          threadId: childThreadId,
+          runId: run7MonitorProgress.id,
+          nodeId: run7MonitorProgress.rootNodeId,
+          role: "user" as const,
+          text: "Monitor progress output",
+          attachments: [],
+          streaming: false,
+          createdBy: "system" as const,
+          creationSource: "server" as const,
+          notification: {
+            source: { kind: "monitor" as const },
+            outcome: "updated" as const,
+            summary: "progress line",
+          },
+          createdAt: at(15),
+          updatedAt: at(15),
+        },
+      ];
+
+      const runCase = (opts: {
+        readonly runs: ReadonlyArray<OrchestrationV2ThreadProjection["runs"][number]>;
+        readonly assistantMessages: ReadonlyArray<ReturnType<typeof makeAssistantMsg>>;
+        readonly settledResult: string | null;
+        readonly seen?: { readonly commands: number; readonly files: ReadonlyArray<string> };
+      }) =>
+        Effect.gen(function* () {
+          const allMessages = [...userMessages, ...opts.assistantMessages];
+          const task = {
+            id: taskId,
+            threadId: parentThreadId,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("parent-node"),
+            origin: "app_owned" as const,
+            createdBy: "agent" as const,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: instanceId,
+            model: modelSelection.model,
+            title: "Child task",
+            prompt: "Do work",
+            status: "completed" as const,
+            childThreadId,
+            childRunId: run1.id,
+            result: opts.settledResult,
+            ...(opts.seen === undefined
+              ? {}
+              : {
+                  seen: {
+                    commands: opts.seen.commands,
+                    failedCommands: 0,
+                    files: opts.seen.files,
+                    commits: [],
+                    lastCheck: null,
+                  },
+                }),
+            createdAt: at(0),
+            updatedAt: at(25),
+          };
+          const parentProj = {
+            thread: {
+              id: parentThreadId,
+              projectId: ProjectId.make("proj-silent-wake"),
+              title: "Lead",
+              worktreePath: "/repo",
+              branch: "main",
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              lineage: {
+                rootThreadId: parentThreadId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              deletedAt: null,
+            },
+            runs: [],
+            subagents: [task],
+            contextTransfers: [],
+          };
+          const childProj = {
+            thread: {
+              id: childThreadId,
+              projectId: ProjectId.make("proj-silent-wake"),
+              title: "Child",
+              worktreePath: "/repo",
+              branch: "main",
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              lineage: {
+                rootThreadId: parentThreadId,
+                parentThreadId,
+                relationshipToParent: "subagent" as const,
+              },
+              deletedAt: null,
+            },
+            runs: opts.runs,
+            messages: allMessages,
+            turnItems: [],
+            runtimeRequests: [],
+            subagents: [],
+            providerThreads: [],
+            contextTransfers: [],
+          };
+          const deps = Layer.mergeAll(
+            NodeServices.layer,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadRecords: (id, _fields, filter) => {
+                if (id === parentThreadId) return Effect.succeed(parentProj as never);
+                const roles = filter?.messageRoles;
+                const runIds = filter?.messageRunIds;
+                const messages = allMessages.filter(
+                  (m) =>
+                    (roles === undefined || roles.includes(m.role)) &&
+                    (runIds === undefined || (m.runId !== null && runIds.includes(m.runId))),
+                );
+                return Effect.succeed({ ...childProj, messages } as never);
+              },
+              dispatch: () => Effect.succeed({ sequence: 0, storedEvents: [] } as never),
+            }),
+            ServerSettings.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([]),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([]),
+            }),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("env-silent-wake"),
+            requestNamespace: "silent-wake-session",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "silent-wake-session",
+              providerInstanceId: instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+          return yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            return yield* service.taskStatus(scope, taskId);
+          }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(deps))));
+        });
+
+      // 1. Positive + negative (monitor-progress exclusion): run 8 is silent, run 7 is a
+      // monitor-progress wake with text (must be skipped), run 6 is a real follow-up reply.
+      const fallback = yield* runCase({
+        runs: [run1, run6, run7MonitorProgress, run8Silent],
+        assistantMessages: [
+          makeAssistantMsg(run1, "Initial summary."),
+          makeAssistantMsg(run6, "All 122 thread-launch tests now pass."),
+          makeAssistantMsg(run7MonitorProgress, "Interim monitor update noise."),
+        ],
+        settledResult: "Initial summary.",
+      });
+      assert.equal(
+        fallback.latestTerminalSummary,
+        "[From run #6; latest run #8 had no assistant reply]\n\nAll 122 thread-launch tests now pass.",
+      );
+
+      // 2. Negative: if only a monitor-progress run had text between run 1 and silent run 8,
+      // omit latestTerminalSummary instead of surfacing monitor-progress noise or empty fallback.
+      const monitorOnly = yield* runCase({
+        runs: [run1, run7MonitorProgress, run8Silent],
+        assistantMessages: [
+          makeAssistantMsg(run1, "Initial summary."),
+          makeAssistantMsg(run7MonitorProgress, "Interim monitor update noise."),
+        ],
+        settledResult: "Initial summary.",
+      });
+      assert.isUndefined(monitorOnly.latestTerminalSummary);
+
+      // 3. Negative: when the latest run has its own assistant reply, return it verbatim with no label.
+      const directReply = yield* runCase({
+        runs: [run1, run6, run8Silent],
+        assistantMessages: [
+          makeAssistantMsg(run1, "Initial summary."),
+          makeAssistantMsg(run6, "Earlier reply."),
+          makeAssistantMsg(run8Silent, "Final reply on run 8."),
+        ],
+        settledResult: "Initial summary.",
+      });
+      assert.equal(directReply.latestTerminalSummary, "Final reply on run 8.");
+
+      // 4. Negative: if the newest prior later run's text is already in summary (run 6), stop
+      // there (break, not continue) rather than falling through to an even older run (run 4).
+      const duplicateSummary = yield* runCase({
+        runs: [run1, run4, run6, run8Silent],
+        assistantMessages: [
+          makeAssistantMsg(run1, "Initial summary."),
+          makeAssistantMsg(run4, "Older follow-up reply."),
+          makeAssistantMsg(run6, "All 122 thread-launch tests now pass."),
+        ],
+        settledResult: "All 122 thread-launch tests now pass.",
+      });
+      assert.isUndefined(duplicateSummary.latestTerminalSummary);
+
+      // 5. Negative: a completed primary run with tool work (seen) but no assistant text
+      // stays exact EMPTY_CHILD_RESULT_TEXT so council silence detection stays intact.
+      const silentPrimary = yield* runCase({
+        runs: [run1],
+        assistantMessages: [],
+        settledResult: null,
+        seen: { commands: 3, files: ["a.ts"] },
+      });
+      assert.equal(silentPrimary.summary, "Child task completed without an assistant result.");
+    }),
+);
+
+it.effect(
+  "caps blocking waits at 150 s for Antigravity callers without changing other drivers or shorter explicit timeouts",
+  () =>
+    Effect.gen(function* () {
+      const antigravityInstanceId = ProviderInstanceId.make("antigravity");
+      const codexInstanceId = ProviderInstanceId.make("codex");
+      const parentThreadId = ThreadId.make("thread-ag-wait-parent");
+      const childThreadId = ThreadId.make("thread-ag-wait-child");
+      const parentRunId = RunId.make("run-ag-wait-parent");
+      const projectId = ProjectId.make("project-ag-wait");
+      const taskId = NodeId.make("node:delegated-task:ag-wait-1");
+
+      const runDelegateWait = (input: {
+        readonly instanceId: ProviderInstanceId;
+        readonly driver: string;
+        readonly timeoutMs?: number;
+        readonly advanceSeconds: number;
+      }) =>
+        Effect.gen(function* () {
+          const subscribed = yield* Deferred.make<void>();
+          const dispatched: string[] = [];
+          const task = {
+            id: taskId,
+            threadId: parentThreadId,
+            runId: parentRunId,
+            parentNodeId: NodeId.make("root-ag-wait"),
+            childThreadId,
+            driver: ProviderDriverKind.make(input.driver),
+            providerInstanceId: input.instanceId,
+            origin: "app_owned" as const,
+            status: "running" as const,
+            title: "Long worker",
+            startedAt: DateTime.makeUnsafe(0),
+            completedAt: null,
+            updatedAt: DateTime.makeUnsafe(0),
+          };
+          const parentShell = {
+            ...liveThreadShell(parentThreadId, { activeRunId: parentRunId }),
+            projectId,
+            providerInstanceId: input.instanceId,
+            modelSelection: { instanceId: input.instanceId, model: "model-a" },
+          };
+          const deps = Layer.mergeAll(
+            NodeServices.layer,
+            layerNoScratchFolders,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              mayHaveThreadLink: () => Effect.succeed(false),
+              hasReceipt: () => Effect.succeed(false),
+              assertProviderInstanceEnabled: () => Effect.void,
+              isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+              getThreadShell: (id) =>
+                Effect.succeed(
+                  id === parentThreadId
+                    ? parentShell
+                    : { ...liveThreadShell(childThreadId), projectId },
+                ),
+              getThreadEventSequence: () => Effect.succeed(0),
+              recoverDelegatedTask: () => Effect.void,
+              delegatedTaskResultPending: () => Effect.succeed(false),
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  id === parentThreadId
+                    ? ({
+                        thread: {
+                          id: parentThreadId,
+                          projectId,
+                          providerInstanceId: input.instanceId,
+                          modelSelection: { instanceId: input.instanceId, model: "model-a" },
+                          runtimeMode: "full-access",
+                          interactionMode: "default",
+                          worktreePath: null,
+                          lineage: {
+                            rootThreadId: parentThreadId,
+                            parentThreadId: null,
+                            relationshipToParent: null,
+                          },
+                          deletedAt: null,
+                          archivedAt: null,
+                        },
+                        runs: [
+                          {
+                            id: parentRunId,
+                            ordinal: 1,
+                            status: "running",
+                            rootNodeId: NodeId.make("root-ag-wait"),
+                            providerInstanceId: input.instanceId,
+                          },
+                        ],
+                        subagents: [task],
+                        contextTransfers: [],
+                      } as never)
+                    : ({
+                        thread: { id: childThreadId, projectId, worktreePath: null },
+                        runs: [{ id: RunId.make("run-child-1"), ordinal: 1, status: "running" }],
+                        messages: [],
+                        turnItems: [],
+                        runtimeRequests: [],
+                        subagents: [],
+                        contextTransfers: [],
+                        providerTurns: [],
+                        providerThreads: [],
+                      } as never),
+                ),
+              streamStoredEventsFrom: (opts) =>
+                opts?.threadId === parentThreadId && opts.eventType === "subagent.updated"
+                  ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                      Stream.drain,
+                      Stream.concat(Stream.never),
+                    )
+                  : Stream.never,
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                  return {
+                    sequence: 1,
+                    storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                  } as never;
+                }),
+            }),
+            ServerSettings.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed([
+                {
+                  instanceId: input.instanceId,
+                  driver: ProviderDriverKind.make(input.driver),
+                  enabled: true,
+                  installed: true,
+                  status: "ready",
+                  auth: { status: "authenticated" },
+                  models: [{ slug: "model-a", name: "Model A", isCustom: false }],
+                } as never,
+              ]),
+              getModelFailures: Effect.succeed(new Map()),
+              refreshInstance: () =>
+                Effect.succeed([
+                  {
+                    instanceId: input.instanceId,
+                    driver: ProviderDriverKind.make(input.driver),
+                    enabled: true,
+                    installed: true,
+                    status: "ready",
+                    auth: { status: "authenticated" },
+                    models: [{ slug: "model-a", name: "Model A", isCustom: false }],
+                  } as never,
+                ]),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed([input.instanceId]),
+              get: () =>
+                Effect.succeed({
+                  instanceId: input.instanceId,
+                  driver: ProviderDriverKind.make(input.driver),
+                  capabilities: {
+                    supportedRuntimeModes: [
+                      "approval-required",
+                      "auto-accept-edits",
+                      "full-access",
+                    ],
+                  },
+                } as never),
+            }),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          );
+          const scope: McpInvocationScope = {
+            environmentId: EnvironmentId.make("env-ag-wait"),
+            requestNamespace: "session-ag-wait",
+            thread: {
+              threadId: parentThreadId,
+              providerSessionId: "session-ag-wait",
+              providerInstanceId: input.instanceId,
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration"]),
+            issuedAt: 1,
+          };
+          return yield* Effect.gen(function* () {
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const waiting = yield* service
+              .delegateTask(scope, {
+                task: "Slow work",
+                mode: "wait",
+                ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+              })
+              .pipe(Effect.forkChild);
+            yield* Effect.raceFirst(
+              Deferred.await(subscribed),
+              Fiber.join(waiting).pipe(Effect.asVoid),
+            );
+            const probe = yield* Fiber.join(waiting).pipe(
+              Effect.timeoutOption(Duration.seconds(input.advanceSeconds)),
+              Effect.forkChild,
+            );
+            yield* TestClock.adjust(Duration.seconds(input.advanceSeconds));
+            const settled = yield* Fiber.join(probe);
+            if (Option.isNone(settled)) yield* Fiber.interrupt(waiting);
+            return { settled, dispatched };
+          }).pipe(Effect.provide(layerWithProviderStubs.pipe(Layer.provide(deps))));
+        });
+
+      // 1. Antigravity caller with default timeoutMs (4m) or explicit 300s returns waitTimedOut at 150s (< 180s Go deadline) with a clear limit notice.
+      const agDefault = yield* runDelegateWait({
+        instanceId: antigravityInstanceId,
+        driver: "antigravity",
+        advanceSeconds: 151,
+      });
+      assert.isTrue(Option.isSome(agDefault.settled));
+      if (Option.isSome(agDefault.settled)) {
+        assert.isTrue(agDefault.settled.value.waitTimedOut);
+        assert.include(
+          agDefault.settled.value.notice ?? "",
+          "Waited 150 s (this agent's limit); the task is still running. Wait again.",
+        );
+      }
+      assert.include(agDefault.dispatched, "delegated_task.wake-policy");
+
+      const agExplicitLong = yield* runDelegateWait({
+        instanceId: antigravityInstanceId,
+        driver: "antigravity",
+        timeoutMs: 300_000,
+        advanceSeconds: 151,
+      });
+      assert.isTrue(Option.isSome(agExplicitLong.settled));
+      if (Option.isSome(agExplicitLong.settled)) {
+        assert.isTrue(agExplicitLong.settled.value.waitTimedOut);
+        assert.include(
+          agExplicitLong.settled.value.notice ?? "",
+          "Waited 150 s (this agent's limit); the task is still running. Wait again.",
+        );
+      }
+
+      // 2. Negative: Antigravity caller with a shorter explicit timeout (10s) times out at 10s without claiming the agent's limit ended it.
+      const agShort = yield* runDelegateWait({
+        instanceId: antigravityInstanceId,
+        driver: "antigravity",
+        timeoutMs: 10_000,
+        advanceSeconds: 11,
+      });
+      assert.isTrue(Option.isSome(agShort.settled));
+      if (Option.isSome(agShort.settled)) {
+        assert.isTrue(agShort.settled.value.waitTimedOut);
+        assert.notInclude(agShort.settled.value.notice ?? "", "this agent's limit");
+      }
+
+      // 3. Negative: Codex caller is NOT capped at 150s (still waiting at 151s).
+      const codexDefault = yield* runDelegateWait({
+        instanceId: codexInstanceId,
+        driver: "codex",
+        advanceSeconds: 151,
+      });
+      assert.isTrue(Option.isNone(codexDefault.settled));
+
+      // 4. waitForThread caps at 150s for local Antigravity waits with a notice.
+      const observedWaits: Array<{
+        readonly driver: string;
+        readonly target: "local";
+        readonly timeoutMs: number;
+        readonly notice?: string;
+      }> = [];
+      for (const [instanceId, driver] of [
+        [antigravityInstanceId, "antigravity"],
+        [codexInstanceId, "codex"],
+      ] as const) {
+        let lastLocalTimeout = 0;
+        const deps = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/unused",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            getThreadEventSequence: () => Effect.succeed(0),
+            getThreadRecords: (id) =>
+              Effect.succeed({
+                thread: {
+                  ...liveThreadShell(id, { activeRunId: parentRunId }),
+                  projectId,
+                  providerInstanceId: instanceId,
+                  deletedAt: null,
+                  archivedAt: null,
+                },
+                runs: [
+                  {
+                    id: parentRunId,
+                    ordinal: 1,
+                    status: "running",
+                    providerInstanceId: instanceId,
+                    userMessageId: MessageId.make("msg-lead-1"),
+                  },
+                ],
+                messages: [{ id: MessageId.make("msg-lead-1") }],
+                subagents: [],
+                contextTransfers: [],
+              } as never),
+            getThreadShell: (id) =>
+              Effect.succeed({
+                ...liveThreadShell(id, { activeRunId: parentRunId }),
+                projectId,
+                providerInstanceId: instanceId,
+                modelSelection: { instanceId, model: "model-a" },
+                deletedAt: null,
+                archivedAt: null,
+              }),
+            getProjectThreadRecords: () =>
+              Effect.succeed({
+                thread: { id: childThreadId, projectId },
+                runs: [{ id: RunId.make("run-child-1"), ordinal: 1, status: "running" }],
+              } as never),
+            streamStoredEventsFrom: () => Stream.never,
+            waitForThread: (req) =>
+              Effect.sync(() => {
+                lastLocalTimeout = req.timeoutMs;
+                return { threadId: req.threadId, run: null, timedOut: true };
+              }),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              {
+                instanceId,
+                driver: ProviderDriverKind.make(driver),
+                enabled: true,
+                status: "ready",
+                models: [{ slug: "model-a", name: "Model A" }],
+              } as never,
+            ]),
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-ag-wait"),
+          requestNamespace: "session-ag-wait",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "session-ag-wait",
+            providerInstanceId: instanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        const localRes = yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* service.waitForThread(scope, { threadId: childThreadId });
+        }).pipe(Effect.provide(layerWithProviderStubs.pipe(Layer.provide(deps))));
+        observedWaits.push({
+          driver,
+          target: "local",
+          timeoutMs: lastLocalTimeout,
+          ...(localRes.notice === undefined ? {} : { notice: localRes.notice }),
+        });
+      }
+      assert.deepEqual(observedWaits, [
+        {
+          driver: "antigravity",
+          target: "local",
+          timeoutMs: 150_000,
+          notice: "Waited 150 s (this agent's limit); the task is still running. Wait again.",
+        },
+        { driver: "codex", target: "local", timeoutMs: 600_000 },
+      ]);
+
+      // 5. Single call-start deadline: setup time before waiting counts against the 150 s
+      // Antigravity limit, and council's limit notice points at member taskIds instead of "Wait again.".
+      {
+        const subscribed = yield* Deferred.make<void>();
+        const councilTasks = [
+          NodeId.make("node:delegated-task:council-dl-1"),
+          NodeId.make("node:delegated-task:council-dl-2"),
+        ];
+        let spawned = 0;
+        const makeMemberTask = (id: NodeId) => ({
+          id,
+          threadId: parentThreadId,
+          runId: parentRunId,
+          parentNodeId: NodeId.make("root-ag-wait"),
+          childThreadId: ThreadId.make(`thread-${id}`),
+          driver: ProviderDriverKind.make("antigravity"),
+          providerInstanceId: antigravityInstanceId,
+          origin: "app_owned" as const,
+          status: "running" as const,
+          title: "Council member",
+          startedAt: DateTime.makeUnsafe(0),
+          completedAt: null,
+          updatedAt: DateTime.makeUnsafe(0),
+        });
+        const tasksById = new Map(councilTasks.map((id) => [id, makeMemberTask(id)]));
+        const deps = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+            namedProjectsRoot: "/unused",
+            isScratchProject: () => Effect.succeed(false),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            mayHaveThreadLink: () => Effect.succeed(false),
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadShell: (id) =>
+              Effect.succeed(
+                id === parentThreadId
+                  ? {
+                      ...liveThreadShell(parentThreadId, { activeRunId: parentRunId }),
+                      projectId,
+                      providerInstanceId: antigravityInstanceId,
+                      modelSelection: { instanceId: antigravityInstanceId, model: "model-a" },
+                    }
+                  : { ...liveThreadShell(id), projectId },
+              ),
+            getThreadEventSequence: () => Effect.succeed(0),
+            recoverDelegatedTask: () => Effect.void,
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                id === parentThreadId
+                  ? ({
+                      thread: {
+                        id: parentThreadId,
+                        projectId,
+                        providerInstanceId: antigravityInstanceId,
+                        modelSelection: { instanceId: antigravityInstanceId, model: "model-a" },
+                        runtimeMode: "full-access",
+                        interactionMode: "default",
+                        worktreePath: "/repo",
+                        lineage: {
+                          rootThreadId: parentThreadId,
+                          parentThreadId: null,
+                          relationshipToParent: null,
+                        },
+                        deletedAt: null,
+                        archivedAt: null,
+                      },
+                      runs: [
+                        {
+                          id: parentRunId,
+                          ordinal: 1,
+                          status: "running",
+                          rootNodeId: NodeId.make("root-ag-wait"),
+                          providerInstanceId: antigravityInstanceId,
+                        },
+                      ],
+                      subagents: [...tasksById.values()],
+                      contextTransfers: [],
+                    } as never)
+                  : ({
+                      thread: { id, projectId, worktreePath: null },
+                      runs: [{ id: RunId.make(`run-${id}`), ordinal: 1, status: "running" }],
+                      messages: [],
+                      turnItems: [],
+                      runtimeRequests: [],
+                      subagents: [],
+                      contextTransfers: [],
+                      providerTurns: [],
+                      providerThreads: [],
+                    } as never),
+              ),
+            streamStoredEventsFrom: (opts) =>
+              opts?.threadId === parentThreadId && opts.eventType === "subagent.updated"
+                ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                    Stream.drain,
+                    Stream.concat(Stream.never),
+                  )
+                : Stream.never,
+            dispatch: (command) =>
+              Effect.gen(function* () {
+                if (command.type === "delegated_task.request") {
+                  // Simulate 50 s of member creation/setup before waiting begins.
+                  yield* Effect.sleep("50 seconds");
+                  const nextId = councilTasks[spawned++] ?? councilTasks[0]!;
+                  return {
+                    sequence: 1,
+                    storedEvents: [
+                      { event: { type: "subagent.updated", payload: tasksById.get(nextId)! } },
+                    ],
+                  } as never;
+                }
+                return { sequence: 1, storedEvents: [] } as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              {
+                instanceId: antigravityInstanceId,
+                driver: ProviderDriverKind.make("antigravity"),
+                enabled: true,
+                installed: true,
+                status: "ready",
+                auth: { status: "authenticated" },
+                models: [{ slug: "model-a", name: "Model A", isCustom: false }],
+              } as never,
+            ]),
+            getModelFailures: Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([antigravityInstanceId]),
+            get: () =>
+              Effect.succeed({
+                instanceId: antigravityInstanceId,
+                driver: ProviderDriverKind.make("antigravity"),
+                capabilities: {
+                  supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+                },
+              } as never),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () =>
+              Effect.succeed(Option.some({ id: projectId, workspaceRoot: "/repo" } as never)),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-ag-wait"),
+          requestNamespace: "session-ag-deadline",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "session-ag-deadline",
+            providerInstanceId: antigravityInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const councilFiber = yield* service
+            .council(scope, {
+              question: "Which design?",
+              members: [
+                { providerInstanceId: antigravityInstanceId, model: "model-a" },
+                { providerInstanceId: antigravityInstanceId, model: "model-a" },
+              ],
+            })
+            .pipe(Effect.forkChild);
+          // 50 s setup + 100 s remaining wait = 150 s total (NOT 50 + 150 = 200 s).
+          yield* TestClock.adjust("50 seconds");
+          yield* Deferred.await(subscribed);
+          yield* TestClock.adjust("100 seconds");
+          const councilResult = yield* Fiber.join(councilFiber);
+          assert.include(councilResult.note, "Waited 150 s (this agent's limit)");
+          assert.include(councilResult.note, "t3_thread_wait");
+          assert.notInclude(councilResult.note, "Wait again.");
+          for (const id of councilTasks) {
+            assert.include(councilResult.note, taskReference(id));
+          }
+        }).pipe(Effect.provide(layerWithProviderStubs.pipe(Layer.provide(deps))));
+      }
+    }),
+);
+
+describe("sendToThread missing worktree guard", () => {
+  it.effect(
+    "refuses t3_thread_send when a target worktree is missing and its branch is gone, while allowing recreatable or existing worktrees",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const repoDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-send-wt-repo-" });
+        const nonGitRepoDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-send-wt-nongit-" });
+        const liveWorktreeDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "t3-send-wt-live-",
+        });
+        const missingWorktreeDir = `${repoDir}/removed-worktree`;
+
+        const realGitLayer = GitVcsDriver.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              ServerConfig.layerTest(repoDir, { prefix: "send-missing-wt-" }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const git = yield* GitVcsDriver.GitVcsDriver;
+          const runGit = (args: ReadonlyArray<string>) =>
+            git.execute({ operation: "test.setup", cwd: repoDir, args });
+          yield* runGit(["init", "-b", "main"]);
+          yield* runGit(["config", "user.name", "Test"]);
+          yield* runGit(["config", "user.email", "test@example.com"]);
+          yield* runGit(["commit", "--allow-empty", "-m", "initial"]);
+          yield* runGit(["branch", "t3/still-here"]);
+          yield* runGit(["update-ref", "refs/remotes/origin/t3/remote-only", "HEAD"]);
+          yield* runGit(["update-ref", "refs/remotes/origin/t3/two-remotes", "HEAD"]);
+          yield* runGit(["update-ref", "refs/remotes/upstream/t3/two-remotes", "HEAD"]);
+        }).pipe(Effect.provide(realGitLayer));
+
+        const projectId = ProjectId.make("project:send-missing-wt");
+        const nonGitProjectId = ProjectId.make("project:send-missing-wt:nongit");
+        const parentThreadId = ThreadId.make("thread:send-missing-wt:parent");
+        const goneBranchChildId = ThreadId.make("thread:send-missing-wt:gone-branch");
+        const twoRemotesChildId = ThreadId.make("thread:send-missing-wt:two-remotes");
+        const liveBranchChildId = ThreadId.make("thread:send-missing-wt:live-branch");
+        const remoteOnlyBranchChildId = ThreadId.make("thread:send-missing-wt:remote-only");
+        const unknownGitChildId = ThreadId.make("thread:send-missing-wt:git-unknown");
+        const liveWorktreeChildId = ThreadId.make("thread:send-missing-wt:live-wt");
+        const nonGitMissingChildId = ThreadId.make("thread:send-missing-wt:no-branch");
+        const providerInstanceId = ProviderInstanceId.make("codex");
+        const parentRunId = RunId.make("run:send-missing-wt:parent");
+        const sentTo: Array<ThreadId> = [];
+
+        const makeChildShell = (
+          id: ThreadId,
+          worktreePath: string,
+          branch: string | null,
+          childProjectId: ProjectId = projectId,
+        ): OrchestrationV2ThreadShell =>
+          ({
+            ...liveThreadShell(id),
+            projectId: childProjectId,
+            providerInstanceId,
+            worktreePath,
+            branch,
+            lineage: {
+              rootThreadId: parentThreadId,
+              parentThreadId,
+              relationshipToParent: "subagent",
+            },
+          }) as OrchestrationV2ThreadShell;
+
+        const parentShell: OrchestrationV2ThreadShell = {
+          ...liveThreadShell(parentThreadId),
+          projectId,
+          providerInstanceId,
+          worktreePath: repoDir,
+          branch: "main",
+        };
+        const shells = new Map<ThreadId, OrchestrationV2ThreadShell>([
+          [parentThreadId, parentShell],
+          [goneBranchChildId, makeChildShell(goneBranchChildId, missingWorktreeDir, "t3/merged")],
+          [
+            twoRemotesChildId,
+            makeChildShell(twoRemotesChildId, missingWorktreeDir, "t3/two-remotes"),
+          ],
+          [
+            liveBranchChildId,
+            makeChildShell(liveBranchChildId, missingWorktreeDir, "t3/still-here"),
+          ],
+          [
+            remoteOnlyBranchChildId,
+            makeChildShell(remoteOnlyBranchChildId, missingWorktreeDir, "t3/remote-only"),
+          ],
+          [
+            unknownGitChildId,
+            makeChildShell(unknownGitChildId, missingWorktreeDir, "t3/unknown", nonGitProjectId),
+          ],
+          [liveWorktreeChildId, makeChildShell(liveWorktreeChildId, liveWorktreeDir, "t3/live")],
+          [nonGitMissingChildId, makeChildShell(nonGitMissingChildId, missingWorktreeDir, null)],
+        ]);
+
+        const deps = Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+            getThreadProjection: (id) =>
+              Effect.sync(() => {
+                const thread = shells.get(id);
+                if (!thread) throw new Error(`unexpected thread ${id}`);
+                return {
+                  thread,
+                  runs:
+                    id === parentThreadId
+                      ? [
+                          {
+                            id: parentRunId,
+                            threadId: parentThreadId,
+                            ordinal: 1,
+                            providerInstanceId,
+                            status: "running",
+                          },
+                        ]
+                      : [],
+                  messages: [],
+                  subagents: [],
+                  turnItems: [],
+                  nodes: [],
+                  attempts: [],
+                  runtimeRequests: [],
+                  providerThreads: [],
+                  providerTurns: [],
+                  checkpoints: [],
+                  contextHandoffs: [],
+                  contextTransfers: [],
+                } as never;
+              }),
+            getThreadRecords: (id) =>
+              Effect.succeed({
+                thread: shells.get(id)!,
+                runs:
+                  id === parentThreadId
+                    ? [
+                        {
+                          id: parentRunId,
+                          threadId: parentThreadId,
+                          ordinal: 1,
+                          providerInstanceId,
+                          status: "running",
+                        },
+                      ]
+                    : [],
+                messages: [],
+                subagents: [],
+                turnItems: [],
+                nodes: [],
+                attempts: [],
+                runtimeRequests: [],
+                providerThreads: [],
+                providerTurns: [],
+                checkpoints: [],
+                contextHandoffs: [],
+                contextTransfers: [],
+              } as never),
+            getProjectThreadRecords: ({ threadId: id }) =>
+              Effect.succeed({
+                thread: shells.get(id)!,
+                runs:
+                  id === parentThreadId
+                    ? [
+                        {
+                          id: parentRunId,
+                          threadId: parentThreadId,
+                          ordinal: 1,
+                          providerInstanceId,
+                          status: "running",
+                        },
+                      ]
+                    : [],
+                messages: [],
+                subagents: [],
+                turnItems: [],
+                nodes: [],
+                attempts: [],
+                runtimeRequests: [],
+                providerThreads: [],
+                providerTurns: [],
+                checkpoints: [],
+                contextHandoffs: [],
+                contextTransfers: [],
+              } as never),
+            sendToThread: (input) =>
+              Effect.sync(() => {
+                sentTo.push(input.threadId);
+                return {
+                  delivery: "started" as const,
+                  message: {
+                    id: input.messageId,
+                    notifySenderOnCompletion: input.notifySenderOnCompletion,
+                  },
+                  run: {
+                    id: RunId.make(`run:sent:${input.threadId}`),
+                    status: "running" as const,
+                  },
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            getModelFailures: Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([providerInstanceId]),
+            get: () =>
+              Effect.succeed({
+                instanceId: providerInstanceId,
+                driver: ProviderDriverKind.make("codex"),
+                capabilities: {
+                  supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+                },
+              } as never),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) =>
+              Effect.succeed(
+                Option.some({
+                  id,
+                  workspaceRoot: id === nonGitProjectId ? nonGitRepoDir : repoDir,
+                } as never),
+              ),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(LocalFiles.LocalFileAttachments)({}),
+          Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
+          layerNoScratchFolders,
+          realGitLayer,
+        );
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("env-send-missing-wt"),
+          requestNamespace: "session-send-missing-wt",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "session-send-missing-wt",
+            providerInstanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+
+          // 1. Missing worktree + deleted branch -> refused immediately, no run dispatched.
+          const goneFailure = yield* service
+            .sendToThread(scope, { threadId: goneBranchChildId, message: "Follow up" })
+            .pipe(Effect.flip);
+          assert.equal(goneFailure.code, "invalid_request");
+          assert.include(goneFailure.message, "no longer exists");
+          assert.include(goneFailure.message, "t3/merged is gone");
+          assert.include(goneFailure.message, "delegate_task");
+
+          // 2. Missing worktree + branch on TWO remotes (ambiguous for git worktree add) -> refused.
+          const twoRemotesFailure = yield* service
+            .sendToThread(scope, { threadId: twoRemotesChildId, message: "Follow up" })
+            .pipe(Effect.flip);
+          assert.equal(twoRemotesFailure.code, "invalid_request");
+          assert.include(twoRemotesFailure.message, "no longer exists");
+          assert.include(twoRemotesFailure.message, "t3/two-remotes is gone");
+          assert.include(twoRemotesFailure.message, "delegate_task");
+
+          // 3. Missing non-git worktree (branch: null) -> refused immediately.
+          const nonGitFailure = yield* service
+            .sendToThread(scope, { threadId: nonGitMissingChildId, message: "Follow up" })
+            .pipe(Effect.flip);
+          assert.equal(nonGitFailure.code, "invalid_request");
+          assert.include(nonGitFailure.message, "no longer exists");
+          assert.include(nonGitFailure.message, "delegate_task");
+          assert.deepEqual(sentTo, []);
+
+          // 4. Negative: missing worktree whose branch STILL exists locally -> allowed.
+          const recreatable = yield* service.sendToThread(scope, {
+            threadId: liveBranchChildId,
+            message: "Follow up on surviving branch",
+          });
+          assert.equal(recreatable.delivery, "started");
+
+          // 5. Negative: missing worktree whose branch exists on exactly one remote -> allowed.
+          const remoteOnly = yield* service.sendToThread(scope, {
+            threadId: remoteOnlyBranchChildId,
+            message: "Follow up on single-remote branch",
+          });
+          assert.equal(remoteOnly.delivery, "started");
+
+          // 6. Negative: git exits non-0/non-1 (not a git repo -> exit 128) -> fails open.
+          const unknownGit = yield* service.sendToThread(scope, {
+            threadId: unknownGitChildId,
+            message: "Follow up when git probe is inconclusive",
+          });
+          assert.equal(unknownGit.delivery, "started");
+
+          // 7. Negative: existing worktree -> allowed without needing git branch lookup.
+          const existing = yield* service.sendToThread(scope, {
+            threadId: liveWorktreeChildId,
+            message: "Follow up on live worktree",
+          });
+          assert.equal(existing.delivery, "started");
+          assert.deepEqual(sentTo, [
+            liveBranchChildId,
+            remoteOnlyBranchChildId,
+            unknownGitChildId,
+            liveWorktreeChildId,
+          ]);
+        }).pipe(Effect.provide(OrchestratorMcpService.layer.pipe(Layer.provide(deps))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});

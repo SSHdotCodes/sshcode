@@ -2,7 +2,12 @@ import type { ServerConfig } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
-import type { ConnectionEncryption, ConnectionTarget, SupervisorConnectionState } from "./model.ts";
+import {
+  type ConnectionEncryption,
+  type ConnectionTarget,
+  isIdentityRefusal,
+  type SupervisorConnectionState,
+} from "./model.ts";
 import { connectionRouteId, connectionRoutes, routeHttpBaseUrl } from "./routes.ts";
 
 export type EnvironmentConnectionPhase =
@@ -46,6 +51,11 @@ export interface EnvironmentConnectionPresentation {
    * may be offered `connectWithoutEncryption` (`state/connections.ts`).
    */
   readonly plaintextOffer?: true;
+  /**
+   * Connected over one route while another answered with a different identity: that refusal's
+   * words, kept on show until the route connects or is removed.
+   */
+  readonly identityWarning?: string;
 }
 
 export interface EnvironmentPresentation {
@@ -59,6 +69,19 @@ export function presentConnectionState(
 ): EnvironmentConnectionPresentation {
   const plaintextOffer =
     state.lastFailure?.plaintextOffer === true ? { plaintextOffer: true as const } : {};
+  // A route that answered with a different identity reads as the single-route refusal does,
+  // even while other routes are still being retried.
+  if (
+    (state.phase === "connecting" || state.phase === "backoff") &&
+    isIdentityRefusal(state.lastFailure)
+  ) {
+    return {
+      phase: "error",
+      error: state.lastFailure.message,
+      traceId: state.lastFailure.traceId ?? null,
+      ...plaintextOffer,
+    };
+  }
   switch (state.phase) {
     case "available":
       return { phase: "available", error: null, traceId: null };
@@ -71,13 +94,16 @@ export function presentConnectionState(
         traceId: state.lastFailure?.traceId ?? null,
         ...plaintextOffer,
       };
-    case "connected":
+    case "connected": {
+      const refusal = [...state.routeFailures.values()].find(isIdentityRefusal);
       return {
         phase: "connected",
         error: null,
         traceId: null,
         ...(state.encryption === undefined ? {} : { encryption: state.encryption }),
+        ...(refusal === undefined ? {} : { identityWarning: refusal.message }),
       };
+    }
     case "backoff":
       return {
         phase: "reconnecting",

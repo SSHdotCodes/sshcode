@@ -95,16 +95,11 @@ export const MODEL_PICKER_CURATION: {
 
 // Which release retires which is shared with the agents' list (`MODEL_GENERATION_RULES`);
 // only the picker also retires Qwen's other tiers.
-function pickerGeneration(source: ModelRouteSource) {
-  return modelGeneration(
-    modelVendorFamily(source),
-    `${source.slug} ${source.name}`,
-    source.family?.split(":")[1],
-  );
+function pickerGeneration(source: ModelRouteSource, family: string | null) {
+  return modelGeneration(family, `${source.slug} ${source.name}`, source.family?.split(":")[1]);
 }
 
-function isCuratedModel(source: ModelRouteSource) {
-  const family = modelVendorFamily(source);
+function isCuratedModel(source: ModelRouteSource, family: string | null) {
   if (!family || !MODEL_PICKER_CURATION.families.has(family)) return false;
   // Namespaced community finetunes should not enter merely by mentioning a curated maker.
   const parts = source.slug.toLowerCase().split("/");
@@ -119,7 +114,7 @@ function isCuratedModel(source: ModelRouteSource) {
   );
 }
 
-const routeKey = (ref: ModelRouteRef) => JSON.stringify([ref.instanceId, ref.slug]);
+const routeKey = (ref: ModelRouteRef) => `${ref.instanceId}\u0000${ref.slug}`;
 
 /** Original refs remain the mutation/order keys even when the picker displays a native route. */
 export function resolveModelPickerFavorites(
@@ -191,11 +186,19 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   sources: ReadonlyArray<T>,
   input: ModelPickerCatalogInput,
 ) {
+  const vendorFamilyCache = new WeakMap<ModelRouteSource, string | null>();
+  const vendorFamilyOf = (source: ModelRouteSource): string | null => {
+    const cached = vendorFamilyCache.get(source);
+    if (cached !== undefined) return cached;
+    const family = modelVendorFamily(source);
+    vendorFamilyCache.set(source, family);
+    return family;
+  };
   const providers = new Map(
     input.providers.map((provider) => [provider.instanceId as string, provider]),
   );
   const keepsPublishedReleases = (source: ModelRouteSource) =>
-    MODEL_PICKER_CURATION.publishedReleaseFamilies.has(modelVendorFamily(source) ?? "");
+    MODEL_PICKER_CURATION.publishedReleaseFamilies.has(vendorFamilyOf(source) ?? "");
   const configs = new Map(
     input.providers.map((provider) => [
       provider.instanceId as string,
@@ -226,7 +229,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     inventory
       .filter((source) => !isDeliberate(source))
       .flatMap((source) => {
-        const generation = pickerGeneration(source);
+        const generation = pickerGeneration(source, vendorFamilyOf(source));
         return generation ? [generation] : [];
       }),
   );
@@ -294,7 +297,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
       aliases.set(routeKey(source), { instanceId: target.instanceId, slug: target.slug });
   }
   const isNative = (source: ModelRouteSource) => {
-    const icon = modelMakerForFamily(modelVendorFamily(source)).icon;
+    const icon = modelMakerForFamily(vendorFamilyOf(source)).icon;
     if (!icon || icon.driver !== source.driver) return false;
     if (!icon.acpAgentId) return true;
     const provider = providers.get(source.instanceId);
@@ -306,7 +309,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   // Antigravity is Google's own harness for Gemini alongside Gemini CLI, though it does not hide
   // OpenCode Gemini gateways (its plan lacks models such as Carbon).
   const isOwnHarness = (source: ModelRouteSource) =>
-    isNative(source) || (source.driver === "antigravity" && modelVendorFamily(source) === "gemini");
+    isNative(source) || (source.driver === "antigravity" && vendorFamilyOf(source) === "gemini");
   const nativeFamilies = new Set<string>();
   for (const provider of input.providers) {
     if (
@@ -324,7 +327,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
         instanceName: provider.displayName ?? provider.driver,
         ...model,
       };
-      const family = modelVendorFamily(source);
+      const family = vendorFamilyOf(source);
       if (family && isNative(source)) nativeFamilies.add(family);
     }
   }
@@ -358,7 +361,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   for (const family of MODEL_PICKER_CURATION.nativeOnlyFamilies) {
     const members = inventory.filter(
       (source) =>
-        modelVendorFamily(source) === family && (isNative(source) || isPlanHarnessRoute(source)),
+        vendorFamilyOf(source) === family && (isNative(source) || isPlanHarnessRoute(source)),
     );
     const newestNativeMajor = Math.max(
       -1,
@@ -377,7 +380,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   }
   const nativeRoutingHides = (source: T) => {
     if (isPlanHarnessRoute(source)) return false;
-    const family = modelVendorFamily(source);
+    const family = vendorFamilyOf(source);
     if (family !== null && MODEL_PICKER_CURATION.sharedRouteFamilies.has(family)) return false;
     if (
       family !== null &&
@@ -392,7 +395,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
   // known maker (a custom agent's own house models) has no tail: it lists them all.
   const instancesWithKnownMakers = new Set(
     inventory
-      .filter((source) => modelVendorFamily(source) !== null)
+      .filter((source) => vendorFamilyOf(source) !== null)
       .map((source) => source.instanceId as string),
   );
   const curatedVisible = (source: T) => {
@@ -407,7 +410,7 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     if (isDeliberate(source)) return true;
     if (
       !isOwnHarness(source) &&
-      !isCuratedModel(source) &&
+      !isCuratedModel(source, family) &&
       (family !== null || instancesWithKnownMakers.has(source.instanceId))
     )
       return false;
@@ -415,7 +418,8 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     return !isOld(source);
   };
   const isOld = (source: T) => {
-    const generation = pickerGeneration(source);
+    const family = vendorFamilyOf(source);
+    const generation = pickerGeneration(source, family);
     return (
       source.isLegacy ||
       (!keepsPublishedReleases(source) &&
@@ -441,16 +445,33 @@ export function createModelPickerCatalog<T extends ModelRouteSource>(
     return searchMatches !== null && searchMatches(source);
   });
   const groups = groupModelsByMaker(visibleSources);
-  const allGroups = groupModelsByMaker(sources);
-  const visibleByKey = new Map(
-    groups.flatMap((group) => group.models.map((model) => [model.key, model] as const)),
-  );
-  const sourceByRef = new Map(sources.map((source) => [routeKey(source), source]));
+  // Lazily index the full catalog only when a caller resolves favorite routes:
+  // mobile's model sheet never calls `resolveFavorite` and avoids a second grouping pass.
+  let favoriteLookup:
+    | {
+        readonly allGroups: ReturnType<typeof groupModelsByMaker<T>>;
+        readonly visibleByKey: Map<string, (typeof groups)[number]["models"][number]>;
+        readonly sourceByRef: Map<string, T>;
+      }
+    | undefined;
+  const getFavoriteLookup = () => {
+    if (favoriteLookup === undefined) {
+      favoriteLookup = {
+        allGroups: groupModelsByMaker(sources),
+        visibleByKey: new Map(
+          groups.flatMap((group) => group.models.map((model) => [model.key, model] as const)),
+        ),
+        sourceByRef: new Map(sources.map((source) => [routeKey(source), source])),
+      };
+    }
+    return favoriteLookup;
+  };
   return {
     sources: visibleSources,
     groups,
     /** Keep stored favorites untouched; stars and picks resolve through the surviving native route. */
     resolveFavorite(ref: ModelRouteRef): ModelRouteRef | null {
+      const { allGroups, visibleByKey, sourceByRef } = getFavoriteLookup();
       const canonicalRef = aliases.get(routeKey(ref)) ?? ref;
       const original = findMakerModel(allGroups, canonicalRef);
       const model = original ? visibleByKey.get(original.key) : undefined;

@@ -21,15 +21,21 @@ export function HomeShortcutChips() {
   );
 }
 
-/** The same chips in a row of their own, for the layout without tab chips. */
-export function HomeShortcutsRow() {
+/**
+ * The same chips in a row of their own, for the layout without tab chips. The wide sidebar
+ * passes its own handlers: it renders inside a navigation tree that has neither screen.
+ */
+export function HomeShortcutsRow(props: {
+  readonly onOpenOverview?: () => void;
+  readonly onOpenWorkflows?: () => void;
+}) {
   const [overview] = useOverviewEnabled();
   const [workflows] = useWorkflowsEnabled();
   if (!overview && !workflows) return null;
   return (
     <View className="flex-row gap-1.5 px-4 pb-2 pt-0.5">
-      <OverviewHomeRow />
-      <WorkflowsHomeRow />
+      <OverviewHomeRow {...(props.onOpenOverview ? { onPress: props.onOpenOverview } : {})} />
+      <WorkflowsHomeRow {...(props.onOpenWorkflows ? { onPress: props.onOpenWorkflows } : {})} />
     </View>
   );
 }

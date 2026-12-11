@@ -11,6 +11,7 @@ import { resolveDeepestRealPath } from "../workspace/WorkspaceScope.ts";
 import {
   DEFAULT_TERMINAL_ID,
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
+  retainedTerminalHistory,
   TerminalCwdError,
   TerminalCwdNotDirectoryError,
   TerminalCwdNotFoundError,
@@ -59,6 +60,7 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -1781,6 +1783,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
+  const sessionStarted = yield* Latch.make();
   const workerScope = yield* Scope.make("sequential");
   yield* Effect.addFinalizer(() => Scope.close(workerScope, Exit.void));
 
@@ -2608,6 +2611,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
             });
             // Publish startup before draining any events replayed during subscription.
             eventsActivated = true;
+            sessionStarted.openUnsafe();
             if (session.processEventDrainRunning) runFork(drainProcessEvents(session, processPid));
           }),
         ),
@@ -2709,7 +2713,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
 
     if (runningSessions.length === 0) {
-      return true;
+      return undefined;
     }
 
     const inspectorOption = yield* acquireSubprocessInspector.pipe(
@@ -2804,34 +2808,23 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     return snapshotSucceeded;
   });
 
-  const hasRunningSessions = readManagerState.pipe(
-    Effect.map((state) =>
-      [...state.sessions.values()].some((session) => session.status === "running"),
-    ),
-  );
-
   let subprocessSnapshotFailureCount = 0;
   yield* Effect.forever(
-    hasRunningSessions.pipe(
-      Effect.flatMap((active) =>
-        active
-          ? pollSubprocessActivity().pipe(
-              Effect.flatMap((snapshotSucceeded) => {
-                subprocessSnapshotFailureCount = snapshotSucceeded
-                  ? 0
-                  : Math.min(subprocessSnapshotFailureCount + 1, 30);
-                const delayMs = subprocessSnapshotPollDelayMs(
-                  subprocessPollIntervalMs,
-                  subprocessSnapshotFailureCount,
-                );
-                return Effect.sleep(delayMs);
-              }),
-            )
-          : Effect.sync(() => {
-              subprocessSnapshotFailureCount = 0;
-            }).pipe(Effect.flatMap(() => Effect.sleep(subprocessPollIntervalMs))),
-      ),
-    ),
+    Effect.gen(function* () {
+      // Close before reading sessions so a shell starting concurrently cannot be missed.
+      sessionStarted.closeUnsafe();
+      const snapshotSucceeded = yield* pollSubprocessActivity();
+      if (snapshotSucceeded === undefined) {
+        subprocessSnapshotFailureCount = 0;
+        return yield* sessionStarted.await;
+      }
+      subprocessSnapshotFailureCount = snapshotSucceeded
+        ? 0
+        : Math.min(subprocessSnapshotFailureCount + 1, 30);
+      return yield* Effect.sleep(
+        subprocessSnapshotPollDelayMs(subprocessPollIntervalMs, subprocessSnapshotFailureCount),
+      );
+    }),
   ).pipe(Effect.forkIn(workerScope));
 
   yield* Effect.addFinalizer(() =>
@@ -3100,8 +3093,22 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const streamSession = (
     input: TerminalObserveInput,
     initial: Effect.Effect<TerminalSessionSnapshot, TerminalError>,
-    listener: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
+    send: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
   ) => {
+    const { maxHistoryBytes } = input;
+    const listener =
+      maxHistoryBytes === undefined
+        ? send
+        : (event: TerminalAttachStreamEvent) =>
+            "snapshot" in event
+              ? send({
+                  ...event,
+                  snapshot: {
+                    ...event.snapshot,
+                    history: retainedTerminalHistory(event.snapshot.history, maxHistoryBytes),
+                  },
+                })
+              : send(event);
     let unsubscribe: (() => void) | null = null;
 
     return Effect.gen(function* () {

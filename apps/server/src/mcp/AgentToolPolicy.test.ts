@@ -54,6 +54,7 @@ import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import { DeviceToolkit } from "./toolkits/device/tools.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
 
@@ -123,6 +124,7 @@ it("derives the agent catalog from the registered toolkits", () => {
     ...namesIn(DebugToolkit),
     ...namesIn(PendingRequestToolkit),
     ...namesIn(ProjectListToolkit),
+    ...namesIn(McpServerManagementToolkit),
     ...namesIn(DeviceToolkit),
     ...namesIn(PreviewToolkit),
     ...namesIn(ComputerToolkit),

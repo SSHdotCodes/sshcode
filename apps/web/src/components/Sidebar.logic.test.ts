@@ -19,7 +19,6 @@ import {
   filterSidebarProjectScopeItems,
   filterSidebarV2VisibleThreads,
   filterSidebarThreads,
-  formatWorkingDurationLabel,
   getFallbackThreadIdAfterDelete,
   getProjectSortTimestamp,
   getSidebarForkParentThreadId,
@@ -38,7 +37,6 @@ import {
   shouldActivateSidebarRow,
   resolveProjectStatusIndicator,
   resolveSidebarSweepKeys,
-  resolveSidebarStageBadgeLabel,
   resolveSidebarThreadSection,
   resolveSidebarRowAccessibility,
   resolveSidebarThreadStatus,
@@ -82,6 +80,7 @@ import {
   SIDEBAR_QUIET_AFTER_MS,
   deriveSidebarThreadCapabilitiesSignature,
   parseSidebarThreadCapabilities,
+  statusSlotIdentity,
 } from "./Sidebar.logic";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import {
@@ -697,44 +696,6 @@ describe("buildMultiSelectThreadContextMenuItems", () => {
     expect(
       buildMultiSelectThreadContextMenuItems({ count: 2, hasRunningThread: true }),
     ).toContainEqual({ id: "archive", label: "Archive (2)", disabled: true });
-  });
-});
-
-describe("resolveSidebarStageBadgeLabel", () => {
-  it("returns Nightly for nightly primary server versions", () => {
-    expect(
-      resolveSidebarStageBadgeLabel({
-        primaryServerVersion: "0.0.28-nightly.20260616.12",
-        fallbackStageLabel: "Alpha",
-      }),
-    ).toBe("Nightly");
-  });
-
-  it("returns the fallback label for stable primary server versions", () => {
-    expect(
-      resolveSidebarStageBadgeLabel({
-        primaryServerVersion: "0.0.27",
-        fallbackStageLabel: "Alpha",
-      }),
-    ).toBe("Alpha");
-  });
-
-  it("returns the fallback label when the primary server version is missing", () => {
-    expect(
-      resolveSidebarStageBadgeLabel({
-        primaryServerVersion: null,
-        fallbackStageLabel: "Dev",
-      }),
-    ).toBe("Dev");
-  });
-
-  it("returns the fallback label for malformed nightly prerelease versions", () => {
-    expect(
-      resolveSidebarStageBadgeLabel({
-        primaryServerVersion: "0.0.28-nightly.20260616",
-        fallbackStageLabel: "Alpha",
-      }),
-    ).toBe("Alpha");
   });
 });
 
@@ -1515,20 +1476,6 @@ describe("resolveWorkingStartedAt", () => {
 
   it("returns null with neither a running run nor a runtime", () => {
     expect(resolveWorkingStartedAt({ latestRun: null, runtime: null })).toBeNull();
-  });
-});
-
-describe("formatWorkingDurationLabel", () => {
-  it("formats seconds, minutes, and hours", () => {
-    expect(formatWorkingDurationLabel(0)).toBe("0s");
-    expect(formatWorkingDurationLabel(42_000)).toBe("42s");
-    expect(formatWorkingDurationLabel(5 * 60_000)).toBe("5m");
-    expect(formatWorkingDurationLabel(90 * 60_000)).toBe("1h 30m");
-  });
-
-  it("clamps negative and non-finite elapsed values to zero", () => {
-    expect(formatWorkingDurationLabel(-5_000)).toBe("0s");
-    expect(formatWorkingDurationLabel(Number.NaN)).toBe("0s");
   });
 });
 
@@ -3115,9 +3062,9 @@ it("merges loaded chats and archived matches by topic, then by the row activity"
   }));
   const result = rankSidebarSearchResults({ query: "betterwright", known, matches });
   expect(result.map((row) => ("id" in row ? row.id : row.threadId))).toEqual([
+    "pinned-old-title",
     "wanted",
     "archived-topic",
-    "pinned-old-title",
     "newer-mention",
     "archived-mention",
   ]);
@@ -3262,5 +3209,13 @@ describe("sidebar thread capabilities signature", () => {
     const parsed = parseSidebarThreadCapabilities(signature);
     expect(parsed.get(newlineEnv)).toEqual(capabilities);
     expect(parsed.get(tabEnv)).toEqual(partial);
+  });
+});
+
+describe("statusSlotIdentity", () => {
+  it("swaps a failure for the next run at once, and crossfades between live statuses", () => {
+    expect(statusSlotIdentity("failed")).not.toBe(statusSlotIdentity("working"));
+    expect(statusSlotIdentity(null)).not.toBe(statusSlotIdentity("input"));
+    expect(statusSlotIdentity("working")).toBe(statusSlotIdentity("input"));
   });
 });

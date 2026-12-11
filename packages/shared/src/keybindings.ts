@@ -97,19 +97,39 @@ export function matchesKeybindingShortcutModifiers(
   );
 }
 
+export interface KeybindingShortcutMatcher {
+  /** Every shortcut key this event can match; a shortcut with another key never matches. */
+  readonly keys: ReadonlySet<string>;
+  readonly matches: (shortcut: KeybindingShortcut) => boolean;
+}
+
+/** Reads everything a shortcut match needs from the event once, for testing many shortcuts. */
+export function createKeybindingShortcutMatcher(
+  event: ShortcutEventLike,
+  platform: string,
+): KeybindingShortcutMatcher {
+  const isMac = isMacPlatform(platform);
+  const keys =
+    !isMac && event.getModifierState?.("AltGraph") && !/^[a-z0-9]$/i.test(event.key)
+      ? new Set<string>()
+      : resolveEventKeys(event);
+  return {
+    keys,
+    matches: (shortcut) =>
+      keys.has(shortcut.key) &&
+      event.metaKey === (shortcut.metaKey || (shortcut.modKey && isMac)) &&
+      event.ctrlKey === (shortcut.ctrlKey || (shortcut.modKey && !isMac)) &&
+      event.shiftKey === shortcut.shiftKey &&
+      event.altKey === shortcut.altKey,
+  };
+}
+
 export function matchesKeybindingShortcut(
   event: ShortcutEventLike,
   shortcut: KeybindingShortcut,
   platform: string,
 ): boolean {
-  if (
-    !isMacPlatform(platform) &&
-    event.getModifierState?.("AltGraph") &&
-    !/^[a-z0-9]$/i.test(event.key)
-  )
-    return false;
-  if (!matchesKeybindingShortcutModifiers(event, shortcut, platform)) return false;
-  return resolveEventKeys(event).has(shortcut.key);
+  return createKeybindingShortcutMatcher(event, platform).matches(shortcut);
 }
 
 type WhenToken =

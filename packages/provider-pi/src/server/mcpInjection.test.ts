@@ -14,6 +14,7 @@ import {
 } from "./mcpExtensionSource.ts";
 import {
   buildPiRpcLaunch,
+  writePiMcpFile,
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
@@ -31,6 +32,50 @@ const mcpSession = {
 };
 
 describe("pi T3 MCP injection", () => {
+  it.effect("passes just a private file path to Pi and cleans up if it never reads the file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = {
+            ...mcpSession,
+            tools: {
+              fingerprint: "fixture",
+              disabledSkills: [],
+              servers: [
+                {
+                  name: "docs",
+                  transport: {
+                    type: "http" as const,
+                    url: "https://fixture.invalid",
+                    headers: [{ name: "Authorization", value: "fixture-secret", sensitive: false }],
+                  },
+                },
+              ],
+            },
+          };
+          const file = yield* writePiMcpFile(session);
+          assert.isDefined(file);
+          assert.equal((yield* fs.stat(file!)).mode & 0o777, 0o600);
+          assert.include(yield* fs.readFileString(file!), "fixture-secret");
+          const launch = buildPiRpcLaunch({
+            launchArgs: [],
+            environment: { SSHC_APP_SESSION_MCP: "stale" },
+            mcpSession: session,
+            extensionPath: "/fixture/extension",
+            userMcpFile: file,
+          });
+          assert.equal(launch.env.SSHC_APP_SESSION_MCP_FILE, file);
+          assert.isUndefined(launch.env.SSHC_APP_SESSION_MCP);
+          assert.isFalse(
+            Object.values(launch.env).some((value) => value?.includes("fixture-secret")),
+          );
+          return file!;
+        }),
+      );
+      assert.isFalse(yield* fs.exists(path));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
   it("always adds the permission bridge and configures MCP when available", () => {
     const resolvedArgs = resolvePiLaunchArgs(
       "--extension=/home/user/.pi/agent/extensions/demo.ts --session-dir=/tmp/pi-sessions --provider=anthropic --model=claude-sonnet --tools='' --name=-review --extension-flag=kept",
@@ -143,6 +188,14 @@ describe("pi T3 MCP injection", () => {
     assert.deepInclude(resolvePiLaunchArgs("--session old.jsonl"), { ok: false });
     assert.deepInclude(resolvePiLaunchArgs("prompt pi immediately"), { ok: false });
     assert.deepInclude(resolvePiLaunchArgs("--plan @instructions.md"), { ok: false });
+  });
+
+  it("rejects a positional prompt after --no-mcp, which takes no value", () => {
+    assert.deepInclude(resolvePiLaunchArgs("--no-mcp 'fix the bug'"), {
+      ok: false,
+      message: "Pi launch arguments cannot include positional prompt 'fix the bug'.",
+    });
+    assert.deepEqual(resolvePiLaunchArgs("--no-mcp"), { ok: true, args: ["--no-mcp"] });
   });
 
   it("rejects --provider without --model, which Pi 1.0 refuses at startup", () => {

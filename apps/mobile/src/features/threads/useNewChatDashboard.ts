@@ -1,7 +1,13 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { WEBSITE_ICONS_DEFAULT } from "@t3tools/contracts";
+import { type ChatRowLook, WEBSITE_ICONS_DEFAULT } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
+import {
+  chatRowDetailVisibility,
+  toggleChatRowDetail,
+  type ChatRowDetailId,
+  type ChatRowDetailVisibility,
+} from "@t3tools/client-runtime/chat-row-details";
 
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
 
@@ -41,4 +47,41 @@ export function useWebsiteIconsEnabled(): readonly [boolean, (enabled: boolean) 
     (preferences.value.websiteIconsEnabled ?? WEBSITE_ICONS_DEFAULT);
   const setEnabled = useCallback((value: boolean) => save({ websiteIconsEnabled: value }), [save]);
   return [enabled, setEnabled];
+}
+
+const NO_HIDDEN_DETAILS: ReadonlyArray<string> = [];
+
+/** Which extras chat list rows show on this device, and a setter for one of them. */
+export function useChatRowDetails(): readonly [
+  ChatRowDetailVisibility,
+  (id: ChatRowDetailId, shown: boolean) => void,
+  () => void,
+] {
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const save = useAtomSet(updateMobilePreferencesAtom);
+  const hidden = AsyncResult.isSuccess(preferences)
+    ? (preferences.value.hiddenChatRowDetails ?? NO_HIDDEN_DETAILS)
+    : NO_HIDDEN_DETAILS;
+  const shown = useMemo(() => chatRowDetailVisibility(hidden), [hidden]);
+  const setShown = useCallback(
+    (id: ChatRowDetailId, value: boolean) =>
+      save({ hiddenChatRowDetails: toggleChatRowDetail(hidden, id, value) }),
+    [hidden, save],
+  );
+  const reset = useCallback(() => save({ hiddenChatRowDetails: [] }), [save]);
+  return [shown, setShown, reset];
+}
+
+/**
+ * How chat list rows look on this device: bold auras (the default), quiet ones, or plain rows
+ * with paintings. Bold while preferences load.
+ */
+export function useChatRowLook(): readonly [ChatRowLook, (look: ChatRowLook) => void] {
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const save = useAtomSet(updateMobilePreferencesAtom);
+  const look = AsyncResult.isSuccess(preferences)
+    ? (preferences.value.chatRowLook ?? "bold")
+    : "bold";
+  const setLook = useCallback((value: ChatRowLook) => save({ chatRowLook: value }), [save]);
+  return [look, setLook];
 }

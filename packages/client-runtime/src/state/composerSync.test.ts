@@ -1,0 +1,277 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import {
+  composerSyncKey,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  type WriteDraft,
+} from "@t3tools/contracts";
+import { draftFingerprint } from "@t3tools/shared/draftFingerprint";
+import { applyDraftFrame, startDraftSync, syncableDrafts } from "./composerSync.ts";
+
+const env = EnvironmentId.make("mac");
+const id = ThreadId.make("chat");
+const rows = (text: string) =>
+  text ? new Map([[composerSyncKey(id), text]]) : new Map<string, string>();
+function device(
+  initial = "",
+  saved = "",
+  push = async (_input: WriteDraft): Promise<boolean | null> => true,
+) {
+  let mine: string | null = initial;
+  let notify = () => {};
+  let receipt = saved;
+  const conflict = vi.fn<Parameters<typeof startDraftSync>[0]["conflict"]>();
+  const write = vi.fn(push);
+  const sync = startDraftSync({
+    environmentId: env,
+    read: () => (mine === null ? new Map([[composerSyncKey(id), null]]) : rows(mine)),
+    apply: (_, text) => {
+      mine = text;
+      notify();
+    },
+    watch: (listener) => {
+      notify = listener;
+      return () => {
+        notify = () => {};
+      };
+    },
+    readReceipts: () => receipt,
+    writeReceipts: (_, raw) => {
+      receipt = raw;
+    },
+    push: write,
+    conflictKey: composerSyncKey,
+    conflict,
+  });
+  return {
+    sync,
+    write,
+    edit: (text: string | null) => {
+      mine = text;
+      notify();
+    },
+    text: () => mine,
+    receipts: () => receipt,
+    receive: (text: string) => sync.receive(rows(text)),
+    conflict: () => conflict.mock.calls.at(-1)?.[1],
+  };
+}
+
+describe("cross-device drafts", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+  it("does not publish until the first snapshot and coalesces typing", async () => {
+    const a = device();
+    a.edit("h");
+    a.edit("hello");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(a.write).not.toHaveBeenCalled();
+    a.receive("");
+    a.edit("hello world");
+    await vi.advanceTimersByTimeAsync(359);
+    expect(a.write).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(a.write).toHaveBeenCalledExactlyOnceWith({
+      target: id,
+      text: "hello world",
+      base: "",
+    });
+    a.receive("hello world");
+    a.edit("");
+    expect(a.write).toHaveBeenLastCalledWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("hello world"),
+    });
+  });
+  it("never echoes remote edits, clears after a send, and will not resurrect on reconnect", async () => {
+    const b = device();
+    b.receive("from Mac");
+    b.receive("from Mac 🐝");
+    expect(b.text()).toBe("from Mac 🐝");
+    const cold = device(b.text()!, b.receipts());
+    cold.receive("");
+    expect(cold.text()).toBe("");
+    b.receive("");
+    b.receive("");
+    await vi.runAllTimersAsync();
+    expect(b.text()).toBe("");
+    expect(b.write).not.toHaveBeenCalled();
+    expect(cold.write).not.toHaveBeenCalled();
+  });
+  it("keeps offline writing, exposes both versions and rejects stale conflict actions", async () => {
+    const a = device();
+    a.receive("base");
+    a.edit("mine");
+    const b = device(a.text()!, a.receipts());
+    a.sync.stop();
+    b.receive("other");
+    const stale = b.conflict();
+    expect(stale?.other).toBe("other");
+    b.receive("other changed");
+    stale?.choose("other");
+    expect(b.text()).toBe("mine");
+    expect(b.write).not.toHaveBeenCalled();
+    b.conflict()?.choose("mine");
+    expect(b.write).toHaveBeenCalledExactlyOnceWith({
+      target: id,
+      text: "mine",
+      base: draftFingerprint("other changed"),
+    });
+    await vi.runAllTimersAsync();
+  });
+  it("offers a choice on first pairing and applies the other copy without a write", () => {
+    const b = device("phone");
+    b.receive("Mac");
+    expect(b.text()).toBe("phone");
+    b.conflict()?.choose("other");
+    expect(b.text()).toBe("Mac");
+    expect(b.write).not.toHaveBeenCalled();
+  });
+  it("does not clear a newer remote edit when an offline send reconnects", () => {
+    const a = device();
+    a.receive("old");
+    a.sync.stop();
+    const b = device("old", a.receipts());
+    b.edit("");
+    b.sync.stop();
+    const c = device("", b.receipts());
+    c.receive("new");
+    expect(c.text()).toBe("new");
+    expect(c.write).not.toHaveBeenCalled();
+    const d = device("", b.receipts());
+    d.receive("old");
+    expect(d.write).toHaveBeenCalledExactlyOnceWith({
+      target: id,
+      text: "",
+      base: draftFingerprint("old"),
+    });
+  });
+  it("preserves a clear while the previous write is still awaiting acknowledgement", async () => {
+    let finish: (ok: boolean) => void = () => {};
+    const b = device(
+      "",
+      "",
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    b.receive("");
+    b.edit("typed");
+    b.sync.flush();
+    b.edit("");
+    b.receive("typed");
+    expect(b.text()).toBe("");
+    expect(b.write).toHaveBeenLastCalledWith({
+      target: id,
+      base: draftFingerprint("typed"),
+      text: "",
+    });
+    finish(true);
+    await vi.runAllTimersAsync();
+    expect(b.text()).toBe("");
+  });
+  it("retries transport failure without dropping more recent edits", async () => {
+    let attempts = 0;
+    const b = device("", "", async () => (++attempts === 1 ? null : true));
+    b.receive("");
+    b.edit("one");
+    await vi.advanceTimersByTimeAsync(410);
+    b.edit("two");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(b.write).toHaveBeenCalledTimes(2);
+    expect(b.write).toHaveBeenLastCalledWith({ target: id, base: "", text: "two" });
+    b.receive("two");
+    b.receive("new");
+    expect(b.text()).toBe("new");
+  });
+  it("protects attachments, other computers, queued edits, questions and unbound drafts", () => {
+    const drafts = syncableDrafts(
+      env,
+      {
+        "mac:chat": "this",
+        "mac:thread:project:example": "scoped",
+        "mac:rich": "t3-context://image/x",
+        "tower:chat": "hidden",
+        "new-task:123": "private",
+        "mac:chat~queued-edit~abc": "queued",
+        "queued-edit:mac:chat:run": "queued",
+        "%22mac%22:question-123": "answer",
+        "mac:files": "file",
+      },
+      (v) => (v === "file" ? null : v),
+    );
+    expect([...drafts].map(([key, text]) => [JSON.parse(key), text])).toEqual([
+      ["chat", "this"],
+      ["thread:project:example", "scoped"],
+      ["rich", null],
+      ["files", null],
+    ]);
+    const b = device();
+    b.edit(null);
+    b.receive("incoming");
+    expect(b.text()).toBeNull();
+  });
+  it("keeps separate unsent chats in one project, independent of thread ids", () => {
+    const projectId = ProjectId.make("project");
+    const createdAt = "2026-12-11T19:00:00.000Z";
+    const drafts = syncableDrafts(
+      env,
+      { first123: "one", second123: "two", "mac:first123": "chat", bad: "invalid" },
+      (v) => v,
+      (draftId) => ({ projectId, createdAt, draftId }),
+    );
+    expect(drafts.size).toBe(3);
+    expect(drafts.get(composerSyncKey({ draftId: "first123", projectId, createdAt }))).toBe("one");
+    expect(drafts.get(composerSyncKey(ThreadId.make("first123")))).toBe("chat");
+  });
+  it("does not publish a deletion when the local store cannot import a project draft", async () => {
+    const target = {
+      draftId: "blocked_id",
+      projectId: ProjectId.make("moved"),
+      createdAt: "2026-12-11T21:00:00.000Z",
+    };
+    let notify = () => {};
+    const push = vi.fn(async () => true);
+    const session = startDraftSync({
+      environmentId: env,
+      read: () => rows(""),
+      watch: (fn) => {
+        notify = fn;
+        return () => {};
+      },
+      apply: () => {},
+      conflictKey: composerSyncKey,
+      conflict: () => {},
+      push,
+      readReceipts: () => null,
+      writeReceipts: () => {},
+    });
+    session.receive(new Map([[composerSyncKey(target), "preserve"]]));
+    notify();
+    await vi.runAllTimersAsync();
+    expect(push).not.toHaveBeenCalled();
+    session.stop();
+  });
+  it("replaces stale entries on reconnect and applies a change only to the specified chat", () => {
+    const initial = applyDraftFrame(rows("stale"), {
+      type: "snapshot",
+      drafts: [{ target: ThreadId.make("two"), text: "other" }],
+    });
+    const value = applyDraftFrame(initial, {
+      type: "change",
+      draft: { target: id, text: "here" },
+    });
+    expect([...value.values()]).toEqual(["other", "here"]);
+    expect(applyDraftFrame(value, { type: "change", draft: { target: id, text: "" } })).toEqual(
+      initial,
+    );
+  });
+});

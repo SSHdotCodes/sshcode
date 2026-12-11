@@ -1,3 +1,11 @@
+import {
+  ThreadAppearance,
+  DetectedThreadPicture,
+  type ThreadBackground,
+  type ThreadPicture,
+} from "./threadAppearance.ts";
+import { OverviewActionOffer } from "./overview.ts";
+import { ThreadToolOverrides } from "./mcpServers.ts";
 import { MovedChatImportState, ThreadMovedFrom, ThreadMovedTo } from "./threadMove.ts";
 import { ProviderCredentialRecovery } from "./providerCredential.ts";
 import { ApiKeyRequest } from "./apiKey.ts";
@@ -419,6 +427,8 @@ export type ThreadPinnedMessage = typeof ThreadPinnedMessage.Type;
 export const THREAD_PINNED_MESSAGES_LIMIT = 200;
 
 export const OrchestrationV2AppThread = Schema.Struct({
+  appearance: Schema.optional(ThreadAppearance),
+  detectedPicture: Schema.optional(Schema.NullOr(DetectedThreadPicture)),
   /** Mirrors `threadLinks[0]` for builds that read one link. */
   threadLink: Schema.optional(ThreadLink),
   threadLinks: Schema.optional(ThreadLinks),
@@ -511,6 +521,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   /** Fractional-index slot in the user-arranged active order. */
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
+  toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -2215,6 +2227,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ),
     input: Schema.Unknown,
     output: Schema.optional(Schema.Unknown),
+    overviewAction: Schema.optional(OverviewActionOffer),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
   }),
@@ -2310,6 +2323,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.unpinned",
       "thread.pin-reordered",
       "thread.active-reordered",
+      "thread.tool-overrides-updated",
       "thread.visited",
       "thread.marked-unread",
       "thread.metadata-updated",
@@ -2515,6 +2529,8 @@ export const OrchestrationV2ReplyAttention = Schema.Literals([
 export type OrchestrationV2ReplyAttention = typeof OrchestrationV2ReplyAttention.Type;
 
 export const OrchestrationV2ThreadShell = Schema.Struct({
+  appearance: Schema.optional(ThreadAppearance),
+  detectedPicture: Schema.optional(Schema.NullOr(DetectedThreadPicture)),
   /** Mirrors `threadLinks[0]` for builds that read one link. */
   threadLink: Schema.optional(ThreadLinkShell),
   threadLinks: Schema.optional(ThreadLinkShells),
@@ -2569,6 +2585,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
    * so compact lists can show what it is doing. Omitted by servers that predate it.
    */
   currentStep: Schema.optional(Schema.NullOr(OrchestrationV2ThreadShellStep)),
+  /** Last reported progress of the running Antigravity command that has been quiet the longest. */
+  antigravityCommandQuietSince: Schema.optional(IsoDateTime),
   /**
    * Stages, time left and short updates while the chat works, only when Settings > Agents token
    * use is High. Omitted otherwise and by servers that predate it.
@@ -2632,6 +2650,15 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestUserAuthoredMessageAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   hasActionableProposedPlan: Schema.Boolean,
   blockedOnThreadWait: Schema.optional(Schema.Boolean),
+  /** Named targets of the current thread waits, so Overview can spot a stale wait. */
+  overviewWaitTargets: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        reference: TrimmedNonEmptyString,
+        runId: Schema.optional(RunId),
+      }),
+    ),
+  ),
   // Normalized post-settlement background work for sidebar Waiting pills.
   // Empty when the latest root run is still active or no pending work remains.
   pendingBackgroundTasks: Schema.optional(Schema.Array(OrchestrationV2PendingBackgroundTask)).pipe(
@@ -2669,6 +2696,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
    * Omitted by servers that predate server-side visited tracking; clients fall
    * back to their local visited state when the field is absent.
    */
+  /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
+  toolOverrides: Schema.optional(ThreadToolOverrides),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   /** In-flight title regeneration marker; null/absent when no request is pending. */
   titleRegeneration: Schema.optional(
@@ -2739,6 +2768,8 @@ export const OrchestrationV2ShellStreamItem = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("synchronized"),
     decorationCursor: Schema.optionalKey(ShellDecorationCursor),
+    /** The global event cursor covered by the preceding shell replay. */
+    throughSequence: Schema.optionalKey(NonNegativeInt),
   }),
   Schema.Struct({
     kind: Schema.Literal("snapshot"),
@@ -3178,6 +3209,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ),
     input: Schema.Unknown,
     output: Schema.optional(Schema.Unknown),
+    overviewAction: Schema.optional(OverviewActionOffer),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
   }),
@@ -3316,6 +3348,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.unpinned",
       "thread.pin-reordered",
       "thread.active-reordered",
+      "thread.tool-overrides-updated",
       "thread.visited",
       "thread.marked-unread",
       "thread.pull-request-synced",
@@ -3507,6 +3540,7 @@ export const OrchestrationV2Command = Schema.Union([
     interactionMode: ProviderInteractionMode,
     branch: Schema.NullOr(TrimmedNonEmptyString),
     worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+    toolOverrides: Schema.optional(ThreadToolOverrides),
     remoteParent: Schema.optional(
       Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId }),
     ),
@@ -3592,6 +3626,13 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.unpin"),
     commandId: CommandId,
     threadId: ThreadId,
+  }),
+  Schema.Struct({
+    /** Replaces the thread's tool switches; the next turn starts a session with them. */
+    type: Schema.Literal("thread.tool-overrides.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    toolOverrides: ThreadToolOverrides,
   }),
   Schema.Struct({
     type: Schema.Literal("thread.pin.reorder"),
@@ -4094,8 +4135,22 @@ type PreparedDelegatedTaskRequest = Omit<
 export type OrchestrationV2ServerCommand =
   | Exclude<
       OrchestrationV2Command,
-      { readonly type: "delegated_task.request" | "message.dispatch" | "runtime-request.respond" }
+      {
+        readonly type:
+          | "delegated_task.request"
+          | "message.dispatch"
+          | "runtime-request.respond"
+          | "thread.metadata.update";
+      }
     >
+  | (Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }> & {
+      /** Prepared by owner picture intake. Public metadata commands cannot supply asset references. */
+      readonly appearancePatch?: {
+        readonly picture?: ThreadPicture | null;
+        readonly background?: ThreadBackground | null;
+      };
+      readonly detectedPicture?: DetectedThreadPicture | null;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }> & {
       readonly mcpCallerThreadId?: ThreadId;
       /** Server-side proof of picked option labels (e.g. automatic pick or explicit metadata). */
@@ -4104,6 +4159,8 @@ export type OrchestrationV2ServerCommand =
   | (typeof OrchestrationV2MessageDispatchCommand.Type & {
       /** Server-owned redelivery after the adapter returned an unsupported steer. */
       readonly declinedSteerTurnId?: ProviderTurnId;
+      /** Server-owned redelivery of a steer the turn refused; the turn stays steerable. */
+      readonly refusedSteerTurnId?: ProviderTurnId;
       readonly linkedPeer?: ThreadLinkPeer;
       readonly mcpAttachmentSend?: true;
       readonly notifySenderOnCompletion?: boolean;

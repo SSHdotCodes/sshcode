@@ -10,6 +10,8 @@ import {
   stripPairingTokenFromUrl,
   submitServerAuthCredential,
 } from "../../environments/primary";
+import { RemotePairingUrlInvalidError } from "@t3tools/shared/remote";
+
 import { readHostedPairingRequest } from "../../hostedPairing";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -168,6 +170,14 @@ export function HostedPairingRouteSurface() {
       return;
     }
 
+    if (request.serverKeyDamaged === true) {
+      // Never paired without the key the link carried: that would trust whoever answers first.
+      setStatus("error");
+      setMessage(new RemotePairingUrlInvalidError({ serverKey: true }).message);
+      setCanRetry(false);
+      return;
+    }
+
     if (tokenSubmittedRef.current) {
       setStatus("error");
       setMessage("This one-time pairing token was already submitted. Request a new pairing link.");
@@ -183,6 +193,7 @@ export function HostedPairingRouteSurface() {
     const result = await connectPairingEnvironment({
       host: request.host,
       pairingCode: request.token,
+      ...(request.serverKey === undefined ? {} : { serverKey: request.serverKey }),
     });
     if (result._tag === "Success") {
       setStatus("paired");

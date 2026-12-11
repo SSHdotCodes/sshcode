@@ -29,13 +29,25 @@ export class BearerConnectionProfile extends Schema.TaggedClass<BearerConnection
      */
     learned: Schema.optionalKey(Schema.Literal(true)),
     /**
+     * "trusted-session" on a learned route whose address came in a config that
+     * arrived encrypted or over a direct route T3 Connect could not change;
+     * "secure-session" when that config also could not be changed on the LAN
+     * (encrypted, or over an HTTPS or loopback route), the only origin that
+     * makes a learned `.ts.net` route trusted. A learned route without it (saved
+     * by an older build) still connects, but is not trusted for introductions
+     * (`sessionTrusted` in routes.ts).
+     */
+    learnedOn: Schema.optionalKey(Schema.Literals(["trusted-session", "secure-session"])),
+    /**
      * "t3-connect" when the route authenticates with the environment's T3
      * Connect credential instead of a stored bearer token.
      */
     authorization: Schema.optionalKey(Schema.Literal("t3-connect")),
     /**
-     * "tailscale" on a learned route the server found on its Tailscale
-     * interface. A bare 100.64.0.0/10 address could belong to any VPN.
+     * "tailscale" on a 100.64.0.0/10 address the server reports as on its
+     * Tailscale interface. It only labels the route "Tailscale": the route's
+     * kind comes from its address. Cleared when the server reports the address
+     * otherwise; a mark an older build saved on any other address is ignored.
      */
     network: Schema.optionalKey(Schema.Literal("tailscale")),
   },

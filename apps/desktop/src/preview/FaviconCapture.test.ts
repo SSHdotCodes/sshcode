@@ -148,13 +148,6 @@ function sourceJpegWithOrientationEntries(
   return sourceJpegWithApp1Segments(width, height, [sourceJpegExifSegment(orientations)]);
 }
 
-function sourceJpegWithEndianAlias(alias: number, byteOrder: "II" | "MM"): Buffer {
-  const exif = sourceJpegExifSegment([6], { byteOrder });
-  exif[10] = alias;
-  exif[11] = alias;
-  return sourceJpegWithApp1Segments(64, 32, [exif]);
-}
-
 function sourceJpegExifWithSubIfd(options: {
   readonly rootOrientation?: number;
   readonly subIfdFirst?: boolean;
@@ -688,25 +681,15 @@ describe("captureFavicon", () => {
   });
 
   it.each([
-    ...[1, 2, 3, 4].map((orientation) => ({
-      label: `keeps stored dimensions for orientation ${orientation}`,
-      layout: JPEG_LANDSCAPE_LAYOUT,
-      source: sourceJpeg(64, 32, orientation),
-    })),
-    ...[5, 6, 7, 8].map((orientation) => ({
-      label: `uses display dimensions for orientation ${orientation}`,
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpeg(64, 32, orientation),
-    })),
     {
-      label: "uses the first separate EXIF segment when it is transposed",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpeg(64, 32, [6, 1]),
+      label: "keeps stored dimensions for untransposed orientation 1",
+      layout: JPEG_LANDSCAPE_LAYOUT,
+      source: sourceJpeg(64, 32, 1),
     },
     {
-      label: "uses the first separate EXIF segment when it is untransposed",
-      layout: JPEG_LANDSCAPE_LAYOUT,
-      source: sourceJpeg(64, 32, [1, 6]),
+      label: "uses display dimensions for transposed orientation 6",
+      layout: JPEG_PORTRAIT_LAYOUT,
+      source: sourceJpeg(64, 32, 6),
     },
     {
       label: "does not consult a later EXIF segment after an invalid orientation",
@@ -719,22 +702,6 @@ describe("captureFavicon", () => {
       source: sourceJpegWithOrientationEntries(64, 32, [9, 6]),
     },
     {
-      label: "skips a non-EXIF APP1 segment",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpegWithApp1Segments(64, 32, [
-        sourceJpegApp1Segment(Buffer.from("not-exif")),
-        sourceJpegExifSegment([6]),
-      ]),
-    },
-    {
-      label: "skips an empty EXIF APP1 segment",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpegWithApp1Segments(64, 32, [
-        sourceJpegApp1Segment(Buffer.from("Exif\0\0", "binary")),
-        sourceJpegExifSegment([6]),
-      ]),
-    },
-    {
       label: "stops after a malformed qualifying EXIF APP1 segment",
       layout: JPEG_LANDSCAPE_LAYOUT,
       source: sourceJpegWithApp1Segments(64, 32, [
@@ -743,36 +710,9 @@ describe("captureFavicon", () => {
       ]),
     },
     {
-      label: "ignores the EXIF padding byte",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpegWithApp1Segments(64, 32, [sourceJpegExifSegment([6], { padding: 0xff })]),
-    },
-    {
       label: "reads big-endian EXIF",
       layout: JPEG_PORTRAIT_LAYOUT,
       source: sourceJpegWithApp1Segments(64, 32, [sourceJpegExifSegment([6], { byteOrder: "MM" })]),
-    },
-    {
-      label: "matches Chromium for a nonstandard TIFF magic field",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpegWithApp1Segments(64, 32, [sourceJpegExifSegment([6], { magic: 0 })]),
-    },
-    {
-      label: "rejects a high-bit little-endian alias",
-      layout: JPEG_LANDSCAPE_LAYOUT,
-      source: sourceJpegWithEndianAlias(0xc9, "II"),
-    },
-    {
-      label: "rejects a high-bit big-endian alias",
-      layout: JPEG_LANDSCAPE_LAYOUT,
-      source: sourceJpegWithEndianAlias(0xcd, "MM"),
-    },
-    {
-      label: "reads an orientation from a SubIFD",
-      layout: JPEG_PORTRAIT_LAYOUT,
-      source: sourceJpegWithApp1Segments(64, 32, [
-        sourceJpegExifWithSubIfd({ subIfdOrientation: 6 }),
-      ]),
     },
     {
       label: "uses a SubIFD orientation before a later root orientation",

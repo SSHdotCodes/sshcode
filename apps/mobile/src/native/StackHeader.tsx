@@ -22,6 +22,8 @@ export type AppNativeStackNavigationOptions = Omit<
 > & {
   /** Nested navigator leaves apply their own horizontal safe area. */
   readonly nativeContentInsetHorizontally?: boolean;
+  /** iOS 27 minimizes the bar on scroll; a screen that manages its own top inset says never. */
+  readonly unstable_headerMinimization?: "automatic" | "never";
   readonly headerTintColor?: string | ColorValue;
   readonly unstable_headerCenterItems?: unknown;
   readonly unstable_headerLeftItems?: unknown;

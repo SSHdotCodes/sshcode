@@ -33,12 +33,14 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
 
 import {
   AVAILABLE_CONNECTION_STATE,
+  ConnectionTransientError,
   PrimaryConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
@@ -1266,10 +1268,12 @@ describe("V2 environment commands", () => {
 
       yield* updateThreadMetadata({
         commandId: CommandId.make("switch-provider"),
+        fallbackRuntimeMode: "approval-required",
         threadId: v2ThreadId,
         modelSelection: {
           instanceId: ProviderInstanceId.make("claude"),
           model: "claude-sonnet-4-6",
+          options: [{ id: "effort", value: "high" }],
         },
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
@@ -1284,7 +1288,17 @@ describe("V2 environment commands", () => {
           type: "thread.model-selection.set",
           commandId: "switch-provider",
           threadId: v2ThreadId,
-          modelSelection: { instanceId: "claude", model: "claude-sonnet-4-6" },
+          modelSelection: {
+            instanceId: "claude",
+            model: "claude-sonnet-4-6",
+            options: [{ id: "effort", value: "high" }],
+          },
+        },
+        {
+          type: "thread.runtime-mode.set",
+          commandId: "switch-provider:runtime-mode",
+          threadId: v2ThreadId,
+          runtimeMode: "approval-required",
         },
       ]);
       expect(projectionRequests).toEqual([]);
@@ -1532,6 +1546,38 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
+  it.effect("replays a silent dispatch on the same session with the original payload", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+      yield* SubscriptionRef.set(
+        supervisor.session,
+        Option.some({
+          ...session,
+          client: {
+            ...session.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+              Effect.suspend(() => {
+                commands.push(command);
+                return commands.length === 2 ? Effect.succeed({ sequence: 42 }) : Effect.never;
+              }),
+          } as unknown as WsRpcProtocolClient,
+        }),
+      );
+      const sending = yield* startThreadTurn(helloTurn("silent-ack", true)).pipe(
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("59999 millis");
+      expect(commands).toHaveLength(1);
+      yield* TestClock.adjust("1 milli");
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toEqual(commands[0]);
+      expect(yield* Fiber.join(sending)).toEqual({ sequence: 42 });
+    }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
   it.effect("sends a turn tapped during backoff as soon as a session arrives", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
@@ -1760,12 +1806,15 @@ describe("V2 environment commands", () => {
       const phone = yield* send("phone");
       yield* TestClock.adjust("1 minute");
 
-      expect((yield* Fiber.join(optedIn))._tag).toBe("EnvironmentRpcUnavailableError");
+      expect(optedIn.pollUnsafe()).toBeUndefined();
       expect(phone.pollUnsafe()).toBeDefined();
       expect((yield* Fiber.join(phone))._tag).toBe("EnvironmentRpcUnavailableError");
+      yield* TestClock.adjust("1 minute");
+      expect((yield* Fiber.join(optedIn))._tag).toBe("EnvironmentRpcUnavailableError");
       expect(commands.map((command) => command.commandId)).toEqual([
         "command-unanswered",
         "command-phone",
+        "command-unanswered",
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
   );
@@ -1997,5 +2046,131 @@ describe("V2 environment commands", () => {
         },
       ]);
     }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect(
+    "waits for a replacement session instead of burning retries when a failed send also fails its socket probe",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const base = yield* makeSupervisor({ commands, projects: [] });
+        const healthy = Option.getOrThrow(yield* SubscriptionRef.get(base.session));
+        const retries = yield* Ref.make(0);
+        const deadDispatches = yield* Ref.make(0);
+        const deadSession = {
+          ...healthy,
+          probe: Effect.fail(
+            new ConnectionTransientError({ reason: "transport", detail: "dead socket" }),
+          ),
+          client: {
+            ...healthy.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: () =>
+              Ref.update(deadDispatches, (count) => count + 1).pipe(
+                Effect.andThen(Effect.fail(socketClosed())),
+              ),
+          } as unknown as WsRpcProtocolClient,
+        };
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          ...base,
+          // Async replacement: supervisor swaps sessions 100 ms after retryNow.
+          retryNow: Ref.update(retries, (count) => count + 1).pipe(
+            Effect.andThen(
+              Effect.sleep("100 millis").pipe(
+                Effect.andThen(SubscriptionRef.set(base.session, Option.some(healthy))),
+                Effect.forkChild,
+                Effect.asVoid,
+              ),
+            ),
+          ),
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.some(deadSession));
+
+        const sending = yield* startThreadTurn(helloTurn("dead-probe", true)).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("50 millis");
+        expect(yield* Ref.get(retries)).toBe(1);
+        expect(yield* Ref.get(deadDispatches)).toBe(1);
+
+        yield* TestClock.adjust("100 millis");
+        yield* Fiber.join(sending);
+        expect(yield* Ref.get(deadDispatches)).toBe(1);
+        expect(commands.map((command) => command.commandId)).toEqual(["command-dead-probe"]);
+      }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect(
+    "waits for an in-progress reconnect and replays once when a silent send times out after the socket cleared",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const healthy = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+        const stalled = {
+          ...healthy,
+          client: {
+            ...healthy.client,
+            [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
+              Effect.sync(() => commands.push(command)).pipe(Effect.andThen(Effect.never)),
+          } as unknown as WsRpcProtocolClient,
+        };
+        yield* SubscriptionRef.set(supervisor.session, Option.some(stalled));
+
+        const sending = yield* startThreadTurn(helloTurn("timeout-reconnecting", true)).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("30 seconds");
+        // Socket drops into reconnecting while the send is still awaiting its ack.
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...CONNECTED_STATE,
+          phase: "connecting" as const,
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+        yield* TestClock.adjust("30 seconds");
+
+        // Reconnect succeeds shortly after the 60 s ack deadline.
+        yield* TestClock.adjust("500 millis");
+        yield* SubscriptionRef.set(supervisor.state, CONNECTED_STATE);
+        yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
+        yield* Fiber.join(sending);
+
+        expect(commands).toHaveLength(2);
+        expect(commands[1]).toEqual(commands[0]);
+      }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
+  it.effect(
+    "wakes an optimistic reconnect when a user sends while parked in stale offline state",
+    () =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const base = yield* makeSupervisor({ commands, projects: [] });
+        const healthy = Option.getOrThrow(yield* SubscriptionRef.get(base.session));
+        const retries = yield* Ref.make(0);
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          ...base,
+          retryNow: Ref.update(retries, (count) => count + 1),
+        });
+        yield* SubscriptionRef.set(supervisor.state, {
+          ...CONNECTED_STATE,
+          phase: "offline" as const,
+          network: "offline" as const,
+        });
+        yield* SubscriptionRef.set(supervisor.session, Option.none());
+
+        const sending = yield* startThreadTurn(helloTurn("stale-offline", true)).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("10 millis");
+        expect(yield* Ref.get(retries)).toBe(1);
+
+        yield* SubscriptionRef.set(supervisor.state, CONNECTED_STATE);
+        yield* SubscriptionRef.set(supervisor.session, Option.some(healthy));
+        yield* Fiber.join(sending);
+        expect(commands.map((command) => command.commandId)).toEqual(["command-stale-offline"]);
+      }).pipe(Effect.provide(layerTestCrypto)),
   );
 });

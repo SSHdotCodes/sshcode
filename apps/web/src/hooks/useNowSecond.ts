@@ -38,11 +38,15 @@ function getSnapshot(): number {
   return nowMs;
 }
 
-export function useNowSecond(enabled = true): number {
+export function useNowSecond(enabled = true, select?: (nowMs: number) => number): number {
+  const readSnapshot = () => {
+    const value = enabled ? getSnapshot() : 0;
+    return select ? select(value) : value;
+  };
   return useSyncExternalStore(
     enabled ? subscribe : noopSubscribe,
-    enabled ? getSnapshot : getInactiveSnapshot,
-    getInactiveSnapshot,
+    enabled || select ? readSnapshot : getInactiveSnapshot,
+    select ? readSnapshot : getInactiveSnapshot,
   );
 }
 

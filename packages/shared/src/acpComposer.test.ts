@@ -50,6 +50,26 @@ describe("ACP composer options", () => {
     expect(modes?.workModes).toEqual([choices[0]]);
   });
 
+  it("gives Hermes Full access as Don't Ask, and only Hermes", () => {
+    const ask = { id: "ask", label: "Default" };
+    const workspace = { id: "workspace_session", label: "Accept Edits" };
+    const session = { id: "session", label: "Don't Ask" };
+    const hermes = acpApprovalModes({
+      ...select("edit_approval_policy", [ask, workspace, session], "ask"),
+      acpSessionMode: true,
+    });
+    expect(hermes?.approvals).toEqual({
+      "approval-required": ask,
+      auto: workspace,
+      "full-access": session,
+    });
+    const other = acpApprovalModes({
+      ...select("mode", [ask, workspace, session], "ask"),
+      acpSessionMode: true,
+    });
+    expect(other?.approvals["full-access"]).toBeUndefined();
+  });
+
   it("leaves ordinary code, ask, and architect modes intact", () => {
     const choices = ["code", "ask", "architect"].map((id) => ({ id, label: id }));
     expect(acpApprovalModes(select("_t3/session-mode", choices, "code"))).toBeNull();

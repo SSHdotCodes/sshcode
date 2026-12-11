@@ -12,12 +12,46 @@ import { expect, it } from "vite-plus/test";
 import {
   createThreadSearchResultsAtomFamily,
   makeThreadSearchKey,
+  mergeThreadSearchResults,
   threadSearchContextTerms,
   threadSearchMatchKey,
 } from "./threadSearch.ts";
 
 const envA = EnvironmentId.make("env-a");
 const envB = EnvironmentId.make("env-b");
+
+it("keeps an archived message hit above workspace and meaning rows in the web and mobile list merge", () => {
+  const hit = {
+    threadId: ThreadId.make("redaction"),
+    environmentId: envB,
+    projectId: ProjectId.make("project"),
+    source: "assistant" as const,
+    title: "Build Prompt Based Image Redaction App",
+    snippet: "Published at blur.example.dev",
+    messageCreatedAt: null,
+    archived: true,
+    literal: true,
+    matchStrength: 1,
+  };
+  const meaning = {
+    ...hit,
+    threadId: ThreadId.make("meaning"),
+    literal: false,
+    matchStrength: 0,
+  };
+  const workspace = { title: "Notes", context: ["blur"], key: "notes" };
+  const merged = mergeThreadSearchResults({
+    query: "blur",
+    threads: [workspace],
+    matches: [meaning, hit],
+    keyOf: (thread) => thread.key,
+    titleOf: (thread) => thread.title,
+    activityAt: () => null,
+    contextTerms: (thread) => thread.context,
+    fromMatch: (match) => match,
+  });
+  expect(merged).toEqual([hit, workspace, meaning]);
+});
 
 it("creates stable keys regardless of environment order", () => {
   expect(makeThreadSearchKey([envB, envA], "needle")).toBe(

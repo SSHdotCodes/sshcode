@@ -577,6 +577,19 @@ export function presentPendingBackgroundWork(
   return { title, items, waiting, running };
 }
 
+export function antigravityCommandWaitMinutes(
+  quietSince: string | undefined,
+  nowMs: number,
+): number | null {
+  if (quietSince === undefined) return null;
+  const minutes = Math.floor((nowMs - Date.parse(quietSince)) / 60_000);
+  return minutes >= 30 ? minutes : null;
+}
+
+export function antigravityCommandWaitMessage(minutes: number): string {
+  return `A command has been running ${minutes} min with no output. It may be waiting for input.`;
+}
+
 /** Compact progress for an idle lead. The id connects its line to live monitor output. */
 export function waitingChatProgress(
   tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>,

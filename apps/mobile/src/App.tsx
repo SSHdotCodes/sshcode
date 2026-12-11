@@ -1,4 +1,5 @@
 import { ChatTabSelectionSync } from "./features/chatTabs/ChatTabSelectionSync";
+import { IntroductionConflictAlert } from "./features/connection/IntroductionConflictAlert";
 import { PermissionUpdateNotice } from "./components/PermissionUpdateNotice";
 import { requireOptionalNativeModule } from "expo";
 import * as Linking from "expo-linking";
@@ -106,6 +107,7 @@ function DeferredAppCoordinators() {
     <>
       <SubscriptionUsageCoordinator />
       <ChatTabSelectionSync />
+      <IntroductionConflictAlert />
       <PermissionUpdateNotice />
     </>
   );

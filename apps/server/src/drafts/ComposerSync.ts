@@ -1,0 +1,118 @@
+import {
+  DraftSyncError,
+  SyncedDraft,
+  type DraftFrame,
+  composerSyncKey,
+  type WriteDraft,
+} from "@t3tools/contracts";
+import { draftFingerprint } from "@t3tools/shared/draftFingerprint";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+
+import * as ServerConfig from "../config.ts";
+
+export class ComposerSync extends Context.Service<
+  ComposerSync,
+  {
+    readonly subscribe: () => Stream.Stream<DraftFrame, DraftSyncError>;
+    readonly write: (request: WriteDraft) => Effect.Effect<boolean, DraftSyncError>;
+  }
+>()("t3/drafts/ComposerSync") {}
+
+const format = Schema.fromJsonString(Schema.Array(SyncedDraft));
+const decode = Schema.decodeEffect(format);
+const encode = Schema.encodeEffect(format);
+type State = {
+  readonly drafts: ReadonlyMap<string, SyncedDraft>;
+  readonly change: SyncedDraft | null;
+};
+
+const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const config = yield* ServerConfig.ServerConfig;
+  const directory = path.join(config.stateDir, "private-drafts");
+  const filePath = path.join(directory, "drafts.json");
+  const lock = yield* Semaphore.make(1);
+  // Lazy load. A damaged file must neither block startup nor look like a clear
+  // to the other device. Keep local drafts intact and never log their contents.
+  const load = yield* Effect.cached(
+    Effect.gen(function* () {
+      const rows = yield* fs.readFileString(filePath).pipe(
+        Effect.flatMap(decode),
+        Effect.catchIf(
+          (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
+          () => Effect.succeed([] as const),
+        ),
+        Effect.mapError(() => new DraftSyncError({ message: "Could not open synced drafts." })),
+      );
+      return yield* SubscriptionRef.make<State>({
+        drafts: new Map(rows.map((row) => [composerSyncKey(row.target), row] as const)),
+        change: null,
+      });
+    }),
+  );
+
+  const subscribe = () =>
+    Stream.unwrap(
+      load.pipe(
+        Effect.map((state) =>
+          SubscriptionRef.changes(state).pipe(
+            Stream.mapAccum(
+              () => true,
+              (first, value): readonly [boolean, readonly DraftFrame[]] => [
+                false,
+                [
+                  first || !value.change
+                    ? { type: "snapshot", drafts: Array.from(value.drafts.values()) }
+                    : { type: "change", draft: value.change },
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+  const write = Effect.fn("ComposerSync.write")(function* ({ target, text, base }: WriteDraft) {
+    const id = composerSyncKey(target);
+    const state = yield* load;
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const { drafts } = yield* SubscriptionRef.get(state);
+        const current = drafts.get(id)?.text ?? "";
+        if (current === text) return true;
+        if (draftFingerprint(current) !== base) return false;
+        const next = new Map(drafts);
+        const change = { target, text };
+        if (text === "") next.delete(id);
+        else next.set(id, change);
+        const contents = yield* encode(Array.from(next.values())).pipe(
+          Effect.mapError(() => new DraftSyncError({ message: "Could not encode synced drafts." })),
+        );
+        if (text && (next.size > 1024 || contents.length > 2_000_000)) {
+          return yield* new DraftSyncError({ message: "Synced drafts are full." });
+        }
+        yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 }).pipe(
+          Effect.andThen(writeFileStringAtomically({ filePath, contents })),
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.mapError(() => new DraftSyncError({ message: "Could not save synced drafts." })),
+          Effect.andThen(SubscriptionRef.set(state, { drafts: next, change })),
+          Effect.uninterruptible,
+        );
+        return true;
+      }),
+    );
+  });
+  return ComposerSync.of({ subscribe, write });
+});
+export const layer = Layer.effect(ComposerSync, make);

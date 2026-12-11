@@ -1,3 +1,4 @@
+import { ThreadAppearanceCommand, ThreadAppearanceError } from "./threadAppearance.ts";
 import { AutoModelDecision, AutoModelDecisionInput, AutoModelFeedback } from "./autoModel.ts";
 import { XPostPreview } from "./xPostPreview.ts";
 import { BenchmarkFeed } from "./benchmarkFeed.ts";
@@ -48,6 +49,12 @@ import {
 } from "./orchestrationV2.ts";
 import { OrchestrationDispatchCommandError } from "./orchestrationDispatch.ts";
 import {
+  AgentMcpServers,
+  AgentToolsList,
+  AgentToolsListError,
+  AgentToolsListInput,
+} from "./mcpServers.ts";
+import {
   McpAppCallToolInput,
   McpAppCallToolResult,
   McpAppReadResourceInput,
@@ -68,7 +75,7 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { EnvironmentId, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   CodexAuthCallbackInput,
   CodexAuthCallbackState,
@@ -219,6 +226,7 @@ import {
   HarnessDefaultsPatch,
   HarnessDefaultsError,
 } from "./harnessDefaults.ts";
+import { DraftFrame, DraftSyncError, WriteDraft } from "./composerSync.ts";
 import { NoteOperation, NotesError, NotesState } from "./notes.ts";
 import {
   SubagentRankingsSnapshot,
@@ -471,6 +479,7 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { NeedsYouError, NeedsYouInput, NeedsYouSnapshot } from "./needsYou.ts";
+import { OverviewSummaryInput, OverviewSummary } from "./overview.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {
@@ -504,6 +513,7 @@ export const WS_METHODS = {
   nativeSessionsOpen: "agentSessions.openNative",
   agentSessionsScan: "agentSessions.scan",
   agentSessionsImport: "agentSessions.import",
+  threadAppearanceSet: "threadAppearance.set",
   assetsCreateUrl: "assets.createUrl",
   assetsPersistChatAttachments: "assets.persistChatAttachments",
   attachmentsCreateUploadUrl: "attachments.createUploadUrl",
@@ -518,6 +528,8 @@ export const WS_METHODS = {
   harnessDefaultsSubscribe: "harnessDefaults.subscribe",
   harnessDefaultsUpdate: "harnessDefaults.update",
 
+  draftsSubscribe: "drafts.subscribe",
+  draftsWrite: "drafts.write",
   // Notes
   outsideAgentsSubscribe: "outsideAgents.subscribe",
   outsideAgentsCommand: "outsideAgents.command",
@@ -532,6 +544,7 @@ export const WS_METHODS = {
   threadLinksEdits: "threadLinks.edits",
   sharedSkillsList: "sharedSkills.list",
   overviewNeedsYou: "overview.needsYou",
+  overviewGetSummary: "overview.getSummary",
   sharedSkillsCommand: "sharedSkills.command",
 
   // Workflows (Beta)
@@ -632,6 +645,8 @@ export const WS_METHODS = {
   serverGetConfig: "server.getConfig",
   serverGetAgentTools: "server.getAgentTools",
   serverRefreshProviders: "server.refreshProviders",
+  toolsList: "tools.list",
+  toolsAgentMcpServers: "tools.agentMcpServers",
   serverUpdateProvider: "server.updateProvider",
   serverUpdateServer: "server.updateServer",
   serverUpdateServerWithProgress: "server.updateServerWithProgress",
@@ -800,6 +815,8 @@ const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProviders, 
     /** Explicit user request: bypass T3-owned caches and rediscover models.
      * Background status refreshes must not open agent sessions. */
     refreshModels: Schema.optional(Schema.Boolean),
+    /** Model pickers stream catalog changes and do not need quota, disk or update checks. */
+    catalogOnly: Schema.optional(Schema.Boolean),
     clearOutOfCredit: Schema.optional(Schema.Boolean),
     /** Return an empty provider list after refreshing, except for a targeted workspace refresh. */
     omitProviders: Schema.optional(Schema.Boolean),
@@ -926,6 +943,18 @@ const WsServerCommitDesktopUpdateRpc = Rpc.make(WS_METHODS.serverCommitDesktopUp
   payload: DesktopUpdateCommitInput,
   success: ServerSelfUpdateResult,
   error: Schema.Union([ServerSelfUpdateError, EnvironmentAuthorizationError]),
+});
+
+const WsAgentMcpServersRpc = Rpc.make(WS_METHODS.toolsAgentMcpServers, {
+  payload: Schema.Struct({}),
+  success: AgentMcpServers,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsToolsListRpc = Rpc.make(WS_METHODS.toolsList, {
+  payload: AgentToolsListInput,
+  success: AgentToolsList,
+  error: Schema.Union([AgentToolsListError, ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
 const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup, {
@@ -1572,6 +1601,11 @@ const WsAgentSessionsImportRpc = Rpc.make(WS_METHODS.agentSessionsImport, {
   ]),
 });
 
+const WsThreadAppearanceSetRpc = Rpc.make(WS_METHODS.threadAppearanceSet, {
+  payload: ThreadAppearanceCommand,
+  error: Schema.Union([ThreadAppearanceError, EnvironmentAuthorizationError]),
+});
+
 const WsAssetsCreateUrlRpc = Rpc.make(WS_METHODS.assetsCreateUrl, {
   payload: AssetCreateUrlInput,
   success: AssetCreateUrlResult,
@@ -1648,6 +1682,19 @@ const WsOutsideAgentsCommandRpc = Rpc.make(WS_METHODS.outsideAgentsCommand, {
   error: Schema.Union([OutsideAgentsError, EnvironmentAuthorizationError]),
 });
 
+const WsDraftsSubscribeRpc = Rpc.make(WS_METHODS.draftsSubscribe, {
+  payload: Schema.Struct({}),
+  success: DraftFrame,
+  error: Schema.Union([DraftSyncError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsDraftsWriteRpc = Rpc.make(WS_METHODS.draftsWrite, {
+  payload: WriteDraft,
+  success: Schema.Boolean,
+  error: Schema.Union([DraftSyncError, EnvironmentAuthorizationError]),
+});
+
 const WsNotesSubscribeRpc = Rpc.make(WS_METHODS.notesSubscribe, {
   payload: Schema.Struct({}),
   success: NotesState,
@@ -1707,6 +1754,11 @@ const WsOverviewNeedsYouRpc = Rpc.make(WS_METHODS.overviewNeedsYou, {
   error: Schema.Union([NeedsYouError, EnvironmentAuthorizationError]),
 });
 
+const WsOverviewGetSummaryRpc = Rpc.make(WS_METHODS.overviewGetSummary, {
+  payload: OverviewSummaryInput,
+  success: OverviewSummary,
+  error: EnvironmentAuthorizationError,
+});
 const WsSharedSkillsListRpc = Rpc.make(WS_METHODS.sharedSkillsList, {
   payload: Schema.Struct({}),
   success: SharedSkillsList,
@@ -2503,6 +2555,8 @@ const WsServerOperationsRpcGroup = RpcGroup.make(
   WsServerGetConfigRpc,
   WsServerGetAgentToolsRpc,
   WsServerRefreshProvidersRpc,
+  WsToolsListRpc,
+  WsAgentMcpServersRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
   WsProviderAuthStartRpc,
@@ -2644,6 +2698,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsNativeSessionsOpenRpc,
   WsAgentSessionsScanRpc,
   WsAgentSessionsImportRpc,
+  WsThreadAppearanceSetRpc,
   WsAssetsCreateUrlRpc,
   WsAssetsPersistChatAttachmentsRpc,
   WsAttachmentsCreateUploadUrlRpc,
@@ -2657,6 +2712,8 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsHarnessDefaultsUpdateRpc,
   WsOutsideAgentsSubscribeRpc,
   WsOutsideAgentsCommandRpc,
+  WsDraftsSubscribeRpc,
+  WsDraftsWriteRpc,
   WsNotesSubscribeRpc,
   WsNotesMutateRpc,
   WsSubagentRankingsSubscribeRpc,
@@ -2668,6 +2725,7 @@ const WsWorkspaceRpcGroup = RpcGroup.make(
   WsThreadLinksEditsRpc,
   WsSharedSkillsListRpc,
   WsOverviewNeedsYouRpc,
+  WsOverviewGetSummaryRpc,
   WsSharedSkillsCommandRpc,
   WsWorkflowsSubscribeRpc,
   WsWorkflowsMutateRpc,

@@ -12,6 +12,7 @@ import {
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, View, useWindowDimensions } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 
@@ -21,8 +22,14 @@ import { useAtomValue } from "@effect/atom-react";
 import { usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useWorkspaceState } from "../../state/workspace";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
-import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
+import {
+  useNativeColumnLayoutMetrics,
+  useNativeLayoutMetrics,
+} from "../../native/native-layout-metrics";
 import { WorkspaceEmptyDetail } from "../layout/WorkspaceEmptyDetail";
+import { WorkspaceHomeDetail } from "./WorkspaceHomeDetail";
+import { deferredScreen } from "../../lib/deferred-screen";
+import { useOverviewEnabled } from "../overview/useOverview";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
 import { checkForAppUpdateOnLaunch, startAppUpdateForegroundRecheck } from "../updates/app-updates";
 import { onPostLaunchIdleReady } from "./home-launch-splash";
@@ -40,11 +47,25 @@ import { useBedsideIdle } from "../bedside/useBedsideScreen";
 
 /* ─── Route screen ───────────────────────────────────────────────────── */
 
+/** Beside the chat list with no chat open: Overview, loaded the first time it shows. */
+const OverviewDetail = deferredScreen(
+  () =>
+    (require("../overview/OverviewSheet") as typeof import("../overview/OverviewSheet"))
+      .OverviewPane,
+);
+
 export function HomeRouteScreen() {
   const { width: windowWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const nativePrimaryColumn = use(NativePrimaryColumnContext);
   const columnMetrics = useNativeColumnLayoutMetrics();
-  const headerWidth = nativePrimaryColumn ? (columnMetrics?.width ?? windowWidth) : windowWidth;
+  const horizontalInset = columnMetrics
+    ? columnMetrics.safeArea.left + columnMetrics.safeArea.right
+    : insets.left + insets.right;
+  const headerWidth = Math.max(
+    0,
+    (nativePrimaryColumn ? (columnMetrics?.width ?? windowWidth) : windowWidth) - horizontalInset,
+  );
   const { layout, panes, primarySidebarSearchQuery, setPrimarySidebarSearchQuery } =
     useAdaptiveWorkspaceLayout();
   // Streaming turns rewrite thread shells many times a second. While a Thread
@@ -58,6 +79,7 @@ export function HomeRouteScreen() {
   );
   const [uiMode] = useUiMode();
   const workspace = useWorkspaceTabs();
+  const hasSideStrip = (useNativeLayoutMetrics()?.verticalBarEdge ?? "none") !== "none";
   const [localSearchQuery, setLocalSearchQuery] = useState("");
   const searchQuery =
     Platform.OS === "android"
@@ -165,6 +187,7 @@ export function HomeRouteScreen() {
   } = useThreadListActions();
   const pendingTasks = usePendingNewTasks(visible);
   const { openPendingTask, confirmDeletePendingTask } = usePendingTaskListActions();
+  const [overviewEnabled] = useOverviewEnabled();
   // In split layouts the persistent sidebar IS the thread list — Home becomes
   // an empty detail pane so selecting a thread never transitions layouts.
   if (layout.usesSplitView && !nativePrimaryColumn) {
@@ -185,7 +208,11 @@ export function HomeRouteScreen() {
                 }
           }
         />
-        {Platform.OS === "ios" ? (
+        {/* One compose button on screen: beside a side strip (the iPhone Duo) the workspace
+            toolbar's compose stands in, and beside the visible chat list the workspace bar's does. */}
+        {Platform.OS === "ios" &&
+        !panes.primarySidebarVisible &&
+        !(workspace !== null && (Platform.isPad || hasSideStrip)) ? (
           <NativeHeaderToolbar placement="left">
             <NativeHeaderToolbar.Button
               accessibilityLabel="New chat"
@@ -195,22 +222,30 @@ export function HomeRouteScreen() {
           </NativeHeaderToolbar>
         ) : null}
         {Platform.OS === "android" ? <AndroidScreenHeader title="Chats" /> : null}
-        <WorkspaceEmptyDetail
-          onAddConnection={
-            Platform.OS === "android" && !catalogState.hasConnections
-              ? () =>
-                  navigation.navigate("SettingsSheet", {
-                    screen: "SettingsContent",
-                    params: { screen: "SettingsEnvironmentNew", initial: false },
-                  })
-              : undefined
-          }
-          onStartNewTask={
-            Platform.OS === "android" && panes.primarySidebarVisible
-              ? undefined
-              : () => navigation.navigate("NewTaskSheet", { screen: "NewTask" })
-          }
-        />
+        {Platform.OS === "ios" && workspace !== null ? (
+          overviewEnabled ? (
+            <OverviewDetail />
+          ) : (
+            <WorkspaceHomeDetail />
+          )
+        ) : (
+          <WorkspaceEmptyDetail
+            onAddConnection={
+              Platform.OS === "android" && !catalogState.hasConnections
+                ? () =>
+                    navigation.navigate("SettingsSheet", {
+                      screen: "SettingsContent",
+                      params: { screen: "SettingsEnvironmentNew", initial: false },
+                    })
+                : undefined
+            }
+            onStartNewTask={
+              Platform.OS === "android" && panes.primarySidebarVisible
+                ? undefined
+                : () => navigation.navigate("NewTaskSheet", { screen: "NewTask" })
+            }
+          />
+        )}
       </>
     );
   }

@@ -10,6 +10,7 @@ import * as ConnectionResolver from "./resolver.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import * as ConnectionOnboarding from "./onboarding.ts";
+import * as Introductions from "./introductions.ts";
 import { connectionRoutes, hasRelayRoute } from "./routes.ts";
 import {
   ConnectionTimings,
@@ -117,17 +118,16 @@ export function layerWithOptions(options: ConnectionLayerOptions) {
   const layerConnectionStartup = Layer.effectDiscard(
     Effect.gen(function* () {
       const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-      const platformSource = yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* watchDiscoveredCompatibility().pipe(Effect.forkScoped);
+      // Required here so every app provides it; the registry follows it from `start`.
+      yield* PlatformConnectionSource.PlatformConnectionSource;
       yield* registry.start;
-      yield* platformSource.registrations.pipe(
-        Stream.runForEach(registry.reconcilePlatform),
-        Effect.forkScoped,
-      );
     }).pipe(Effect.withSpan("clientRuntime.connection.application.start")),
   );
   return layerConnectionStartup.pipe(
     Layer.provideMerge(layerConnectionServices),
+    // Before the registry, which reads it as it builds.
+    Layer.provideMerge(Introductions.layer),
     Layer.provideMerge(RemoteEnvironmentAuthorization.layer),
     // One cache, so the route check's descriptor serves the steps after it.
     Layer.provideMerge(layerRecentEnvironmentDescriptors),

@@ -74,6 +74,11 @@ revealing runs them again before the first frame. So:
   it must not set state during the commit, so defer that a microtask. Tiptap's `useEditor` destroys
   its editor on hide, so the composer uses
   [`useKeptEditor`](../../apps/web/src/hooks/useKeptEditor.ts).
+- An effect keyed on the thread also runs on every reveal. One that resets per-thread state must
+  compare against the thread it last saw, or it drops what a send still in flight is showing.
+- A view's commands run through its pane's registry and await their results by subscribing. The
+  pane mutes only subscriptions the hidden view released. Muting one still open leaves its command
+  unsettled, and each thread's commands share a serial lane, so that chat could never send again.
 - Hidden chats stay in the document. A document-wide lookup (an id, an open popup) skips them with
   `isRenderedElement` from
   [`keptChatViews.ts`](../../apps/web/src/components/chat/keptChatViews.ts).

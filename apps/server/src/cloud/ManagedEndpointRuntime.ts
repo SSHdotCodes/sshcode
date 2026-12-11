@@ -107,12 +107,12 @@ const CONNECTOR_REGISTRATION_TIMEOUT = Duration.minutes(3);
 // cloudflared resolves the edge only at startup, so after a network change it
 // can stay alive with zero connections, dialing addresses that no longer route.
 // Its /ready endpoint answers 503 then. After this many 503s in a row (about
-// three minutes), the connector is restarted. Each restart that is never
-// followed by a ready answer doubles the count, up to about thirty minutes, so
+// 30 seconds), the connector is restarted. Each restart that is never
+// followed by a ready answer doubles the count, up to about ten minutes, so
 // a host that is really offline does not restart every few minutes.
-const CONNECTOR_READINESS_INTERVAL = Duration.seconds(30);
+const CONNECTOR_READINESS_INTERVAL = Duration.seconds(10);
 const CONNECTOR_READINESS_REQUEST_TIMEOUT = Duration.seconds(5);
-const CONNECTOR_NOT_READY_CHECKS_BEFORE_RESTART = 6;
+const CONNECTOR_NOT_READY_CHECKS_BEFORE_RESTART = 3;
 const CONNECTOR_NOT_READY_CHECKS_MAX = 60;
 // A relay client on a dead HTTP/2 socket can ignore SIGTERM.
 const RELAY_CLIENT_FORCE_KILL_AFTER = Duration.seconds(5);

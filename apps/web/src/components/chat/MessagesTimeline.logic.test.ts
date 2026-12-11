@@ -457,6 +457,18 @@ describe("work entry labels", () => {
     expect(
       workEntryReadOutput(
         {
+          ...readEntry,
+          structuredPayload: {
+            ...readEntry.structuredPayload,
+            outputOmitted: true,
+          } as typeof readEntry.structuredPayload,
+        },
+        "/workspace/ohseearr",
+      ),
+    ).toBeNull();
+    expect(
+      workEntryReadOutput(
+        {
           structuredPayload: {
             type: "dynamic_tool",
             toolName: "Read",

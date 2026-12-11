@@ -333,7 +333,7 @@ beforeEach(() => {
   state.draft.modelSelection = undefined;
   state.draft.runtimeMode = undefined;
   state.draft.interactionMode = undefined;
-  state.pickModel.mockClear();
+  state.pickModel.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.rememberModel.mockClear();
   state.pickRuntime.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   state.saveRuntimeDefault.mockReset();

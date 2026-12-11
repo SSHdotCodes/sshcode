@@ -44,6 +44,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -854,7 +855,6 @@ it.effect("bases a new unattended launch on refreshed quota for just its eligibl
     },
   });
   return Effect.gen(function* () {
-    yield* TestClock.setTime(Date.parse("2026-11-17T04:00:00Z"));
     const launches = yield* ThreadLaunch.ThreadLaunchService;
     const threads = yield* ThreadManagement.ThreadManagementService;
     const result = yield* launches.launch({
@@ -871,7 +871,11 @@ it.effect("bases a new unattended launch on refreshed quota for just its eligibl
       preferAccountWithRoom: false,
     });
     assert.equal(readQuota.mock.calls.length, 1);
-  }).pipe(Effect.provide(harness.layer));
+  }).pipe(
+    Effect.provide(harness.layer),
+    // Set the wall time before starting the harness's recurring services.
+    (test) => TestClock.setTime(Date.parse("2026-11-17T04:00:00Z")).pipe(Effect.andThen(test)),
+  );
 });
 
 it.effect("starts an unattended launch on the sibling account that has room", () => {
@@ -1236,14 +1240,14 @@ it.effect("provisions independent launches concurrently instead of behind a glob
   }),
 );
 
-// 2026-11-25: six subagent installs of one repository ran at once and all took 205-230 s,
-// where one alone took about 40 s, so no child started for four minutes.
-it.effect("runs at most two subagent setups of one repository at a time", () =>
+it.effect("runs at most two subagent setups of one project", () =>
   Effect.gen(function* () {
+    const limit = 2;
     const entered = yield* Ref.make<ReadonlyArray<string>>([]);
-    const twoEntered = yield* Deferred.make<void>();
+    const enteredLimit = yield* Deferred.make<void>();
+    const names = ["a", "b", "c"];
     const finished = new Map<string, Deferred.Deferred<void>>();
-    for (const name of ["a", "b", "c"]) finished.set(name, yield* Deferred.make<void>());
+    for (const name of names) finished.set(name, yield* Deferred.make<void>());
     const harness = makeHarness({
       createWorktree: (input) =>
         Effect.succeed({
@@ -1257,7 +1261,7 @@ it.effect("runs at most two subagent setups of one repository at a time", () =>
         Effect.gen(function* () {
           const name = String(input.threadId).slice(-1);
           const now = yield* Ref.updateAndGet(entered, (names) => [...names, name]);
-          if (now.length === 2) yield* Deferred.succeed(twoEntered, undefined);
+          if (now.length === limit) yield* Deferred.succeed(enteredLimit, undefined);
           return {
             status: "started" as const,
             scriptId: "setup",
@@ -1276,7 +1280,7 @@ it.effect("runs at most two subagent setups of one repository at a time", () =>
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
       yield* Effect.forEach(
-        ["a", "b", "c"],
+        names,
         (name) => {
           // prepareRun sets this for subagent chats; launch hands its input to the same preparation.
           const subagentLaunch = {
@@ -1292,7 +1296,7 @@ it.effect("runs at most two subagent setups of one repository at a time", () =>
         },
         { concurrency: "unbounded" },
       );
-      yield* Deferred.await(twoEntered);
+      yield* Deferred.await(enteredLimit);
       const setupDetail = (name: string) =>
         tracker
           .get(ThreadId.make(`thread:launch:setup-gate-${name}`))
@@ -1302,9 +1306,9 @@ it.effect("runs at most two subagent setups of one repository at a time", () =>
                 snapshot?.stages.find((stage) => stage.id === "setup-script")?.detail ?? null,
             ),
           );
-      // The third child waits for a slot, and its setup card says so, instead of installing.
+      // The next launch waits for a slot and reports it on the setup card.
       const first = yield* Ref.get(entered);
-      const waiting = ["a", "b", "c"].find((name) => !first.includes(name))!;
+      const waiting = names.find((name) => !first.includes(name))!;
       yield* waitUntil(() =>
         setupDetail(waiting).pipe(
           Effect.map((detail) => detail === "Waiting for other subagent setups"),
@@ -1312,8 +1316,10 @@ it.effect("runs at most two subagent setups of one repository at a time", () =>
       );
       assert.deepEqual(yield* Ref.get(entered), first);
       yield* Deferred.succeed(finished.get(first[0]!)!, undefined);
-      yield* waitUntil(() => Ref.get(entered).pipe(Effect.map((names) => names.length === 3)));
-      assert.equal((yield* Ref.get(entered))[2], waiting);
+      yield* waitUntil(() =>
+        Ref.get(entered).pipe(Effect.map((entered) => entered.length === names.length)),
+      );
+      assert.equal((yield* Ref.get(entered))[limit], waiting);
       assert.isNull(yield* setupDetail(waiting));
       for (const done of finished.values()) yield* Deferred.succeed(done, undefined);
     }).pipe(Effect.provide(harness.layer));
@@ -4444,6 +4450,10 @@ const pickedModel = { instanceId: modelSelection.instanceId, model: "gpt-5.1-cod
 
 it.effect("binds a warm worktree before a delegated run starts and skips terminal setup", () => {
   const worktreePath = "/repo-worktrees/.warm-worktrees/prepared";
+  const ready: unknown[] = [];
+  const logger = Logger.make(({ message }) => {
+    if (Array.isArray(message) && message[0] === "Worktree ready") ready.push(message[1]);
+  });
   let published = false;
   const harness = makeHarness({
     hasCommit: (input) => Effect.succeed(input.refName === "HEAD"),
@@ -4492,8 +4502,83 @@ it.effect("binds a warm worktree before a delegated run starts and skips termina
     assert.isFalse(
       harness.runSetup.mock.calls.some(([input]) => input.threadId === delegated.childThreadId),
     );
-  }).pipe(Effect.provide(harness.layer));
+    assert.deepEqual(ready, [
+      {
+        threadId: delegated.childThreadId,
+        subagent: true,
+        spareClaim: "hit",
+        readySeconds: 0,
+        setupWarning: false,
+      },
+    ]);
+  }).pipe(Effect.provide(Layer.merge(harness.layer, Logger.layer([logger]))));
 });
+
+it.effect("logs a worktree miss once, when the subagent's setup finishes", () =>
+  Effect.gen(function* () {
+    const ready: unknown[] = [];
+    const logger = Logger.make(({ message }) => {
+      if (Array.isArray(message) && message[0] === "Worktree ready") ready.push(message[1]);
+    });
+    const installing = yield* Deferred.make<void>();
+    const installed = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      hasCommit: ({ refName }) => Effect.succeed(refName === "HEAD"),
+      claimWarm: (input) =>
+        Effect.sync(() => {
+          input.onMiss?.("pool-empty", undefined);
+          return null;
+        }),
+      runSetup: ({ subagentWorktree, worktreePath }) =>
+        subagentWorktree
+          ? Deferred.succeed(installing, undefined).pipe(
+              Effect.as({
+                status: "started",
+                scriptId: "setup",
+                scriptName: "Setup",
+                scriptCommand: "fixture-install",
+                terminalId: "fixture-setup",
+                cwd: worktreePath,
+                async: false,
+                completion: Deferred.await(installed).pipe(
+                  Effect.as({ exitCode: 0, durationMs: 2500 }),
+                ),
+              }),
+            )
+          : Effect.succeed({ status: "no-script" }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const lead = yield* launches.launch(
+        launchInput({ command: "cold-lead", thread: "cold-lead", message: "Lead work" }),
+      );
+      const { childThreadId } = yield* launches.startUserSubagent({
+        commandId: CommandId.make("cold-child"),
+        threadId: lead.threadId,
+        task: "Run the checks",
+        modelSelection: pickedModel,
+      });
+      yield* Deferred.await(installing);
+      assert.isEmpty(ready);
+      yield* TestClock.adjust("2500 millis");
+      yield* Deferred.succeed(installed, undefined);
+      yield* tracker.stream(childThreadId).pipe(
+        Stream.filter((snapshot) => snapshot?.phase === "done"),
+        Stream.runHead,
+      );
+      assert.deepEqual(ready, [
+        {
+          threadId: childThreadId,
+          subagent: true,
+          spareClaim: "pool-empty",
+          readySeconds: 2.5,
+          setupWarning: false,
+        },
+      ]);
+    }).pipe(Effect.provide(Layer.merge(harness.layer, Logger.layer([logger]))));
+  }),
+);
 
 it.effect(
   "runs normal setup in a claimed spare with changed inputs before releasing the subagent",

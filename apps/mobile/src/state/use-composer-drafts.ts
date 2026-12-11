@@ -1413,6 +1413,33 @@ export function setStickyComposerModelSelection(modelSelection: ModelSelection):
   schedulePersistComposerState();
 }
 
+/** Ignore native input events queued by the editor before a remote replacement. */
+export function applySyncedDraftText(
+  draftKey: string,
+  text: string,
+  project?: ComposerDraftProject,
+): void {
+  if (project) {
+    const existing = appAtomRegistry.get(composerDraftsAtom)[draftKey];
+    if (
+      existing &&
+      (existing.project?.environmentId !== project.environmentId ||
+        existing.project.projectId !== project.projectId ||
+        existing.project.createdAt !== project.createdAt)
+    )
+      return;
+    if (!existing && !text) return;
+    markComposerDraftReset(draftKey);
+    updateComposerDrafts((current) =>
+      withComposerDraft(current, draftKey, { ...normalizeDraft(current[draftKey]), text, project }),
+    );
+  } else {
+    markComposerDraftReset(draftKey);
+    setComposerDraftText(draftKey, text);
+  }
+  rememberComposerDraftSelection(draftKey, text, { start: text.length, end: text.length });
+}
+
 export function setComposerDraftText(draftKey: string, value: string): void {
   let removed: ReadonlyArray<DraftComposerAttachment> = [];
   updateComposerDrafts((current) => {

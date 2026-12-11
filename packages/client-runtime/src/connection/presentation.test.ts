@@ -308,6 +308,64 @@ describe("connection presentation", () => {
     ).toBeUndefined();
   });
 
+  it("shows an identity refusal on one route as the single-route refusal, retrying or not", () => {
+    const refusal = new ConnectionBlockedError({
+      reason: "configuration",
+      identityChanged: true,
+      detail: "Remote environment answered with a different identity.",
+    });
+    const expected = {
+      phase: "error",
+      error: refusal.message,
+    };
+    const single = presentConnectionState(
+      supervisorState({ phase: "blocked", stage: null, lastFailure: refusal }),
+    );
+    expect(single).toMatchObject(expected);
+    for (const retrying of [
+      supervisorState({ phase: "backoff", stage: null, attempt: 3, lastFailure: refusal }),
+      supervisorState({ phase: "connecting", stage: "opening", attempt: 4, lastFailure: refusal }),
+    ]) {
+      const presented = presentConnectionState(retrying);
+      expect(presented).toMatchObject(expected);
+      expect(connectionStatusText(presented)).toBe(connectionStatusText(single));
+      expect(presentEnvironmentConnection(retrying)).toMatchObject(expected);
+    }
+  });
+
+  it("keeps another route's identity refusal on show while connected", () => {
+    const refusal = new ConnectionBlockedError({
+      reason: "configuration",
+      identityChanged: true,
+      detail: "Remote environment answered with a different identity.",
+    });
+    const connected = presentConnectionState(
+      supervisorState({
+        phase: "connected",
+        stage: null,
+        routeFailures: new Map([["relay", refusal]]),
+        activeRouteId: "connection-1",
+      }),
+    );
+    expect(connected).toMatchObject({
+      phase: "connected",
+      error: null,
+      identityWarning: refusal.message,
+    });
+    expect(connectionStatusText(connected)).toBe("Connected");
+    expect(
+      presentConnectionState(
+        supervisorState({
+          phase: "connected",
+          stage: null,
+          routeFailures: new Map([
+            ["relay", new ConnectionBlockedError({ reason: "authentication", detail: "Sign in" })],
+          ]),
+        }),
+      ).identityWarning,
+    ).toBeUndefined();
+  });
+
   it("preserves an explicitly available environment while offline", () => {
     expect(
       presentEnvironmentConnection(

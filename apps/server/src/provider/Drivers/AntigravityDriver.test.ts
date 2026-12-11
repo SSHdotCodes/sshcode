@@ -3,11 +3,9 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
-  EnvironmentId,
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   RunAttemptId,
@@ -146,7 +144,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     selected: AntigravityInstallation.AntigravityExecutable;
     failResolution: boolean;
     beforeAcquire: Effect.Effect<void>;
-  } = { selected: first, failResolution: false, beforeAcquire: Effect.void };
+    afterRelease: Effect.Effect<void>;
+  } = {
+    selected: first,
+    failResolution: false,
+    beforeAcquire: Effect.void,
+    afterRelease: Effect.void,
+  };
   const acquisitions: Array<{ binaryPath: string | undefined; path: string | undefined }> = [];
   const releases: Array<string | null> = [];
   const released = yield* Queue.unbounded<string | null>();
@@ -190,6 +194,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => releases.push(selected.version)).pipe(
             Effect.andThen(Queue.offer(released, selected.version)),
+            Effect.andThen(Effect.suspend(() => controls.afterRelease)),
           ),
         );
         return selected;
@@ -366,6 +371,9 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
+        const finishCheck = yield* Deferred.make<void>();
+        // A released lease does not mean the background check has finished cleaning up.
+        h.controls.afterRelease = Deferred.await(finishCheck).pipe(Effect.interruptible);
         h.controls.selected = h.signedOut;
         const file = yield* h.createSavedSignIn();
         yield* h.instance.snapshot.refresh;
@@ -386,6 +394,8 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         h.controls.selected = h.second;
         yield* h.fs.utimes(file, 200, 200);
         yield* h.instance.snapshot.refresh;
+        h.controls.afterRelease = Effect.void;
+        yield* Deferred.succeed(finishCheck, undefined);
         expect(yield* h.nextRelease).toBe(h.second.version);
         expect((yield* h.instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
       }).pipe(Effect.scoped),

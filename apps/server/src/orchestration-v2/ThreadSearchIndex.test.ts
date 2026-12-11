@@ -1,6 +1,8 @@
 import { it, assert } from "@effect/vitest";
 import { MessageId, ThreadId } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import { openSearchIndex, type SearchDocument } from "./ThreadSearchIndex.ts";
@@ -55,22 +57,20 @@ it.effect("ranks title phrases and distinct title words before message hits acro
     const first = yield* index.keyword(query, 2);
     assert.isDefined(first.nextCursor);
     const second = yield* index.keyword(query, 2, first.nextCursor);
-    assert.isDefined(second.nextCursor);
+    assert.isUndefined(second.nextCursor);
     const { score, archived, updatedAt, threadId } = first.nextCursor!.names!;
     assert.deepEqual(
       yield* index.keyword(query, 2, { names: { score, archived, updatedAt, threadId } }),
       second,
     );
-    const third = yield* index.keyword(query, 2, second.nextCursor);
     assert.deepEqual(
       names.matches.map(({ threadId }) => threadId),
-      ["phrase", "reordered", "wanted", "build"],
+      ["phrase", "reordered"],
     );
     assert.deepEqual(
-      [...first.matches, ...second.matches, ...third.matches].map(({ threadId }) => threadId),
-      ["phrase", "reordered", "wanted", "build", "weak-title", "mention"],
+      [...first.matches, ...second.matches].map(({ threadId }) => threadId),
+      ["phrase", "reordered", "weak-title", "mention"],
     );
-    assert.isUndefined(third.nextCursor);
   }).pipe(Effect.scoped),
 );
 
@@ -120,12 +120,12 @@ it.effect("finds chats about BetterWright above newer passing mentions across pa
     const second = yield* index.keyword("betterwright", 3, first.nextCursor);
     assert.deepEqual(
       second.matches.map((match) => match.threadId),
-      ["workspace-only", "nine-minutes", "fifteen-minutes"],
+      ["nine-minutes", "fifteen-minutes", "one-day"],
     );
     const third = yield* index.keyword("betterwright", 3, second.nextCursor);
     assert.deepEqual(
       third.matches.map((match) => match.threadId),
-      ["one-day"],
+      ["workspace-only"],
     );
     assert.isUndefined(third.nextCursor);
   }).pipe(Effect.scoped),
@@ -232,6 +232,47 @@ it.effect("preserves one-edit corrections alongside literal message matches", ()
     const result = yield* index.keyword("apple");
     assert.equal(result.matches[0]?.messageId, "literal");
     assert.equal(result.matches[1]?.titleCorrection, "Apply");
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "finds all typed words across messages in an archived chat ahead of a partial title",
+  () =>
+    Effect.gen(function* () {
+      const index = yield* openSearchIndex(":memory:");
+      yield* index.syncThreads([
+        { ...threads[0]!, title: "Blur Example notes" },
+        { ...threads[1]!, title: "Unrelated" },
+        { ...threads[2]!, title: "Build Prompt Based Image Redaction App" },
+      ]);
+      yield* index.upsert([
+        doc("blur", "three", "Added blur to the redaction tool."),
+        doc("host", "three", "Deployed to example.dev."),
+        doc("partial", "two", "Discussing example and dev."),
+      ]);
+      const result = yield* index.keyword("blur example dev");
+      assert.deepEqual(
+        result.matches.map(({ threadId, literal, archived }) => [threadId, literal, archived]),
+        [[ThreadId.make("three"), true, true]],
+      );
+      assert.equal(result.matches[0]?.messageId, "blur");
+    }).pipe(Effect.scoped),
+);
+
+it.effect("keeps literal message hits ahead of title-only partial matches", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads([
+      { ...threads[0]!, title: "Blur Example notes", context: ["blur example dev"] },
+      { ...threads[2]!, title: "Build Prompt Based Image Redaction App" },
+    ]);
+    yield* index.upsert([doc("host", "three", "Deployed to blur.example.dev.")]);
+    const first = yield* index.keyword("blur example dev", 1);
+    assert.equal(first.matches[0]?.threadId, "three");
+    assert.equal(first.matches[0]?.literal, true);
+    const second = yield* index.keyword("blur example dev", 1, first.nextCursor);
+    assert.equal(second.matches[0]?.threadId, "one");
+    assert.equal(second.matches[0]?.literal, false);
   }).pipe(Effect.scoped),
 );
 
@@ -465,8 +506,18 @@ it.effect("meaning search returns the chats that stand out, not a padded list", 
       (yield* index.semantic([1, 0])).matches.map((match) => match.threadId),
       ["chat-00", "chat-01", "chat-02", "chat-03"],
     );
-    // A query nothing stands out for still answers with its three closest chats.
-    assert.lengthOf((yield* index.semantic([0, 1])).matches, 3);
+    assert.lengthOf((yield* index.semantic([0, 1])).matches, 0);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("returns no meaning-only hits when a small library has only weak matches", () =>
+  Effect.gen(function* () {
+    const index = yield* openSearchIndex(":memory:");
+    yield* index.syncThreads(threads);
+    yield* index.upsert(threads.map(({ threadId }) => doc(threadId, threadId, "some other topic")));
+    const pending = yield* index.pending();
+    yield* index.storeVectors(pending.map((row) => ({ ...row, vector: [0.72, 0.694] })));
+    assert.lengthOf((yield* index.semantic([1, 0])).matches, 0);
   }).pipe(Effect.scoped),
 );
 
@@ -571,6 +622,40 @@ it.effect("keeps a real reply when an older index ranks its board note first", (
     assert.deepEqual(
       (yield* index.semantic([1, 0])).matches.map(({ messageId }) => String(messageId)),
       ["one:reply"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("releases idle semantic vector cache after TTL and lazily reloads on next query", () =>
+  Effect.gen(function* () {
+    const released = yield* Deferred.make<void>();
+    const index = yield* openSearchIndex(":memory:", {
+      vectorIdleTtlMs: 20,
+      onVectorsReleased: () => {
+        Deferred.doneUnsafe(released, Exit.void);
+      },
+    });
+    yield* index.syncThreads(threads);
+    yield* index.upsert([doc("one:vec", "one", "semantic vector cache release")]);
+    const pending = yield* index.pending();
+    yield* index.storeVectors(pending.map((chunk) => ({ ...chunk, vector: [1, 0, 0] })));
+
+    assert.equal(yield* index.cachedVectorCount, 0);
+    const first = yield* index.semantic([1, 0, 0]);
+    assert.deepEqual(
+      first.matches.map(({ messageId }) => String(messageId)),
+      ["one:vec"],
+    );
+
+    // Wait deterministically for the worker's idle TTL callback.
+    yield* Deferred.await(released);
+    assert.equal(yield* index.cachedVectorCount, 0);
+
+    // Next semantic query transparently reloads vectors from SQLite.
+    const second = yield* index.semantic([1, 0, 0]);
+    assert.deepEqual(
+      second.matches.map(({ messageId }) => String(messageId)),
+      ["one:vec"],
     );
   }).pipe(Effect.scoped),
 );

@@ -1,4 +1,5 @@
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "./chatAttachment.ts";
+import { SubagentTaskKind } from "./subagentRankings.ts";
 import { ApiKeyRequest } from "./apiKey.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -564,7 +565,7 @@ export const OrchestratorMcpThreadReadInput = Schema.Struct({
   threadId: OrchestratorMcpThreadReference,
   itemId: Schema.optional(TurnItemId),
   textOffset: Schema.optional(NonNegativeInt),
-  view: Schema.optional(Schema.Literals(["messages", "activity"])),
+  view: Schema.optional(Schema.Literals(["messages", "activity", "user"])),
   afterPosition: Schema.optional(NonNegativeInt),
   /** Read the latest items in position order; beforePosition continues backwards. */
   fromEnd: Schema.optional(Schema.Boolean),
@@ -733,6 +734,8 @@ export const OrchestratorMcpThreadInterruptResult = Schema.Struct({
 export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadInterruptResult.Type;
 
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
+  /** Scope the evidence only. Keep catalog availability and the user's order intact. */
+  taskKind: Schema.optional(SubagentTaskKind),
   providerInstanceId: Schema.optional(ProviderInstanceId),
   modelSearch: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
   cursor: Schema.optional(NonNegativeInt),
@@ -1079,5 +1082,6 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "target_required",
     ]),
     message: Schema.String,
+    failure: Schema.optionalKey(OrchestrationV2ProviderFailure),
   },
 ) {}

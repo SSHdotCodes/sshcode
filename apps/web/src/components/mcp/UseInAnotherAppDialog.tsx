@@ -49,16 +49,9 @@ import {
   type McpApprovalPreference,
 } from "./mcpGate";
 import { mcpCloudTarget } from "./mcpCloudTarget";
-import { activeMcpSetupEnvironmentAtom, closeMcpSetup, mcpSetupRequestAtom } from "./mcpSetupState";
+import { activeMcpSetupEnvironmentAtom, closeMcpSetup } from "./mcpSetupState";
 
-export { openUseInAnotherApp } from "./mcpSetupState";
-
-export function UseInAnotherAppDialogHost() {
-  const request = useAtomValue(mcpSetupRequestAtom);
-  return request === null ? null : <UseInAnotherAppDialog requested={request.environmentId} />;
-}
-
-function UseInAnotherAppDialog({ requested }: { readonly requested: EnvironmentId | null }) {
+export function UseInAnotherAppDialog({ requested }: { readonly requested: EnvironmentId | null }) {
   const { environments } = useEnvironments();
   const primaryId = usePrimaryEnvironmentId();
   const [externalAuth, setExternalAuth] = useState(false);

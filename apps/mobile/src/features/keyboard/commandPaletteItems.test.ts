@@ -101,7 +101,24 @@ it("uses server title strength and the local phrase score before recency", () =>
   ]);
 });
 
-it("ranks chats about BetterWright first and uses activity inside both tiers", () => {
+it("ranks literal message matches ahead of workspace and meaning matches", () => {
+  const threads = [
+    { ...item("workspace", "Recent work", "thread"), searchAboutTerms: ["blur"] },
+    item("meaning", "Image effects", "thread"),
+    item("message", "Build Prompt Based Image Redaction App", "thread"),
+  ];
+  const matches = new Map([
+    ["meaning", { literal: false, matchStrength: 0 }],
+    ["message", { literal: true, matchStrength: 1 }],
+  ]);
+  expect(filterCommandPaletteItems(threads, "blur", matches).map(({ key }) => key)).toEqual([
+    "message",
+    "workspace",
+    "meaning",
+  ]);
+});
+
+it("ranks the BetterWright title first and uses activity for passing matches", () => {
   const results = filterCommandPaletteItems(
     [
       {
@@ -126,8 +143,8 @@ it("ranks chats about BetterWright first and uses activity inside both tiers", (
     ]),
   );
   expect(results.map((row) => row.key)).toEqual([
-    "wanted",
     "old-title",
+    "wanted",
     "nine-minutes",
     "fifteen-minutes",
   ]);

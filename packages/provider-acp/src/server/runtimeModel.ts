@@ -15,6 +15,7 @@ import { resolveT3McpDispatch, T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpTo
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
+  ToolActivitySurface,
   ToolLifecycleItemType,
 } from "@t3tools/contracts";
 
@@ -45,6 +46,8 @@ export interface AcpToolCallState {
   readonly status?: "pending" | "inProgress" | "requiresAction" | "completed" | "failed";
   readonly command?: string;
   readonly detail?: string;
+  readonly searchPattern?: string;
+  readonly toolSurface?: ToolActivitySurface;
   readonly data: Record<string, unknown>;
 }
 

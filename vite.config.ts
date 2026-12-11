@@ -427,6 +427,8 @@ export default defineConfig({
           "apps/mobile/src/features/workflows/WorkflowSketch.tsx",
           "apps/mobile/src/features/workflows/WorkflowMarks.tsx",
           "apps/mobile/src/features/threads/AgentCard.tsx",
+          // The look sheet's live previews paint auras with gradients built from JS colors.
+          "apps/mobile/src/features/sessionAura/ChatLookSheet.tsx",
         ],
         rules: {
           "t3code/no-mobile-uniwind-theme-escape-hatches": ["error", { allowUniwindTheme: true }],

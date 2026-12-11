@@ -7,7 +7,7 @@ import { HarnessMascot } from "../../components/HarnessMascot";
 import { useOverviewEnabled, useOverviewEnvironmentId, useOverviewThread } from "./useOverview";
 
 /** Overview chip in the Home shortcuts row. */
-export function OverviewHomeRow() {
+export function OverviewHomeRow(props: { readonly onPress?: () => void }) {
   const navigation = useNavigation();
   const [enabled] = useOverviewEnabled();
   const thread = useOverviewThread(useOverviewEnvironmentId());
@@ -20,9 +20,10 @@ export function OverviewHomeRow() {
       accessibilityHint="Ask what your chats are up to"
       onPress={() => {
         void Haptics.selectionAsync();
-        navigation.navigate("Overview");
+        if (props.onPress) props.onPress();
+        else navigation.navigate("Overview");
       }}
-      hitSlop={6}
+      hitSlop={8}
       className="h-8 flex-row items-center gap-1.5 rounded-full border border-border px-3 active:opacity-60"
     >
       <HarnessMascot driver="claudeAgent" state={looking ? "working" : "idle"} size={18} />

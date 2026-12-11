@@ -443,6 +443,7 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
                           icon="server.rack"
                           label={target.label}
                           value="Server and provider updates"
+                          valuePosition="below"
                           onPress={() =>
                             navigation.navigate("SettingsSheet", {
                               screen: "SettingsContent",

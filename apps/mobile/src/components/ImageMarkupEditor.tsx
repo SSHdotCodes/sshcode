@@ -389,6 +389,8 @@ export function ImageMarkupEditor(props: {
           flex: 1,
           backgroundColor: "#000000",
           paddingTop: insets.top,
+          paddingLeft: insets.left,
+          paddingRight: insets.right,
           paddingBottom: Math.max(insets.bottom, 12),
         }}
       >

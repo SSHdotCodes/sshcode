@@ -239,6 +239,49 @@ it.layer(layer)("OpenCode driver workspace usage", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("reads usage after a slow restart of the local server", () =>
+    Effect.gen(function* () {
+      let starts = 0;
+      const restart = yield* Deferred.make<void>();
+      const usageRead = yield* Deferred.make<void>();
+      const slowRuntime = {
+        ...runtime,
+        startOpenCodeServerProcess: (
+          input: Parameters<typeof runtime.startOpenCodeServerProcess>[0],
+        ) =>
+          Effect.gen(function* () {
+            const first = ++starts === 1;
+            if (!first) {
+              yield* Deferred.succeed(restart, undefined);
+              yield* Effect.sleep("8 seconds");
+            }
+            const server = yield* runtime.startOpenCodeServerProcess(input);
+            return { ...server, isRunning: Effect.succeed(!first) };
+          }),
+      };
+      const http = HttpClient.make((request) =>
+        request.url.endsWith("/api/experimental/usage/limits")
+          ? Deferred.succeed(usageRead, undefined).pipe(
+              Effect.andThen(Effect.sleep("4 seconds")),
+              Effect.andThen(
+                respond(request, Response.json({ location: { directory: "/work" }, data: go(37) })),
+              ),
+            )
+          : catalog(request),
+      );
+      const instance = yield* create("slow-local", "", http).pipe(
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, slowRuntime),
+      );
+      const quota = yield* limits(instance).pipe(Effect.forkChild);
+      yield* Deferred.await(restart);
+      yield* TestClock.adjust("8 seconds");
+      yield* Deferred.await(usageRead);
+      yield* TestClock.adjust("4 seconds");
+      assert.strictEqual((yield* Fiber.join(quota))?.windows[0]?.usedPercent, 37);
+      assert.strictEqual(starts, 2);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
   it.effect("reports ready status while a quota request hangs and cancels it at the bound", () =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();

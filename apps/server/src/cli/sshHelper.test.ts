@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - serve a truncated response to the raw HTTP probe.
+import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -7,6 +9,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+import { probe } from "./sshHelper.ts";
 
 // On macOS, Node can bind 127.0.0.1:<port> while another process (such as the
 // desktop app with network access on) listens on *:<port>. Linux refuses that
@@ -84,3 +88,17 @@ describe("__ssh-helper pick-port", () => {
     30_000,
   );
 });
+
+it("treats a response cut off mid-body as not ready", async () => {
+  const server = NodeHttp.createServer((_request, response) => {
+    response.writeHead(200);
+    response.write("partial", () => response.socket?.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const { port } = server.address() as NodeNet.AddressInfo;
+    assert.isFalse(await probe(port, 500));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 2000);

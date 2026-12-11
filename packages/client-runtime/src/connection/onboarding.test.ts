@@ -6,7 +6,9 @@ import {
   ORCHESTRATION_PROTOCOL_VERSION,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { generateKeyPair } from "@t3tools/shared/e2e/primitives";
 import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -16,6 +18,13 @@ import * as RpcHttp from "../rpc/http.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as Persistence from "../platform/persistence.ts";
 import { fetchRemoteSessionState } from "../authorization/remote.ts";
+import * as E2eClient from "../e2e/client.ts";
+import {
+  FAKE_ENROLLED_AT,
+  fakeMacPrimitives,
+  memoryTrust,
+  realClock,
+} from "../e2e/fakeMac.test-fixtures.ts";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -155,7 +164,11 @@ function layerPairingHttp(
   return RpcHttp.layerRemoteHttpClient(fetchFn);
 }
 
-function layerPairingOnboarding(options?: Parameters<typeof layerPairingHttp>[1]) {
+function layerPairingOnboarding(
+  options?: Parameters<typeof layerPairingHttp>[1],
+  /** An E2E client given to the onboarding layer alone, as an app's runtime builds it. */
+  layerE2e?: Layer.Layer<E2eClient.E2eClient>,
+) {
   const dependencies = Layer.mergeAll(
     layerClientPresentation,
     layerPairingHttp([], options),
@@ -181,9 +194,9 @@ function layerPairingOnboarding(options?: Parameters<typeof layerPairingHttp>[1]
       ConnectionWakeups.ConnectionWakeups.of({ changes: Stream.never }),
     ),
   );
-  return Onboarding.layer.pipe(
-    Layer.provideMerge(EnvironmentRegistry.layer.pipe(Layer.provideMerge(dependencies))),
-  );
+  return (
+    layerE2e === undefined ? Onboarding.layer : Layer.provide(Onboarding.layer, layerE2e)
+  ).pipe(Layer.provideMerge(EnvironmentRegistry.layer.pipe(Layer.provideMerge(dependencies))));
 }
 
 const PAIRED_ENVIRONMENT_ID = EnvironmentId.make("environment-paired");
@@ -648,4 +661,201 @@ describe("connection onboarding", () => {
       });
     }),
   );
+
+  describe("the server key in the Mac's pairing code", () => {
+    // Throwaway keys, made per run.
+    const serverKey = () => generateKeyPair(fakeMacPrimitives).publicKey;
+    const linkFor = (key: Uint8Array | string) =>
+      `https://remote.example.test/pair#token=pairing-token&sk=${
+        typeof key === "string" ? key : Base64Url.encode(key)
+      }`;
+    const e2eLayer = (trust: ReturnType<typeof memoryTrust>["trust"]) =>
+      E2eClient.layer(
+        {
+          trust,
+          primitives: fakeMacPrimitives,
+          enrolledAt: () => FAKE_ENROLLED_AT,
+          openSocket: () => {
+            throw new Error("pairing opens no encrypted socket");
+          },
+          client: { surface: "mobile", appVersion: "test" },
+          clock: realClock,
+        },
+        () => Promise.reject(new Error("unused")),
+      );
+    const pair = (
+      input: Parameters<typeof preparePairingRegistration>[0],
+      trust: ReturnType<typeof memoryTrust>["trust"] | undefined,
+      calls: Array<{ readonly url: string; readonly init: RequestInit }> = [],
+      http?: Parameters<typeof layerPairingHttp>[1],
+    ) =>
+      preparePairingRegistration(input).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerClientPresentation,
+            layerPairingHttp(calls, http),
+            trust === undefined ? Layer.empty : e2eLayer(trust),
+          ),
+        ),
+      );
+    const remembered = (trust: ReturnType<typeof memoryTrust>["trust"]) =>
+      Effect.promise(() => trust.readServerKey(PAIRED_ENVIRONMENT_ID));
+
+    it.effect("first pair: the key is remembered for the environment the code paired", () =>
+      Effect.gen(function* () {
+        // What closes first contact: T3 Connect's first encrypted connection to this
+        // environment is checked against a key that came from the Mac's screen.
+        const key = serverKey();
+        const { trust } = memoryTrust();
+        yield* pair({ pairingUrl: linkFor(key) }, trust);
+        expect(yield* remembered(trust)).toEqual(key);
+      }),
+    );
+
+    it.effect("a scanned link split into host and code keeps its key", () =>
+      Effect.gen(function* () {
+        const key = serverKey();
+        const { trust } = memoryTrust();
+        yield* pair({ ...PAIRING_INPUT, serverKey: Base64Url.encode(key) }, trust);
+        expect(yield* remembered(trust)).toEqual(key);
+      }),
+    );
+
+    it.effect("the key this device already remembers: pairing goes on, nothing changes", () =>
+      Effect.gen(function* () {
+        // A device that first met the server through T3 Connect, now checked by the Mac's code.
+        const key = serverKey();
+        const { trust } = memoryTrust();
+        yield* Effect.promise(() =>
+          trust.rememberServerKey(PAIRED_ENVIRONMENT_ID, key, FAKE_ENROLLED_AT),
+        );
+        const registration = yield* pair({ pairingUrl: linkFor(key) }, trust);
+        expect(registration.target.environmentId).toBe(PAIRED_ENVIRONMENT_ID);
+        expect(yield* remembered(trust)).toEqual(key);
+      }),
+    );
+
+    it.effect(
+      "attack: a key other than the remembered one stops the pairing before the code is spent",
+      () =>
+        Effect.gen(function* () {
+          // Attack covered: a carrier that answered this device's first T3 Connect connection
+          // with its own key, now shown up by the Mac's code. Also a pairing link that tries to
+          // replace the key this device trusts. Neither may change it.
+          const trusted = serverKey();
+          const { trust } = memoryTrust();
+          yield* Effect.promise(() =>
+            trust.rememberServerKey(PAIRED_ENVIRONMENT_ID, trusted, FAKE_ENROLLED_AT),
+          );
+          const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+          const error = yield* Effect.flip(
+            pair({ pairingUrl: linkFor(serverKey()) }, trust, calls),
+          );
+          expect(error).toMatchObject({
+            _tag: "ConnectionBlockedError",
+            reason: "configuration",
+            detail:
+              "The code from Paired environment names a different encryption key than this device remembers for it. If Paired environment was reset on purpose, remove this computer from this device, then add it again.",
+          });
+          expect(calls.map((call) => new URL(call.url).pathname)).toEqual([
+            "/.well-known/t3/environment",
+          ]);
+          expect(yield* remembered(trust)).toEqual(trusted);
+        }),
+    );
+
+    it.effect("a code the server refuses remembers nothing", () =>
+      Effect.gen(function* () {
+        const { trust } = memoryTrust();
+        yield* Effect.flip(
+          pair({ pairingUrl: linkFor(serverKey()) }, trust, [], { failExchange: true }),
+        );
+        expect(yield* remembered(trust)).toBeUndefined();
+      }),
+    );
+
+    it.effect("attack: a damaged key fails the link before anything is sent", () =>
+      Effect.gen(function* () {
+        const { trust } = memoryTrust();
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* Effect.flip(
+          pair({ pairingUrl: linkFor(Base64Url.encode(serverKey()).slice(2)) }, trust, calls),
+        );
+        expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+        expect(calls).toEqual([]);
+        expect(yield* remembered(trust)).toBeUndefined();
+      }),
+    );
+
+    it.effect("attack: an unusable key fails the link before the code is spent", () =>
+      Effect.gen(function* () {
+        // A well-formed all-zero key could never be remembered: pairing with it would spend
+        // the code and then trust whoever answers first.
+        const { trust } = memoryTrust();
+        const calls: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+        const error = yield* Effect.flip(
+          pair({ pairingUrl: linkFor("A".repeat(43)) }, trust, calls),
+        );
+        expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+        expect(calls).toEqual([]);
+        expect(yield* remembered(trust)).toBeUndefined();
+      }),
+    );
+
+    it.effect("through the onboarding layer: the key is remembered and the environment saved", () =>
+      Effect.gen(function* () {
+        // The E2E client reaches the onboarding service when its layer is built; the caller's
+        // context does not carry it.
+        const key = serverKey();
+        const { trust } = memoryTrust();
+        const environmentId = yield* Effect.gen(function* () {
+          const onboarding = yield* Onboarding.ConnectionOnboarding;
+          return yield* onboarding.registerPairing({ pairingUrl: linkFor(key) });
+        }).pipe(Effect.provide(layerPairingOnboarding(undefined, e2eLayer(trust))));
+        expect(environmentId).toBe(PAIRED_ENVIRONMENT_ID);
+        expect(yield* remembered(trust)).toEqual(key);
+      }),
+    );
+
+    it.effect("a key this device cannot save fails the pairing and says what to do", () =>
+      Effect.gen(function* () {
+        // A Keychain or IndexedDB write that fails must not leave the environment saved and
+        // unpinned: its first T3 Connect connection would trust whoever answers.
+        const { trust } = memoryTrust();
+        const failing = {
+          ...trust,
+          rememberServerKey: () => Promise.reject(new Error("The store is unavailable.")),
+        };
+        const { registered, error } = yield* Effect.gen(function* () {
+          const onboarding = yield* Onboarding.ConnectionOnboarding;
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          const error = yield* Effect.flip(
+            onboarding.registerPairing({ pairingUrl: linkFor(serverKey()) }),
+          );
+          const registered = (yield* SubscriptionRef.get(registry.entries)).has(
+            PAIRED_ENVIRONMENT_ID,
+          );
+          return { registered, error };
+        }).pipe(Effect.provide(layerPairingOnboarding(undefined, e2eLayer(failing))));
+        expect(error).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "configuration",
+          detail:
+            "This device couldn't save Paired environment's encryption key, so Paired environment wasn't added. The pairing code is used up: show a new code on Paired environment and try again.",
+        });
+        expect(registered).toBe(false);
+      }),
+    );
+
+    it.effect("older links and clients without encryption pair exactly as before", () =>
+      Effect.gen(function* () {
+        const { trust } = memoryTrust();
+        yield* pair({ pairingUrl: "https://remote.example.test/pair#token=pairing-token" }, trust);
+        expect(yield* remembered(trust)).toBeUndefined();
+        // No E2E client at all: the key is read and has nothing to be checked with.
+        const registration = yield* pair({ pairingUrl: linkFor(serverKey()) }, undefined);
+        expect(registration.target.environmentId).toBe(PAIRED_ENVIRONMENT_ID);
+      }),
+    );
+  });
 });

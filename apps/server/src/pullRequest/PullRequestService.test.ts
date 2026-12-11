@@ -559,7 +559,7 @@ function makeService(input: {
           PullRequestProviderRegistry.fromProviders(input.providers),
         ),
         Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
-          resolveLink: () => undefined,
+          resolveLink: () => Effect.undefined,
           discoverProvider: () =>
             Effect.sync(() =>
               input.discoverGitHub !== undefined

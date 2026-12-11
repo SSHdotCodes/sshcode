@@ -1,4 +1,7 @@
 import {
+  OVERVIEW_OFFER_ACTION_TOOL,
+  OverviewActionOffer,
+  OverviewOfferActionInput,
   MonitorStartInput,
   MonitorStartResult,
   MonitorStopInput,
@@ -78,7 +81,7 @@ const threadMetadataDependencies = [
 
 const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   description:
-    "Pick providers and models. Defaults to 6 per provider; filter with providerInstanceId or modelSearch and page via cursor=nextCursor. includeOptions adds model settings. Search explicitly for legacy/superseded ids. images:false means text only; audioVideo:true reads audio/video files. Avoid accountUnavailable or recentFailure; credit warnings allow retry. Quotas: usage_limits.",
+    "Models (6/provider). taskKind scopes yourRuns. Use providerInstanceId, modelSearch (required for old IDs), cursor=nextCursor, includeOptions. images:false text only, audioVideo:true reads media. Avoid accountUnavailable/recentFailure. Credit warnings allow retry. See usage_limits.",
   parameters: OrchestratorMcpCapabilitiesInput,
   success: OrchestratorMcpCapabilitiesResult,
   failure: OrchestratorMcpFailure,
@@ -354,7 +357,7 @@ const ThreadListTool = Tool.make("t3_thread_list", {
 
 const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
-    "Read thread state and latest items. Max ~30k chars; fromEnd=false starts at 0. messages includes plans; activity includes tools. Page via afterPosition=nextPosition or beforePosition=prevPosition. query does case-insensitive all-words match over the whole thread newest first with snippets (keep query/view and page while search.hasMoreMatches is not false). Full text: itemId, then textOffset=nextTextOffset (UTF-16; excludes query/backward paging). Full child read acks delivery. Omitted sourceThreadId means this thread.",
+    "Latest ~30k chars. messages includes plans, activity tools, user only human messages (newest first). Older beforePosition=prevPosition. Forward fromEnd=false then afterPosition=nextPosition. query does all-words match over whole thread ignoring case, newest first with snippets. Keep query/view and page while search.hasMoreMatches is not false. For full text use itemId alone then textOffset=nextTextOffset (UTF-16). Full child read acks delivery. sourceThreadId defaults here.",
   parameters: OrchestratorMcpThreadReadInput,
   success: OrchestratorMcpThreadReadResult,
   failure: OrchestratorMcpFailure,
@@ -383,7 +386,7 @@ export const ThreadUpdateTool = Tool.make("t3_thread_update", {
 
 const ThreadSendTool = Tool.make("t3_thread_send", {
   description:
-    "Message a T3 thread within your permission modes. Peer runs wake you on completion. Independent review rounds use delegate_task with full brief and new key. Child follow-ups use taskId; a completed task gets a new short taskId and wakes its parent (if workspace was removed, delegate again). Answer pending questions with t3_pending_request_respond, never a message. mode: leave auto (starts idle, steers busy; child-to-parent auto holds text-only progress up to 2m, queue wakes now). queue only when asked to wait for the turn to end; steer/restart force. Reuse clientRequestId only for retries.",
+    "Message a T3 thread within your permission modes. Peer runs wake you on completion. Independent review rounds use delegate_task with full brief and new key. Child follow-ups use taskId; a completed task gets a new short taskId and wakes its parent (if workspace was removed, delegate again). Answer pending questions with t3_pending_request_respond, never a message. Use auto across computers. Local auto starts idle or steers busy. Child-to-parent auto holds text-only progress up to 2m, queue wakes now. Use queue when asked to wait; steer/restart force. Reuse clientRequestId only for retries.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -536,6 +539,22 @@ const TeamBoardTool = Tool.make(TEAM_BOARD_TOOL, {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, false);
 
+const OverviewOfferActionTool = Tool.make(OVERVIEW_OFFER_ACTION_TOOL, {
+  description:
+    "Offer one action in a chat. The owner must tap the card for it to run. Send needs message text; keep the button label short.",
+  parameters: OverviewOfferActionInput,
+  success: Schema.Struct({ offer: OverviewActionOffer }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+  ],
+})
+  .annotate(Tool.Title, "Offer a chat action")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+
 export const OrchestratorToolkit = Toolkit.make(
   MonitorStartTool,
   MonitorStopTool,
@@ -566,6 +585,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadInterruptTool,
   LinkFilesTool,
   TeamBoardTool,
+  OverviewOfferActionTool,
 );
 
 /** Deferred-only: visible only through the deferred tool catalog. */

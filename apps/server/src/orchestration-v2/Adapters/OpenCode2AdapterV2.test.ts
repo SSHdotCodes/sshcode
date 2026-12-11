@@ -96,6 +96,7 @@ const durable = { durable: { aggregateID: SESSION, seq: 1, version: 1 } };
 const mcpRules = [
   { action: "t3-code-*", resource: "*", effect: "deny" },
   { action: "t3-code-thread_opencode2-adapter_*", resource: "*", effect: "allow" },
+  { action: "t3u-*", resource: "*", effect: "deny" },
 ];
 const t3Rules = [{ action: "*", resource: "*", effect: "allow" }, ...mcpRules];
 /** The thread's title, which the recorded session already carries. */
@@ -219,7 +220,9 @@ const directoryModels = (directory: string): ReadonlyArray<ProviderReplayEntry> 
 ];
 
 const bigPickle: ModelSelection = { instanceId, model: "opencode/big-pickle" };
-const policy = (runtimeMode: "full-access" | "approval-required" = "full-access") => ({
+const policy = (
+  runtimeMode: "full-access" | "approval-required" | "auto-accept-edits" | "auto" = "full-access",
+) => ({
   runtimeMode,
   interactionMode: "default" as const,
   cwd: WORK,
@@ -3945,6 +3948,219 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }).pipe(Effect.scoped),
   );
 
+  const userMcpName = (server: string) => `t3u-c26f2f1f-${server}`;
+  const setUserTools = (servers: ReadonlyArray<string>, disabledSkills: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("environment:opencode2-adapter"),
+        threadId,
+        providerSessionId: "mcp:opencode2-adapter",
+        providerInstanceId: instanceId,
+        endpoint: "http://127.0.0.1:3773/mcp",
+        authorizationHeader: "Bearer thread-credential",
+        browserToolsAvailable: false,
+        tools: {
+          servers: servers.map((name) => ({
+            name,
+            transport: {
+              type: "http" as const,
+              url: `https://${name}.example/mcp`,
+              headers: [],
+              oauth: {
+                clientId: "sample-client",
+                clientSecret: { value: "fixture-secret", sensitive: true },
+              },
+            },
+          })),
+          disabledSkills,
+          fingerprint: [...servers, ...disabledSkills].join(","),
+        },
+      });
+    });
+  const userToolRules = (
+    servers: ReadonlyArray<string>,
+    disabledSkills: ReadonlyArray<string>,
+    stale: ReadonlyArray<string> = [],
+  ) =>
+    out("session.update", {
+      sessionID: SESSION,
+      permissions: [
+        ...t3Rules,
+        ...[
+          ...servers.map((name) => ({
+            action: `${userMcpName(name)}_*`,
+            resource: "*",
+            effect: "allow",
+          })),
+          ...stale.map((name) => ({
+            action: `${userMcpName(name)}_*`,
+            resource: "*",
+            effect: "deny",
+          })),
+        ].toSorted((left, right) => left.action.length - right.action.length),
+        ...disabledSkills.map((name) => ({ action: "skill", resource: name, effect: "deny" })),
+      ],
+    });
+  const addUserMcp = (server: string) => [
+    out("mcp.add", {
+      server: userMcpName(server),
+      "location[directory]": WORK,
+      config: {
+        type: "remote",
+        url: `https://${server}.example/mcp`,
+        oauth: { client_id: "sample-client", client_secret: "fixture-secret" },
+      },
+    }),
+    reply("mcp.add", null),
+  ];
+  const removeUserMcp = (server: string) =>
+    out("mcp.remove", { server: userMcpName(server), "location[directory]": WORK });
+
+  it.effect.each(["approval-required", "auto-accept-edits", "auto", "full-access"] as const)(
+    "sets user MCP approvals for %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const sessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* Effect.addFinalizer(() => sessions.clear(threadId));
+        yield* setUserTools(["docs"], []);
+        const full = mode === "full-access";
+        const permissions = full
+          ? t3Rules
+          : supervisedRules.map((r) =>
+              r.action === "edit" && mode === "auto-accept-edits" ? { ...r, effect: "allow" } : r,
+            );
+        const runtime = yield* openCode2ReplayRuntime([
+          ...opening,
+          out("session.get", { sessionID: SESSION }),
+          replyData("session.get", sessionInfo()),
+          ...noOpenRequests,
+          ...(full ? [] : [out("agent.list", "<any>"), reply("agent.list", agentList)]),
+          out("session.update", {
+            sessionID: SESSION,
+            permissions: [
+              ...permissions,
+              {
+                action: `${userMcpName("docs")}_*`,
+                resource: "*",
+                effect: full || mode === "auto" ? "allow" : "ask",
+              },
+            ],
+          }),
+          reply("session.update", null),
+        ]);
+        yield* runtime.resumeThread({
+          providerThread: providerThread(yield* DateTime.now),
+          threadId,
+          modelSelection: bigPickle,
+          runtimePolicy: policy(mode),
+        });
+      }),
+  );
+  it.effect("keeps user MCP registrations and grants off external OpenCode servers", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* Effect.addFinalizer(() => sessions.clear(threadId));
+      yield* setUserTools(["docs"], []);
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { external: true },
+      );
+      const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+      yield* runtime.startTurn(turnInput(thread));
+      assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+      yield* runtime.unloadThread!({ providerThread: thread });
+    }),
+  );
+  it.effect("keeps a thread's own MCP servers and skill switches in step with settings", () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      yield* Effect.addFinalizer(() => mcpSessions.clear(threadId));
+      yield* setUserTools(["docs", "docs_wiki"], ["grill-me"]);
+      const prompt = [
+        out("session.prompt", { sessionID: SESSION, id: PROMPT_ID, text: "<any>" }),
+        promptAccepted,
+      ];
+      const succeeded = event("session.execution.succeeded", { sessionID: SESSION });
+      const runtime = yield* openCode2ReplayRuntime(
+        [
+          ...opening,
+          out("session.get", { sessionID: SESSION }),
+          replyData("session.get", sessionInfo()),
+          ...noOpenRequests,
+          userToolRules(["docs", "docs_wiki"], ["grill-me"]),
+          reply("session.update", null),
+          out("mcp.add", {
+            server: "t3-code-thread_opencode2-adapter",
+            "location[directory]": WORK,
+            config: {
+              type: "remote",
+              url: "http://127.0.0.1:3773/mcp",
+              headers: { Authorization: "Bearer thread-credential" },
+              oauth: false,
+            },
+          }),
+          reply("mcp.add", null),
+          ...addUserMcp("docs"),
+          ...addUserMcp("docs_wiki"),
+          out("session.instructions.entry.put", {
+            sessionID: SESSION,
+            key: "t3-code",
+            value: "<any>",
+          }),
+          reply("session.instructions.entry.put", null),
+          ...prompt,
+          succeeded,
+          // Settings drop docs_wiki and OpenCode keeps it: a deny outranks the `docs_*` allow.
+          userToolRules(["docs"], ["grill-me"], ["docs_wiki"]),
+          reply("session.update", null),
+          removeUserMcp("docs_wiki"),
+          reply("mcp.remove", { status: 500, body: { message: "busy" } }),
+          ...addUserMcp("docs"),
+          ...prompt,
+          succeeded,
+          removeUserMcp("docs_wiki"),
+          reply("mcp.remove", null),
+          // Idle Location eviction may have dropped an unchanged server.
+          ...addUserMcp("docs"),
+          ...prompt,
+          succeeded,
+          out("mcp.remove", {
+            server: "t3-code-thread_opencode2-adapter",
+            "location[directory]": WORK,
+          }),
+          reply("mcp.remove", null),
+          // A removal that fails on unload is retried when the session closes.
+          removeUserMcp("docs"),
+          reply("mcp.remove", { status: 500, body: { message: "busy" } }),
+          removeUserMcp("docs"),
+          reply("mcp.remove", null),
+        ],
+        { external: false },
+      );
+      const thread = yield* runtime.resumeThread({
+        providerThread: providerThread(yield* DateTime.now),
+        threadId,
+        modelSelection: bigPickle,
+        runtimePolicy: policy(),
+      });
+      for (const servers of [["docs", "docs_wiki"], ["docs"], ["docs"]]) {
+        yield* setUserTools(servers, ["grill-me"]);
+        const terminal = yield* terminalOf(runtime).pipe(Effect.forkScoped);
+        const started = yield* runtime.startTurn(turnInput(thread)).pipe(Effect.forkScoped);
+        // Before 2.2.6 a turn that adds a server waits for OpenCode to load its tools.
+        yield* TestClock.adjust("250 millis");
+        yield* Fiber.join(started);
+        assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+      }
+      yield* runtime.unloadThread!({ providerThread: thread });
+    }),
+  );
+
   it.effect("registers a long thread id's MCP server under a name OpenCode accepts", () =>
     Effect.gen(function* () {
       // Spelled out, this delegated thread's server name would be 120 characters.
@@ -3974,6 +4190,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
               { action: "*", resource: "*", effect: "allow" },
               { action: "t3-code-*", resource: "*", effect: "deny" },
               { action: `${server}_*`, resource: "*", effect: "allow" },
+              { action: "t3u-*", resource: "*", effect: "deny" },
             ],
           }),
         ),
@@ -5018,6 +5235,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
             { action: "*", resource: "*", effect: "allow" },
             { action: "t3-code-*", resource: "*", effect: "deny" },
             { action: "t3-code-thread_opencode2-adapter_fork_*", resource: "*", effect: "allow" },
+            { action: "t3u-*", resource: "*", effect: "deny" },
           ],
         }),
         reply("session.update", null),

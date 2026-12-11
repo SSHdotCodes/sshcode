@@ -31,6 +31,7 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   ThreadId,
+  type ThreadToolOverrides,
   type ThreadEnvMode,
   type UploadChatAttachment,
 } from "@t3tools/contracts";
@@ -136,6 +137,8 @@ export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
   readonly modelSelection?: ModelSelection;
+  /** Applied after the model succeeds, before the next queued thread command. */
+  readonly fallbackRuntimeMode?: RuntimeMode;
   readonly switchNow?: CommandId;
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
@@ -160,6 +163,10 @@ export interface SetThreadRuntimeModeInput extends ThreadCommandInput {
 
 export interface SetThreadInteractionModeInput extends ThreadCommandInput {
   readonly interactionMode: ProviderInteractionMode;
+}
+
+export interface SetThreadToolOverridesInput extends ThreadCommandInput {
+  readonly toolOverrides: ThreadToolOverrides;
 }
 
 interface StartThreadBootstrap {
@@ -655,6 +662,13 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
         modelSelection: input.modelSelection,
         ...(input.switchNow === undefined ? {} : { switchNow: input.switchNow }),
       });
+      if (input.fallbackRuntimeMode !== undefined) {
+        result = yield* setThreadRuntimeMode({
+          threadId: input.threadId,
+          commandId: CommandId.make(`${commandId}:runtime-mode`),
+          runtimeMode: input.fallbackRuntimeMode,
+        });
+      }
     }
     return result ?? { sequence: 0 };
   },
@@ -682,6 +696,16 @@ export const setThreadInteractionMode = Effect.fn("EnvironmentCommands.setThread
   },
 );
 
+export const setThreadToolOverrides = Effect.fn("EnvironmentCommands.setThreadToolOverrides")(
+  function* (input: SetThreadToolOverridesInput) {
+    return yield* dispatch({
+      type: "thread.tool-overrides.set",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      toolOverrides: input.toolOverrides,
+    });
+  },
+);
 /** A send ready for the wire. The durable phone outbox can save it after uploads and before submission. */
 export const PreparedThreadTurn = Schema.Union([
   OrchestrationV2MessageDispatchCommand,

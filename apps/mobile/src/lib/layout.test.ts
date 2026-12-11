@@ -11,6 +11,7 @@ import {
   SPLIT_LAYOUT_MIN_HEIGHT,
   SPLIT_LAYOUT_MIN_WIDTH,
 } from "./layout";
+import type { NativeLayoutMetrics } from "./reserved-regions";
 
 describe("thread work-log text sizing", () => {
   it.each([11, 16, 22])(
@@ -157,6 +158,79 @@ describe("deriveLayout", () => {
     expect(deriveLayout({ width: 720, height: 1_000 }).listPaneWidth).toBe(280);
     expect(deriveLayout({ width: 1_024, height: 768 }).listPaneWidth).toBe(328);
     expect(deriveLayout({ width: 1_600, height: 1_000 }).listPaneWidth).toBe(380);
+  });
+});
+
+describe("deriveLayout from the iOS window's size class", () => {
+  function window(
+    width: number,
+    height: number,
+    horizontalSizeClass: "compact" | "regular",
+    extra: Partial<NativeLayoutMetrics> = {},
+  ) {
+    const nativeMetrics: NativeLayoutMetrics = {
+      width,
+      height,
+      horizontalSizeClass,
+      verticalBarEdge: "none",
+      safeArea: { top: 0, bottom: 0, left: 0, right: 0 },
+      reservedRegions: [],
+      ...extra,
+    };
+    return deriveLayout({ width, height, nativeMetrics });
+  }
+
+  it.each([
+    // A 27.0 build keeps its window clear of the Duo's side status bar.
+    { name: "unfolded iPhone Duo held like a book", width: 897, height: 669 },
+    { name: "unfolded iPhone Duo turned upright", width: 669, height: 897 },
+    { name: "half of a 13-inch iPad", width: 678, height: 1_024 },
+    { name: "iPad", width: 1_024, height: 1_366 },
+  ])("puts the chat list beside the chat on a regular $name window", ({ width, height }) => {
+    expect(window(width, height, "regular")).toMatchObject({
+      variant: "split",
+      usesSplitView: true,
+    });
+  });
+
+  it("splits the unfolded Duo upright on a 27.1 build, which reports only its hinge", () => {
+    expect(
+      window(669, 951, "regular", {
+        hasHinge: true,
+        safeArea: { top: 54, bottom: 20, left: 0, right: 0 },
+      }),
+    ).toMatchObject({ usesSplitView: true, listPaneWidth: 280 });
+  });
+
+  it.each([
+    { name: "folded iPhone Duo", width: 412, height: 678, sizeClass: "compact" as const },
+    { name: "iPhone 18 Pro Max", width: 440, height: 956, sizeClass: "compact" as const },
+    // UIKit calls a large iPhone in landscape regular; the height keeps it one column.
+    { name: "large iPhone in landscape", width: 956, height: 440, sizeClass: "regular" as const },
+    { name: "iPad slide over", width: 320, height: 1_024, sizeClass: "compact" as const },
+    { name: "narrow regular window", width: 599, height: 1_024, sizeClass: "regular" as const },
+    // Native split columns collapse in a compact window, so the shell follows UIKit.
+    { name: "wide compact window", width: 800, height: 700, sizeClass: "compact" as const },
+  ])("keeps a $name in one column", ({ width, height, sizeClass }) => {
+    expect(window(width, height, sizeClass).usesSplitView).toBe(false);
+  });
+
+  it("counts only the width outside the safe area", () => {
+    const safeArea = { top: 0, bottom: 0, left: 0, right: 54 };
+    expect(window(654, 900, "regular", { safeArea }).usesSplitView).toBe(true);
+    expect(window(653, 900, "regular", { safeArea }).usesSplitView).toBe(false);
+  });
+
+  it("ends the sidebar at a partly folded Duo's fold", () => {
+    const fold = { kind: "division" as const, x: 473, y: 0, width: 6, height: 669 };
+    expect(
+      window(951, 669, "regular", {
+        hasHinge: true,
+        verticalBarEdge: "right",
+        safeArea: { top: 0, bottom: 20, left: 0, right: 54 },
+        reservedRegions: [fold],
+      }),
+    ).toMatchObject({ usesSplitView: true, listPaneWidth: 473, listPaneGap: 6 });
   });
 });
 

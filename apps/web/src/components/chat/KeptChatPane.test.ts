@@ -45,6 +45,22 @@ describe("kept chat pane registry", () => {
     expect(mounted()).toBe(false);
   });
 
+  it("keeps telling a subscription its view still holds about changes while hidden", () => {
+    const { registry, source, derived, pane, seen, subscribe } = fixture();
+    const release = subscribe();
+    registry.get(derived);
+    seen.length = 0;
+
+    pane.setHidden(true);
+    registry.set(source, 2);
+    expect(seen).toEqual([2]);
+
+    release();
+    registry.set(source, 3);
+    expect(seen).toEqual([2]);
+    pane.releaseHeld();
+  });
+
   it("releases at once while shown, and everything held once the pane is dropped", async () => {
     const { pane, subscribe, mounted } = fixture();
     subscribe()();

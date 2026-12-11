@@ -265,6 +265,37 @@ const stores = [
   },
 ];
 
+it.effect("the thread read tool omits private appearance from a decorated chat", () =>
+  Effect.gen(function* () {
+    const { read } = yield* makeHarness(smallItems);
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    yield* store.apply({
+      id: EventId.make("mcp-private-appearance"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        ...projection.thread,
+        appearance: {
+          picture: { kind: "image", assetId: "private-picked", mimeType: "image/png" },
+          background: { effect: "glyphs", color: "#ba2010" },
+        },
+        detectedPicture: {
+          assetId: "private-detected",
+          mimeType: "image/svg+xml",
+          color: "#cc8899",
+        },
+      },
+    });
+    expect((yield* store.getThread(threadId)).appearance?.picture?.kind).toBe("image");
+    const output = yield* read();
+    expect(output.items.length).toBeGreaterThan(0);
+    expect(JSON.stringify(output)).not.toMatch(
+      /private-picked|private-detected|appearance|detectedPicture|#cc8899|glyphs/i,
+    );
+  }).pipe(Effect.provide(layerSqlite)),
+);
+
 it.effect.each(stores)(
   "$name: recovers original items using ids from shortened handoff history",
   ({ layerStore }) =>
@@ -371,6 +402,49 @@ it.effect.each(stores)(
       expect(subagent.items[0]?.text).toBe(
         "Use a softer stop. FULL-RESULT\n\nTask: Inspect the hinge tolerances. FULL-PROMPT",
       );
+    }).pipe(Effect.provide(layerStore)),
+);
+
+it.effect.each(stores)(
+  "$name: reads recent feedback across long replies without agent instructions or skipped pages",
+  ({ layerStore }) =>
+    Effect.gen(function* () {
+      const user = (
+        position: number,
+        text: string,
+        automatic = false,
+      ): OrchestrationV2TurnItem => ({
+        ...(item(position, text) as Extract<
+          OrchestrationV2TurnItem,
+          { type: "assistant_message" }
+        >),
+        type: "user_message",
+        messageId: MessageId.make("message:feedback:" + position),
+        text,
+        attachments: [],
+        inputIntent: "turn_start",
+        createdBy: automatic ? "agent" : "user",
+        creationSource: automatic ? "mcp" : "web",
+      });
+      const history = Array.from({ length: 80 }, (_, i) =>
+        i % 20 === 0
+          ? user(i, "Feedback " + i)
+          : i % 11 === 0
+            ? user(i, "Forwarded task", true)
+            : item(i, "Long tool summary. ".repeat(300)),
+      );
+      const { read } = yield* makeHarness(history);
+      const latest = yield* read({ view: "user", limit: 2 });
+      expect(latest.items.map((row) => row.text)).toEqual(["Feedback 60", "Feedback 40"]);
+      expect(latest.recentRuns).toEqual([]);
+      expect(latest.hasMore).toBe(true);
+      const older = yield* read({ view: "user", beforePosition: latest.prevPosition!, limit: 2 });
+      expect(older.items.map((row) => row.text)).toEqual(["Feedback 20", "Feedback 0"]);
+      expect(older.hasMore).toBe(false);
+      const specific = yield* read({ view: "user", query: "feedback 20" });
+      expect(specific.items.map((row) => row.position)).toEqual([20]);
+      const all = yield* read({ fromEnd: true });
+      expect(JSON.stringify(latest).length).toBeLessThan(JSON.stringify(all).length / 2);
     }).pipe(Effect.provide(layerStore)),
 );
 

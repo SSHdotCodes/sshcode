@@ -232,7 +232,14 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
     const base = makeProjection();
     const projection: OrchestrationV2ThreadProjection = {
       ...base,
-      thread: { ...base.thread, deletedAt: createdAt },
+      thread: {
+        ...base.thread,
+        deletedAt: createdAt,
+        appearance: {
+          picture: { kind: "image", assetId: "private-picture", mimeType: "image/png" },
+        },
+        detectedPicture: { assetId: "detected-logo", mimeType: "image/svg+xml", color: null },
+      },
       providerSessions: ["running", "stopped", "error"].map((status) => ({
         id: ProviderSessionId.make(`session:delete-plan:${status}`),
         driver,
@@ -299,7 +306,10 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
         },
         { type: "terminal.cleanup" },
         { type: "preview.cleanup" },
-        { type: "attachment.cleanup", attachmentIds: ["shared_file"] },
+        {
+          type: "attachment.cleanup",
+          attachmentIds: ["shared_file", "private-picture", "detected-logo"],
+        },
       ],
     );
   }).pipe(Effect.provide(IdAllocator.layer)),

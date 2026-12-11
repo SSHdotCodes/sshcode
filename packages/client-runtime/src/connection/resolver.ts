@@ -55,6 +55,7 @@ import {
   e2ePreparedConnection,
   e2eRoute,
   plaintextChoiceHostPort,
+  sessionModeApplies,
   sessionModeConnection,
   sessionModePin,
   type RelayAddressLookup,
@@ -66,9 +67,8 @@ export class ConnectionResolver extends Context.Service<
   {
     /**
      * `plaintext` asks for the route without session mode: the retry after its encrypted
-     * socket could not be made. It is granted on a first use and by the user's choice
-     * (`sessionModeConnection`), and never loosens a pinned environment or one whose server
-     * key this device remembers.
+     * socket could not be made. It is granted only by the user's choice
+     * (`sessionModeConnection`) and never loosens a pinned environment.
      */
     readonly prepare: (
       entry: ConnectionCatalogEntry,
@@ -77,8 +77,8 @@ export class ConnectionResolver extends Context.Service<
     /**
      * Authorizes a socket without the orchestration protocol gate, for hosts
      * too old to connect normally. Only update RPCs may run over it. That socket is not
-     * encrypted, so on T3 Connect an environment whose server key this device remembers gets
-     * it only by its user's choice; otherwise this fails with `plaintextOffer`.
+     * encrypted, so on T3 Connect it is opened only by a choice its user already made for that
+     * address (`connectWithoutEncryption`); otherwise this fails and names a direct route.
      */
     readonly prepareForUpdate: (entry: ConnectionCatalogEntry) => Effect.Effect<
       {
@@ -308,6 +308,21 @@ export const make = Effect.gen(function* () {
     plaintextChosen = false,
   ) {
     const target: ConnectionTarget = entry.target;
+    if (
+      target._tag === "RelayConnectionTarget" &&
+      Option.isSome(e2e) &&
+      e2e.value.platform.primitives === undefined
+    ) {
+      // T3 Connect has no unencrypted form, and this client cannot run the handshake: a
+      // browser without site storage or outside a secure context. Nothing goes to the relay.
+      return yield* new ConnectionBlockedError({
+        reason: "configuration",
+        detail:
+          e2e.value.platform.client.surface === "mobile"
+            ? `This app can't make encrypted connections, which ${target.label} needs over T3 Connect. Update the app, or use a direct (LAN or Tailscale) connection.`
+            : `This browser can't make encrypted connections, which ${target.label} needs over T3 Connect. Open it in a browser window that keeps site data, or use a direct (LAN or Tailscale) connection.`,
+      });
+    }
     if ((yield* e2eRoute(e2e, entry, relayAddress)).kind === "encrypted") {
       // The updater for outdated hosts speaks plaintext; a pinned environment never gets it.
       return yield* new ConnectionBlockedError({
@@ -432,18 +447,17 @@ export const make = Effect.gen(function* () {
     if (Option.isNone(e2e)) return yield* authorize(entry);
     const pin = yield* sessionModePin(e2e.value, entry.target);
     const authorized = yield* authorize(entry, pin.chosenHostPort !== undefined);
-    if (!pin.remembered) return authorized;
+    if (!sessionModeApplies(e2e.value, entry.target)) return authorized;
     const address = authorized.prepared.httpBaseUrl;
-    // The address the user is offered the choice for (`connectWithoutEncryption`).
-    e2e.value.sessionMode.reached(entry.target.environmentId, address);
+    // Only a choice the user already made for this address opens the updater's plaintext
+    // socket. It is not offered here: no screen asks, and the update has another way.
     if (
       pin.chosenHostPort === undefined ||
       pin.chosenHostPort !== plaintextChoiceHostPort(address)
     ) {
       return yield* new ConnectionBlockedError({
         reason: "unsupported",
-        detail: `${authorized.descriptor.label} connects encrypted over T3 Connect, and its updater can't. Update it on the Mac, or over a direct connection.`,
-        plaintextOffer: true,
+        detail: `${authorized.descriptor.label} connects encrypted over T3 Connect, and its updater can't. Update it on the Mac, or add a direct (LAN or Tailscale) connection and update over that.`,
       });
     }
     return {

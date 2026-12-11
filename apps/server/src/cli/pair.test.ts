@@ -1,9 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - CLI integration exercises Node HTTP and filesystem boundaries.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthStandardClientScopes } from "@t3tools/contracts";
+import { AuthStandardClientScopes, EnvironmentId } from "@t3tools/contracts";
 import * as NetService from "@t3tools/shared/Net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, expect, it } from "@effect/vitest";
@@ -13,6 +14,12 @@ import * as TestConsole from "effect/testing/TestConsole";
 import { Command, CliError } from "effect/cli";
 
 import { cli } from "../binCli.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ControlListener from "../control/ControlListener.ts";
+import * as Devices from "../e2e/E2eDeviceStore.ts";
+import * as Enrollment from "../e2e/E2eEnrollment.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
@@ -196,6 +203,9 @@ describe("sshcode pair", () => {
         assert.isTrue(output.includes("█") || output.includes("▀") || output.includes("▄"));
         // Loopback origins are not reachable from a phone; the output must say so.
         assert.include(output, "only reachable from this machine");
+        // No control socket recorded: no key, and one line says what that means.
+        assert.notInclude(output, "sk=");
+        assert.include(output, "trusts the first answer over T3 Connect");
 
         const token = /#token=([A-Z2-9]+)/.exec(output)?.[1];
         assert.isString(token);
@@ -228,6 +238,76 @@ describe("sshcode pair", () => {
         off: () => undefined,
       }),
     ),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "puts the running server's encryption key in the link, read over its control socket",
+    () =>
+      withDescriptorServer((origin) =>
+        Effect.gen(function* () {
+          // Bug covered: `t3 pair` runs in its own process, so its links carried no `sk` and
+          // a device that paired with one trusted whoever answered its first T3 Connect use.
+          const baseDir = makeTempDir("t3-pair-key-");
+          const statePath = NodePath.join(baseDir, "userdata", "server-runtime.json");
+          yield* Effect.promise(() =>
+            NodeFSP.mkdir(NodePath.dirname(statePath), { recursive: true, mode: 0o700 }),
+          );
+          const store = yield* Devices.E2eDeviceStore;
+          const control = yield* ControlListener.start({
+            runtimeStatePath: statePath,
+            desktop: false,
+            deviceManagement: { store, enrollment: yield* Enrollment.E2eEnrollment },
+          });
+          yield* persistServerRuntimeState({
+            path: statePath,
+            state: yield* makePersistedServerRuntimeState({
+              config: { host: "127.0.0.1", devUrl: undefined },
+              port: Number(new URL(origin).port),
+              controlSocketPath: control.path,
+            }),
+          });
+          const expected = yield* store.withIdentity((identity) =>
+            Buffer.from(identity.publicKey()).toString("base64url"),
+          );
+
+          const output = yield* captureStdout(runCli(["pair", "--base-dir", baseDir]));
+          const url = /Pairing URL: (\S+)/.exec(output)?.[1];
+          assert.isString(url);
+          const fragment = new URLSearchParams(new URL(url!).hash.slice(1));
+          assert.equal(fragment.get("sk"), expected);
+          assert.match(fragment.get("token") ?? "", /^[A-Z2-9]+$/);
+          assert.notInclude(output, "trusts the first answer");
+        }),
+      ).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Enrollment.layer.pipe(
+            Layer.provideMerge(Devices.layer),
+            Layer.provide(ServerSecretStore.layer),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-pair-key-store-" })),
+            Layer.provide(
+              Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                getEnvironmentId: Effect.succeed(EnvironmentId.make("pair-test-environment")),
+                getDescriptor: Effect.die("Unexpected server descriptor request."),
+              }),
+            ),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+        Effect.provideService(HostProcess.Environment, {
+          ...process.env,
+          [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify({
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            childVersion: packageJson.version,
+          }),
+        }),
+        Effect.provideService(ServiceLauncherClient.ServiceLauncherHostProcess, {
+          connected: false,
+          send: () => false,
+          on: () => undefined,
+          off: () => undefined,
+        }),
+      ),
   );
 
   it.effect("mints a pairing grant with only the selected scopes", () =>

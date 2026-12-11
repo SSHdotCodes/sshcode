@@ -1,4 +1,8 @@
+import { ChatSearchHistoryMenu, chatSearchHistoryHeaderItems } from "../home/ChatSearchHistoryMenu";
+import { useChatSearchHistory } from "../home/useChatSearchHistory";
 import { useWithoutBotThreads } from "../bots/state";
+import { useBesideChat } from "./useBesideChat";
+import { BesideChat } from "./BesideChat";
 import { ThreadSearchResultRow } from "./ThreadSearchResultRow";
 import { ThreadSearchMoreButton } from "./thread-search-match";
 import { pendingThreadSearchJumpAtom } from "@t3tools/client-runtime/state/thread-search";
@@ -27,10 +31,18 @@ import type { SearchBarCommands } from "react-native-screens";
 
 import { AppText as Text } from "../../components/AppText";
 import { CompactBrandTitle } from "../../components/CompactBrandTitle";
+import { HomeControlRow } from "../home/HomeControlRow";
+import { HomeControlsFade } from "../home/HomeControlsFade";
+import { homeChatTabShows, useHomeChatTabs } from "../chatTabs/ChatTabs";
+import { useHomeMachine } from "../discord/useHomeMachine";
+import { homeMachineSummaries, visibleHomeMachine } from "../discord/homeMachineModel";
+import { TerminalSessionsPanel } from "../terminalSessions/TerminalSessionsPanel";
+import { CLAUDE_RC_TAB } from "@t3tools/contracts";
 import { SymbolView } from "../../components/AppSymbol";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import { useActiveClock } from "../../lib/useCoarseNow";
 import { useNavigationThreadShells, useProjects } from "../../state/entities";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
@@ -55,8 +67,15 @@ import { useMaterialFabScroll } from "../home/MaterialFabScrollContext";
 import { createSidebarHeaderItems } from "./sidebar-native-header-items";
 import { SidebarNavigationShell } from "./sidebar-navigation-shell";
 import {
+  STATUS_ACCESSORY_CLEARANCE,
+  sidebarStatusAccessoryTop,
+  WorkspaceStatusAccessory,
+  useWorkspaceStatusAccessoryVisible,
+} from "../workspace/WorkspaceStatusAccessory";
+import {
   ThreadListV2PendingRow,
   ThreadListV2Row,
+  ThreadListV2SectionLabel,
   ThreadListV2SnoozedShelfHeader,
 } from "./thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "./thread-provider-instance";
@@ -67,7 +86,9 @@ import {
   getThreadListV2OrderedSection,
   buildThreadListV2ListItems,
   threadListV2ListItemsAreEqual,
+  withThreadListV2SectionLabels,
   type ThreadListV2ListItem,
+  type ThreadListV2SectionListItem,
 } from "./threadListV2";
 
 const SIDEBAR_STICKY_HEADER_HEIGHT = 106;
@@ -78,6 +99,10 @@ interface ThreadNavigationSidebarProps {
   readonly selectedThreadKey: string | null;
   readonly onOpenSettings: () => void;
   readonly onOpenEnvironmentSettings: () => void;
+  readonly onOpenOverview: () => void;
+  readonly onOpenWorkflows: () => void;
+  readonly onOpenUsage: () => void;
+  readonly onOpenStatusSettings: () => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onSearchQueryChange: (query: string) => void;
@@ -123,9 +148,49 @@ function ThreadNavigationSidebarPane(
   const drawerColor = materialTheme["--color-drawer"];
 
   const insets = useSafeAreaInsets();
+  const statusRowVisible = useWorkspaceStatusAccessoryVisible();
   const { fabClearance } = useAndroidControlSizing();
   const threads = useWithoutBotThreads(useNavigationThreadShells());
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
+  // The phone list's saved computer and chat-tab choices narrow this list too. A search spans
+  // every tab of the chosen computer, as on the phone.
+  const [storedMachine, selectMachine] = useHomeMachine();
+  const machines = useMemo(() => homeMachineSummaries(threads), [threads]);
+  const selectedMachine = visibleHomeMachine(storedMachine, machines);
+  const machineThreads = useMemo(
+    () =>
+      selectedMachine === null
+        ? threads
+        : threads.filter((thread) => thread.environmentId === selectedMachine),
+    [threads, selectedMachine],
+  );
+  const connectionPhases = useMemo(
+    () =>
+      new Map(
+        workspaceEnvironments.map((environment) => [
+          environment.environmentId,
+          environment.connectionState,
+        ]),
+      ),
+    [workspaceEnvironments],
+  );
+  const chatTabs = useHomeChatTabs(machineThreads, connectionPhases, selectedMachine);
+  const searching = props.searchQuery.trim().length > 0;
+  const listThreads = useMemo(
+    () =>
+      searching
+        ? machineThreads
+        : machineThreads.filter((thread) =>
+            homeChatTabShows(chatTabs.selected, chatTabs.tabs, thread),
+          ),
+    [chatTabs.selected, chatTabs.tabs, machineThreads, searching],
+  );
+  const terminalOpen = !searching && chatTabs.selected === CLAUDE_RC_TAB;
+  const { beside, openBeside } = useBesideChat(
+    machineThreads,
+    props.nativeChrome && !searching && !terminalOpen ? props.selectedThreadKey : null,
+    props.onSelectThread,
+  );
   const searchInputRef = useRef<TextInputInstance>(null);
   const searchBarRef = useRef<SearchBarCommands>(null);
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
@@ -184,18 +249,13 @@ function ThreadNavigationSidebarPane(
     snoozedShelfExpanded,
     toggleSnoozedShelf,
   } = useThreadListV2ShelfPreferences();
-  // The queued-start and snooze helpers need a clock while the pane stays open.
-  const [nowMinute, setNowMinute] = useState(() => new Date().toISOString().slice(0, 16));
+  // The queued-start and snooze helpers need a clock while the pane is visible and active.
+  const nowMinuteMs = useActiveClock(props.visible, 60_000);
+  const nowMinute = new Date(nowMinuteMs).toISOString().slice(0, 16);
   // Snooze wake times are second-precise; a counter bumped exactly at the
   // next wake boundary re-runs the partition with a fresh clock so a woken
   // thread reappears immediately instead of on the next minute tick.
   const [snoozeWakeTick, bumpSnoozeWakeTick] = useState(0);
-  useEffect(() => {
-    // Refresh immediately because the mount-time value can be hours old.
-    setNowMinute(new Date().toISOString().slice(0, 16));
-    const id = setInterval(() => setNowMinute(new Date().toISOString().slice(0, 16)), 60_000);
-    return () => clearInterval(id);
-  }, []);
   // Capabilities gate the row actions; settlement only decides whether a
   // stale settled pin leaves the pinned block (parity with web).
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
@@ -245,7 +305,7 @@ function ThreadNavigationSidebarPane(
     () =>
       buildThreadListV2Items({
         pendingOrder,
-        threads: threads.filter((thread) => thread.archivedAt === null),
+        threads: listThreads.filter((thread) => thread.archivedAt === null),
         searchQuery: props.searchQuery,
         searchContextOf,
         matches: threadSearchMatchByKey,
@@ -270,7 +330,7 @@ function ThreadNavigationSidebarPane(
       threadSearchMatchByKey,
       settlementEnvironmentIds,
       snoozeEnvironmentIds,
-      threads,
+      listThreads,
     ],
   );
   // Re-partition the moment the earliest snooze expires (clamped to the
@@ -295,12 +355,12 @@ function ThreadNavigationSidebarPane(
     const v2SearchQuery = props.searchQuery.trim().toLocaleLowerCase();
     return buildThreadListV2ListItems({
       layout: threadListV2Layout,
-      pendingTasks:
-        v2SearchQuery.length === 0
-          ? pendingTasks
-          : pendingTasks.filter((pendingTask) =>
-              pendingTask.title.toLocaleLowerCase().includes(v2SearchQuery),
-            ),
+      pendingTasks: pendingTasks.filter(
+        (pendingTask) =>
+          (selectedMachine === null || pendingTask.environmentId === selectedMachine) &&
+          (v2SearchQuery.length === 0 ||
+            pendingTask.title.toLocaleLowerCase().includes(v2SearchQuery)),
+      ),
       settledShelfExpanded,
       snoozedShelfExpanded,
       snoozeLabelNow: `${nowMinute}:00.000Z`,
@@ -312,6 +372,7 @@ function ThreadNavigationSidebarPane(
     nowMinute,
     pendingTasks,
     props.searchQuery,
+    selectedMachine,
     queuedThreadKeys,
     threadMoveAvailability,
     shelfPreferencesLoaded,
@@ -319,7 +380,9 @@ function ThreadNavigationSidebarPane(
     snoozedShelfExpanded,
     threadListV2Layout,
   ]);
-  const searchListItems = useMemo(
+  const searchListItems = useMemo<
+    ReadonlyArray<ThreadListV2ListItem | ThreadListV2SearchListItem | ThreadListV2SectionListItem>
+  >(
     () =>
       props.searchQuery.trim()
         ? mergeMobileThreadSearchResults({
@@ -328,7 +391,7 @@ function ThreadNavigationSidebarPane(
             query: props.searchQuery,
             contextOf: searchContextOf,
           })
-        : listItems,
+        : withThreadListV2SectionLabels(listItems),
     [listItems, searchMatches, props.searchQuery, searchContextOf],
   );
 
@@ -358,16 +421,41 @@ function ThreadNavigationSidebarPane(
       openSwipeableRef.current = null;
     }
   }, []);
+  const { queries, remember, clear } = useChatSearchHistory();
+  const selectSearchResult = useCallback(
+    (thread: Parameters<typeof props.onSelectThread>[0]) => {
+      remember(props.searchQuery);
+      props.onSelectThread(thread);
+    },
+    [remember, props.onSelectThread, props.searchQuery],
+  );
+  // Only a finished search is kept: emptying the field by backspace would save its last letter.
+  const changeSearch = props.onSearchQueryChange;
+  const cancelSearch = () => {
+    remember(props.searchQuery);
+    props.onSearchQueryChange("");
+  };
+  const recallSearch = (query: string) => {
+    remember(query);
+    searchBarRef.current?.setText(query);
+    props.onSearchQueryChange(query);
+  };
+  const clearSearchHistory = () => {
+    searchBarRef.current?.clearText();
+    props.onSearchQueryChange("");
+    clear();
+  };
+
   const handleSelectThread = useCallback(
     (thread: EnvironmentThreadShell) => {
       const match = threadSearchMatchByKey.get(
         threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
       );
       appAtomRegistry.set(pendingThreadSearchJumpAtom, match?.messageId ? match : null);
-      props.onSelectThread(thread);
+      selectSearchResult(thread);
       openSwipeableRef.current?.close();
     },
-    [props.onSelectThread, threadSearchMatchByKey],
+    [selectSearchResult, threadSearchMatchByKey],
   );
   const handleScrollBeginDrag = useCallback(() => {
     openSwipeableRef.current?.close();
@@ -384,10 +472,11 @@ function ThreadNavigationSidebarPane(
   const listExtraData = useMemo(
     () => ({
       selectedThreadKey: props.selectedThreadKey ?? "",
+      openBeside,
       listEnvironments,
       threadSearchMatchByKey,
     }),
-    [props.selectedThreadKey, listEnvironments, threadSearchMatchByKey],
+    [props.selectedThreadKey, openBeside, listEnvironments, threadSearchMatchByKey],
   );
   useThreadJumpShortcuts(searchListItems, handleSelectThread);
   const focusSearch = useCallback(() => {
@@ -409,14 +498,23 @@ function ThreadNavigationSidebarPane(
   }, [props.nativeChrome, props.onRequestVisibility, props.visible]);
   useHardwareKeyboardCommand("focusSearch", focusSearch);
   const renderListItem = useCallback(
-    ({ item }: { readonly item: ThreadListV2ListItem | ThreadListV2SearchListItem }) => {
+    ({
+      item,
+    }: {
+      readonly item:
+        | ThreadListV2ListItem
+        | ThreadListV2SearchListItem
+        | ThreadListV2SectionListItem;
+    }) => {
       switch (item.type) {
+        case "v2-section":
+          return <ThreadListV2SectionLabel label={item.label} pane="sidebar" />;
         case "v2-search-match":
           return (
             <ThreadSearchResultRow
               match={item.match}
               query={props.searchQuery}
-              onSelectThread={props.onSelectThread}
+              onSelectThread={selectSearchResult}
             />
           );
         case "v2-pending":
@@ -430,13 +528,6 @@ function ThreadNavigationSidebarPane(
           );
         case "v2-thread": {
           const thread = item.item.thread;
-          // Intentional difference from Home: the sidebar never passes
-          // `showTrailingDivider` because its rows render no Home-style row
-          // hairline at all — rows carry tonal containers in this pane (the
-          // hairline branch is !sidebarPane-only). The stamp still rides the
-          // shared list items because Home's boundary suppression consumes
-          // it; the sidebar's only cost is the occasional divider-only
-          // equality invalidation, which re-renders identically.
           return (
             <ThreadListV2Row
               onNewThreadOnBranch={props.onNewThreadOnBranch}
@@ -467,6 +558,7 @@ function ThreadNavigationSidebarPane(
               }
               fullSwipeWidth={props.width - 20}
               onSelectThread={handleSelectThread}
+              onOpenBeside={openBeside}
               onDeleteThread={confirmDeleteThread}
               onArchiveThread={archiveThread}
               onRenameThread={renameThread}
@@ -514,7 +606,7 @@ function ThreadNavigationSidebarPane(
       }
     },
     [
-      props.onSelectThread,
+      selectSearchResult,
       archiveThread,
       confirmDeletePendingTask,
       confirmDeleteThread,
@@ -523,6 +615,7 @@ function ThreadNavigationSidebarPane(
       handleSwipeableWillOpen,
       moveThread,
       openPendingTask,
+      openBeside,
       pinReorderEnvironmentIds,
       pinThread,
       pinningEnvironmentIds,
@@ -581,21 +674,36 @@ function ThreadNavigationSidebarPane(
     </View>
   );
 
+  const controlRow = (
+    <View className="-mx-2 pt-1">
+      <HomeControlRow
+        compact
+        machines={machines}
+        selectedMachine={selectedMachine}
+        onSelectMachine={selectMachine}
+        chatTabs={chatTabs}
+        {...(props.onOpenOverview ? { onOpenOverview: props.onOpenOverview } : {})}
+        {...(props.onOpenWorkflows ? { onOpenWorkflows: props.onOpenWorkflows } : {})}
+      />
+    </View>
+  );
+
   if (props.nativeChrome) {
     return (
       <>
         <NativeStackScreenOptions
-          optionsVersion={[nativeHeaderItems, props.width]}
+          optionsVersion={[nativeHeaderItems, queries, props.width, !!beside]}
           options={{
             // Re-applies the shell's static brand slot with the
             // connection-status swap so reconnects surface in the header
             // instead of shifting the list.
             ...getConnectionAwareBrandHeaderOptions({
               headerWidth: props.width,
-              trailingItemCount: nativeHeaderItems.length,
+              trailingItemCount: nativeHeaderItems.length + Number(queries.length > 0),
               onOpenEnvironments: props.onOpenEnvironmentSettings,
               fallbackTitleStyle: { fontSize: 18, fontWeight: "800" },
             }),
+            headerShown: !beside,
             headerSearchBarOptions: {
               ref: searchBarRef,
               autoCapitalize: "none",
@@ -606,54 +714,98 @@ function ThreadNavigationSidebarPane(
               obscureBackground: false,
               placeholder: "Search",
               placement: "stacked",
-              onCancelButtonPress: () => {
-                props.onSearchQueryChange("");
-              },
-              onChangeText: (event) => {
-                props.onSearchQueryChange(event.nativeEvent.text);
+              onCancelButtonPress: cancelSearch,
+              onChangeText: (event) => changeSearch(event.nativeEvent.text),
+              onSearchButtonPress: () => {
+                remember(props.searchQuery);
+                searchBarRef.current?.blur();
               },
             },
-            unstable_headerRightItems: () => nativeHeaderItems,
+            unstable_headerRightItems: () => [
+              ...nativeHeaderItems,
+              ...chatSearchHistoryHeaderItems({
+                queries: queries,
+                onRecall: recallSearch,
+                onClear: clearSearchHistory,
+              }),
+            ],
           }}
         />
         <View className="flex-1">
-          <SwipeableScrollGateProvider enabled={swipeEnabled}>
-            <GestureDetector gesture={sidebarScrollGesture}>
-              <LegendList
-                data={searchListItems}
-                drawDistance={500}
-                estimatedItemSize={64}
-                extraData={listExtraData}
-                getItemType={(item) => item.type}
-                itemsAreEqual={threadListV2ListItemsAreEqual}
-                keyExtractor={(item) => item.key}
-                renderItem={renderListItem}
-                automaticallyAdjustsScrollIndicatorInsets={NATIVE_LIQUID_GLASS_SUPPORTED}
-                contentInsetAdjustmentBehavior={
-                  NATIVE_LIQUID_GLASS_SUPPORTED ? "automatic" : "never"
-                }
-                contentContainerStyle={[
-                  styles.threadListContent,
-                  Platform.OS === "android" ? { paddingHorizontal: 0 } : null,
-                  {
-                    paddingBottom: Math.max(insets.bottom, 16) + 16,
-                    paddingTop: 6,
-                  },
-                ]}
-                keyboardDismissMode="on-drag"
-                keyboardShouldPersistTaps="handled"
-                {...scrollGateHandlers}
-                recycleItems
-                scrollEventThrottle={16}
-                showsVerticalScrollIndicator={false}
-                style={styles.threadList}
-                ListEmptyComponent={threadSearch.pagination ? null : listEmpty}
-                ListFooterComponent={
-                  <ThreadSearchMoreButton pagination={threadSearch.pagination} />
-                }
+          {terminalOpen ? (
+            <View className="flex-1 px-2" style={{ paddingTop: 6 }}>
+              {controlRow}
+              <TerminalSessionsPanel
+                environments={workspaceEnvironments}
+                selectedMachineId={selectedMachine}
+                searchQuery={props.searchQuery}
               />
-            </GestureDetector>
-          </SwipeableScrollGateProvider>
+            </View>
+          ) : (
+            <SwipeableScrollGateProvider enabled={swipeEnabled}>
+              <GestureDetector gesture={sidebarScrollGesture}>
+                <LegendList
+                  data={searchListItems}
+                  drawDistance={500}
+                  estimatedItemSize={64}
+                  extraData={listExtraData}
+                  getItemType={(item) => item.type}
+                  itemsAreEqual={threadListV2ListItemsAreEqual}
+                  keyExtractor={(item) => item.key}
+                  renderItem={renderListItem}
+                  automaticallyAdjustsScrollIndicatorInsets={NATIVE_LIQUID_GLASS_SUPPORTED}
+                  contentInsetAdjustmentBehavior={
+                    NATIVE_LIQUID_GLASS_SUPPORTED ? "automatic" : "never"
+                  }
+                  contentContainerStyle={[
+                    styles.threadListContent,
+                    Platform.OS === "android" ? { paddingHorizontal: 0 } : null,
+                    {
+                      paddingBottom:
+                        Math.max(insets.bottom, 16) +
+                        16 +
+                        (statusRowVisible ? STATUS_ACCESSORY_CLEARANCE : 0),
+                      paddingTop: 6,
+                    },
+                  ]}
+                  // The phone list's control row: computers, chat tabs, Terminal and Overview.
+                  ListHeaderComponent={props.searchQuery.length === 0 ? controlRow : null}
+                  keyboardDismissMode="on-drag"
+                  keyboardShouldPersistTaps="handled"
+                  {...scrollGateHandlers}
+                  recycleItems
+                  scrollEventThrottle={16}
+                  showsVerticalScrollIndicator={false}
+                  style={styles.threadList}
+                  ListEmptyComponent={threadSearch.pagination ? null : listEmpty}
+                  ListFooterComponent={
+                    <ThreadSearchMoreButton pagination={threadSearch.pagination} />
+                  }
+                />
+              </GestureDetector>
+            </SwipeableScrollGateProvider>
+          )}
+          {/* No tab bar in the wide layout: the usage rings live at the sidebar's foot, over the
+              fade the phone list keeps under its floating controls, so rows never show through. */}
+          {props.visible && statusRowVisible ? (
+            <HomeControlsFade clearance={sidebarStatusAccessoryTop(insets.bottom)} />
+          ) : null}
+          <WorkspaceStatusAccessory
+            hidden={!props.visible}
+            placement="sidebar"
+            onOpenUsage={props.onOpenUsage}
+            onOpenStatusSettings={props.onOpenStatusSettings}
+          />
+          {beside ? (
+            <BesideChat
+              key={scopedThreadKey(beside.thread.environmentId, beside.thread.id)}
+              {...beside}
+              top={insets.top}
+              bottom={insets.bottom}
+              left={insets.left}
+              right={0}
+            />
+          ) : null}
         </View>
       </>
     );
@@ -773,7 +925,8 @@ function ThreadNavigationSidebarPane(
               autoCapitalize="none"
               autoCorrect={false}
               clearButtonMode="while-editing"
-              onChangeText={props.onSearchQueryChange}
+              onChangeText={changeSearch}
+              onSubmitEditing={(event) => remember(event.nativeEvent.text)}
               placeholder="Search"
               placeholderTextColorClassName="accent-placeholder"
               selectionColorClassName={undefined}
@@ -782,6 +935,11 @@ function ThreadNavigationSidebarPane(
               returnKeyType="search"
               className="h-[34px] flex-1 px-0 py-0 font-sans text-base text-drawer-foreground"
               value={props.searchQuery}
+            />
+            <ChatSearchHistoryMenu
+              queries={queries}
+              onRecall={recallSearch}
+              onClear={clearSearchHistory}
             />
           </View>
         </View>

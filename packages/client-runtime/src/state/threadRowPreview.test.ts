@@ -1,3 +1,5 @@
+import { ThreadId, RuntimeRequestId } from "@t3tools/contracts";
+import { pendingQuestionLine } from "./threadRowPreview.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { threadRowPreview } from "./threadRowPreview.ts";
@@ -37,5 +39,32 @@ describe("threadRowPreview", () => {
   it("shows nothing when there is nothing to say", () => {
     expect(threadRowPreview({ stepText: null, replyPreview: undefined })).toBeNull();
     expect(threadRowPreview({ stepText: " ", replyPreview: null })).toBeNull();
+  });
+});
+
+describe("pendingQuestionLine", () => {
+  const threadId = ThreadId.make("work");
+  const requestId = RuntimeRequestId.make("r1");
+  const row = {
+    kind: "question",
+    threadId,
+    requestId,
+    questions: [
+      {
+        id: "pick",
+        header: "Submission",
+        question: "**Choose** a\n [submission](https://example.com)?",
+        options: [],
+      },
+    ],
+  };
+  it("puts the first decision on a single legible line", () => {
+    expect(pendingQuestionLine([row], threadId, requestId)).toBe("Choose a submission?");
+  });
+  it("cannot leak a stale or unrelated prompt into the list", () => {
+    expect(pendingQuestionLine([row], ThreadId.make("other"), requestId)).toBeNull();
+    expect(pendingQuestionLine([row], threadId, RuntimeRequestId.make("r2"))).toBeNull();
+    expect(pendingQuestionLine([{ ...row, kind: "secret" }], threadId, requestId)).toBeNull();
+    expect(pendingQuestionLine([row], threadId, undefined)).toBeNull();
   });
 });

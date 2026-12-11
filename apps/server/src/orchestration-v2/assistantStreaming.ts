@@ -88,10 +88,27 @@ export function splitBufferedAssistantText(text: string): { ready: string; rest:
   return { ready: text.slice(0, boundary), rest: text.slice(boundary) };
 }
 
-/** Buffer assistant messages and reasoning alike, keeping unfinished markdown out of the read model. */
+/**
+ * Buffer assistant messages and reasoning alike, keeping unfinished markdown out of the read model.
+ *
+ * `releaseBefore` hands back the text still held when another kind of item first appears,
+ * such as a tool call. Some providers keep a message open across its tool calls, so a
+ * one-paragraph "Let me check X." would otherwise be stored, and take its place in the
+ * chat, only when the next message starts: after the tool calls it introduced.
+ */
+// Slice equality uses V8's fast string comparison instead of startsWith's code-unit loop on growing snapshots.
+function extendsPrefix(text: string, prefix: string): boolean {
+  if (prefix.length === 0) return true;
+  if (text.length < prefix.length) return false;
+  return text.length === prefix.length ? text === prefix : text.slice(0, prefix.length) === prefix;
+}
+
 export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
-  const delivered = new Map<string, { text: string; at: number }>();
-  return (
+  const delivered = new Map<string, { text: string; at: number; released?: boolean }>();
+  // The latest event of each message whose full text has not been delivered yet.
+  const held = new Map<string, ProviderAdapter.ProviderAdapterV2Event>();
+  const seenOtherItems = new Set<string>();
+  const filter = (
     event: ProviderAdapter.ProviderAdapterV2Event,
     now: number,
   ): ProviderAdapter.ProviderAdapterV2Event | null => {
@@ -112,14 +129,19 @@ export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
     const key = `${event.type}:${message.id}`;
     if (!message.streaming) {
       delivered.delete(key);
+      held.delete(key);
       return event;
     }
     if (mode === "turn") return null;
+    held.set(key, event);
     const previous = delivered.get(key);
     if (previous && now - previous.at < 400) return null;
     const { ready } = splitBufferedAssistantText(message.text);
+    // Text released ahead of a tool call may run past the last boundary; never step back.
     if (!ready || ready === previous?.text) return null;
+    if (previous?.released && extendsPrefix(previous.text, ready)) return null;
     delivered.set(key, { text: ready, at: now });
+    if (ready === message.text) held.delete(key);
     if (event.type === "message.updated")
       return { ...event, message: { ...event.message, text: ready } };
     if (
@@ -129,4 +151,33 @@ export function makeAssistantStreamingFilter(mode: ResponseStreamingMode) {
       return { ...event, turnItem: { ...event.turnItem, text: ready } };
     return event;
   };
+  const releaseBefore = (
+    event: ProviderAdapter.ProviderAdapterV2Event,
+    now: number,
+  ): ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event> => {
+    if (
+      event.type !== "turn_item.updated" ||
+      event.turnItem.type === "assistant_message" ||
+      event.turnItem.type === "reasoning" ||
+      seenOtherItems.has(event.turnItem.id)
+    )
+      return [];
+    // Only an item's first appearance is a boundary; its later progress is not.
+    seenOtherItems.add(event.turnItem.id);
+    const released = [...held];
+    held.clear();
+    return released.map(([key, heldEvent]) => {
+      const text =
+        heldEvent.type === "message.updated"
+          ? heldEvent.message.text
+          : heldEvent.type === "turn_item.updated" &&
+              (heldEvent.turnItem.type === "assistant_message" ||
+                heldEvent.turnItem.type === "reasoning")
+            ? heldEvent.turnItem.text
+            : "";
+      delivered.set(key, { text, at: now, released: true });
+      return heldEvent;
+    });
+  };
+  return Object.assign(filter, { releaseBefore });
 }

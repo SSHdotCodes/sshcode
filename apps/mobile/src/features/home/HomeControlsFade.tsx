@@ -3,7 +3,7 @@ import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 // oxlint-disable-next-line t3code/no-mobile-uniwind-theme-escape-hatches -- SVG extracts Stop children; wrapping them loses their theme color.
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 
-/** Soften the transcript-list edge above UIKit's floating bottom controls. */
+/** Soften a list's edge above floating bottom controls (UIKit's, or the sidebar's usage row). */
 export function HomeControlsFade({ clearance }: { readonly clearance: number }) {
   const color = String(useUniwindTheme()["--color-screen"]);
   return (

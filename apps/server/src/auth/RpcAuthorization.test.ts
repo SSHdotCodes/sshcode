@@ -36,6 +36,18 @@ import {
 import * as RpcAuthorization from "./RpcAuthorization.ts";
 
 describe("RPC authorization scopes", () => {
+  it("requires settings write to create a chat with a server or skill enabled", () => {
+    for (const group of ["skills", "mcpServers"]) {
+      const scopes = (on: boolean) =>
+        RpcAuthorization.requiredScopesForRpcCall(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+          type: "thread.create",
+          toolOverrides: { [group]: { docs: on } },
+        });
+      expect(scopes(true)).toEqual(["orchestration:operate", "settings:write"]);
+      expect(scopes(false)).toEqual(["orchestration:operate"]);
+    }
+  });
+
   it("checks the filesystem-write grant on both clients and server for Link mutations", () => {
     for (const required of [clientRpcRequiredScopes, RpcAuthorization.requiredScopesForRpcCall]) {
       for (const action of ["create-invite", "paste-invite", "approve", "set-policy"]) {
@@ -220,6 +232,8 @@ describe("RPC authorization scopes", () => {
   });
 
   it("allows note reads while protecting mutations with the operate grant", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.draftsSubscribe)).toBe(AuthSettingsWriteScope);
+    expect(requiredScopeForRpcMethod(WS_METHODS.draftsWrite)).toBe(AuthSettingsWriteScope);
     expect(requiredScopeForRpcMethod(WS_METHODS.notesSubscribe)).toBe(AuthOrchestrationReadScope);
     expect(requiredScopeForRpcMethod(WS_METHODS.notesMutate)).toBe(AuthOrchestrationOperateScope);
   });
@@ -335,6 +349,13 @@ describe("RPC authorization scopes", () => {
     expect(requiredScopeForRpcMethod(WS_METHODS.serverLogoutAcpRegistry)).toBe(
       AuthProvidersManageScope,
     );
+  });
+
+  it("restricts agent config imports to provider managers and allows tool choices to be read", () => {
+    expect(requiredScopeForRpcMethod(WS_METHODS.toolsAgentMcpServers)).toBe(
+      AuthProvidersManageScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.toolsList)).toBe(AuthOrchestrationReadScope);
   });
 
   it("reads the reviewer menu under the same scope as the pull request it belongs to", () => {
@@ -863,3 +884,14 @@ it.effect("withholds outside-agent codes and commands from every incomplete gran
     expect(calls).toBe(2);
   }).pipe(Effect.scoped),
 );
+
+it("requires an owner operate grant to mint a private picture URL", () => {
+  const id = "picture~" + "a".repeat(64) + "~12345678-1234-1234-1234-123456789abc";
+  for (const attachmentId of [id, "./" + id]) {
+    expect(
+      RpcAuthorization.requiredScopesForRpcCall(WS_METHODS.assetsCreateUrl, {
+        resource: { _tag: "attachment", attachmentId },
+      }),
+    ).toContain(AuthOrchestrationOperateScope);
+  }
+});

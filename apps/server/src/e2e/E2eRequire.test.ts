@@ -657,6 +657,56 @@ const tearStaticKey = (baseDir: string) =>
     yield* fs.writeFile(`${paths.secretsDir}/e2e-static-x25519.bin`, new Uint8Array(7));
   });
 
+it.layer(NodeServices.layer)("the server key in pairing links", (it) => {
+  it.effect(
+    "a pairing credential carries the key the encrypted socket answers with, for the link's `sk`",
+    () =>
+      Effect.gen(function* () {
+        // What first contact rests on: a device that scans the Mac's code checks T3 Connect's
+        // first encrypted connection against this key, so it must be the socket's own.
+        const dir = yield* tempDir;
+        yield* onServer(
+          dir,
+          {},
+          Effect.gen(function* () {
+            const store = yield* Devices.E2eDeviceStore;
+            const socketKey = yield* store.withIdentity((identity) =>
+              Buffer.from(identity.publicKey()).toString("base64url"),
+            );
+            const auth = yield* EnvironmentAuth.EnvironmentAuth;
+            const issued = yield* auth.issuePairingCredential({});
+            const startup = yield* auth.issueStartupPairingCredential();
+            expect(issued.e2eServerKey).toBe(socketKey);
+            expect(startup.e2eServerKey).toBe(socketKey);
+            expect(socketKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+            // The startup link printed for `sshcode serve` and the desktop app carries it too.
+            const startupUrl = new URL(yield* auth.issueStartupPairingUrl("http://127.0.0.1:3773"));
+            expect(new URLSearchParams(startupUrl.hash.slice(1)).get("sk")).toBe(socketKey);
+          }),
+        );
+      }),
+  );
+
+  it.effect("a locked key store issues the credential without a key, as before", () =>
+    Effect.gen(function* () {
+      // A key this server cannot answer with would stop every device that paired with it.
+      const dir = yield* tempDir;
+      yield* onServer(dir, { settings: {} }, Effect.void);
+      yield* tearStaticKey(dir);
+      yield* onServer(
+        dir,
+        { settings: {} },
+        Effect.gen(function* () {
+          expect(yield* (yield* Devices.E2eDeviceStore).state).toMatchObject({ status: "locked" });
+          const issued = yield* (yield* EnvironmentAuth.EnvironmentAuth).issuePairingCredential({});
+          expect(issued.credential).toBeTruthy();
+          expect(issued).not.toHaveProperty("e2eServerKey");
+        }),
+      );
+    }),
+  );
+});
+
 it.layer(NodeServices.layer)("E2E require mode and damaged keys", (it) => {
   it.effect("a torn key file locks nobody out of a server that never had require mode on", () =>
     // Bug covered (security review F3): with the socket served by default, a torn write of the

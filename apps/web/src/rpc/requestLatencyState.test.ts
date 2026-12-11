@@ -59,7 +59,7 @@ describe("requestLatencyState", () => {
     expect(getSlowRpcAckRequests()).toEqual([]);
   });
 
-  it.each(Object.values(WS_METHODS).filter((method) => method.startsWith("pullRequests.")))(
+  it.each([WS_METHODS.pullRequestsList, WS_METHODS.pullRequestsDetail])(
     "ignores pull request workspace request %s",
     (method) => {
       trackRpcRequestSent("1", method);

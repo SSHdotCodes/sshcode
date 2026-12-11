@@ -349,3 +349,9 @@ function parseAttachmentIdFromRelativePath(relativePath: string): string | null 
   const id = normalized.slice(0, extensionIndex).replace(/\.original$/, "");
   return id.length > 0 && !id.includes(".") ? id : null;
 }
+
+/** Private immutable picture revisions can't be claimed as provider message attachments. */
+export function isThreadPictureAssetId(id: string): boolean {
+  const normalized = normalizeAttachmentRelativePath(id);
+  return normalized !== null && /^picture~[0-9a-f]{64}~[0-9a-f-]{36}$/i.test(normalized);
+}

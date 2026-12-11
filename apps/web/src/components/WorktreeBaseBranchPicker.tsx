@@ -36,11 +36,14 @@ export function WorktreeBaseBranchPicker({
   const deferredQuery = useDeferredValue(query.trim());
   const branches = usePaginatedBranches({
     environmentId,
-    cwd,
+    cwd: open ? cwd : null,
     query: sanitizeNewRefName(deferredQuery),
   });
+  const listedSelectedRef = value
+    ? branches.refs.find((branch) => branch.name === value)
+    : undefined;
   const selectedRefQuery = useEnvironmentQuery(
-    cwd && value
+    cwd && value && startFromOrigin && listedSelectedRef === undefined
       ? vcsEnvironment.listRefs({
           environmentId,
           input: { cwd, query: value, limit: 10 },
@@ -48,8 +51,7 @@ export function WorktreeBaseBranchPicker({
       : null,
   );
   const selectedRef =
-    branches.refs.find((branch) => branch.name === value) ??
-    selectedRefQuery.data?.refs.find((branch) => branch.name === value);
+    listedSelectedRef ?? selectedRefQuery.data?.refs.find((branch) => branch.name === value);
   const label = resolveBranchTriggerLabel({
     activeWorktreePath: null,
     effectiveEnvMode: "worktree",

@@ -27,6 +27,31 @@ describe("settings pairing URL helpers", () => {
   });
 });
 
+describe("pairing URLs carry the server key", () => {
+  // A throwaway 32-byte value, not a real server key.
+  const serverKey = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+
+  it("in direct, hosted and current-origin links", () => {
+    vi.stubEnv("VITE_HOSTED_APP_URL", "https://preview.t3.codes");
+
+    const direct = new URL(
+      resolveDesktopPairingUrl("http://192.168.1.44:3773", "PAIRCODE", serverKey),
+    );
+    const hosted = new URL(
+      resolveHostedPairingUrl("https://host.example.ts.net", "PAIRCODE", serverKey) ?? "",
+    );
+    const current = new URL(
+      resolveCurrentOriginPairingUrl("PAIRCODE", serverKey, "https://host.example.ts.net/") ?? "",
+    );
+    for (const url of [direct, hosted, current]) {
+      const fragment = new URLSearchParams(url.hash.slice(1));
+      expect(fragment.get("token")).toBe("PAIRCODE");
+      expect(fragment.get("sk")).toBe(serverKey);
+      expect(url.search).not.toContain(serverKey);
+    }
+  });
+});
+
 describe("resolveCurrentOriginPairingUrl", () => {
   it.each([
     ["t3code-dev://app/settings/connections", null],
@@ -36,6 +61,6 @@ describe("resolveCurrentOriginPairingUrl", () => {
     ["https://host.example.ts.net/settings", "https://host.example.ts.net/pair#token=abc"],
     ["http://192.168.1.20:3773/", "http://192.168.1.20:3773/pair#token=abc"],
   ])("from %s", (href, expected) => {
-    expect(resolveCurrentOriginPairingUrl("abc", href)).toBe(expected);
+    expect(resolveCurrentOriginPairingUrl("abc", undefined, href)).toBe(expected);
   });
 });

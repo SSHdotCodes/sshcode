@@ -1,12 +1,18 @@
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { formatThreadLink } from "@t3tools/shared/threadLinks";
 import {
-  isProviderAvailable,
+  isProviderReadyForWork,
+  readyProviderModelSelection,
+} from "@t3tools/shared/serverSettings";
+import { pickAccountForNewSession } from "@t3tools/shared/accountBalance";
+import {
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   isOverviewThreadId,
   OVERVIEW_THREAD_ID_PREFIX,
   ProviderInstanceId,
   ThreadId,
-  type MessageId,
+  MessageId,
+  type RunId,
   type ModelSelection,
   type ServerProvider,
   type OrchestrationV2ThreadProjection,
@@ -15,46 +21,97 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import type { OverviewOfferedAction } from "./overviewActions.ts";
 import { failureWords } from "./needsYou.ts";
 import { formatProviderResetTime, providerHealthNotice } from "./providerHealth.ts";
 
-/** Overview has no model picker: it always runs on this fast, low-usage model. */
 export const OVERVIEW_MODEL_SELECTION: ModelSelection = {
   instanceId: ProviderInstanceId.make("claudeAgent"),
   model: "claude-haiku-5-5",
   options: [{ id: "effort", value: "high" }],
 };
 
-/**
- * The model the ask box runs on. Overview's read-only tools and prompt exist
- * only in the Claude adapter, so it falls back to another signed-in Claude
- * account, never to another provider that could change things. `null` while
- * the machine's providers are unknown.
- */
+export function overviewModelCandidates(
+  providers: ReadonlyArray<ServerProvider>,
+  now: number,
+  purpose: "question" | "briefing",
+  balanceAccounts = false,
+): ReadonlyArray<ModelSelection> {
+  const usable = (provider: ServerProvider, model: string) => {
+    if (!isProviderReadyForWork(provider)) return false;
+    const notice = providerHealthNotice(provider, now, model);
+    return !notice?.outOfCredit && notice?.kind !== "usage_limit";
+  };
+  const pick = (driver: string, model: string) => {
+    const ready = providers.filter(
+      (provider) =>
+        provider.driver === driver &&
+        usable(provider, model) &&
+        (provider.models.length === 0 ||
+          provider.models.some(
+            (entry) =>
+              entry.slug === model && !entry.isLegacy && entry.unavailableReason === undefined,
+          )),
+    );
+    if (ready.length === 0) return [];
+    const first = ready.find((provider) => provider.instanceId === driver) ?? ready[0]!;
+    const selection = {
+      ...OVERVIEW_MODEL_SELECTION,
+      instanceId: first.instanceId,
+      model,
+      ...(purpose === "briefing" || driver !== "claudeAgent"
+        ? { options: [{ id: "effort", value: "medium" }] }
+        : {}),
+    };
+    const balanced = balanceAccounts
+      ? pickAccountForNewSession(ready, selection, { now, preferAsked: false })
+      : null;
+    return [
+      {
+        ...selection,
+        instanceId: ProviderInstanceId.make(balanced?.instanceId ?? first.instanceId),
+      },
+    ];
+  };
+  const candidates = [
+    ...pick("claudeAgent", OVERVIEW_MODEL_SELECTION.model),
+    ...pick("antigravity", "gemini-4-neon"),
+  ];
+  // Only these two adapters implement the background briefing operation.
+  if (purpose === "briefing" || candidates.length > 0) return candidates;
+  const fallback = readyProviderModelSelection(
+    providers.filter((provider) =>
+      usable(provider, DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[provider.driver] ?? ""),
+    ),
+    { byDriver: DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER },
+  );
+  return fallback === null ? [] : [fallback];
+}
+
+/** No selection until the environment has reported its providers. */
 export function overviewAskModel(
   providers: ReadonlyArray<ServerProvider> | null,
   now: number,
-): { readonly selection: ModelSelection } | { readonly unavailable: string } | null {
+  balanceAccounts = false,
+):
+  | { readonly selection: ModelSelection; readonly fallback?: ModelSelection }
+  | { readonly unavailable: string }
+  | null {
   if (providers === null) return null;
+  const [selection, fallback] = overviewModelCandidates(
+    providers,
+    now,
+    "question",
+    balanceAccounts,
+  );
+  if (selection) return { selection, ...(fallback === undefined ? {} : { fallback }) };
   const signedIn = providers.filter(
-    (provider) =>
-      provider.driver === "claudeAgent" &&
-      provider.enabled &&
-      provider.installed &&
-      isProviderAvailable(provider) &&
-      provider.status !== "error" &&
-      provider.status !== "disabled" &&
-      provider.auth.status !== "unauthenticated",
+    (provider) => provider.driver === "claudeAgent" && isProviderReadyForWork(provider),
   );
   const quota = (provider: ServerProvider) => {
     const notice = providerHealthNotice(provider, now, OVERVIEW_MODEL_SELECTION.model);
     return notice?.outOfCredit || notice?.kind === "usage_limit" ? notice : null;
   };
-  const usable = signedIn.filter((provider) => quota(provider) === null);
-  const chosen =
-    usable.find((provider) => provider.instanceId === OVERVIEW_MODEL_SELECTION.instanceId) ??
-    usable[0];
-  if (chosen) return { selection: { ...OVERVIEW_MODEL_SELECTION, instanceId: chosen.instanceId } };
   const limitedProvider = signedIn.find((provider) => quota(provider) !== null);
   const limited = limitedProvider ? quota(limitedProvider) : null;
   if (limited?.outOfCredit) return { unavailable: "Asking is paused: Claude is out of credit." };
@@ -66,7 +123,7 @@ export function overviewAskModel(
         : "Asking is paused: Claude is at its usage limit.",
     };
   }
-  return { unavailable: "Asking needs Claude signed in on this machine." };
+  return { unavailable: "Asking needs a signed-in agent on this machine." };
 }
 
 /**
@@ -90,13 +147,6 @@ export function overviewFailure(
 
 /** Each device keeps its own on/off switch for Overview; it starts on. */
 export const OVERVIEW_ENABLED_STORAGE_KEY = "t3code:overview-enabled";
-
-/** Questions to start from when the conversation is empty. */
-export const OVERVIEW_SUGGESTIONS = [
-  "What's going on?",
-  "Does anything need me?",
-  "What finished recently?",
-] as const;
 
 export function makeOverviewThreadId(uuid: string): ThreadId {
   return ThreadId.make(`${OVERVIEW_THREAD_ID_PREFIX}${uuid}`);
@@ -127,11 +177,31 @@ export function currentOverviewThread(
   return current;
 }
 
+const BRIEFING_START = "Brief me on what changed since ";
+const BRIEFING_END =
+  ". In 2–4 short lines: what finished and what came of it, what needs me, what looks stuck, and what is still running with any expected finish time the chats give. Link each chat. Plain words.";
+
+export function overviewBriefingPrompt(since: string): string {
+  return `${BRIEFING_START}${since}${BRIEFING_END}`;
+}
+
+export function isOverviewBriefingPrompt(text: string): boolean {
+  return text.startsWith(BRIEFING_START) && text.endsWith(BRIEFING_END);
+}
+
+export const OVERVIEW_LAST_LOOKED_STORAGE_KEY = "t3code:overview-last-looked";
+
+const OVERVIEW_RETRY_PREFIX = "overview-retry:";
+
+export const overviewRetryMessageId = (messageId: MessageId): MessageId =>
+  MessageId.make(`${OVERVIEW_RETRY_PREFIX}${messageId}`);
+
 export interface OverviewEntry {
   readonly id: MessageId;
   readonly role: "user" | "assistant";
   readonly text: string;
   readonly streaming: boolean;
+  readonly actions?: ReadonlyArray<OverviewOfferedAction>;
 }
 
 /**
@@ -139,38 +209,131 @@ export interface OverviewEntry {
  * aside it writes before reading a chat is replaced by the reply that follows.
  */
 export function overviewEntries(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "messages"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
 ): ReadonlyArray<OverviewEntry> {
-  const entries: Array<OverviewEntry & { readonly runId: string | null }> = [];
+  return overviewConversation(projection).entries;
+}
+
+export function overviewConversation(
+  projection: Pick<OrchestrationV2ThreadProjection, "messages"> &
+    Partial<Pick<OrchestrationV2ThreadProjection, "turnItems" | "runs">>,
+) {
+  const offers = new Map<RunId, OverviewOfferedAction[]>();
+  for (const item of projection.turnItems ?? []) {
+    if (
+      item.type !== "dynamic_tool" ||
+      item.status !== "completed" ||
+      item.runId === null ||
+      item.overviewAction === undefined
+    )
+      continue;
+    const offer = { ...item.overviewAction, id: item.id };
+    const existing = offers.get(item.runId);
+    if (existing) existing.push(offer);
+    else offers.set(item.runId, [offer]);
+  }
+  const entries: Array<OverviewEntry & { readonly runId: RunId | null }> = [];
+  let briefing: (OverviewEntry & { readonly at: number }) | null = null;
+  let latestBriefingPromptId: MessageId | null = null;
+  const briefingRuns = new Map<RunId, MessageId>();
+  const hiddenPrompts = new Set<MessageId>();
+  const hiddenRuns = new Set<RunId>();
+  const questionRetries = new Set(
+    projection.messages.flatMap((message) =>
+      message.role === "user" && message.id.startsWith(OVERVIEW_RETRY_PREFIX)
+        ? [message.id.slice(OVERVIEW_RETRY_PREFIX.length)]
+        : [],
+    ),
+  );
+  const retriedRuns = new Set(
+    projection.messages.flatMap((message) =>
+      message.role === "user" && message.runId !== null && questionRetries.has(message.id)
+        ? [message.runId]
+        : [],
+    ),
+  );
   for (const message of projection.messages) {
-    if (message.role === "system" || message.text.trim().length === 0) continue;
+    const text = message.text.trim();
+    if (message.role !== "assistant" && message.role !== "user") continue;
+    if (
+      message.role === "user" &&
+      (message.createdBy !== "user" ||
+        message.creationSource === "server" ||
+        message.creationSource === "provider")
+    ) {
+      hiddenPrompts.add(message.id);
+      if (message.runId !== null) hiddenRuns.add(message.runId);
+      continue;
+    }
+    if (message.role === "user" && isOverviewBriefingPrompt(text)) {
+      if (message.runId !== null) briefingRuns.set(message.runId, message.id);
+      latestBriefingPromptId = message.id;
+      briefing = null;
+      continue;
+    }
+    if (
+      message.role === "user" &&
+      message.id.startsWith(OVERVIEW_RETRY_PREFIX) &&
+      projection.messages.some(
+        (entry) => entry.id === message.id.slice(OVERVIEW_RETRY_PREFIX.length),
+      )
+    )
+      continue;
+    if (message.role === "assistant" && message.runId !== null && retriedRuns.has(message.runId))
+      continue;
+    if (message.runId !== null && hiddenRuns.has(message.runId)) continue;
+    if (text.length === 0) continue;
+    const actions =
+      message.role === "assistant" && message.runId !== null
+        ? offers.get(message.runId)
+        : undefined;
     const entry = {
+      ...(actions === undefined ? {} : { actions }),
       id: message.id,
       role: message.role,
-      text: overviewMessageText(message.text.trim(), message.context),
+      text: overviewMessageText(text, message.context),
       streaming: message.streaming,
-      runId: message.runId,
     };
+    if (entry.role === "assistant" && message.runId !== null && briefingRuns.has(message.runId)) {
+      if (briefingRuns.get(message.runId) === latestBriefingPromptId) {
+        briefing = { ...entry, at: DateTime.toEpochMillis(message.updatedAt) };
+      }
+      continue;
+    }
     const previous = entries.at(-1);
+    const withRun = { ...entry, runId: message.runId };
     if (
       entry.role === "assistant" &&
       previous?.role === "assistant" &&
-      previous.runId === entry.runId
+      previous.runId === message.runId
     ) {
-      entries[entries.length - 1] = entry;
+      entries[entries.length - 1] = withRun;
     } else {
-      entries.push(entry);
+      entries.push(withRun);
     }
   }
-  return entries.map(({ runId: _runId, ...entry }) => entry);
+  const runs = projection.runs?.filter((run) => !hiddenPrompts.has(run.userMessageId)) ?? [];
+  const latestRun = runs.findLast(
+    (run) => run.status !== "rolled_back" && !(run.status === "queued" && run.queueHeld),
+  );
+  const briefingRun = runs.findLast((run) => run.userMessageId === latestBriefingPromptId);
+  return {
+    entries: entries.map(({ runId: _runId, ...entry }) => entry),
+    briefing,
+    latestBriefingPromptId,
+    working: runs.some(isOverviewRunWorking),
+    briefingWorking: briefingRun !== undefined && isOverviewRunWorking(briefingRun),
+    briefingFailed: briefingRun?.status === "failed",
+    questionFailed:
+      latestRun?.status === "failed" && latestRun.userMessageId !== latestBriefingPromptId,
+  };
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
-export function overviewIsWorking(
-  projection: Pick<OrchestrationV2ThreadProjection, "runs">,
-): boolean {
-  return projection.runs.some((run) => ACTIVE_RUN_STATUSES.has(run.status));
+function isOverviewRunWorking(run: OrchestrationV2ThreadProjection["runs"][number]): boolean {
+  return ACTIVE_RUN_STATUSES.has(run.status) && !(run.status === "queued" && run.queueHeld);
 }
 
 /** Overview feeds use ordinary thread links; the stored prompt retains its structured context. */

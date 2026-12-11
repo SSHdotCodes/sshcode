@@ -210,6 +210,7 @@ export function CommandPalette(props: {
               key,
               {
                 about: isThreadSearchMatchAbout(match),
+                literal: match.literal,
                 matchStrength: match.matchStrength,
                 activityAt: match.activityAt ?? match.messageCreatedAt,
               },

@@ -1251,9 +1251,18 @@ const flag = (name) => args[args.indexOf(name) + 1];
 // --exit-after-answer exits right after the first answer.
 const answerOnce = args.includes("--answer-once");
 const exitAfterAnswer = args.includes("--exit-after-answer");
+const truncateOnce = args.includes("--truncate-once");
+let truncated = false;
 let answered = false;
 const server = http.createServer((_request, response) => {
+  if (truncateOnce && !truncated) {
+    truncated = true;
+    response.writeHead(200);
+    response.write("partial", () => response.socket?.destroy());
+    return;
+  }
   if (answerOnce && answered) return;
+  if (truncateOnce) fs.writeFileSync(path.join(flag("--base-dir"), "ready-response"), "ok");
   answered = true;
   response.end("ok", () => {
     if (exitAfterAnswer) process.exit(0);
@@ -1394,6 +1403,16 @@ server.listen(Number(flag("--port")), "127.0.0.1", () => {
       startDefaultHomeServer,
     };
   });
+
+  it.effect.skipIf(windowsHost)("retries a truncated readiness reply in Node runner mode", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { home, runLaunch, startDefaultHomeServer } = yield* prepareLaunch;
+      const port = yield* startDefaultHomeServer(["--truncate-once"]);
+      assert.deepEqual(yield* runLaunch, { remotePort: port, serverKind: "external" });
+      assert.isTrue(yield* fs.exists(`${home}/.sshcode/ready-response`));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it.effect.skipIf(windowsHost)(
     "reuses its own managed server and yields only to a different default-home server",

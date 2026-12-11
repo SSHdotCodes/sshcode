@@ -1,4 +1,9 @@
 import {
+  BearerConnectionTarget,
+  PrimaryConnectionTarget,
+} from "@t3tools/client-runtime/connection";
+import type { EnvironmentCatalogState } from "@t3tools/client-runtime/state/connections";
+import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadState,
 } from "@t3tools/client-runtime/state/threads";
@@ -14,7 +19,8 @@ import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createRunningThreadKeepAliveAtom } from "./threads";
+import { desktopLocalConnectionId } from "../connection/desktopLocal";
+import { createRunningThreadKeepAliveAtom, localKeepAliveEnvironmentIds } from "./threads";
 
 const LOCAL = EnvironmentId.make("local");
 const REMOTE = EnvironmentId.make("remote");
@@ -180,5 +186,38 @@ describe("createRunningThreadKeepAliveAtom", () => {
     expect(h.openStreams()).toEqual(["remote:d"]);
     h.registry.set(h.environmentIds, [LOCAL]);
     expect(h.openStreams()).toEqual([]);
+  });
+});
+
+describe("localKeepAliveEnvironmentIds", () => {
+  it("includes primary and desktop-local targets while excluding remote targets", () => {
+    const primary = new PrimaryConnectionTarget({
+      environmentId: EnvironmentId.make("env-primary"),
+      httpBaseUrl: "http://127.0.0.1:3773",
+      label: "This device",
+      wsBaseUrl: "ws://127.0.0.1:3773",
+    });
+    const wsl = new BearerConnectionTarget({
+      connectionId: desktopLocalConnectionId("wsl:Ubuntu"),
+      environmentId: EnvironmentId.make("env-wsl"),
+      label: "WSL",
+    });
+    const remote = new BearerConnectionTarget({
+      connectionId: "saved-remote-1",
+      environmentId: EnvironmentId.make("env-remote"),
+      label: "Tower",
+    });
+    const catalog = {
+      entries: new Map([
+        [primary.environmentId, { target: primary, enabled: true }],
+        [wsl.environmentId, { target: wsl, enabled: true }],
+        [remote.environmentId, { target: remote, enabled: true }],
+      ]),
+    } as unknown as EnvironmentCatalogState;
+
+    expect(localKeepAliveEnvironmentIds(catalog)).toEqual([
+      primary.environmentId,
+      wsl.environmentId,
+    ]);
   });
 });

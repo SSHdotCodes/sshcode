@@ -31,8 +31,11 @@ import {
 export type Operation = keyof ProviderTextGeneration;
 
 /** One prompt for a provider to run. */
-export interface Request<S extends Schema.Top> {
-  readonly operation: Operation;
+export interface Request<
+  S extends Schema.Top,
+  O extends Operation = Exclude<Operation, "generateOverviewBriefing">,
+> {
+  readonly operation: O;
   readonly cwd: string;
   readonly prompt: string;
   readonly outputSchema: S;
@@ -63,6 +66,28 @@ export type Runner = <S extends Schema.Top>(
   request: Request<S>,
 ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>;
 
+export const OVERVIEW_BRIEFING_INSTRUCTIONS =
+  "Write what is happening now in the owner's SSHCode chats in one or two short sentences of at most 30 words, not counting links. Use only the supplied chat digest. Lead with what needs the owner, then what is running or just finished, with specific outcomes. Plain words, no labels or headings. Copy the supplied chat links exactly. When nothing matters, say All quiet.";
+
+const OverviewBriefingOutput = Schema.Struct({
+  output: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(800)),
+});
+
+export const overviewBriefing =
+  (
+    run: <S extends Schema.Top>(
+      request: Request<S, "generateOverviewBriefing">,
+    ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>,
+  ): NonNullable<ProviderTextGeneration["generateOverviewBriefing"]> =>
+  (input) =>
+    run({
+      operation: "generateOverviewBriefing",
+      cwd: input.cwd,
+      modelSelection: input.modelSelection,
+      outputSchema: OverviewBriefingOutput,
+      prompt: input.digest,
+    });
+
 /**
  * For a runner with no read-only tool mode: it answers prompts that carry everything, and
  * refuses an investigation rather than answering one blind.
@@ -76,7 +101,7 @@ export const withoutInvestigation =
 
 /** Decodes the JSON object in a text reply, which models often wrap in prose. */
 export const decodeJsonReply = <S extends Schema.Top>(
-  request: Pick<Request<S>, "operation" | "outputSchema">,
+  request: Pick<Request<S, Operation>, "operation" | "outputSchema">,
   provider: string,
   text: string,
 ) => {

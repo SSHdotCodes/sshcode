@@ -478,6 +478,69 @@ it.effect("keeps processing provider health after one failed run lookup", () =>
   }),
 );
 
+it.effect(
+  "skips setProviderRecentFailure clears on streaming output when provider has no recentFailure",
+  () =>
+    Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      const calls: Array<{ readonly failure: ServerProviderRecentFailure | null }> = [];
+      let currentProvider: ServerProvider = {
+        instanceId,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: DateTime.formatIso(at),
+        models: [],
+        slashCommands: [],
+        skills: [],
+      };
+      const streamOutput: OrchestrationV2DomainEvent = {
+        ...errorItem({ class: "usage_limit" }),
+        type: "turn-item.updated",
+        payload: {
+          ...errorItem({ class: "usage_limit" }).payload,
+          type: "assistant_message",
+          status: "running",
+          text: "working...",
+        } as never,
+      };
+      const dependencies = Layer.mergeAll(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          streamDomainEvents: Stream.fromIterable([
+            streamOutput,
+            streamOutput,
+            streamOutput,
+            errorItem({ class: "authentication_error" }),
+            streamOutput,
+            streamOutput,
+          ]).pipe(Stream.ensuring(Deferred.succeed(done, undefined))),
+        }),
+        Layer.mock(ProviderRegistry)({
+          getProviders: Effect.sync(() => [currentProvider]),
+          recordModelHealthEvent: () => Effect.void,
+          setProviderRecentFailure: ({ failure }) =>
+            Effect.sync(() => {
+              calls.push({ failure });
+              if (failure === null) {
+                const { recentFailure: _cleared, ...rest } = currentProvider;
+                currentProvider = rest;
+              } else {
+                currentProvider = { ...currentProvider, recentFailure: failure };
+              }
+            }),
+        }),
+      );
+      yield* Layer.build(healthLayer.pipe(Layer.provide(dependencies)));
+      yield* Deferred.await(done);
+      // 3 initial streaming chunks skipped (no failure to clear), 1 auth failure recorded,
+      // 1 clear on next chunk, 1 subsequent chunk skipped.
+      expect(calls.map((c) => c.failure?.kind ?? null)).toEqual(["authentication_error", null]);
+    }),
+);
+
 describe("providerHealthUpdate", () => {
   it.each([
     ["billing_error", "Budget exhausted.", "2026-11-04T02:00:00.000Z"],

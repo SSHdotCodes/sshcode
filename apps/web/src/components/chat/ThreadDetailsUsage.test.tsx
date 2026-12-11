@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
+import { formatAsOf } from "@t3tools/shared/usageLimits";
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
@@ -142,6 +143,64 @@ it("shows and clears remembered credit exhaustion without quota windows", async 
     )!;
     await act(async () => clear.click());
     expect(container.textContent).not.toContain("Out of credit");
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("shows saved limit windows with one reading timestamp and falls back to Unavailable without windows", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const checkedAt = "2026-11-03T19:41:00.000Z";
+  const limits = {
+    checkedAt,
+    unavailable: { reason: "probeFailed" },
+    windows: [
+      { id: "session", kind: "session", label: "Session", usedPercent: 30 },
+      { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 45 },
+    ],
+  } satisfies NonNullable<ServerProvider["usageLimits"]>;
+  const provider: ServerProvider = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt,
+    models: [],
+    slashCommands: [],
+    skills: [],
+  };
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const render = (usageLimits: ServerProvider["usageLimits"]) =>
+    act(() =>
+      root.render(
+        <ThreadDetailsUsage
+          environmentId={EnvironmentId.make("qa")}
+          providerInstanceId={provider.instanceId}
+          providers={[{ ...provider, usageLimits }]}
+          sources={[]}
+        />,
+      ),
+    );
+  try {
+    render(limits);
+    expect(container.textContent).toContain("Session70% left");
+    expect(container.textContent).toContain("Weekly55% left");
+    expect(container.textContent).toContain(
+      `Reading ${formatAsOf(Date.parse(checkedAt), Date.parse("2026-11-03T20:00:00Z"))}`,
+    );
+    expect(container.textContent.match(/Reading as of/g)).toHaveLength(1);
+    expect(container.textContent).not.toContain("Unavailable");
+
+    render({ ...limits, windows: [] });
+    expect(container.textContent).toContain("Unavailable");
+    expect(container.textContent).not.toContain("Reading as of");
   } finally {
     act(() => root.unmount());
     container.remove();

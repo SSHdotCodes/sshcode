@@ -1,6 +1,9 @@
+import * as ThreadAppearance from "./assets/ThreadAppearance.ts";
+import * as AgentMcpServers from "./mcp/AgentMcpServers.ts";
+import { AgentToolsListError } from "@t3tools/contracts";
+import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as RemoteLinkService from "./orchestration-v2/RemoteLinkService.ts";
 import * as LinkServices from "./link/LinkServices.ts";
-import * as EventSink from "./orchestration-v2/EventSink.ts";
 import { decideAutoModelTask } from "./autoModel/AutoModelDecision.ts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
 import * as AutoModelFeedback from "./autoModel/AutoModelFeedback.ts";
@@ -17,6 +20,7 @@ import * as ModelManager from "./modelManager/ModelManager.ts";
 import * as MonitorService from "./monitors/MonitorService.ts";
 import { OrchestrationDispatchCommandError } from "@t3tools/contracts";
 import * as Crypto from "effect/Crypto";
+import { listAgentTools } from "./mcp/resolveAgentTools.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 
 import * as DateTime from "effect/DateTime";
@@ -155,12 +159,14 @@ import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EventLogCompaction from "./orchestration-v2/EventLogCompaction.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
 import * as HarnessDefaultsService from "./harnessDefaults/HarnessDefaultsService.ts";
+import * as ComposerSync from "./drafts/ComposerSync.ts";
 import * as NotesService from "./notes/NotesService.ts";
 import { SubagentRankings } from "./subagentRankings/SubagentRankings.ts";
 import { rankedRunTaskIds } from "./subagentRankings/runTaskIds.ts";
 import * as TeamBoard from "./teamBoard/TeamBoard.ts";
 import * as SharedSkills from "./sharedSkills/SharedSkills.ts";
 import * as NeedsYou from "./overview/NeedsYou.ts";
+import * as OverviewSummary from "./overview/OverviewSummary.ts";
 import * as WorkflowsService from "./workflows/WorkflowsService.ts";
 import * as BotService from "./bots/BotService.ts";
 import * as SideChatService from "./sideChat/SideChatService.ts";
@@ -225,6 +231,7 @@ import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
+import { refreshPickerCatalogs } from "./provider/refreshPickerCatalogs.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -970,7 +977,7 @@ const ServerWsRpcGroup = ServerOperationsRpcGroup.merge(
 );
 // Catch-up reads event headers. Bound the range scanned, then bound the number
 // of shell rows fetched, so a burst in one chat still costs one shell read.
-const SHELL_RESUME_MAX_GAP = 5_000;
+const SHELL_RESUME_MAX_GAP = 50_000;
 const SHELL_RESUME_MAX_CHANGED_ROWS = 512;
 const LEGACY_SHELL_RESUME_MAX_GAP = 1_000;
 const LEGACY_SHELL_RESUME_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
@@ -1174,6 +1181,23 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             message: `Failed to hydrate migrated thread ${input.threadId}`,
             cause,
           }),
+      ),
+    );
+    // Opening a chat's detail stream counts as an on-demand picture scan so
+    // older or already-visited chats refresh changed/missing logos without
+    // relying on bulk startup scans.
+    yield* Effect.serviceOption(ThreadAppearance.ThreadAppearance).pipe(
+      Effect.flatMap((appearance) =>
+        Option.isSome(appearance)
+          ? threadManagement.getThreadShell(input.threadId).pipe(
+              Effect.flatMap((shell) =>
+                shell ? appearance.value.schedule([shell], [], { onDemand: true }) : Effect.void,
+              ),
+              Effect.ignoreCause,
+              Effect.forkDetach,
+              Effect.asVoid,
+            )
+          : Effect.void,
       ),
     );
 
@@ -1499,6 +1523,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           latestSequence: applicationEvents.latestApplicationSequence,
         }),
       );
+      yield* ThreadAppearance.scheduleShellPictures(base.threads, base.projects);
       const enriched = yield* enrichProjectShells(base.projects);
       return {
         snapshot: {
@@ -1554,6 +1579,9 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
               stored.event.threadId,
               stored.sequence,
             );
+            // Every shell event passes here: only a recently active chat with no picture yet
+            // gets a scan from it. Opening a chat is what looks at a found picture again.
+            if (shell) yield* ThreadAppearance.scheduleShellPictures([shell]);
             return shellStreamItemFromThreadShell({ stored, shell });
           }),
         { concurrency: 8 },
@@ -1740,12 +1768,15 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       const changes =
         gap === 0
           ? []
-          : coalesceShellApplicationEvents(
-              yield* applicationEvents.readShellChanges({
-                afterSequence: input.afterSequence,
-                throughSequence: highWater,
-              }),
-            );
+          : yield* applicationEvents.readShellChanges({
+              afterSequence: input.afterSequence,
+              throughSequence: highWater,
+              limit: SHELL_RESUME_MAX_CHANGED_ROWS + 1,
+            });
+      // Retention can start between the cursor check and the read.
+      if (gap > 0 && !(yield* EventLogCompaction.canReplayAfter(input.afterSequence))) {
+        return yield* snapshotAndFollow;
+      }
       const patchIds = new Set([
         ...decorationChanges.threadIds,
         ...appMonitorThreadIds(),
@@ -1775,6 +1806,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           ...completionItems.map((item) => ({
             ...item,
             decorationCursor: decorationChanges.cursor,
+            throughSequence: highWater,
           })),
         ]),
         tail: liveFrom(highWater),
@@ -1861,6 +1893,7 @@ export const layerWsRpc = (
 
       const providerSessionsV2 = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const mcpAppRequests = yield* McpAppRequests.McpAppRequests;
+      const drafts = yield* ComposerSync.ComposerSync;
       const notes = yield* NotesService.NotesService;
       const subagentRankings = yield* SubagentRankings;
       const teamBoard = yield* Effect.serviceOption(TeamBoard.TeamBoard);
@@ -1868,6 +1901,7 @@ export const layerWsRpc = (
       const remoteLinks = yield* Effect.serviceOption(RemoteLinkService.RemoteLinkService);
       const remoteLinkInvites = yield* Effect.serviceOption(LinkServices.RemoteLinkInvites);
       const needsYou = yield* NeedsYou.make;
+      const overviewSummary = yield* Effect.serviceOption(OverviewSummary.OverviewSummary);
       const sharedSkills = yield* SharedSkills.SharedSkills;
       const workflows = yield* WorkflowsService.WorkflowsService;
       const bots = yield* BotService.BotService;
@@ -2312,6 +2346,9 @@ export const layerWsRpc = (
             ...(currentSession.scopes.includes(AuthOrchestrationOperateScope)
               ? { chatTabs: chatTabs.list() }
               : {}),
+            ...(currentSession.scopes.includes(AuthSettingsWriteScope)
+              ? { composerDraftSync: true }
+              : {}),
             shellResumeCompletionMarker: true,
             shellThreadFamilies: true,
             attachmentReceiptReplay: true,
@@ -2322,6 +2359,7 @@ export const layerWsRpc = (
             threadFindProgressive: true,
             threadSearchProgressive: true,
             agentToolsSettings: true,
+            mcpServerSettings: true,
             modelRankings: true,
             modelRankingsConcurrency: true,
             modelFamilyRankings: true,
@@ -2357,6 +2395,9 @@ export const layerWsRpc = (
       }).pipe(
         Effect.flatMap((snapshot) =>
           enrichProjectShells(snapshot.projects).pipe(
+            Effect.tap(() =>
+              ThreadAppearance.scheduleShellPictures(snapshot.threads, snapshot.projects),
+            ),
             Effect.map(({ projects }) => ({ ...snapshot, projects })),
           ),
         ),
@@ -2388,6 +2429,7 @@ export const layerWsRpc = (
               (cause) => new OrchestrationV2GetShellSnapshotError({ message, cause }),
             ),
           );
+          yield* ThreadAppearance.scheduleShellPictures(threads.threads);
           return { snapshotSequence, threads: threads.threads };
         },
       );
@@ -2467,6 +2509,11 @@ export const layerWsRpc = (
                           creationSource:
                             "creationSource" in command ? command.creationSource : "web",
                         }),
+                      ).pipe(
+                        Effect.provideService(
+                          Orchestrator.CanEnableChatTools,
+                          currentSession.scopes.includes(AuthSettingsWriteScope),
+                        ),
                       )
                   ).pipe(Effect.provide(intakeContext)),
                 )
@@ -2578,6 +2625,11 @@ export const layerWsRpc = (
           getOrchestrationV2ArchivedShellSnapshot,
         [ORCHESTRATION_V2_WS_METHODS.getThreadShell]: (input) =>
           threadManagement.getThreadShell(input.threadId).pipe(
+            Effect.tap((shell) =>
+              shell
+                ? ThreadAppearance.scheduleShellPictures([shell], [], { onDemand: true })
+                : Effect.void,
+            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetShellSnapshotError({
@@ -2609,6 +2661,11 @@ export const layerWsRpc = (
                   forWire: true,
                 })
                 .pipe(
+                  Effect.tap((snapshot) =>
+                    ThreadAppearance.scheduleShellPictures([snapshot.projection.thread], [], {
+                      onDemand: true,
+                    }),
+                  ),
                   Effect.map(
                     (snapshot) =>
                       buildBoundedThreadProjection({
@@ -2888,6 +2945,20 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.serverRefreshProviders]: (input) =>
           Effect.gen(function* () {
+            if (
+              input.catalogOnly &&
+              input.refreshModels &&
+              input.omitProviders &&
+              input.instanceId === undefined &&
+              input.cwd === undefined
+            ) {
+              yield* refreshPickerCatalogs(
+                providerRegistry,
+                providerInstances,
+                modelManifest.forceRefresh,
+              );
+              return { providers: [] };
+            }
             // Only explicit catalog refreshes bypass T3's caches. Workspace
             // discovery and background status checks retain their timers.
             if (input.refreshModels) {
@@ -2969,6 +3040,8 @@ export const layerWsRpc = (
         [WS_METHODS.workflowsStart]: (input) => workflows.start(input),
         [WS_METHODS.botsSubscribe]: () => bots.subscribe(),
         [WS_METHODS.botsMutate]: (input) => bots.mutate(input),
+        [WS_METHODS.draftsSubscribe]: () => drafts.subscribe(),
+        [WS_METHODS.draftsWrite]: (input) => drafts.write(input),
         [WS_METHODS.notesSubscribe]: () => notes.subscribe(),
         [WS_METHODS.notesMutate]: (input) => notes.mutate(input),
         [WS_METHODS.subagentRankingsSubscribe]: () => subagentRankings.subscribe(),
@@ -2995,6 +3068,10 @@ export const layerWsRpc = (
             ? teamBoard.value.postUser(input)
             : Effect.fail(new TeamBoardError({ message: "Team board is unavailable." })),
         [WS_METHODS.overviewNeedsYou]: (input) => needsYou.list(input),
+        [WS_METHODS.overviewGetSummary]: (input) =>
+          Option.isSome(overviewSummary)
+            ? overviewSummary.value.get(input)
+            : Effect.succeed({ ...OverviewSummary.emptyOverviewSummary, failed: true }),
         [WS_METHODS.threadLinksCommand]: (input) => eventSink.commandThreadLink(input),
         [WS_METHODS.threadLinksRemote]: (input) =>
           Option.isSome(remoteLinks)
@@ -3024,6 +3101,8 @@ export const layerWsRpc = (
               clientAnalyticsProps.clientOs,
             ),
           ),
+        [WS_METHODS.threadAppearanceSet]: (input) =>
+          ThreadAppearance.ThreadAppearance.use((service) => service.command(input)),
         [WS_METHODS.chatTabsCommand]: (input) => threadManagement.updateChatTabs(input),
         [WS_METHODS.chatControlsCommand]: (input) => chatControls.command(input),
         [WS_METHODS.chatControlsFirstSubagentVerdict]: (input) =>
@@ -3196,6 +3275,56 @@ export const layerWsRpc = (
               Effect.orElseSucceed(() => false),
             ),
           ),
+        [WS_METHODS.toolsAgentMcpServers]: () =>
+          AgentMcpServers.AgentMcpServers.use((service) => service.list).pipe(
+            Effect.provide(AgentMcpServers.layer),
+          ),
+        [WS_METHODS.toolsList]: Effect.fnUntraced(function* (input) {
+          const thread =
+            input.threadId === undefined
+              ? undefined
+              : (yield* threadManagement.getThreadRecords(input.threadId, []).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new AgentToolsListError({
+                        message: `Couldn't read chat ${input.threadId}.`,
+                        cause,
+                      }),
+                  ),
+                )).thread;
+          const projectId = thread?.projectId ?? input.projectId ?? null;
+          // Some providers (Claude) scan skills per folder: the thread's worktree or project root.
+          const cwd =
+            thread?.worktreePath ??
+            (projectId === null
+              ? undefined
+              : Option.getOrUndefined(
+                  Option.map(
+                    yield* projectService
+                      .getById(projectId)
+                      .pipe(Effect.orElseSucceed(() => Option.none())),
+                    (project) => project.workspaceRoot,
+                  ),
+                ));
+          if (cwd !== undefined) {
+            yield* Effect.forEach(
+              (yield* providerRegistry.getProviders).filter((provider) => provider.enabled),
+              (provider) =>
+                providerRegistry.refreshWorkspaceSnapshot({
+                  instanceId: provider.instanceId,
+                  cwd,
+                }),
+              { concurrency: "unbounded", discard: true },
+            );
+          }
+          return listAgentTools({
+            settings: yield* serverSettings.getSettings,
+            projectId,
+            overrides: thread?.toolOverrides,
+            providers: yield* providerRegistry.getProviders,
+            cwd,
+          });
+        }),
         [WS_METHODS.serverGetSettings]: (_input) =>
           serverSettings.getSettings.pipe(Effect.map(ServerSettings.redactServerSettingsForClient)),
         [WS_METHODS.serverUpdateSettings]: ({

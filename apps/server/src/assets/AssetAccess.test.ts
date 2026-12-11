@@ -480,6 +480,24 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("serves a signed private chat picture through its environment attachment route", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const id = "picture~" + "b".repeat(64) + "~12345678-1234-1234-1234-123456789abc";
+      const onDisk = path.join(config.attachmentsDir, id + ".svg");
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      yield* fs.writeFileString(onDisk, '<svg xmlns="http://www.w3.org/2000/svg"/>');
+      const result = yield* issueAssetUrl({
+        resource: { _tag: "attachment", attachmentId: id, mimeType: "image/svg+xml" },
+      });
+      const [token, name] = result.relativeUrl.slice(ASSET_ROUTE_PREFIX.length + 1).split("/");
+      expect(yield* resolveAsset(token!, name!)).toMatchObject({ kind: "file", path: onDisk });
+      expect(yield* resolveAsset(token! + "bad", name!)).toBeNull();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("reports pixel dimensions from an image header and nothing for other files", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

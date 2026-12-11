@@ -1,3 +1,4 @@
+import { useThreadModelPick } from "./use-thread-model-pick";
 import { markLoad } from "@t3tools/client-runtime/load-marks";
 import {
   AuthOrchestrationOperateScope,
@@ -25,7 +26,6 @@ import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type EnvironmentId,
-  type ModelSelection,
   type ProviderInteractionMode,
   type RuntimeMode,
   type ThreadId,
@@ -93,7 +93,6 @@ import {
   removeComposerDraftAttachment,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
-  setStickyComposerModelSelection,
   useComposerDraft,
 } from "./use-composer-drafts";
 import {
@@ -232,7 +231,6 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
   const [feedbackSubmissionsByThreadKey, setFeedbackSubmissionsByThreadKey] = useState<
     Record<string, ReadonlyArray<CodexFeedbackSubmission>>
   >({});
-  const pickThreadModel = useAtomCommand(threadEnvironment.updateMetadata);
   const pickThreadRuntimeMode = useAtomCommand(threadEnvironment.setRuntimeMode);
   const rememberChatRuntimeMode = useAtomCommand(serverEnvironment.updateSettings);
   const pickThreadInteractionMode = useAtomCommand(threadEnvironment.setInteractionMode);
@@ -1116,45 +1114,9 @@ export function useThreadComposerState(options?: { readonly subscribeToDraft?: b
     [selectedThreadShell],
   );
 
-  // Existing chat picks are thread commands, independent of the text draft.
-  // The shared command scheduler orders a pick before a subsequent send.
-  const onUpdateModelSelection = useCallback(
-    (value: ModelSelection, options?: { remember?: boolean }) => {
-      if (
-        !selectedThread ||
-        !readEnvironmentScope(selectedThread.environmentId, AuthOrchestrationOperateScope)
-      )
-        return;
-      void pickThreadModel({
-        environmentId: selectedThread.environmentId,
-        input: {
-          threadId: selectedThread.id,
-          modelSelection: modelSelectionForDispatch(
-            selectedEnvironmentRuntime?.serverConfig,
-            value,
-          ),
-        },
-      });
-      const provider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
-        (candidate) => candidate.instanceId === value.instanceId,
-      );
-      if (
-        provider?.showInteractionModeToggle === false &&
-        selectedThread.interactionMode !== "default"
-      ) {
-        void pickThreadInteractionMode({
-          environmentId: selectedThread.environmentId,
-          input: { threadId: selectedThread.id, interactionMode: "default" },
-        });
-      }
-      if (options?.remember !== false) setStickyComposerModelSelection(value);
-    },
-    [
-      pickThreadModel,
-      pickThreadInteractionMode,
-      selectedEnvironmentRuntime?.serverConfig,
-      selectedThread,
-    ],
+  const onUpdateModelSelection = useThreadModelPick(
+    selectedThread,
+    selectedEnvironmentRuntime?.serverConfig,
   );
 
   const onUpdateRuntimeMode = useCallback(

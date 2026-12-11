@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { boxNamerPrompt, parseBoxNamerOutput } from "./BoxNamer.ts";
+import { boxNamerPrompt, orphanedBoxNamerPids, parseBoxNamerOutput } from "./BoxNamer.ts";
 import {
   AUTO_TITLE_WORK_MS,
   announceBoxChange,
@@ -219,5 +219,26 @@ describe("retitles", () => {
         nowMs: 0,
       }),
     ).toBeNull();
+  });
+});
+
+describe("orphanedBoxNamerPids", () => {
+  const socket = "/Users/alex/.sshcode/userdata/box-namer.sock";
+
+  it("selects only pid-1 llama-server processes bound to this stateDir socket", () => {
+    const ps = [
+      `97594 1 /opt/homebrew/bin/llama-server -m /Users/alex/.sshcode/userdata/models/box-namer/box-namer-qwen-v1-q4_k_m.gguf --host ${socket} -c 1024 -np 1 -ngl 99 -t 4 --log-disable`,
+      // Still owned by a live parent server: must not be touched.
+      `97595 34446 /opt/homebrew/bin/llama-server -m /m.gguf --host ${socket} -c 1024`,
+      // Another stateDir or suffix collision: must not be touched.
+      `97596 1 /opt/homebrew/bin/llama-server -m /m.gguf --host ${socket}.other -c 1024`,
+      `97597 1 /opt/homebrew/bin/llama-server -m /m.gguf --host /tmp/other/box-namer.sock -c 1024`,
+      // Different binary mentioning the socket path: must not be touched.
+      `97598 1 /bin/sh -c tail --host ${socket}`,
+      // Socket at end of command line without trailing args also matches.
+      `97599 1 llama-server -m /m.gguf --host ${socket}`,
+    ].join("\n");
+
+    expect(orphanedBoxNamerPids(ps, socket)).toEqual([97594, 97599]);
   });
 });

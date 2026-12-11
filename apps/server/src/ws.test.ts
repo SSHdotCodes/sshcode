@@ -549,7 +549,7 @@ it.live("shell resume refreshes quiet chat decorations after a busy gap", () =>
     // fail decoding as a turn item to catch an accidental full event read.
     yield* sql`
       WITH RECURSIVE burst(n) AS (
-        SELECT 1 UNION ALL SELECT n + 1 FROM burst WHERE n < 1243
+        SELECT 1 UNION ALL SELECT n + 1 FROM burst WHERE n < 12_000
       )
       INSERT INTO orchestration_events (
         event_id, aggregate_kind, stream_id, stream_version, event_type,
@@ -586,12 +586,27 @@ it.live("shell resume refreshes quiet chat decorations after a busy gap", () =>
     assert.equal(yield* events.latestApplicationSequence, head);
 
     const reads: ThreadId[] = [];
+    let snapshotReads = 0;
+    const unchangedThreads = Array.from({ length: 2_000 }, (_, index) => ({
+      ...v2ThreadShell,
+      id: ThreadId.make(`unchanged-${index}`),
+    }));
     const stream = yield* subscribeOrchestrationV2Shell({
       afterSequence: 0,
       decorationCursor,
       requestCompletionMarker: true,
     }).pipe(
       Effect.provideService(ThreadManagement.ThreadManagementService, {
+        readShellSnapshot: () =>
+          Effect.sync(() => {
+            snapshotReads++;
+            return Effect.succeed({
+              schemaVersion: 1,
+              snapshotSequence: head,
+              threads: unchangedThreads,
+              archivedThreads: [],
+            });
+          }),
         getThreadShell: (threadId: ThreadId) =>
           Effect.sync(() => {
             reads.push(threadId);
@@ -621,6 +636,7 @@ it.live("shell resume refreshes quiet chat decorations after a busy gap", () =>
       Stream.takeUntil((item) => item.kind === "synchronized"),
       Stream.runCollect,
     );
+    assert.equal(snapshotReads, 0);
     assert.deepEqual(reads, [v2ThreadShell.id, quiet]);
     assert.deepEqual(
       items.map((item) => item.kind),
@@ -649,6 +665,7 @@ it.live("shell resume refreshes quiet chat decorations after a busy gap", () =>
       );
     }
     const marker = items[2];
+    assert.equal(marker?.kind === "synchronized" && marker.throughSequence, head);
     assert.deepEqual(
       marker?.kind === "synchronized" && marker.decorationCursor,
       shellDecorationCursor(),

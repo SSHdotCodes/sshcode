@@ -25,6 +25,7 @@ export function RowPressable({
   className,
   interactionClassName = "bg-row-hover",
   interactionOpacity = 1,
+  background,
   onPressIn,
   onPressOut,
   ...props
@@ -32,6 +33,8 @@ export function RowPressable({
   readonly children: ReactNode;
   readonly interactionClassName?: string;
   readonly interactionOpacity?: number;
+  /** Drawn under the press and hover highlight (a chat row's animated background). */
+  readonly background?: ReactNode;
 }) {
   const disabled = props.disabled ?? false;
   const { hovered, hoverGesture } = useHoverGesture(disabled);
@@ -71,6 +74,7 @@ export function RowPressable({
         onPressOut={handlePressOut}
         className={cn("relative overflow-hidden", className)}
       >
+        {background}
         <Animated.View
           pointerEvents="none"
           className={cn("absolute inset-0", interactionClassName)}

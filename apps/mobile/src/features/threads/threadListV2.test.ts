@@ -36,10 +36,12 @@ import {
   resolveThreadListV2SnoozeMenuSelection,
   resolveThreadListV2Status,
   resolveThreadListV2DisplayStatus,
+  resolveThreadListV2RowState,
   resolveThreadListV2SwipeActions,
   threadListV2ListItemsAreEqual,
   threadListV2SwipeResetKey,
   threadHasUnseenCompletion,
+  withThreadListV2SectionLabels,
   type ThreadListV2ListItem,
 } from "./threadListV2";
 
@@ -55,6 +57,25 @@ function makeThread(
 }
 
 const NOW = "2026-06-02T00:00:00.000Z";
+
+it("shows a quiet command on a working row and clears it on new progress", () => {
+  const thread = makeThread({ id: ThreadId.make("quiet-command"), title: "Quiet command" });
+  const waitingLine = (antigravityCommandQuietSince: string) =>
+    buildThreadListV2Items({
+      threads: [
+        {
+          ...thread,
+          runtime: RUNNING,
+          source: { ...thread.source, antigravityCommandQuietSince },
+        },
+      ],
+      searchQuery: "",
+      now: NOW,
+    }).items[0]?.longRunningStatus;
+
+  expect(waitingLine("2026-06-01T23:30:00.000Z")).toBe("Command quiet for 30 min");
+  expect(waitingLine("2026-06-01T23:45:00.000Z")).toBeUndefined();
+});
 
 const linkedPullRequest = {
   projectId: ProjectId.make("project-1"),
@@ -1742,49 +1763,12 @@ describe("threadListV2ListItemsAreEqual", () => {
     const pendingItem = built.find((item) => item.type === "v2-pending")!;
     expect(threadListV2ListItemsAreEqual(threadItem, pendingItem)).toBe(false);
   });
-
-  it("notices a trailing-divider flip caused by a neighbour change", () => {
-    const threadA = makeThread({ id: ThreadId.make("flip-a"), title: "flip a" });
-    const threadB = makeThread({ id: ThreadId.make("flip-b"), title: "flip b" });
-    const bare = buildThreadListV2ListItems({
-      layout: buildThreadListV2Items({
-        threads: [threadA, threadB],
-        searchQuery: "",
-        now: NOW,
-      }),
-      pendingTasks: [],
-      snoozeLabelNow: NOW,
-    });
-    // The same shells with B snoozed: A now sits above the Snoozed shelf
-    // rule instead of another row, so A's hairline must flip through the
-    // recycled equality — its own shell reference never changed.
-    const snoozedB = makeThread({
-      id: ThreadId.make("flip-b"),
-      title: "flip b",
-      snoozedAt: NOW,
-      snoozedUntil: isoAt(BASE_MS + 60 * MINUTE_MS),
-    });
-    const withSnoozed = buildThreadListV2ListItems({
-      layout: buildThreadListV2Items({
-        threads: [threadA, snoozedB],
-        searchQuery: "",
-        now: NOW,
-      }),
-      pendingTasks: [],
-      snoozeLabelNow: NOW,
-    });
-    const firstA = bare[0]!;
-    const secondA = withSnoozed[0]!;
-    expect(firstA.type === "v2-thread" && firstA.showTrailingDivider).toBe(true);
-    expect(secondA.type === "v2-thread" && secondA.showTrailingDivider).toBe(false);
-    expect(threadListV2ListItemsAreEqual(firstA, secondA)).toBe(false);
-  });
 });
 
 describe("buildThreadListV2ListItems clock scoping", () => {
   const tickQueued = () => [makePendingTask("tick-queued")];
 
-  it("blanks the precomputed time for rows that render a label instead", () => {
+  it("gives every row its time except a snoozed row's wake countdown", () => {
     vi.useFakeTimers();
     try {
       vi.setSystemTime(BASE_MS);
@@ -1805,11 +1789,11 @@ describe("buildThreadListV2ListItems clock scoping", () => {
         const item = byKey.get(key)!;
         return item.type === "v2-thread" ? item.timeLabel : "<shelf>";
       };
-      // Ready rows draw their latest activity and settled rows the time they
-      // settled, the stamp their shelf sorts by; the wake countdown outranks
-      // the time on snoozed rows; rows with a status label never draw one.
+      // Rows draw their latest activity, working ones too (their status sits on the second
+      // line), and settled rows the time they settled, the stamp their shelf sorts by; the
+      // wake countdown outranks the time on snoozed rows.
       expect(label(`v2-thread:${environmentId}:tick-ready`)).toBe("5m");
-      expect(label(`v2-thread:${environmentId}:tick-working`)).toBe("");
+      expect(label(`v2-thread:${environmentId}:tick-working`)).toBe("5m");
       expect(label(`v2-thread:${environmentId}:tick-settled`)).toBe("2d");
       expect(label(`v2-thread:${environmentId}:tick-snoozed`)).toBe("");
       const snoozed = byKey.get(`v2-thread:${environmentId}:tick-snoozed`)!;
@@ -1841,11 +1825,14 @@ describe("thread list v2 minute tick invalidation", () => {
           invalidated.push(atStart[index]!.key);
         }
       }
-      // Only the ready row draws a minute-granular time. Snooze menus refresh
-      // their preset times inside the row when touched, so the settled row
-      // ("2d"), the approval row (status label), the snoozed shelf row ("2h"),
-      // the shelf header and the queued row all survive the tick untouched.
-      expect(invalidated).toEqual([`v2-thread:${environmentId}:tick-ready`]);
+      // Only rows drawing a minute-granular time move: the ready row and the approval row
+      // (its status sits on the second line, its time on the right). Snooze menus refresh
+      // their preset times inside the row when touched, so the settled row ("2d"), the
+      // snoozed shelf row ("2h"), the shelf header and the queued row survive the tick.
+      expect(invalidated).toEqual([
+        `v2-thread:${environmentId}:tick-approval`,
+        `v2-thread:${environmentId}:tick-ready`,
+      ]);
     } finally {
       vi.useRealTimers();
     }
@@ -1928,38 +1915,6 @@ describe("thread list v2 minute tick invalidation", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe("buildThreadListV2ListItems trailing dividers", () => {
-  it("follows the final neighbour order, not the pre-splice blocks", () => {
-    const working = makeThread({
-      id: ThreadId.make("div-working"),
-      title: "working",
-      runtime: runningRuntime(),
-    });
-    const idle = makeThread({ id: ThreadId.make("div-idle"), title: "idle" });
-    const snoozed = makeThread({
-      id: ThreadId.make("div-snoozed"),
-      title: "snoozed",
-      snoozedAt: NOW,
-      snoozedUntil: isoAt(BASE_MS + 60 * MINUTE_MS),
-    });
-    const items = buildThreadListV2ListItems({
-      layout: buildThreadListV2Items({
-        threads: [idle, snoozed, working],
-        searchQuery: "",
-        now: NOW,
-      }),
-      pendingTasks: [makePendingTask("div-q1")],
-      snoozeLabelNow: NOW,
-    });
-    const dividers = items.map((item) =>
-      item.type === "v2-thread" || item.type === "v2-pending" ? item.showTrailingDivider : "n/a",
-    );
-    // working | queued | idle | Snoozed shelf: rows divide each other, and
-    // the row above the shelf rule loses its own hairline.
-    expect(dividers).toEqual([true, true, false, "n/a"]);
   });
 });
 
@@ -2281,7 +2236,8 @@ describe("multi-day chats", () => {
     const workingRow = rows.find(
       (item) => item.type === "v2-thread" && item.item.thread === working,
     );
-    expect(workingRow).toMatchObject({ timeLabel: "" });
+    // A days-long working chat still shows its latest activity on the right.
+    expect(workingRow?.type === "v2-thread" && workingRow.timeLabel).not.toBe("");
   });
 
   it.each([
@@ -2431,6 +2387,7 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
     now: NOW,
     matches: new Map(matches.map((match) => [threadSearchMatchKey(match), match])),
   });
+  expect(layout.items.map(({ thread }) => thread.id)).toEqual(["old-title", "wanted", "one-day"]);
   const rows = mergeMobileThreadSearchResults({
     items: buildThreadListV2ListItems({ layout, pendingTasks: [] }),
     matches,
@@ -2445,7 +2402,7 @@ it("interleaves loaded rows and archive hits in topic and activity order, includ
           ? row.match.threadId
           : row.type,
     ),
-  ).toEqual(["wanted", "chromium", "old-title", "nine-minutes", "fifteen-minutes", "one-day"]);
+  ).toEqual(["old-title", "wanted", "chromium", "nine-minutes", "fifteen-minutes", "one-day"]);
 });
 
 function threadSearchHit(thread: EnvironmentThreadShell) {
@@ -2492,4 +2449,77 @@ it("ranks a title phrase and server title matches above newer workspace and mess
     "workspace",
     "message",
   ]);
+});
+
+describe("withThreadListV2SectionLabels", () => {
+  const pinned = makeThread({ id: ThreadId.make("label-pinned"), title: "Pinned", pinnedAt: NOW });
+  const recent = makeThread({ id: ThreadId.make("label-recent"), title: "Recent" });
+  const snoozedPinned = makeThread({
+    id: ThreadId.make("label-snoozed"),
+    title: "Snoozed pinned",
+    pinnedAt: NOW,
+    snoozedAt: NOW,
+    snoozedUntil: isoAt(BASE_MS + 60 * MINUTE_MS),
+  });
+  const shape = (
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+    pendingTasks: ReadonlyArray<PendingNewTask> = [],
+  ) =>
+    withThreadListV2SectionLabels(
+      buildThreadListV2ListItems({
+        layout: buildThreadListV2Items({ threads, searchQuery: "", now: NOW }),
+        pendingTasks,
+        snoozeLabelNow: NOW,
+      }),
+    ).map((item) =>
+      item.type === "v2-section"
+        ? item.label
+        : item.type === "v2-thread"
+          ? item.item.thread.title
+          : item.type,
+    );
+
+  it("labels the pinned block and the chats below it", () => {
+    expect(shape([recent, pinned])).toEqual(["Pinned", "Pinned", "Chats", "Recent"]);
+  });
+
+  it("counts unsent work as chats", () => {
+    expect(shape([pinned], [makePendingTask("label-queued")])).toEqual([
+      "Pinned",
+      "Pinned",
+      "Chats",
+      "v2-pending",
+    ]);
+  });
+
+  it("adds no labels without pinned chats, or with nothing but shelves below them", () => {
+    expect(shape([recent])).toEqual(["Recent"]);
+    expect(shape([pinned, snoozedPinned])).toEqual(["Pinned", "v2-snoozed-shelf"]);
+  });
+});
+
+describe("resolveThreadListV2RowState", () => {
+  const base = {
+    backgrounds: true,
+    disconnected: false,
+    working: false,
+    needsYou: false,
+    selected: false,
+  };
+
+  it("glows while working, on the open row too", () => {
+    expect(resolveThreadListV2RowState({ ...base, working: true })).toBe("working");
+    expect(resolveThreadListV2RowState({ ...base, working: true, selected: true })).toBe("working");
+  });
+
+  it("tints a row that needs the user unless it is the open row", () => {
+    expect(resolveThreadListV2RowState({ ...base, needsYou: true })).toBe("needsYou");
+    expect(resolveThreadListV2RowState({ ...base, needsYou: true, selected: true })).toBeNull();
+  });
+
+  it("draws nothing with chat backgrounds off, while disconnected, or at rest", () => {
+    expect(resolveThreadListV2RowState({ ...base, working: true, backgrounds: false })).toBeNull();
+    expect(resolveThreadListV2RowState({ ...base, needsYou: true, disconnected: true })).toBeNull();
+    expect(resolveThreadListV2RowState(base)).toBeNull();
+  });
 });

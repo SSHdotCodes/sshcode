@@ -1,3 +1,5 @@
+import { DraftSyncCoordinator } from "../state/DraftSyncCoordinator";
+import { IntroductionConflictNotice } from "../components/cloud/IntroductionConflictNotice";
 import { questPanelRole } from "../questBridge";
 import { PermissionUpdateNotice } from "../components/PermissionUpdateNotice";
 import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
@@ -18,10 +20,9 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL, APP_VERSION } from "../branding";
 import { resolveServerBackedAppDisplayName } from "../branding.logic";
 import { AppSidebarLayout } from "../components/AppSidebarLayout";
-import { UseInAnotherAppDialogHost } from "../components/mcp/UseInAnotherAppDialog";
+import { CustomSnoozeDialogHost, UseInAnotherAppDialogHost } from "../components/LazyRootDialogs";
 import { CommandPalette } from "../components/CommandPalette";
 import { RemoteLinkInviteDialogHost } from "../components/chat/RemoteLinkInviteDialog";
-import { CustomSnoozeDialogHost } from "../components/CustomSnoozeDialog";
 import { BotDialogsHost } from "../components/bots/SendToBotDialog";
 import { ConfirmDialogHost } from "../components/ConfirmDialogHost";
 import { KeybindingsConfigWarning } from "../components/KeybindingsConfigWarning";
@@ -225,6 +226,7 @@ function RootRouteView() {
           <RemoteLinkInviteDialogHost />
           <BotDialogsHost />
           <UseInAnotherAppDialogHost />
+          <IntroductionConflictNotice />
           <CommandPalette>
             <AppSidebarLayout>
               <Outlet />
@@ -281,6 +283,7 @@ function RootRouteView() {
           <SshPasswordPromptDialog />
           <SnapShotCoordinator />
           <ThreadNotificationCoordinator />
+          <DraftSyncCoordinator />
           <MenuBarStatusCoordinator />
           <KeepAwakeCoordinator />
           <ReopenClosedViewShortcut />
@@ -288,6 +291,7 @@ function RootRouteView() {
           <CustomSnoozeDialogHost />
           <BotDialogsHost />
           <UseInAnotherAppDialogHost />
+          <IntroductionConflictNotice />
           <SlowRpcRequestToastCoordinator />
           <PermissionUpdateNotice />
           {primaryEnvironmentAuthenticated ? <LegacyThreadMigrationToast /> : null}

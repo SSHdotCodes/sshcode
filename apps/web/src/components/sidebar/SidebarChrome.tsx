@@ -175,7 +175,16 @@ function SidebarUtilityItem({
   );
 }
 
-export const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
+/**
+ * Settings, pull requests, usage and the update button. `inline` is the chat list's bottom
+ * bar, where they follow the bell in the mock's order and the Back of a utility page is an
+ * icon among them.
+ */
+export const SidebarUtilityMenu = memo(function SidebarUtilityMenu({
+  inline = false,
+}: {
+  inline?: boolean;
+}) {
   const [uiMode] = useUiMode();
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
@@ -216,6 +225,38 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigateToMainApp();
   }, [closeMobileSidebar, navigateToMainApp]);
 
+  if (inline) {
+    return (
+      <SidebarMenu className="w-auto shrink-0 flex-row items-center">
+        {isOnUtilityPage ? (
+          <SidebarUtilityItem icon={<ArrowLeftIcon />} label="Back" onClick={handleBackClick} />
+        ) : (
+          <>
+            {pullRequestsSupported ? (
+              <SidebarUtilityItem
+                icon={<PullRequestGlyph.pullRequest />}
+                label="Pull Requests"
+                onClick={handlePullRequestsClick}
+              />
+            ) : null}
+            <SidebarUtilityItem
+              icon={<ChartNoAxesColumnIcon />}
+              label="Usage"
+              isActive={isOnUsagePage}
+              onClick={handleUsageClick}
+            />
+            <SidebarUtilityItem
+              icon={<SettingsIcon />}
+              label="Settings"
+              onClick={handleSettingsClick}
+            />
+          </>
+        )}
+        <SidebarUpdatePill />
+      </SidebarMenu>
+    );
+  }
+
   return (
     <SidebarMenu className="flex-row items-center">
       {isOnUtilityPage ? (
@@ -254,8 +295,24 @@ export const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+/**
+ * Notices and update pills, then the footer's controls: the utility row, or `bar` (the chat
+ * list's day strip and single bottom bar) in its place, edge to edge under the notices.
+ */
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({ bar }: { bar?: ReactNode }) {
   const [mode] = useUiMode();
+  if (bar !== undefined) {
+    return (
+      <>
+        <SidebarFooter data-discord-footer={false} className="empty:hidden">
+          <SidebarThreadUndoNotice />
+          <SidebarProviderUpdatePill />
+          <SidebarUpdateArchitectureWarning />
+        </SidebarFooter>
+        {bar}
+      </>
+    );
+  }
   return (
     <SidebarFooter data-discord-footer={mode === "discord"}>
       <SidebarThreadUndoNotice />

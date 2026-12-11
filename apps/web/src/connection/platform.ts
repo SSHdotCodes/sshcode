@@ -33,6 +33,7 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -555,14 +556,17 @@ const loadSecondaryConnectionRegistration = Effect.fn(
   };
 });
 
-// Poll cadence for the desktop bootstrap topology. There is no change event on
-// the bridge, so the renderer polls; successful registrations are cached by a
-// signature of their endpoint until bearer credentials approach expiry.
+// Slow fallback cadence for desktop bootstrap topology. Electron main pushes
+// `onLocalEnvironmentBootstrapsChanged` whenever a backend starts, restarts,
+// stops, or changes config, so the renderer wakes immediately on changes and
+// only runs one low-frequency fallback sync IPC check every 60 seconds instead
+// of blocking the renderer every 3 seconds (~29,500 sendSync calls/day -> ~1,440).
 // When the primary backend is still booting (e.g. macOS early window launch),
-// retry quickly so we do not stall up to 3 seconds after ECONNREFUSED.
-const PLATFORM_POLL_INTERVAL_MS = 3_000;
-const PLATFORM_POLL_INTERVAL = Duration.millis(PLATFORM_POLL_INTERVAL_MS);
+// retry quickly so we do not stall after ECONNREFUSED.
+export const PLATFORM_UNRESOLVED_RETRY_INTERVAL_MS = 3_000;
+const PLATFORM_FALLBACK_POLL_INTERVAL_MS = 60_000;
 const PRIMARY_DISCOVERY_RETRY_INITIAL_MS = 100;
+const PRIMARY_DISCOVERY_RETRY_MAX_MS = 3_000;
 const SECONDARY_BEARER_REFRESH_SKEW_MS = 5_000;
 
 export function secondaryBearerExpiresAtEpochMs(
@@ -715,6 +719,20 @@ export const layerPlatformConnectionSource = Layer.effect(
     const secondaryCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
     const rejectedRef = yield* Ref.make(new Map<string, RejectedSecondaryBootstrap>());
 
+    // Main-process push wakeup latch: swapped atomically so pushes arriving while
+    // a discovery pass is in flight are never missed.
+    let topologyWakeDeferred = yield* Deferred.make<void>();
+    const wakeTopologyReaders = () => {
+      const previous = topologyWakeDeferred;
+      topologyWakeDeferred = Deferred.makeUnsafe<void>();
+      Deferred.doneUnsafe(previous, Effect.void);
+    };
+    const unsubscribeTopologyChanges =
+      typeof window === "undefined"
+        ? undefined
+        : window.desktopBridge?.onLocalEnvironmentBootstrapsChanged?.(wakeTopologyReaders);
+    yield* Effect.addFinalizer(() => Effect.sync(() => unsubscribeTopologyChanges?.()));
+
     // Discovery is public. Local sign-in and other backends must not gate it.
     const buildPrimaryRegistration = Effect.gen(function* () {
       const previous = yield* Ref.get(primaryCacheRef);
@@ -762,9 +780,8 @@ export const layerPlatformConnectionSource = Layer.effect(
 
       yield* Ref.set(primaryCacheRef, next);
       const needsFastRetry =
-        primaryTopologyRead._tag === "Success" &&
-        primaryTopologyRead.target !== null &&
-        registrations.length === 0;
+        primaryTopologyRead._tag === "Failure" ||
+        (primaryTopologyRead.target !== null && registrations.length === 0);
       return {
         registrations: registrations as ReadonlyArray<PlatformConnectionRegistration>,
         needsFastRetry,
@@ -786,6 +803,7 @@ export const layerPlatformConnectionSource = Layer.effect(
         registrations.push(cached.registration);
       }
 
+      let hasUnresolvedSecondary = topologyRead._tag === "Failure";
       if (topologyRead._tag === "Failure") {
         yield* Effect.logWarning("Could not read the desktop-local backend topology.", {
           cause: topologyRead.cause,
@@ -867,65 +885,134 @@ export const layerPlatformConnectionSource = Layer.effect(
             };
             next.set(bootstrap.id, cacheEntry);
             registrations.push(built.value.registration);
-          } else if (
-            cached !== undefined &&
-            canRetainCachedPlatformRegistrationAfterRefreshFailure(
-              cached,
-              endpointSignature,
-              nowEpochMs,
-            )
-          ) {
-            next.set(bootstrap.id, cached);
-            registrations.push(cached.registration);
+          } else {
+            if (!nextRejected.has(bootstrap.id)) {
+              hasUnresolvedSecondary = true;
+            }
+            if (
+              cached !== undefined &&
+              canRetainCachedPlatformRegistrationAfterRefreshFailure(
+                cached,
+                endpointSignature,
+                nowEpochMs,
+              )
+            ) {
+              next.set(bootstrap.id, cached);
+              registrations.push(cached.registration);
+            }
           }
         }
         yield* Ref.set(rejectedRef, nextRejected);
       }
 
       yield* Ref.set(secondaryCacheRef, next);
-      return registrations as ReadonlyArray<PlatformConnectionRegistration>;
+      let nextSleepMs = hasUnresolvedSecondary
+        ? PLATFORM_UNRESOLVED_RETRY_INTERVAL_MS
+        : PLATFORM_FALLBACK_POLL_INTERVAL_MS;
+      for (const cached of next.values()) {
+        if (cached.refreshAtEpochMs !== undefined) {
+          const untilRefreshMs = cached.refreshAtEpochMs - nowEpochMs;
+          // A deadline already behind us was tried in this pass and failed (a success would
+          // have replaced the entry): come back at the retry cadence, never at once, or an
+          // outage turns into a blocking read ten times a second.
+          nextSleepMs = Math.min(
+            nextSleepMs,
+            untilRefreshMs > 0
+              ? Math.max(100, untilRefreshMs)
+              : PLATFORM_UNRESOLVED_RETRY_INTERVAL_MS,
+          );
+        }
+      }
+      const latestRejected = yield* Ref.get(rejectedRef);
+      for (const entry of latestRejected.values()) {
+        nextSleepMs = Math.min(nextSleepMs, Math.max(100, entry.retryAtEpochMs - nowEpochMs));
+      }
+      return {
+        registrations: registrations as ReadonlyArray<PlatformConnectionRegistration>,
+        nextSleepMs,
+      };
     }).pipe(Effect.provide(FetchHttpClient.layer));
 
+    const waitForNextCheck = (sleepMs: number, wakeTarget: Deferred.Deferred<void>) =>
+      Effect.raceFirst(Effect.sleep(Duration.millis(sleepMs)), Deferred.await(wakeTarget));
+
     const primaryRegistrations = Stream.paginate(
-      { sleepMs: 0, retryDelayMs: PRIMARY_DISCOVERY_RETRY_INITIAL_MS },
+      {
+        sleepMs: 0,
+        retryDelayMs: PRIMARY_DISCOVERY_RETRY_INITIAL_MS,
+        wakeTarget: topologyWakeDeferred,
+        // Whether a pass has said what the local computer is. Until one has, a failed pass
+        // emits nothing: an empty list would tell the registry nothing is saved (rule K).
+        known: false,
+      },
       (state) =>
         Effect.gen(function* () {
           if (state.sleepMs > 0) {
-            yield* Effect.sleep(Duration.millis(state.sleepMs));
+            yield* waitForNextCheck(state.sleepMs, state.wakeTarget);
           }
+          const nextWake = topologyWakeDeferred;
           const result = yield* buildPrimaryRegistration;
+          const known = state.known || !result.needsFastRetry;
           const nextState = result.needsFastRetry
             ? {
                 sleepMs: state.retryDelayMs,
-                retryDelayMs: Math.min(state.retryDelayMs * 2, PLATFORM_POLL_INTERVAL_MS),
+                retryDelayMs: Math.min(state.retryDelayMs * 2, PRIMARY_DISCOVERY_RETRY_MAX_MS),
+                wakeTarget: nextWake,
+                known,
               }
             : {
-                sleepMs: PLATFORM_POLL_INTERVAL_MS,
+                sleepMs: PLATFORM_FALLBACK_POLL_INTERVAL_MS,
                 retryDelayMs: PRIMARY_DISCOVERY_RETRY_INITIAL_MS,
+                wakeTarget: nextWake,
+                known,
               };
-          return [
-            [{ source: "primary", registrations: result.registrations }],
-            Option.some(nextState),
-          ] as const;
+          const update = {
+            source: "primary" as const,
+            registrations: result.registrations,
+          };
+          return [known ? [update] : [], Option.some(nextState)] as const;
         }),
     );
 
     const secondaryRegistrations = supportsDesktopSecondaryBootstraps()
-      ? Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
-          Stream.mapEffect(() => buildSecondaryRegistrations),
-          Stream.map((registrations) => ({ source: "secondary", registrations })),
+      ? Stream.paginate({ sleepMs: 0, wakeTarget: topologyWakeDeferred }, (state) =>
+          Effect.gen(function* () {
+            if (state.sleepMs > 0) {
+              yield* waitForNextCheck(state.sleepMs, state.wakeTarget);
+            }
+            const nextWake = topologyWakeDeferred;
+            const result = yield* buildSecondaryRegistrations;
+            return [
+              [{ source: "secondary", registrations: result.registrations }],
+              Option.some({ sleepMs: result.nextSleepMs, wakeTarget: nextWake }),
+            ] as const;
+          }),
         )
       : Stream.succeed({
           source: "secondary",
           registrations: [] as ReadonlyArray<PlatformConnectionRegistration>,
         });
 
+    const samePlatformRegistrationList = (
+      left: ReadonlyArray<PlatformConnectionRegistration>,
+      right: ReadonlyArray<PlatformConnectionRegistration>,
+    ): boolean =>
+      left.length === right.length && left.every((entry, index) => entry === right[index]);
+
     return PlatformConnectionSource.PlatformConnectionSource.of({
       registrations: Stream.merge(primaryRegistrations, secondaryRegistrations).pipe(
         Stream.scan(
           () => new Map<string, ReadonlyArray<PlatformConnectionRegistration>>(),
-          (current, update) => new Map(current).set(update.source, update.registrations),
+          (current, update) =>
+            current.has(update.source) &&
+            samePlatformRegistrationList(current.get(update.source) ?? [], update.registrations)
+              ? current
+              : new Map(current).set(update.source, update.registrations),
         ),
+        // The first emission must include the primary pass: the registry treats it as the
+        // platform's computers being known (rule K's "nothing saved yet").
+        Stream.filter((current) => current.has("primary")),
+        Stream.changes,
         Stream.map((current) => [...current.values()].flat()),
       ),
     });

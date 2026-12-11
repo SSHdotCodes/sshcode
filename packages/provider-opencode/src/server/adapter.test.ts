@@ -40,6 +40,10 @@ import type * as ProviderEventLoggers from "@t3tools/provider-core/server/Provid
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  EMPTY_MCP_PROVIDER_SESSION_TOOLS,
+  type McpProviderSessionTools,
+} from "@t3tools/provider-core/server/mcpSession";
 
 import {
   advanceOpenCodePromptAdmission,
@@ -126,6 +130,31 @@ function permissionAction(rules: ReturnType<typeof openCodePermissionRules>, per
     ?.action;
 }
 
+function skillAction(rules: ReturnType<typeof openCodePermissionRules>, skill: string) {
+  return rules.findLast(
+    (rule) =>
+      (rule.permission === "*" || rule.permission === "skill") &&
+      (rule.pattern === "*" || rule.pattern === skill),
+  )?.action;
+}
+
+const setUserTools = Effect.fn("setUserTools")(function* (
+  threadId: ThreadId,
+  tools: Partial<McpProviderSessionTools>,
+) {
+  const sessions = yield* McpProviderSessions.McpProviderSessions;
+  yield* sessions.set({
+    environmentId: EnvironmentId.make("environment-opencode-test"),
+    threadId,
+    providerSessionId: `mcp-${threadId}`,
+    providerInstanceId: ProviderInstanceId.make("opencode-test"),
+    endpoint: "http://t3.invalid/mcp",
+    authorizationHeader: "Bearer test",
+    browserToolsAvailable: false,
+    tools: { ...EMPTY_MCP_PROVIDER_SESSION_TOOLS, ...tools },
+  });
+});
+
 function providerTurn(input: {
   readonly id: string;
   readonly ordinal: number;
@@ -184,6 +213,7 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
   client: object,
   instructions?: {
     readonly hasT3Mcp: boolean;
+    readonly tools?: Partial<McpProviderSessionTools>;
     readonly isSubagent: boolean;
     readonly interactionMode?: "plan";
   },
@@ -200,7 +230,9 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
     ...(instructions?.interactionMode ? { interactionMode: instructions.interactionMode } : {}),
   });
   const sdkClientPasswords: Array<string | undefined> = [];
-  if (instructions?.hasT3Mcp) {
+  if (instructions?.tools) {
+    yield* setUserTools(threadId, instructions.tools);
+  } else if (instructions?.hasT3Mcp) {
     yield* (yield* McpProviderSessions.McpProviderSessions).set({
       environmentId: EnvironmentId.make("opencode-instructions"),
       threadId,
@@ -310,6 +342,61 @@ const makeOpenCodeRuntimeHarness = Effect.fn("makeOpenCodeRuntimeHarness")(funct
 });
 
 describe("OpenCodeAdapterV2", () => {
+  it.effect.each([true, false])(
+    "registers managed MCP servers only on owned sessions (owned %s)",
+    (owned) =>
+      Effect.gen(function* () {
+        const registrations: Array<{ name: string; config: unknown }> = [];
+        yield* makeOpenCodeRuntimeHarness(
+          "managed-mcp",
+          "root",
+          {
+            event: { subscribe: async () => ({ stream: asyncEventStream().stream }) },
+            session: {
+              create: async () => ({ data: { id: "root", time: { created: 1, updated: 1 } } }),
+            },
+            mcp: {
+              add: async (entry: { name: string; config: unknown }) => {
+                registrations.push(entry);
+                return { data: { [entry.name]: { status: "connected" } } };
+              },
+            },
+          },
+          {
+            hasT3Mcp: owned,
+            isSubagent: false,
+            tools: {
+              servers: [
+                {
+                  name: "docs",
+                  transport: {
+                    type: "http",
+                    url: "https://fixture.invalid",
+                    headers: [],
+                    oauth: {
+                      clientId: "public-client",
+                      clientSecret: { value: "fixture-secret", sensitive: true },
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        );
+        assert.deepEqual(
+          registrations.map(({ name }) => name),
+          owned ? ["t3-code", "docs"] : [],
+        );
+        if (owned)
+          assert.deepInclude(registrations[1]!.config, {
+            oauth: { clientId: "public-client", clientSecret: "fixture-secret" },
+          });
+        assert.equal(
+          skillAction(openCodePermissionRules(runtimePolicy("full-access"), ["sample"]), "sample"),
+          "deny",
+        );
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
   it.effect.each([false, true])(
     "selects OpenCode system rules from turn lineage (subagent: %s)",
     (isSubagent) =>
@@ -3369,9 +3456,10 @@ describe("OpenCodeAdapterV2", () => {
   );
 
   it("preserves OpenCode's recursion guard on task-created child sessions", () => {
-    const childRules = openCodeChildPermissionRules(runtimePolicy("full-access"), [
-      { permission: "task", pattern: "*", action: "deny" },
-    ]);
+    const childRules = openCodeChildPermissionRules(
+      openCodePermissionRules(runtimePolicy("full-access")),
+      [{ permission: "task", pattern: "*", action: "deny" }],
+    );
 
     assert.equal(permissionAction(childRules, "read"), "allow");
     assert.equal(permissionAction(childRules, "bash"), "allow");
@@ -3379,10 +3467,13 @@ describe("OpenCodeAdapterV2", () => {
 
     const approvalRequiredPolicy = runtimePolicy("approval-required");
     const parentRules = openCodePermissionRules(approvalRequiredPolicy);
-    const childApprovalRules = openCodeChildPermissionRules(approvalRequiredPolicy, [
-      ...parentRules.filter((rule) => rule.action === "deny"),
-      { permission: "task", pattern: "*", action: "deny" },
-    ]);
+    const childApprovalRules = openCodeChildPermissionRules(
+      openCodePermissionRules(approvalRequiredPolicy),
+      [
+        ...parentRules.filter((rule) => rule.action === "deny"),
+        { permission: "task", pattern: "*", action: "deny" },
+      ],
+    );
     assert.equal(permissionAction(childApprovalRules, "bash"), "ask");
     assert.equal(permissionAction(childApprovalRules, "task"), "deny");
   });

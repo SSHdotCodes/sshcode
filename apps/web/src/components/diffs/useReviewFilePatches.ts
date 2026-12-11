@@ -21,6 +21,7 @@ const filePathCollator = new Intl.Collator(undefined, {
 });
 
 export function useReviewFilePatches({
+  enabled = true,
   environmentId,
   cwd,
   source,
@@ -30,6 +31,7 @@ export function useReviewFilePatches({
   revision,
   preview,
 }: {
+  enabled?: boolean;
   environmentId: EnvironmentId | undefined;
   cwd: string | undefined;
   source: ReviewDiffPreviewSource | null;
@@ -59,7 +61,7 @@ export function useReviewFilePatches({
   );
   const queries = useMemo(
     () =>
-      !environmentId || !cwd || !source
+      !enabled || !environmentId || !cwd || !source
         ? []
         : indices
             .filter((index) => index < files.length)
@@ -85,7 +87,7 @@ export function useReviewFilePatches({
                 }),
               };
             }),
-    [environmentId, cwd, source, files, indices, scope, baseRef, ignoreWhitespace],
+    [enabled, environmentId, cwd, source, files, indices, scope, baseRef, ignoreWhitespace],
   );
   const previousPreview = useRef({ scope, revision, queries: [] as typeof queries });
   useEffect(() => {
@@ -122,7 +124,7 @@ export function useReviewFilePatches({
       ),
     [theme],
   );
-  const patches = useAtomValue(
+  const livePatches = useAtomValue(
     useMemo(
       () =>
         Atom.make(
@@ -131,6 +133,23 @@ export function useReviewFilePatches({
       [queries, parsedQuery],
     ),
   );
+  const [retainedPatches, setRetainedPatches] = useState<{
+    readonly scope: string;
+    readonly patches: typeof livePatches;
+  } | null>(null);
+  if (
+    enabled &&
+    source !== null &&
+    (retainedPatches?.scope !== scope || retainedPatches.patches !== livePatches)
+  ) {
+    setRetainedPatches({ scope, patches: livePatches });
+  } else if (retainedPatches !== null && (source === null || retainedPatches.scope !== scope)) {
+    setRetainedPatches(null);
+  }
+  const patches =
+    !enabled && source !== null && retainedPatches?.scope === scope
+      ? retainedPatches.patches
+      : livePatches;
   const pendingIndex = files.findIndex((_, index) => {
     const patch = patches.get(index);
     return !patch || patch._tag === "Initial";
@@ -236,7 +255,9 @@ export function useReviewFilePatches({
   return {
     scope,
     fileStates,
-    isPending: [...patches.values()].some((patch) => patch._tag === "Initial" || patch.waiting),
+    isPending:
+      enabled &&
+      [...livePatches.values()].some((patch) => patch._tag === "Initial" || patch.waiting),
     retry,
     requestFile,
     readyFilePaths,

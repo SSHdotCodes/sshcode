@@ -16,19 +16,49 @@ function isLinkLocalAddress(address: string): boolean {
   return normalized.startsWith("169.254.") || normalized.startsWith("fe80:");
 }
 
+function isIpv6UniqueLocalAddress(address: string): boolean {
+  return /^f[cd][0-9a-f]{2}:/i.test(address);
+}
+
+function isTailscaleIpv6Address(address: string): boolean {
+  return address.toLowerCase().startsWith("fd7a:115c:a1e0:");
+}
+
+function isEphemeralPeerInterface(name: string): boolean {
+  return /^(?:awdl|llw|anpi)\d+$/i.test(name);
+}
+
+function isIpv4Family(family: string | number): boolean {
+  return family === "IPv4" || family === 4;
+}
+
 /**
  * Stable fingerprint of active non-internal, non-link-local network addresses.
  * Captures Wi-Fi switches, ethernet plug/unplug, VPN and Tailscale interface
- * transitions without spawning subprocesses.
+ * transitions without spawning subprocesses, while ignoring macOS ephemeral
+ * peer-to-peer interfaces (`awdl*`/`llw*`/`anpi*`) and IPv6-only ULA `utun*`
+ * tunnels (Continuity/Companion/Private Relay) that churn every few seconds.
  */
 export function networkInterfacesFingerprint(
   interfaces: DesktopNetworkInterfaces.NetworkInterfaces,
 ): string {
   const entries: string[] = [];
   for (const [name, addresses] of Object.entries(interfaces)) {
-    if (addresses === undefined) continue;
-    for (const info of addresses) {
-      if (info.internal || isLinkLocalAddress(info.address)) continue;
+    if (addresses === undefined || isEphemeralPeerInterface(name)) continue;
+    const active = addresses.filter((info) => !info.internal && !isLinkLocalAddress(info.address));
+    if (active.length === 0) continue;
+    if (
+      /^utun\d+$/i.test(name) &&
+      active.every(
+        (info) =>
+          !isIpv4Family(info.family) &&
+          isIpv6UniqueLocalAddress(info.address) &&
+          !isTailscaleIpv6Address(info.address),
+      )
+    ) {
+      continue;
+    }
+    for (const info of active) {
       entries.push(`${name}:${String(info.family)}:${info.address}`);
     }
   }

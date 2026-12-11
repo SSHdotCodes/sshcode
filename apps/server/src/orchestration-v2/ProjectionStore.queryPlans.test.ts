@@ -173,6 +173,17 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
+    name: "chat list: getShellSnapshot box replies avoid per-run temp B-tree sort",
+    capture: ({ store }) =>
+      store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
+    selectStatement: (q) => q.includes("latest_replies AS MATERIALIZED"),
+    requiredPlans: [
+      /SEARCH latest USING INDEX orchestration_v2_projection_turn_items_run_ordinal_idx \(run_id=\?\)/,
+      /SEARCH i USING INTEGER PRIMARY KEY \(rowid=\?\)/,
+    ],
+    forbiddenPlans: [/USE TEMP B-TREE FOR LAST TERM OF ORDER BY/],
+  },
+  {
     name: "chat visit log: getChatVisitSnapshot reads top-level shell rows on their indexes",
     capture: ({ store }) => store.getChatVisitSnapshot(),
     selectStatement: (q) =>

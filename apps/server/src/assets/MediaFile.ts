@@ -177,6 +177,14 @@ export const statMediaFile = Effect.fn("statMediaFile")(function* (
   });
 });
 
+/** Stats a path the way `statMediaFile` stats an open file, change time included. */
+export const statFilePath = Effect.fn("statFilePath")(function* (filePath: string) {
+  return yield* Effect.tryPromise({
+    try: () => NodeFSP.stat(filePath, { bigint: true }),
+    catch: (cause) => new MediaFileStatError({ path: filePath, cause }),
+  });
+});
+
 export const streamMediaFile = (file: OpenMediaFile, offset: bigint, bytesToRead: bigint) => {
   const start = Number(offset);
   const end = Number(offset + bytesToRead - 1n);

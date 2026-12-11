@@ -1184,4 +1184,91 @@ describe("makeManagedServerProvider", () => {
       }),
     ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
   );
+
+  it.effect("does not loop when checkProvider itself updates a watched sign-in file", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const watchedPath = "/tmp/provider-self-touch-auth.json";
+        const file = yield* Ref.make<{ size: number; mtimeMs: number }>({
+          size: 100,
+          mtimeMs: 1_000,
+        });
+        const checkCalls = yield* Ref.make(0);
+        const initialCheckDone = yield* Deferred.make<void>();
+        const fileSystem = FileSystem.makeNoop({
+          stat: (path) =>
+            Ref.get(file).pipe(
+              Effect.flatMap((entry) =>
+                path === watchedPath
+                  ? Effect.succeed(signInFileInfo(entry))
+                  : Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "NotFound",
+                        module: "FileSystem",
+                        method: "stat",
+                        description: "Unexpected path",
+                        pathOrDescriptor: path,
+                      }),
+                    ),
+              ),
+            ),
+        });
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+          initialSnapshot: () => Effect.succeed({ ...initialSnapshot, enabled: true }),
+          checkProvider: Effect.gen(function* () {
+            const count = yield* Ref.updateAndGet(checkCalls, (n) => n + 1);
+            // Simulate a provider CLI (such as `muse usage --json`) rewriting its auth file on probe.
+            yield* Ref.update(file, (entry) => ({
+              size: entry.size,
+              mtimeMs: entry.mtimeMs + 1_000,
+            }));
+            if (count === 1) {
+              yield* Deferred.succeed(initialCheckDone, undefined).pipe(Effect.ignore);
+            }
+            return { ...refreshedSnapshot, enabled: true };
+          }),
+          refreshInterval: "1 hour",
+          signInFiles: [watchedPath],
+        }).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+
+        yield* Effect.yieldNow;
+        yield* Deferred.await(initialCheckDone);
+        assert.strictEqual(yield* Ref.get(checkCalls), 1);
+
+        // Multiple 30s polls must not re-trigger checkProvider due to its own write.
+        for (let i = 0; i < 4; i += 1) {
+          yield* TestClock.adjust("30 seconds");
+          yield* Effect.yieldNow;
+        }
+        assert.strictEqual(yield* Ref.get(checkCalls), 1);
+
+        // A genuine external login change still triggers exactly one refresh (not a loop).
+        yield* Ref.update(file, (entry) => ({
+          size: entry.size + 1,
+          mtimeMs: entry.mtimeMs + 500,
+        }));
+        yield* TestClock.adjust("30 seconds");
+        yield* Effect.yieldNow;
+        assert.strictEqual(yield* Ref.get(checkCalls), 2);
+        for (let i = 0; i < 4; i += 1) {
+          yield* TestClock.adjust("30 seconds");
+          yield* Effect.yieldNow;
+        }
+        assert.strictEqual(yield* Ref.get(checkCalls), 2);
+
+        // A manual refresh that touches the auth file must not trigger a follow-up poll refresh.
+        yield* provider.refresh;
+        assert.strictEqual(yield* Ref.get(checkCalls), 3);
+        for (let i = 0; i < 4; i += 1) {
+          yield* TestClock.adjust("30 seconds");
+          yield* Effect.yieldNow;
+        }
+        assert.strictEqual(yield* Ref.get(checkCalls), 3);
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerNeverRunTest, TestClock.layer()))),
+  );
 });

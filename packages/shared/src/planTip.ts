@@ -20,6 +20,8 @@ export interface PlanTip {
 
 /** How much of an account's tightest limit is left for a model; null when it reports none. */
 export function planHeadroom(provider: ServerProvider, model: string, now?: number) {
+  // A tip to switch plans waits for a current reading.
+  if (provider.usageLimits?.unavailable) return null;
   let tightest: { remaining: number; label: string } | null = null;
   for (const raw of usageWindowsForModel(provider, model)) {
     const window = now === undefined ? raw : afterReset(raw, now);

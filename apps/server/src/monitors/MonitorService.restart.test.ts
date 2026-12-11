@@ -61,6 +61,33 @@ const start = (
   });
 
 describe("monitors across a server restart", () => {
+  it.live("restores a restartable watcher after its working directory comes back", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-mount-" });
+      const cwd = path.join(baseDir, "workspace");
+      yield* fs.makeDirectory(cwd);
+      const { monitorId } = yield* serverRun(baseDir)((service) =>
+        start(service, { cwd, command: "sleep 600", restartable: true }),
+      );
+      yield* fs.remove(cwd, { recursive: true });
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          expect(yield* service.list(threadId)).toMatchObject([{ monitorId, state: "recovering" }]);
+          yield* fs.makeDirectory(cwd);
+          yield* service.recover(() => Effect.succeed("ok"));
+          const restored = yield* service.list(threadId);
+          expect(restored).toHaveLength(1);
+          expect(restored[0]?.state).toBeUndefined();
+          expect(yield* service.stop(threadId, monitorId)).toBe(true);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live.each([undefined, "^line|^after"])(
     "relaunches a restartable monitor without repeating what it reported (wakeOn=%s)",
     (wakeOn) =>

@@ -467,6 +467,7 @@ export function SideChatPanel(props: {
                   {message.text.trim().length > 0 ? (
                     <ChatMarkdown
                       text={message.text}
+                      previewMarkdownFences
                       cwd={props.cwd}
                       threadRef={session.threadRef}
                       isStreaming={message.status === "streaming"}

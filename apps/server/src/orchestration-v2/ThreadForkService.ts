@@ -89,6 +89,8 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
           input.sourceProjection.thread;
         const targetThread: OrchestrationV2AppThread = {
           ...sourceThread,
+          appearance: undefined,
+          detectedPicture: undefined,
           createdBy: input.createdBy,
           creationSource: input.creationSource,
           id: input.targetThreadId,

@@ -19,6 +19,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import { threadDetailToShell } from "./threadShell.ts";
 import {
+  antigravityCommandWaitMessage,
+  antigravityCommandWaitMinutes,
   notificationSubagent,
   decodeRelayedSubagentMessages,
   providerSubagentRelayText,
@@ -64,6 +66,22 @@ function run(id: string, ordinal: number, status: OrchestrationV2RunStatus) {
 }
 
 describe("thread execution presentation", () => {
+  it("warns after 30 quiet minutes and clears with fresh command progress", () => {
+    const since = "2026-12-08T07:11:00.000Z";
+    const at = Date.parse(since);
+    expect(antigravityCommandWaitMinutes(since, at + 30 * 60_000 - 1)).toBeNull();
+    expect(antigravityCommandWaitMinutes(since, at + 30 * 60_000)).toBe(30);
+    const late = at + 706 * 60_000;
+    expect(antigravityCommandWaitMinutes(since, late)).toBe(706);
+    expect(
+      antigravityCommandWaitMinutes(DateTime.formatIso(DateTime.makeUnsafe(late)), late),
+    ).toBeNull();
+    expect(antigravityCommandWaitMinutes(undefined, late)).toBeNull();
+    expect(antigravityCommandWaitMessage(30)).toBe(
+      "A command has been running 30 min with no output. It may be waiting for input.",
+    );
+  });
+
   it("derives the current root failure without inheriting errors from children or previous runs", () => {
     const failed = { ...run("limited", 1, "failed"), rootNodeId: NodeId.make("root") };
     const item = {

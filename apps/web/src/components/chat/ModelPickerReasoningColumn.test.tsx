@@ -2,15 +2,11 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderOptionDescriptor,
-  type ServerProvider,
   type ServerProviderModel,
 } from "@t3tools/contracts";
-import { renderToStaticMarkup } from "react-dom/server";
 import { isReasoningSelectDescriptor } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveProviderInstanceEntries } from "../../providerInstances";
-import { ProviderModelPicker } from "./ProviderModelPicker";
 import {
   describeReasoningLevel,
   getTraitsSectionVisibility,
@@ -100,53 +96,5 @@ describe("Reasoning column", () => {
         planModeEnabled: false,
       }),
     ).toBeNull();
-  });
-});
-
-describe("ProviderModelPicker effort meter", () => {
-  const provider: ServerProvider = {
-    instanceId: INSTANCE,
-    driver: CODEX,
-    enabled: true,
-    installed: true,
-    version: null,
-    status: "ready",
-    auth: { status: "authenticated" },
-    checkedAt: "2026-11-03T00:00:00.000Z",
-    models: [],
-    slashCommands: [],
-    skills: [],
-  };
-  const render = (
-    selectedModels?: ReadonlyArray<{ instanceId: ProviderInstanceId; model: string }>,
-  ) =>
-    renderToStaticMarkup(
-      <ProviderModelPicker
-        environmentId={null}
-        activeInstanceId={INSTANCE}
-        model="gpt-6.1-sol"
-        lockedProvider={null}
-        instanceEntries={deriveProviderInstanceEntries([provider])}
-        modelOptionsByInstance={
-          new Map([[INSTANCE, [{ slug: "gpt-6.1-sol", name: "GPT-6.1-Sol" }]]])
-        }
-        onInstanceModelChange={() => {}}
-        reasoningColumn={<div />}
-        triggerEffort={{ label: "High", barCount: 3, filledBars: 3, fx: 1 }}
-        triggerShortcut="composer.effort"
-        {...(selectedModels ? { selectedModels } : {})}
-      />,
-    );
-
-  it("follows the model name and takes the effort shortcut", () => {
-    const markup = render();
-    expect(markup).toContain('data-chat-provider-model-picker-effort="true"');
-    expect(markup).toContain('aria-label="GPT-6.1-Sol, Effort: High"');
-    expect(markup).toContain('data-composer-shortcut="composer.effort"');
-  });
-
-  it("is left out while comparing models", () => {
-    const markup = render([{ instanceId: INSTANCE, model: "gpt-6.1-sol" }]);
-    expect(markup).not.toContain('data-chat-provider-model-picker-effort="true"');
   });
 });

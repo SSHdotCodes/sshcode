@@ -27,11 +27,22 @@ describe("mobile provider catalog refresh", () => {
     expect(refreshProviders).toHaveBeenCalledOnce();
     expect(refreshProviders).toHaveBeenCalledWith({
       environmentId,
-      input: { refreshModels: true },
+      input: { refreshModels: true, catalogOnly: true, omitProviders: true },
     });
 
     resolveRefresh?.("refreshed");
     await expect(first).resolves.toBe("refreshed");
+  });
+
+  it("refreshes a second computer independently while the first is pending", async () => {
+    const refresh = createProviderCatalogRefreshRunner(async ({ environmentId }) => environmentId);
+    const mac = EnvironmentId.make("mac");
+    const tower = EnvironmentId.make("tower");
+    const first = refresh(mac);
+    const second = refresh(tower);
+    expect(refresh(mac)).toBe(first);
+    expect(await Promise.all([first, second])).toEqual([mac, tower]);
+    expect(refresh(mac)).not.toBe(first);
   });
 
   it("reports a discovery error and allows retry after the failed command settles", async () => {

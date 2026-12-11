@@ -1,5 +1,6 @@
 import type { MenuAction } from "@react-native-menu/menu";
-import { Pressable } from "react-native";
+import { memo } from "react";
+import { Pressable, View } from "react-native";
 
 import { useAndroidControlSizing } from "./useAndroidControlSizing";
 import { SymbolView } from "./AppSymbol";
@@ -7,8 +8,9 @@ import { ControlPillMenu } from "./ControlPill";
 
 const MEDIA_MENU_ACTIONS: MenuAction[] = [{ id: "photos", title: "Photo Library", image: "photo" }];
 
-export function ComposerAttachmentButton(props: {
+export const ComposerAttachmentButton = memo(function ComposerAttachmentButton(props: {
   readonly disabled?: boolean;
+  readonly accessibilityHidden?: boolean;
   readonly supportsFiles: boolean;
   readonly onScheduleMessage?: () => void;
   readonly scheduleUnavailableReason?: string | null;
@@ -22,40 +24,48 @@ export function ComposerAttachmentButton(props: {
   readonly onOpenAgents?: () => void;
 }) {
   const { scale } = useAndroidControlSizing();
+  const hidden = props.accessibilityHidden === true;
   const showsMenu =
     props.supportsFiles ||
     props.onPickCamera !== undefined ||
     props.onScheduleMessage !== undefined ||
     props.onSubagentsChange !== undefined ||
     props.onOpenAgents !== undefined;
-  const button = (
-    <Pressable
-      accessibilityLabel="Add attachment"
-      accessibilityRole="button"
-      accessibilityState={{ disabled: props.disabled }}
-      className="size-[44px] shrink-0 items-center justify-center rounded-full active:opacity-70 disabled:opacity-50"
-      disabled={props.disabled}
-      onPress={showsMenu ? undefined : () => void props.onPickMedia()}
-    >
-      <SymbolView
-        name="plus"
-        size={Math.round(20 * scale)}
-        weight="regular"
-        tintColorClassName="accent-icon"
-        type="monochrome"
-      />
-    </Pressable>
+  const icon = (
+    <SymbolView
+      name="plus"
+      size={Math.round(20 * scale)}
+      weight="regular"
+      tintColorClassName="accent-icon"
+      type="monochrome"
+    />
   );
 
   if (props.disabled || !showsMenu) {
-    return button;
+    return (
+      <Pressable
+        accessible={!hidden}
+        accessibilityElementsHidden={hidden}
+        importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
+        accessibilityLabel={hidden ? undefined : "Add attachment"}
+        accessibilityRole={hidden ? undefined : "button"}
+        accessibilityState={{ disabled: props.disabled }}
+        className="size-[44px] shrink-0 items-center justify-center rounded-full active:opacity-70 disabled:opacity-50"
+        disabled={props.disabled}
+        onPress={showsMenu ? undefined : () => void props.onPickMedia()}
+      >
+        {icon}
+      </Pressable>
+    );
   }
 
   return (
     <ControlPillMenu
-      accessible
-      accessibilityLabel="Add attachment"
-      accessibilityRole="button"
+      accessible={!hidden}
+      accessibilityElementsHidden={hidden}
+      importantForAccessibility={hidden ? "no-hide-descendants" : "auto"}
+      accessibilityLabel={hidden ? undefined : "Add attachment"}
+      accessibilityRole={hidden ? undefined : "button"}
       actions={[
         ...MEDIA_MENU_ACTIONS,
         ...(props.onScheduleMessage
@@ -100,7 +110,13 @@ export function ComposerAttachmentButton(props: {
         }
       }}
     >
-      {button}
+      <View
+        accessible={false}
+        importantForAccessibility="no-hide-descendants"
+        className="size-[44px] shrink-0 items-center justify-center rounded-full"
+      >
+        {icon}
+      </View>
     </ControlPillMenu>
   );
-}
+});

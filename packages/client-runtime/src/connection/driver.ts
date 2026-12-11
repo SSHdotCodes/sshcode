@@ -25,7 +25,12 @@ import type {
   ConnectionTarget,
   PreparedConnection,
 } from "./model.ts";
-import { ConnectionTransientError, plainConnection, withPlaintextOffer } from "./model.ts";
+import {
+  ConnectionTransientError,
+  isIdentityRefusal,
+  plainConnection,
+  withPlaintextOffer,
+} from "./model.ts";
 import { orchestrationProtocolCompatibilityError } from "./compatibility.ts";
 import { environmentMismatchError, mapRemoteEnvironmentError } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
@@ -40,7 +45,7 @@ import {
   RecentEnvironmentDescriptors,
 } from "../environment/descriptor.ts";
 import { NetworkTiming, RequestProgress, withReceiveIdleTimeout } from "./networkTiming.ts";
-import { E2eClient, e2eRoute } from "../e2e/client.ts";
+import { clearPlaintextChoice, E2eClient, e2eRoute } from "../e2e/client.ts";
 
 export type ConnectionDriverProgress =
   | {
@@ -150,9 +155,12 @@ export class ConnectionDriver extends Context.Service<
  * not hide a working LAN. Silent routes are tried last, since a check is not
  * proof.
  *
- * The reported error is a transient one when any route failed transiently,
- * so the supervisor keeps retrying a route that may come back; a blocked
- * error is reported only when every attempted route was blocked.
+ * The reported error is an identity refusal when any route answered with a
+ * different identity, so the person is told even while another route is
+ * merely unreachable; the supervisor keeps retrying the other routes.
+ * Otherwise it is a transient one when any route failed transiently, so the
+ * supervisor keeps retrying a route that may come back; a blocked error is
+ * reported only when every attempted route was blocked.
  */
 export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")(function* <R>(
   entry: ConnectionCatalogEntry,
@@ -186,7 +194,10 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   const attemptScope = yield* Scope.Scope;
   const clock = yield* Clock.Clock;
   const inheritedProgress = yield* RequestProgress;
-  const activeRoutes = new Map<number, { readonly check: RouteCheck; lastReceived: () => bigint }>();
+  const activeRoutes = new Map<
+    number,
+    { readonly check: RouteCheck; lastReceived: () => bigint }
+  >();
   const workers: Fiber.Fiber<unknown, unknown>[] = [];
   const ready = new Map<number, RouteCheck>();
   const checked = new Set<number>();
@@ -205,6 +216,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   }
   let transient: ConnectionAttemptError | undefined;
   let blocked: ConnectionAttemptError | undefined;
+  let identityRefused: ConnectionAttemptError | undefined;
   let active = 0;
   let mayStart = true;
   let mayStartSilent = false;
@@ -334,7 +346,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       }
       if (remainingChecks === 0 && ready.size === 0 && active === 0) {
         return yield* (
-          transient ??
+          identityRefused ??
+            transient ??
             blocked ??
             new ConnectionTransientError({
               reason: "endpoint-unavailable",
@@ -386,7 +399,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       const error = failure.error;
       yield* reportFailure(routes[event.index]!, error);
       if (error.reason === "unsupported") return yield* error;
-      if (error._tag === "ConnectionTransientError") transient ??= error;
+      if (isIdentityRefusal(error)) identityRefused ??= error;
+      else if (error._tag === "ConnectionTransientError") transient ??= error;
       else blocked ??= error;
       mayStart = true;
     }
@@ -436,9 +450,8 @@ export const make = Effect.gen(function* () {
       };
   const preparedAhead = new Map<string, PreparedAheadEntry>();
   const pathVersions = new Map<ConnectionCatalogEntry["target"]["environmentId"], number>();
-  const currentPathVersion = (
-    environmentId: ConnectionCatalogEntry["target"]["environmentId"],
-  ) => pathVersions.get(environmentId) ?? 0;
+  const currentPathVersion = (environmentId: ConnectionCatalogEntry["target"]["environmentId"]) =>
+    pathVersions.get(environmentId) ?? 0;
   const prepareAheadKey = (entry: ConnectionCatalogEntry, route: ConnectionRoute) =>
     JSON.stringify([entry.target.environmentId, connectionRouteId(route.target)]);
 
@@ -767,17 +780,20 @@ export const make = Effect.gen(function* () {
             }
           }),
         );
-        if (Option.isSome(e2e) && prepared.target._tag === "RelayConnectionTarget") {
-          // What the server says about session mode decides how this route connects next time;
-          // when the socket opened before any descriptor was read, this is the first word of it.
-          if (prepared.e2e !== true) {
-            e2e.value.sessionMode.learn(
-              prepared.environmentId,
-              (yield* session.initialConfig).environment,
-            );
-          } else if (prepared.session !== undefined) {
-            e2e.value.sessionMode.opened(prepared.environmentId);
-          }
+        if (Option.isSome(e2e) && prepared.session !== undefined) {
+          e2e.value.sessionMode.opened(prepared.environmentId);
+          // The encrypted connection works again, so a choice to connect without it is
+          // taken back: kept, it would drop to plaintext unseen the next time this one fails.
+          // That holds for a choice made for another address of this environment too, such
+          // as an older tunnel's.
+          yield* clearPlaintextChoice(e2e.value, prepared.environmentId).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not clear the choice to connect without encryption.", {
+                environmentId: prepared.environmentId,
+                error,
+              }),
+            ),
+          );
         }
         let ready = prepared;
         if (prepared.skipDescriptor === true && prepared.e2e !== true) {
@@ -805,17 +821,15 @@ export const make = Effect.gen(function* () {
         ),
       Effect.fnUntraced(function* (route) {
         let { prepared, opened } = yield* openRoute(route);
-        // Session mode is this route's own login inside an encrypted socket. Until this device
-        // has connected to the server encrypted, or where its user chose it, a socket that
-        // cannot be made lets the login connect as it did before. Once the server's key is
-        // remembered it does not: every reason to connect without it arrives through whoever
-        // carries the connection. A changed server key stops here either way.
+        // Session mode is this route's own login inside an encrypted socket. A socket that
+        // cannot be made lets the login connect without it only where its user chose that:
+        // every other reason to connect without it arrives through whoever carries the
+        // connection. A changed server key stops here either way.
         const next =
           Result.isFailure(opened) && prepared.session !== undefined && Option.isSome(e2e)
             ? e2e.value.sessionMode.next(prepared.environmentId)
             : "stop";
-        const encryptedOnly =
-          next !== "stop" && prepared.keyRemembered === true && prepared.plaintextChosen !== true;
+        const encryptedOnly = next !== "stop" && prepared.plaintextChosen !== true;
         let plaintext = false;
         if (next !== "stop" && !encryptedOnly && Option.isSome(e2e)) {
           plaintext = true;

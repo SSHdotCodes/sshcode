@@ -1,3 +1,4 @@
+import { DraftConflict } from "../../components/DraftConflict";
 import { environmentFetch } from "../../lib/environmentFetch";
 import { canWaitForComposerConnection } from "./composerConnection";
 import { AutoModelSuggestion } from "../../autoModel/AutoModelSuggestion";
@@ -317,7 +318,8 @@ import { readPreparedConnection } from "~/state/session";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { threadContextAttachment } from "~/lib/threadContextAttachment";
-import { useEnvironments } from "~/state/environments";
+import { useConnectedEnvironmentIds, useEnvironments } from "~/state/environments";
+import { usePrivacyLabel } from "~/hooks/usePrivacyMode";
 import {
   pullRequestEnvironment,
   usePullRequestList,
@@ -2140,7 +2142,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // A question answer has no chips: its files live in the question draft and show in the
   // strip. Only the thread prompt's references decide which files leave the strip.
   const inlineFileIdSet = useMemo(() => {
-    if (questionAttachmentTarget) return new Set<string>();
+    if (questionAttachmentTarget || composerFiles.length === 0) return new Set<string>();
     const contextIds = new Set(collectInlineContextIds(prompt));
     return new Set(
       composerFiles
@@ -2954,19 +2956,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // the chat's title and model settle which one is meant.
   const chatMentionQuery = composerTrigger?.kind === "chat" ? composerTrigger.query : null;
   const isChatTrigger = chatMentionQuery !== null;
-  const chatMentionEnvironmentIds = useMemo(
-    () => (isChatTrigger ? [environmentId] : EMPTY_CHAT_MENTION_ENVIRONMENTS),
-    [environmentId, isChatTrigger],
-  );
+  const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const chatMentionSearch = useThreadSearch(
-    chatMentionEnvironmentIds,
+    isChatTrigger ? connectedEnvironmentIds : EMPTY_CHAT_MENTION_ENVIRONMENTS,
     chatMentionQuery === null ? "" : chatMentionSearchQuery(chatMentionQuery),
   );
   // While the next keystroke is searched the last answer stands, so the list does not
-  // fall back to title matches and reorder under the pointer on every letter. Results are
-  // taken as they arrive (keyword first, then meaning), never only once the search reports
-  // done. This is state, not a ref: the compiler does not see a ref change during render,
-  // and the list then never received the search's answer.
+  // empty and reorder under the pointer on every letter. Results are taken as they arrive
+  // (keyword first, then meaning), never only once the search reports done. This is state,
+  // not a ref: the compiler does not see a ref change during render.
   const [lastChatMentionMatches, setLastChatMentionMatches] = useState(EMPTY_CHAT_MENTION_MATCHES);
   const chatMentionMatches = !isChatTrigger
     ? EMPTY_CHAT_MENTION_MATCHES
@@ -2978,9 +2976,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const environmentThreadShells = useThreadShells(isPathTrigger || isChatTrigger, isPathTrigger);
   // Chats on the user's other machines can be mentioned too; they travel as transcripts.
   const { presentationById: environmentPresentationById } = useEnvironments();
+  const privateLabel = usePrivacyLabel();
   const otherEnvironmentLabel = useCallback(
-    (id: EnvironmentId) => environmentPresentationById.get(id)?.entry.target.label ?? null,
-    [environmentPresentationById],
+    (id: EnvironmentId) => {
+      const label = environmentPresentationById.get(id)?.entry.target.label;
+      return label !== undefined && connectedEnvironmentIds.includes(id)
+        ? privateLabel("Computer", id, label)
+        : null;
+    },
+    [connectedEnvironmentIds, environmentPresentationById, privateLabel],
   );
   const workspaceEntries = useComposerPathSearch({
     environmentId,
@@ -3077,6 +3081,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         excludeThreadId: activeThreadId,
         query: composerTrigger.query,
         matches: chatMentionMatches,
+        otherEnvironmentLabel,
         age: formatRelativeTimeLabel,
       });
     }
@@ -3381,13 +3386,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   // The hint shows only while the box is empty, and then an answer exists only by selection.
   const pendingOptionSelected = activePendingProgress?.canAdvance === true;
   const pendingAnswerPlaceholder =
-    activePendingProgress?.activeQuestion?.multiSelect === true
-      ? pendingOptionSelected
-        ? "Add your own words to the selected options, or leave this blank"
-        : "Type your own answer, or pick options above"
-      : pendingOptionSelected
-        ? "Type your own answer, or leave this blank to use the selected option"
-        : "Type your own answer, or pick an option above";
+    activePendingUserInput?.questions.find(
+      (question) => question.id === activePendingProgress?.activeQuestion?.id,
+    )?.options.length === 0
+      ? "Type your answer"
+      : activePendingProgress?.activeQuestion?.multiSelect === true
+        ? pendingOptionSelected
+          ? "Add your own words to the selected options, or leave this blank"
+          : "Type your own answer, or pick options above"
+        : pendingOptionSelected
+          ? "Type your own answer, or leave this blank to use the selected option"
+          : "Type your own answer, or pick an option above";
   const showComposerTopDrawer =
     isComposerApprovalState ||
     pendingUserInputs.length > 0 ||
@@ -3477,7 +3486,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         ? `No pull request matches ${composerTrigger.query}.`
         : "No pull requests found in this repository.";
     }
-    if (composerTriggerKind === "chat") return "No chat matches that description.";
+    if (composerTriggerKind === "chat") return "No matching chats";
     return composerTriggerKind === "path"
       ? "No matching files or folders."
       : "No matching command.";
@@ -4431,6 +4440,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (promptHistoryPositionRef.current?.recalled !== nextPrompt) {
       promptHistoryPositionRef.current = null;
     }
+    setComposerCursor(nextCursor);
+    setComposerTrigger(
+      cursorAdjacentToMention ? null : detectComposerTrigger(nextPrompt, expandedCursor),
+    );
+    if (
+      contextIds.length === 0 &&
+      composerTerminalContexts.length === 0 &&
+      composerThreadContexts.length === 0 &&
+      composerReviewComments.length === 0 &&
+      composerPreviewAnnotations.length === 0 &&
+      composerFiles.length === 0
+    ) {
+      return;
+    }
     const referenced = new Set(contextIds);
     const retained = removedContextPayloadsRef.current;
 
@@ -4516,10 +4539,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (attachmentChanges.filesToRestore.length > 0) {
       addComposerDraftFiles(attachmentDraftTarget, attachmentChanges.filesToRestore);
     }
-    setComposerCursor(nextCursor);
-    setComposerTrigger(
-      cursorAdjacentToMention ? null : detectComposerTrigger(nextPrompt, expandedCursor),
-    );
   };
   const onPromptChangeStable = useStableCallback(onPromptChange);
 
@@ -5209,9 +5228,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       toggleInteractionMode();
       return true;
     }
-    const { trigger } = resolveActiveComposerTrigger();
+    // Only menu-navigation keys need the pre-edit trigger; ordinary typing updates suggestions post-edit.
+    const isMenuNavKey =
+      key === "Escape" ||
+      key === "ArrowDown" ||
+      key === "ArrowUp" ||
+      key === "Enter" ||
+      key === "Tab";
+    const trigger =
+      !isLiteralPendingAnswer && isMenuNavKey ? resolveActiveComposerTrigger().trigger : null;
     const menuIsActive =
-      !isLiteralPendingAnswer && (composerMenuOpenRef.current || trigger !== null);
+      !isLiteralPendingAnswer && isMenuNavKey && (composerMenuOpenRef.current || trigger !== null);
     if (key === "Escape") {
       if (!menuIsActive || event.isComposing || event.keyCode === 229) return false;
       dismissComposerTrigger(trigger);
@@ -6653,11 +6680,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       )
         return;
       const command = resolveShortcutCommand(event, keybindings, {
-        context: {
+        matchCommand: (candidate) => candidate === "composer.stash",
+        readContext: () => ({
           terminalFocus: getTerminalFocusOwner() !== null,
           terminalOpen,
           modelPickerOpen: isComposerModelPickerOpen,
-        },
+        }),
       });
       if (command !== "composer.stash") return;
       // Always claim the shortcut so the browser save dialog never opens,
@@ -8230,6 +8258,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           />
         ) : null}
       </ComposerBanner.Dock>
+      <DraftConflict draftKey={composerDraftTargetKey} />
       <div className="relative">
         <ComposerSurface.Main
           ref={composerMainSurfaceRef}

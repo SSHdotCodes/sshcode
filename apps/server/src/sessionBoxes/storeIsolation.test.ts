@@ -75,15 +75,20 @@ it.live("isolates records, subscribers and shutdown writers across two state dir
     expect(first.subagentsEnabled(threadId)).toBe(false);
     expect(second.subagentsEnabled(threadId)).toBe(true);
     let firstCatalogChanges = 0;
-    let firstSubagentChanges = 0;
+    const firstSubagentChanges: Array<string> = [];
+    const secondSubagentChanges: Array<string> = [];
     const unsubscribeTabs = first.tabs.subscribe(() => firstCatalogChanges++);
-    const unsubscribeControls = first.controls.subscribeSubagentsChanged(
-      () => firstSubagentChanges++,
+    const unsubscribeControls = first.controls.subscribeSubagentsChanged((changedThreadId) =>
+      firstSubagentChanges.push(changedThreadId),
+    );
+    const unsubscribeSecondControls = second.controls.subscribeSubagentsChanged((changedThreadId) =>
+      secondSubagentChanges.push(changedThreadId),
     );
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         unsubscribeTabs();
         unsubscribeControls();
+        unsubscribeSecondControls();
       }),
     );
     second.tabs.fileByModel({ threadId, tab: "Second", title: "Second title", now: 2 });
@@ -91,7 +96,8 @@ it.live("isolates records, subscribers and shutdown writers across two state dir
     yield* second.controls.command({ action: "subagents", threadId, enabled: false });
     yield* second.controls.command({ action: "long-running", threadId, placement: "include" });
     expect(firstCatalogChanges).toBe(0);
-    expect(firstSubagentChanges).toBe(0);
+    expect(firstSubagentChanges).toEqual([]);
+    expect(secondSubagentChanges).toEqual([threadId]);
     expect(first.tabs.get(threadId)?.name).toBe("First");
     expect(first.faces.get(threadId)).toBe("topic-mobile");
     expect(first.controls.view(threadId).override).toBeNull();

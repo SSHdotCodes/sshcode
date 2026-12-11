@@ -1,3 +1,27 @@
+import type { NeedsYouItem, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+
+/** Overview and the list share one read per computer. Never use a previous card,
+ * a sibling's question or command/secret text while that read is catching up. */
+export function pendingQuestionLine(
+  items: readonly Pick<NeedsYouItem, "threadId" | "requestId" | "kind" | "questions">[] | undefined,
+  threadId: ThreadId,
+  requestId: RuntimeRequestId | undefined,
+): string | null {
+  if (!requestId) return null;
+  const question = items?.find(
+    (item) =>
+      item.kind === "question" && item.threadId === threadId && item.requestId === requestId,
+  )?.questions?.[0]?.question;
+  if (!question) return null;
+  const words = question
+    .slice(0, 2048)
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, "$1")
+    .replace(/(\*\*|__|`)/gu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return words.length > 160 ? words.slice(0, 159).trimEnd() + "…" : words || null;
+}
+
 /**
  * The second line of a chat row. While the agent works it is the agent's own latest words
  * in that run (cut to one plain line by the server), or the kind of step it is on when it

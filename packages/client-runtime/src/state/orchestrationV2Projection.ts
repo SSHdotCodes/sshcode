@@ -345,6 +345,7 @@ export function applyOrchestrationV2ProjectionEvent(
       return { ...base, thread: event.payload };
     // Visited tracking is read state, not activity: skip the updatedAt bump.
     case "thread.visited":
+    case "thread.tool-overrides-updated":
     case "thread.marked-unread":
       return { ...projection, thread: event.payload };
     case "run.created":

@@ -193,6 +193,7 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
+            watchLinuxCommandStdin: true,
             additionalDirectories: [options.host.paths.attachmentsDir],
           }),
         )
@@ -362,6 +363,8 @@ export function makeAntigravityAcpAdapterFlavor(
     replyEndsWithUsageUpdate: true,
     toolOutlivesPrompt: antigravityCommandOutlivesPrompt,
     isBackgroundCommand: isAntigravityOpenCommand,
+    foregroundStdinCommand: (tool) =>
+      antigravityCommandOutlivesPrompt(tool) ? tool.command : undefined,
     // A pending `schedule` timer keeps the agent process without holding the run open.
     extractBackgroundTaskId: (toolCall) =>
       isAntigravityScheduleTool(toolCall) ? toolCall.toolCallId : undefined,

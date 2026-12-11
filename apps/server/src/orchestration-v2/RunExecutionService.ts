@@ -3,6 +3,7 @@ import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isOrchestrationV2WorkActive,
+  isOverviewThreadId,
   CommandId,
   type EventId,
   type ModelSelection,
@@ -49,7 +50,11 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
-import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import type {
+  InheritedBackgroundTurnItemRoute,
+  ProjectionStoreV2Error,
+} from "./ProjectionStore.ts";
+export { selectInheritedBackgroundTurnItems } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
   makeProviderFailure,
@@ -58,6 +63,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as OverviewStatus from "../overview/OverviewStatus.ts";
+import { OVERVIEW_SYSTEM_PROMPT, overviewPromptText } from "../overview/overviewAgent.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -79,11 +85,6 @@ export interface ProviderEventRouteIdentity {
   readonly runId: OrchestrationV2Run["id"];
   readonly attemptId: RunAttemptId;
   readonly providerThreadId: ProviderThreadId;
-}
-
-export interface InheritedBackgroundTurnItemRoute {
-  readonly id: TurnItemId;
-  readonly runId: OrchestrationV2Run["id"];
 }
 
 type ProviderTerminalEvent = Extract<
@@ -129,46 +130,6 @@ const processBoundToolCallTypes: ReadonlySet<OrchestrationV2TurnItem["type"]> = 
 
 function isSettledTurnItemStatus(status: OrchestrationV2TurnItem["status"]): boolean {
   return !isOrchestrationV2WorkActive(status);
-}
-
-function isSettledRunEligibleForInheritedBackground(status: OrchestrationV2Run["status"]): boolean {
-  return status === "interrupted" || status === "failed" || status === "cancelled";
-}
-
-/**
- * Transfer delivery permission for exact live background items whose original
- * run no longer has a subscriber. Provider sessions are runtime containers and
- * can host multiple provider threads, so the durable provider-thread lineage is
- * the discriminator. Completed, rolled-back, and already-terminal items remain
- * excluded.
- */
-export function selectInheritedBackgroundTurnItems(input: {
-  readonly threadId: ThreadId;
-  readonly currentProviderThreadId: ProviderThreadId;
-  readonly currentRunOrdinal: number;
-  readonly runs: ReadonlyArray<OrchestrationV2Run>;
-  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
-}): ReadonlyArray<InheritedBackgroundTurnItemRoute> {
-  const settledPriorRunIds = new Set(
-    input.runs
-      .filter(
-        (run) =>
-          run.threadId === input.threadId &&
-          run.ordinal < input.currentRunOrdinal &&
-          isSettledRunEligibleForInheritedBackground(run.status),
-      )
-      .map((run) => run.id),
-  );
-  return input.turnItems.flatMap((turnItem) =>
-    turnItem.threadId === input.threadId &&
-    turnItem.providerThreadId === input.currentProviderThreadId &&
-    turnItem.runId !== null &&
-    settledPriorRunIds.has(turnItem.runId) &&
-    backgroundCapableTurnItemTypes.has(turnItem.type) &&
-    !isSettledTurnItemStatus(turnItem.status)
-      ? [{ id: turnItem.id, runId: turnItem.runId }]
-      : [],
-  );
 }
 
 type SubagentTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
@@ -1435,10 +1396,25 @@ export const layer: Layer.Layer<
                   yield* Ref.set(latestRootProviderTurn, event.providerTurn);
                 }
                 let storedEventCount = 0;
-                const deliveredEvent = filterAssistantEvent(
-                  event,
-                  DateTime.toEpochMillis(yield* DateTime.now),
-                );
+                const eventAt = DateTime.toEpochMillis(yield* DateTime.now);
+                // Text still held back is stored ahead of the tool call that follows it,
+                // so it keeps its place in the chat.
+                for (const releasedEvent of filterAssistantEvent.releaseBefore(event, eventAt)) {
+                  yield* providerEventIngestor.ingestNormalized({
+                    analyticsContext: {
+                      modelSelection: input.modelSelection,
+                      runtimeMode: input.runtimePolicy.runtimeMode,
+                      interactionMode: input.runtimePolicy.interactionMode,
+                    },
+                    providerSessionId: input.providerSessionId,
+                    providerInstanceId: input.run.providerInstanceId,
+                    threadId: input.run.threadId,
+                    runId: input.run.id,
+                    nodeId: input.rootNode.id,
+                    event: releasedEvent,
+                  });
+                }
+                const deliveredEvent = filterAssistantEvent(event, eventAt);
                 if (deliveredEvent) {
                   // Root provider_thread.updated always uses an ownership gate:
                   // pre-terminal writeIfRunCurrent (attempt still running), or
@@ -1646,15 +1622,20 @@ export const layer: Layer.Layer<
           yield* McpSessionRegistry.touchActiveMcpThread(input.run.threadId);
           // A context read that fails costs the agent the apps' notes for
           // this turn, not the turn itself.
-          const appContext = (yield* mcpAppModelContext
-            .forThread(input.run.threadId)
-            .pipe(
-              Effect.catch((cause) =>
-                Effect.logWarning("Failed to read MCP app model context.", { cause }).pipe(
-                  Effect.as([]),
-                ),
-              ),
-            )).map((entry) => ({
+          const overviewQuestion = isOverviewThreadId(input.run.threadId);
+          const appContext = (
+            overviewQuestion
+              ? []
+              : yield* mcpAppModelContext
+                  .forThread(input.run.threadId)
+                  .pipe(
+                    Effect.catch((cause) =>
+                      Effect.logWarning("Failed to read MCP app model context.", { cause }).pipe(
+                        Effect.as([]),
+                      ),
+                    ),
+                  )
+          ).map((entry) => ({
             // The item id alone is unique and needs no escaping; server and
             // tool names are free text that would break the tag Codex wraps
             // the context in.
@@ -1662,7 +1643,7 @@ export const layer: Layer.Layer<
             text: entry.text,
           }));
           // Overview starts every turn knowing what every chat is doing.
-          const overviewText = yield* overviewStatus.forThread(input.run.threadId);
+          const overviewText = yield* overviewStatus.forThread(input.run.threadId, input.run.id);
           if (overviewText !== null) {
             appContext.unshift({
               key: OverviewStatus.OVERVIEW_STATUS_CONTEXT_KEY,
@@ -1686,7 +1667,17 @@ export const layer: Layer.Layer<
             attemptId: input.attemptId,
             rootNodeId: input.rootNode.id,
             providerThread: input.providerThread,
-            message: input.message,
+            message:
+              overviewQuestion && input.session.driver !== "claudeAgent"
+                ? {
+                    ...input.message,
+                    text: `${OVERVIEW_SYSTEM_PROMPT}\n\n${overviewPromptText({
+                      threadId: input.run.threadId,
+                      message: input.message,
+                      appContext,
+                    })}`,
+                  }
+                : input.message,
             modelSelection: input.modelSelection,
             runtimePolicy: input.runtimePolicy,
             ...(input.recoveryHistory === undefined

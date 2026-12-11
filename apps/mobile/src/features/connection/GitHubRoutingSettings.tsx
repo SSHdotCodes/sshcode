@@ -117,8 +117,11 @@ export function GitHubRoutingSettings() {
         })}
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">
-        Choose environments you trust to share PR data and use each other's GitHub access. Enable
-        both environments. This applies only to this client.
+        Choose environments you trust to share PR data and use each other's GitHub access.{" "}
+        {catalog.entries.size < 2
+          ? "Add another environment to share GitHub access between them."
+          : "Enable both environments."}{" "}
+        This applies only to this client.
       </Text>
     </View>
   );

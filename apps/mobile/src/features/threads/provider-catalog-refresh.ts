@@ -7,21 +7,30 @@ import {
 
 type RefreshProvidersTarget = {
   readonly environmentId: EnvironmentId;
-  readonly input: { readonly refreshModels: true };
+  readonly input: {
+    readonly refreshModels: true;
+    readonly catalogOnly: true;
+    readonly omitProviders: true;
+  };
 };
 
 /** Pull-to-refresh in the model picker shares any pending discovery. */
 export function createProviderCatalogRefreshRunner<Result>(
   refreshProviders: (target: RefreshProvidersTarget) => Promise<Result>,
 ) {
-  let pending: Promise<Result> | null = null;
+  const pending = new Map<EnvironmentId, Promise<Result>>();
 
   return (environmentId: EnvironmentId): Promise<Result> => {
-    if (pending) return pending;
-    pending = refreshProviders({ environmentId, input: { refreshModels: true } }).finally(() => {
-      pending = null;
+    const active = pending.get(environmentId);
+    if (active) return active;
+    const request = refreshProviders({
+      environmentId,
+      input: { refreshModels: true, catalogOnly: true, omitProviders: true },
+    }).finally(() => {
+      pending.delete(environmentId);
     });
-    return pending;
+    pending.set(environmentId, request);
+    return request;
   };
 }
 

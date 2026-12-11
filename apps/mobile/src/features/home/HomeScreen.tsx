@@ -1,6 +1,9 @@
+import { useChatSearchHistory } from "./useChatSearchHistory";
 import { useEnvironmentDisplayLabels } from "../../state/environment-labels";
+import { hasFloatingBottomControls } from "../../lib/reserved-regions";
 import { HomeControlsFade } from "./HomeControlsFade";
 import { HomeInsights } from "./HomeInsights";
+import { HomeNowCard } from "../overview/HomeNowCard";
 import { HomeSky } from "./HomeSky";
 import { createInsightsViewport, InsightsViewportContext } from "./insightsViewport";
 import { workflowListHiddenKeys } from "../workflows/workflowVisibility";
@@ -8,6 +11,9 @@ import { BotsStrip } from "../bots/BotsStrip";
 import { isBotThreadKey } from "../bots/botVisibility";
 import { useBotThreadKeys } from "../bots/state";
 import { HomeShortcutChips, HomeShortcutsRow } from "./HomeShortcutsRow";
+import { HomeControlRow } from "./HomeControlRow";
+import { useBesideChat } from "../threads/useBesideChat";
+import { BesideChat } from "../threads/BesideChat";
 import { usePrivacyLabel } from "../../state/use-privacy-mode";
 import { CLAUDE_RC_TAB } from "@t3tools/contracts";
 import { ThreadSearchResultRow } from "../threads/ThreadSearchResultRow";
@@ -83,6 +89,7 @@ import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspace
 import { useThreadSearch } from "../../state/queries";
 import { useThreadJumpShortcuts } from "../keyboard/threadKeyboardShortcuts";
 import { usePendingThreadOrder } from "../../state/thread-order";
+import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import { AppText as Text } from "../../components/AppText";
@@ -104,6 +111,7 @@ import { useQueuedThreadKeys } from "../../state/use-thread-outbox";
 import {
   ThreadListV2PendingRow,
   ThreadListV2Row,
+  ThreadListV2SectionLabel,
   ThreadListV2SnoozedShelfHeader,
 } from "../threads/thread-list-v2-items";
 import { useThreadRowProviderInstanceResolver } from "../threads/thread-provider-instance";
@@ -118,7 +126,9 @@ import {
   buildThreadListV2ListItems,
   resolveThreadListV2Status,
   threadListV2WaitsOnYou,
+  withThreadListV2SectionLabels,
   type ThreadListV2ListItem,
+  type ThreadListV2SectionListItem,
 } from "../threads/threadListV2";
 import { useThreadListV2ShelfPreferences } from "../threads/use-thread-list-v2-shelf-preferences";
 import { refreshHomeThreads } from "./home-refresh";
@@ -226,6 +236,11 @@ function HomeScrollView(props: ComponentProps<typeof ScrollView>) {
   const insets = useSafeAreaInsets();
   const primaryColumn = use(NativePrimaryColumnContext);
   const [uiMode] = useUiMode();
+  // The resting offset clears the bar until the owner first drags. UIKit moves the list
+  // whenever this prop's value changes, and the bar hides and returns while the list
+  // scrolls, changing the top inset: following it then threw the list to the top.
+  const [draggedAtTop, setDraggedAtTop] = useState<number | null>(null);
+  const restingTop = draggedAtTop ?? insets.top;
   if (Platform.OS !== "ios") return <ScrollView {...props} />;
 
   // v5 needs the actual content scroll view registered with its screen controller.
@@ -251,7 +266,11 @@ function HomeScrollView(props: ComponentProps<typeof ScrollView>) {
         // past its edge, activating scroll-edge protection before any scroll.
         automaticallyAdjustContentInsets={false}
         contentInsetAdjustmentBehavior="never"
-        contentOffset={props.contentOffset ?? { x: 0, y: -insets.top }}
+        onScrollBeginDrag={(event) => {
+          if (draggedAtTop === null) setDraggedAtTop(insets.top);
+          props.onScrollBeginDrag?.(event);
+        }}
+        contentOffset={props.contentOffset ?? { x: 0, y: -restingTop }}
       />
     </ScrollViewMarker>
   );
@@ -272,7 +291,7 @@ export function HomeScreen(props: HomeScreenProps) {
 
 function HomeScreenContent(allProps: HomeScreenProps) {
   const privateLabel = usePrivacyLabel();
-  const { selectThread } = useAdaptiveWorkspaceLayout();
+  const { selectThread, layout } = useAdaptiveWorkspaceLayout();
   const [uiMode] = useUiMode();
   const discord = uiMode === "discord";
   const [storedMachine, selectMachine] = useHomeMachine();
@@ -352,6 +371,13 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   );
   const columnMetrics = useNativeColumnLayoutMetrics();
   const selectedThreadKey = primaryColumn?.selectedThreadKey ?? null;
+  const { beside, openBeside } = useBesideChat(
+    allProps.threads,
+    layout.usesSplitView && !usingBootFirstScreen && !allProps.searchQuery.trim()
+      ? selectedThreadKey
+      : null,
+    allProps.onSelectThread,
+  );
   const fullSwipeWidth = primaryColumn && columnMetrics ? columnMetrics.width - 20 : undefined;
   const queuedThreadKeys = useQueuedThreadKeys();
   const openSwipeableRef = useRef<SwipeableMethods | null>(null);
@@ -362,9 +388,12 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   const insets = useSafeAreaInsets();
   const { fabClearance } = useAndroidControlSizing();
   const screenMetrics = useNativeLayoutMetrics();
+  // The home column is not inset (see its route options): the list pads itself.
   const contentSideInsets = usesNativeWorkspaceColumns
     ? (columnMetrics ?? screenMetrics)?.safeArea
-    : undefined;
+    : Platform.OS === "ios"
+      ? { left: insets.left, right: insets.right }
+      : undefined;
   // UIKit's column safe area already includes its bottom toolbar.
   const iosBottomClearance = Math.max(
     columnMetrics?.safeArea.bottom ?? insets.bottom,
@@ -714,20 +743,13 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     snoozedShelfExpanded,
     toggleSnoozedShelf,
   } = useThreadListV2ShelfPreferences();
-  // The queued-start and snooze helpers need a clock while the list stays open.
-  const [nowMinute, setNowMinute] = useState(() => new Date().toISOString().slice(0, 16));
+  // The queued-start and snooze helpers need a clock while the list stays visible and active.
+  const nowMinuteMs = useVisibleMinuteClock(true);
+  const nowMinute = new Date(nowMinuteMs).toISOString().slice(0, 16);
   // Snooze wake times are second-precise; a counter bumped exactly at the
   // next wake boundary re-runs the partition with a fresh clock so a woken
   // thread reappears immediately instead of on the next minute tick.
   const [snoozeWakeTick, bumpSnoozeWakeTick] = useState(0);
-  useFocusEffect(
-    useCallback(() => {
-      // Refresh immediately on enable or focus because the previous value can be hours old.
-      setNowMinute(new Date().toISOString().slice(0, 16));
-      const id = setInterval(() => setNowMinute(new Date().toISOString().slice(0, 16)), 60_000);
-      return () => clearInterval(id);
-    }, []),
-  );
   // Capabilities gate the row actions; settlement only decides whether a
   // stale settled pin leaves the pinned block (parity with web).
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
@@ -955,7 +977,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
                 now: Date.parse(`${nowMinute}:00.000Z`),
                 connectionPhases,
               })
-            : threadListV2Items,
+            : withThreadListV2SectionLabels(threadListV2Items),
     [
       discord,
       collapsedCategories,
@@ -1022,15 +1044,24 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     [pinningEnvironmentIds, privateLabel, props, settlementEnvironmentIds, snoozeEnvironmentIds],
   );
 
+  const { remember: rememberSearch } = useChatSearchHistory();
+  const selectMessageSearchResult = useCallback(
+    (thread: Parameters<typeof selectThread>[0]) => {
+      rememberSearch(props.searchQuery);
+      selectThread(thread);
+    },
+    [props.searchQuery, rememberSearch, selectThread],
+  );
   const selectSearchThread = useCallback(
     (thread: EnvironmentThreadShell) => {
       const match = threadSearchMatchByKey.get(
         threadSearchMatchKey({ environmentId: thread.environmentId, threadId: thread.id }),
       );
       appAtomRegistry.set(pendingThreadSearchJumpAtom, match?.messageId ? match : null);
+      rememberSearch(props.searchQuery);
       props.onSelectThread(thread);
     },
-    [props.onSelectThread, threadSearchMatchByKey],
+    [props.onSelectThread, props.searchQuery, rememberSearch, threadSearchMatchByKey],
   );
   useThreadJumpShortcuts(searchListItems, selectSearchThread);
   useEffect(() => {
@@ -1038,12 +1069,20 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   }, [activateVisibleRows, swipeEnabled, homeListItems]);
 
   const renderV2Item = useCallback(
-    ({ item }: { readonly item: ThreadListV2ListItem }) => {
+    ({ item }: { readonly item: ThreadListV2ListItem | ThreadListV2SectionListItem }) => {
+      if (item.type === "v2-section") {
+        return (
+          <ThreadListV2SectionLabel
+            label={item.label}
+
+            pane={primaryColumn ? "sidebar" : "screen"}
+          />
+        );
+      }
       if (item.type === "v2-pending") {
         return (
           <ThreadListV2PendingRow
             pendingTask={item.pendingTask}
-            showTrailingDivider={item.showTrailingDivider}
             onSelectPendingTask={props.onSelectPendingTask}
             onDeletePendingTask={props.onDeletePendingTask}
           />
@@ -1075,6 +1114,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       const thread = item.item.thread;
       return (
         <ThreadListV2Row
+          onOpenBeside={openBeside}
           readOnly={props.readOnlyEnvironmentIds?.has(thread.environmentId)}
           pane={primaryColumn ? "sidebar" : "screen"}
           selected={scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey}
@@ -1092,7 +1132,6 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           longRunningStatus={item.item.longRunningStatus}
           snoozeWakeLabelText={item.snoozeWakeLabelText}
           timeLabel={item.timeLabel}
-          showTrailingDivider={item.showTrailingDivider}
           providerInstance={resolveProviderInstance(thread)}
           providers={providersByEnvironmentId.get(thread.environmentId)}
           searchMatch={threadSearchMatchByKey.get(
@@ -1144,6 +1183,8 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       props.onDeletePendingTask,
       props.onSelectPendingTask,
       selectSearchThread,
+      openBeside,
+      props.searchQuery,
       primaryColumn,
       selectedThreadKey,
       fullSwipeWidth,
@@ -1168,7 +1209,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           <ThreadSearchResultRow
             match={item.match}
             query={props.searchQuery}
-            onSelectThread={selectThread}
+            onSelectThread={selectMessageSearchResult}
           />
         );
       }
@@ -1187,6 +1228,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
               })
             }
             className="min-h-11 flex-row items-center gap-1 px-2 pt-3 pb-1"
+            hitSlop={{ top: 3, bottom: 3 }}
           >
             <SymbolView
               name={item.expanded ? "chevron.down" : "chevron.right"}
@@ -1275,7 +1317,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       boxSize,
       privateLabel,
       props.searchQuery,
-      selectThread,
+      selectMessageSearchResult,
       machineLabelFor,
       openBoxActions,
       props.onSelectThread,
@@ -1406,6 +1448,18 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       />
     ) : null;
 
+  // iOS: computers, chat tabs, Terminal and Overview share one row above the list.
+  const controlRow =
+    Platform.OS === "ios" && !discord ? (
+      <HomeControlRow
+        machines={machines}
+        unknownCountEnvironments={unknownCountEnvironments}
+        selectedMachine={selectedMachine}
+        onSelectMachine={selectMachine}
+        chatTabs={chatTabs}
+      />
+    ) : null;
+
   if (chatTabs.selected === CLAUDE_RC_TAB) {
     const terminalTop = Platform.OS === "ios" ? insets.top + 8 : 0;
     return (
@@ -1436,8 +1490,12 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           }}
         >
           {Platform.OS === "android" ? <HomeTopContentSpacer /> : null}
-          {!discord ? machineChips : null}
-          {chatTabStrip}
+          {controlRow ?? (
+            <>
+              {!discord ? machineChips : null}
+              {chatTabStrip}
+            </>
+          )}
           <TerminalSessionsPanel
             environments={allProps.environments}
             selectedMachineId={selectedMachine}
@@ -1468,7 +1526,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
           }}
         >
           <BotsStrip onOpen={selectThread} />
-          {chatTabStrip ?? <HomeShortcutsRow />}
+          {controlRow ?? chatTabStrip ?? <HomeShortcutsRow />}
           <View
             className="w-full max-w-[430px] flex-1 items-center justify-center self-center"
             style={{
@@ -1519,7 +1577,9 @@ function HomeScreenContent(allProps: HomeScreenProps) {
     </>
   ) : Platform.OS === "ios" ? (
     <>
-      {showsSky ? <HomeSky top={-insets.top - 8} /> : null}
+      {showsSky ? (
+        <HomeSky top={-insets.top - 8} bleedRight={contentSideInsets?.right ?? 0} />
+      ) : null}
       <OutboxRecovery threads={allProps.threads} />
       {!hasSearchQuery ? (
         <>
@@ -1527,8 +1587,8 @@ function HomeScreenContent(allProps: HomeScreenProps) {
             onOpen={selectThread}
             backgroundClassName={primaryColumn ? "bg-drawer" : "bg-screen"}
           />
-          {machineChips}
-          {listChatTabStrip}
+          {controlRow}
+          <HomeNowCard />
         </>
       ) : null}
     </>
@@ -1539,6 +1599,7 @@ function HomeScreenContent(allProps: HomeScreenProps) {
       {!hasSearchQuery ? <BotsStrip onOpen={selectThread} /> : null}
       {machineChips}
       {listChatTabStrip}
+      {!hasSearchQuery ? <HomeNowCard /> : null}
     </>
   );
 
@@ -1547,11 +1608,11 @@ function HomeScreenContent(allProps: HomeScreenProps) {
   const v2ListEmpty =
     hasSearchQuery && threadSearch.isPending ? undefined : hasSearchQuery ? (
       <EmptyState
-        title={threadSearch.failed ? "Search failed" : "No results"}
+        title={threadSearch.failed ? "Search failed" : "No matching chats"}
         detail={
           threadSearch.failed
             ? `Couldn't search messages for "${props.searchQuery}". Change the search to try again.`
-            : `No chats matching "${props.searchQuery}".`
+            : undefined
         }
         variant={Platform.OS === "android" ? "plain" : undefined}
       />
@@ -1695,8 +1756,21 @@ function HomeScreenContent(allProps: HomeScreenProps) {
             />
           </GestureDetector>
         </SwipeableScrollGateProvider>
-        {Platform.OS === "ios" && !Platform.isPad && !discord ? (
+        {Platform.OS === "ios" &&
+        !Platform.isPad &&
+        !discord &&
+        hasFloatingBottomControls(screenMetrics) ? (
           <HomeControlsFade clearance={iosBottomClearance} />
+        ) : null}
+        {beside ? (
+          <BesideChat
+            key={scopedThreadKey(beside.thread.environmentId, beside.thread.id)}
+            {...beside}
+            top={Math.max(columnMetrics?.safeArea.top ?? 0, insets.top)}
+            bottom={iosBottomClearance}
+            left={contentSideInsets?.left ?? 0}
+            right={contentSideInsets?.right ?? 0}
+          />
         ) : null}
       </View>
     </View>

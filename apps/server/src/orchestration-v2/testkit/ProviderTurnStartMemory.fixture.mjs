@@ -82,6 +82,7 @@ const dependencies = Layer.mergeAll(
         return { ...current, hasConversation: true };
       }),
     getTurnStartHistory: () => Effect.sync(() => current.turnItems),
+    getInheritedBackgroundTurnItems: () => Effect.succeed([]),
     getRuntimeRecoveryProjection: () => Effect.sync(() => current),
   }),
   Layer.mock(Sessions.ProviderSessionManagerV2)({ open: () => Effect.succeed(session) }),

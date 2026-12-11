@@ -72,11 +72,19 @@ export function composerSubmissionIntentForKey(input: {
     return null;
   const command = resolveShortcutCommand(event, input.keybindings, {
     ...(input.platform === undefined ? {} : { platform: input.platform }),
-    context: {
+    ...(event.key === "Enter"
+      ? {}
+      : {
+          matchCommand: (candidate) =>
+            candidate === "composer.sendAlternate" ||
+            candidate === "composer.sendBackground" ||
+            candidate === "composer.sendAndNewThread",
+        }),
+    readContext: () => ({
       composerFocus: true,
       draftThreadRoute: input.isDraftThread,
       turnRunning: input.isRunning === true,
-    },
+    }),
   });
   if (command === "composer.sendAlternate" && input.isRunning) return "alternate";
   if (command === "composer.sendBackground" && input.isDraftThread) return "background";

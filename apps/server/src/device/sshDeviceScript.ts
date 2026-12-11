@@ -55,7 +55,7 @@ const toolVersions = (name, requiredVersion, entry, record) => {
   if (unreadable) return null;
   let runningVersion = null;
   if (record?.entryPath && record?.pid) {
-    const command = run('ps', ['-p', String(record.pid), '-o', 'command=']).stdout || '';
+    const command = run('ps', ['-ww', '-p', String(record.pid), '-o', 'command=']).stdout || '';
     runningVersion = installedVersions.find(version => {
       const install = path.join(directory, prefix + version);
       return record.entryPath === path.join(install, 'node_modules', name, entry) && command.includes(install + path.sep);
@@ -70,11 +70,26 @@ const versions = () => {
   };
   return result.hub && result.agent ? result : undefined;
 };
-const stopHub = hub => {
+const pidAlive = pid => {
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code !== 'ESRCH'; }
+};
+const stopHub = async hub => {
   if (!hub || hub.owner !== owner) return;
-  const command = run('ps', ['-p', String(hub.pid), '-o', 'command=']).stdout || '';
-  if (command.includes(hub.entryPath) && command.includes(String(hub.port))) {
+  const command = run('ps', ['-ww', '-p', String(hub.pid), '-o', 'command=']).stdout || '';
+  let realEntry = null;
+  try { realEntry = fs.realpathSync(hub.entryPath); } catch {}
+  const matchesEntry = command.includes(hub.entryPath) || (realEntry !== null && command.includes(realEntry));
+  if (matchesEntry && command.includes(String(hub.port))) {
     try { process.kill(hub.pid, 'SIGTERM'); } catch {}
+    try { process.kill(-hub.pid, 'SIGTERM'); } catch {}
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && pidAlive(hub.pid)) {
+      await sleep(50);
+    }
+    if (pidAlive(hub.pid)) {
+      try { process.kill(-hub.pid, 'SIGKILL'); } catch {}
+      try { process.kill(hub.pid, 'SIGKILL'); } catch {}
+    }
   }
 };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -175,7 +190,7 @@ async function install(name, version, entry) {
   if (mode === 'stop' || mode === 'stop-agent') {
     const hub = read(hubFile);
     if (mode === 'stop' && hub && hub.owner === owner) {
-      stopHub(hub);
+      await stopHub(hub);
       fs.rmSync(hubFile, { force: true });
     }
     const entry = read(agentFile)?.entryPath || path.join(root, 'tools', 'agent-device@' + agentVersion, 'node_modules', 'agent-device', 'bin', 'agent-device.mjs');
@@ -188,7 +203,7 @@ async function install(name, version, entry) {
   let hub = read(hubFile);
   // A hub without a token predates --require-token and answers anything on loopback: replace it.
   if (!hub || hub.owner !== owner || hub.entryPath !== hubEntry || !hub.token || !await healthy(hub.port, '/readyz')) {
-    stopHub(hub);
+    await stopHub(hub);
     for (let attempt = 0; attempt < 5; attempt++) {
       const hubPort = await port();
       const logFile = path.join(state, 'hub.log');
@@ -212,7 +227,7 @@ async function install(name, version, entry) {
           const token = scrubHubLog(logFile, logStart);
           if (token) { hub = { ...hub, token }; write(hubFile, hub); listening = true; break; }
         }
-        if (Date.now() > deadline) { stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
+        if (Date.now() > deadline) { await stopHub(hub); throw Error('Device hub did not become ready. See ' + path.join(state, 'hub.log')); }
         await sleep(200);
       }
       if (listening) break;

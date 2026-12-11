@@ -15,17 +15,22 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as TokenStore from "../authorization/tokenStore.ts";
 import * as E2eClient from "../e2e/client.ts";
-import { memoryTrust } from "../e2e/fakeMac.test-fixtures.ts";
+import { fakeMacPrimitives, memoryTrust } from "../e2e/fakeMac.test-fixtures.ts";
+import * as Introductions from "./introductions.ts";
+import { learnIntroductions } from "./introductions.ts";
+import * as Base64Url from "effect/encoding/Base64Url";
 import {
   BearerConnectionCredential,
   BearerConnectionProfile,
@@ -39,12 +44,13 @@ import {
   SshConnectionRegistration,
   type ConnectionCredential,
   type ConnectionProfile,
+  type PlatformConnectionRegistration,
 } from "./catalog.ts";
 import * as Connectivity from "./connectivity.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import * as ConnectionDriver from "./driver.ts";
 import type { RouteCheck } from "./driver.ts";
-import { connectionRouteId, connectionRouteKind } from "./routes.ts";
+import { connectionRouteId, connectionRouteLabel } from "./routes.ts";
 import {
   ConnectionTransientError,
   ConnectionBlockedError,
@@ -57,6 +63,7 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { PlatformConnectionSource } from "../platform/source.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as EnvironmentRegistry from "./registry.ts";
 import {
@@ -170,6 +177,12 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
     readonly initialDisabled?: ReadonlyArray<EnvironmentId>;
     /** Direct addresses the connected server reports. */
     readonly directEndpoints?: ServerConfig["directEndpoints"];
+    /** The config snapshots a route's session delivers, as they arrive. */
+    readonly configSnapshots?: (
+      target: ConnectionTarget,
+    ) => Stream.Stream<ServerConfig> | undefined;
+    /** Routes whose connection is end-to-end encrypted. */
+    readonly encrypted?: (target: ConnectionTarget) => boolean;
   },
 ) {
   const storedTargets = yield* Ref.make<ReadonlyArray<ConnectionTarget>>(initialTargets);
@@ -401,7 +414,9 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
           ? { _tag: "Bearer", token: credential.value.token }
           : null,
         target,
+        ...(options?.encrypted?.(target) === true ? { e2e: true as const } : {}),
       };
+      const configSnapshots = options?.configSnapshots?.(target);
       if (options?.prepareError) return yield* options.prepareError;
       const heldError = options?.beforePrepareRoute
         ? yield* options.beforePrepareRoute(target)
@@ -420,6 +435,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
             options?.directEndpoints === undefined
               ? Effect.die(new Error("Config is not used by registry tests."))
               : Effect.succeed({ directEndpoints: options.directEndpoints } as ServerConfig),
+          ...(configSnapshots === undefined ? {} : { configSnapshots }),
           subscribeServerConfig: () =>
             Stream.die(new Error("Config is not used by registry tests.")),
           ready: Effect.void,
@@ -1426,10 +1442,27 @@ describe("EnvironmentRegistry", () => {
         );
 
         yield* Deferred.await(initialObserved);
-        yield* registry.register(new RelayConnectionRegistration({ target: RELAY_TARGET }));
+        // Another saved environment comes and goes beside it. (A T3 Connect one would need a
+        // key under rule K.)
+        const other = new BearerConnectionTarget({
+          environmentId: EnvironmentId.make("environment-bearer-other"),
+          label: "Other bearer environment",
+          connectionId: "bearer-other",
+        });
+        yield* registry.register(
+          new BearerConnectionRegistration({
+            target: other,
+            profile: new BearerConnectionProfile({
+              ...BEARER_PROFILE,
+              connectionId: other.connectionId,
+              environmentId: other.environmentId,
+            }),
+            credential: BEARER_CREDENTIAL,
+          }),
+        );
         yield* awaitConnectionState(
           registry,
-          RELAY_TARGET.environmentId,
+          other.environmentId,
           (state) => state.phase === "connected",
         );
         yield* registry.register(
@@ -1491,7 +1524,7 @@ describe("EnvironmentRegistry", () => {
     }),
   );
 
-  it.effect("signing out of T3 Connect forgets the server keys session mode remembered", () =>
+  it.effect("signing out of T3 Connect forgets the keys of the computers it removes", () =>
     Effect.gen(function* () {
       // Bug covered: a server whose identity was reset on purpose stays refused for good,
       // because nothing a user can do drops the key remembered on first use.
@@ -1506,7 +1539,7 @@ describe("EnvironmentRegistry", () => {
       for (const [index, id] of ids.entries()) {
         yield* Effect.promise(() => trust.rememberServerKey(id, key(index + 1), "2026-12-03"));
       }
-      // A choice to connect without encryption was made against that key, and leaves with it.
+      // A choice to connect without encryption was made on the T3 Connect route, and leaves with it.
       yield* Effect.promise(() =>
         trust.setPlaintextChoice(RELAY_TARGET.environmentId, {
           v: 1,
@@ -1555,7 +1588,8 @@ describe("EnvironmentRegistry", () => {
         yield* registry.removeRelayEnvironments();
         const targets = yield* Ref.get(harness.storedTargets);
         expect(routesOf(targets, RELAY_TARGET.environmentId)).toEqual([saved]);
-        expect(yield* remembered(RELAY_TARGET.environmentId)).toBeUndefined();
+        // The computer that stays saved keeps its key; the one that left forgets it.
+        expect(yield* remembered(RELAY_TARGET.environmentId)).toEqual(key(1));
         expect(yield* remembered(SECOND_RELAY_TARGET.environmentId)).toBeUndefined();
         expect(
           yield* Effect.promise(() => trust.readPlaintextChoice(RELAY_TARGET.environmentId)),
@@ -1621,6 +1655,88 @@ describe("EnvironmentRegistry", () => {
       }).pipe(Effect.provide(Layer.provideMerge(harness.layer, layerE2e)), Effect.scoped);
     }),
   );
+
+  describe("a choice to connect without encryption crossing an encrypted connection", () => {
+    // Bug covered (review 4, F4): the write of a choice finishing after an encrypted
+    // connection took choices back put the choice back on disk, or erased this run's
+    // "taken back" while the store's delete was failing.
+    const crossing = (deleteBroken: boolean) =>
+      Effect.gen(function* () {
+        const id = RELAY_TARGET.environmentId;
+        const { trust } = memoryTrust();
+        yield* Effect.promise(() =>
+          trust.setPlaintextChoice(id, {
+            v: 1,
+            hostPort: "old-tunnel.example.test:443",
+            chosenAt: "2026-12-01",
+          }),
+        );
+        const writeStarted = Promise.withResolvers<void>();
+        const writeMayFinish = Promise.withResolvers<void>();
+        const harness = yield* makeHarness([RELAY_TARGET]);
+        const layerE2e = E2eClient.layer(
+          {
+            trust: {
+              ...trust,
+              setPlaintextChoice: async (environmentId, choice) => {
+                writeStarted.resolve();
+                await writeMayFinish.promise;
+                await trust.setPlaintextChoice(environmentId, choice);
+              },
+              clearPlaintextChoice: (environmentId) =>
+                deleteBroken
+                  ? Promise.reject(new Error("The store is unavailable."))
+                  : trust.clearPlaintextChoice(environmentId),
+            },
+            primitives: undefined,
+            enrolledAt: () => "2026-12-03",
+            openSocket: () => {
+              throw new Error("No socket opens in this test.");
+            },
+            client: { surface: "web", appVersion: "test" },
+          },
+          globalThis.fetch,
+        );
+        return yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          const service = yield* E2eClient.E2eClient;
+          service.sessionMode.reached(id, "https://tunnel.example.test");
+          const choosing = yield* registry
+            .connectWithoutEncryption(id)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* Effect.promise(() => writeStarted.promise);
+          // An encrypted connection opens while the choice is being written.
+          const takingBack = yield* E2eClient.clearPlaintextChoice(service, id).pipe(
+            Effect.ignore,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* Effect.yieldNow;
+          writeMayFinish.resolve();
+          yield* Fiber.join(choosing);
+          yield* Fiber.join(takingBack);
+          return {
+            stored: yield* Effect.promise(() => trust.readPlaintextChoice(id)),
+            cleared: service.sessionMode.cleared(id),
+          };
+        }).pipe(Effect.provide(Layer.provideMerge(harness.layer, layerE2e)), Effect.scoped);
+      });
+
+    it.effect("a write finishing after the take-back does not bring the choice back", () =>
+      Effect.gen(function* () {
+        const { stored } = yield* crossing(false);
+        expect(stored).toBeUndefined();
+      }),
+    );
+
+    it.effect("a write finishing while the delete fails keeps the choice taken back", () =>
+      Effect.gen(function* () {
+        const { stored, cleared } = yield* crossing(true);
+        // The store kept a copy it could not delete; this run still counts it as taken back.
+        expect(stored).toBeDefined();
+        expect(cleared).toBe(true);
+      }),
+    );
+  });
 
   it.effect("keeps the runtime registered when durable removal fails", () =>
     Effect.gen(function* () {
@@ -2616,7 +2732,9 @@ describe("EnvironmentRegistry routes", () => {
         yield* registry.start;
         yield* SubscriptionRef.changes(registry.entries).pipe(
           Stream.map((entries) => entries.get(LAN_TARGET.environmentId)?.alternateRoutes?.[0]),
-          Stream.filter((route) => route !== undefined && connectionRouteKind(route) === "tailnet"),
+          Stream.filter(
+            (route) => route !== undefined && connectionRouteLabel(route) === "Tailscale",
+          ),
           Stream.runHead,
         );
         expect((yield* Ref.get(harness.storedProfiles)).get(learnedId)).toMatchObject({
@@ -2644,6 +2762,604 @@ describe("EnvironmentRegistry routes", () => {
         expect(entry?.target).toEqual(LAN_TARGET);
         expect(entry?.alternateRoutes ?? []).toEqual([]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+});
+
+describe("adding a computer T3 Connect lists (rule K)", () => {
+  const MAC = new RelayConnectionTarget({
+    environmentId: EnvironmentId.make("environment-mac"),
+    label: "Mac",
+  });
+  const TOWER = new RelayConnectionTarget({
+    environmentId: EnvironmentId.make("environment-tower"),
+    label: "Tower",
+  });
+  const TOWER_REGISTRATION = new RelayConnectionRegistration({ target: TOWER });
+  const key = (fill: number) => new Uint8Array(32).fill(fill);
+  const configWith = (introductions: ServerConfig["introductions"]) =>
+    (introductions === undefined ? {} : { introductions }) as ServerConfig;
+  const towerIntroduction = (fill: number) => [
+    {
+      environmentId: TOWER.environmentId,
+      serverKey: Base64Url.encode(key(fill)),
+      label: "Tower",
+    },
+  ];
+
+  /**
+   * A device that saves the Mac on T3 Connect. The Mac's session delivers `configs` one at a
+   * time after it connects; `delivered` completes once the device has handled all of them.
+   */
+  const deviceWithMac = Effect.fn("RuleK.deviceWithMac")(function* (options: {
+    readonly saved?: ReadonlyArray<ConnectionTarget>;
+    readonly profiles?: ReadonlyArray<ConnectionProfile>;
+    readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
+    readonly configs?: ReadonlyArray<ServerConfig>;
+    readonly macEncrypted?: boolean;
+    readonly beforeRegister?: (registration: ConnectionRegistration) => Effect.Effect<void>;
+    /** The platform's computers, as the app's `PlatformConnectionSource` emits them. */
+    readonly platform?: Stream.Stream<ReadonlyArray<PlatformConnectionRegistration>>;
+    /** The computer whose session delivers `configs`; the Mac unless named. */
+    readonly introducer?: EnvironmentId;
+  }) {
+    const introducer = options.introducer ?? MAC.environmentId;
+    const { trust } = memoryTrust();
+    const delivered = yield* Deferred.make<void>();
+    const readers = yield* Ref.make(0);
+    const harness = yield* makeHarness(
+      options.saved ?? [MAC],
+      options.profiles ?? [],
+      options.credentials ?? [],
+      {
+        encrypted: (target) =>
+          target.environmentId === introducer && options.macEncrypted !== false,
+        configSnapshots: (target) =>
+          target.environmentId !== introducer
+            ? undefined
+            : Stream.concat(
+                Stream.fromIterable(options.configs ?? []),
+                // Pulled only after a reader handled every config before it. A trusted session's
+                // configs have two readers (direct addresses and introductions); both must finish.
+                // An unencrypted T3 Connect session teaches no routes, so it has one.
+                Stream.fromEffect(
+                  Ref.updateAndGet(readers, (count) => count + 1).pipe(
+                    Effect.flatMap((count) =>
+                      count >= (options.macEncrypted === false ? 1 : 2)
+                        ? Deferred.succeed(delivered, undefined)
+                        : Effect.void,
+                    ),
+                  ),
+                ).pipe(Stream.drain),
+              ).pipe(Stream.concat(Stream.never)),
+        ...(options.beforeRegister === undefined
+          ? {}
+          : { beforeRegistrationRegister: options.beforeRegister }),
+      },
+    );
+    const layerE2e = E2eClient.layer(
+      {
+        trust,
+        primitives: fakeMacPrimitives,
+        enrolledAt: () => "2026-12-11",
+        openSocket: () => {
+          throw new Error("No socket opens in this test.");
+        },
+        client: { surface: "mobile", appVersion: "test" },
+      },
+      globalThis.fetch,
+    );
+    const layerPlatform =
+      options.platform === undefined
+        ? Layer.empty
+        : Layer.succeed(PlatformConnectionSource, { registrations: options.platform });
+    const layer = Layer.provide(
+      Layer.provideMerge(harness.layer, Introductions.layer),
+      Layer.merge(layerE2e, layerPlatform),
+    ).pipe(Layer.provideMerge(layerE2e));
+    return { trust, harness, layer, delivered: Deferred.await(delivered) };
+  });
+
+  const start = Effect.gen(function* () {
+    const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+    yield* registry.start;
+    return registry;
+  });
+
+  it.effect("without an introduction, Tower is not added", () =>
+    Effect.gen(function* () {
+      // Bug covered: the relay lists Tower and the device adds it on first use, so the relay
+      // both introduces Tower and carries its first handshake.
+      const device = yield* deviceWithMac({ configs: [configWith(undefined)] });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const refused = yield* registry.register(TOWER_REGISTRATION).pipe(Effect.flip);
+        expect(refused).toMatchObject({
+          _tag: "RelayAdditionRefusedError",
+          reason: "needs-confirming",
+        });
+        // The device is a phone (`surface: "mobile"`), so it is told to scan.
+        expect(refused.message).toBe(
+          "Scan this computer's pairing code, or connect to the computer that manages it so it can confirm it.",
+        );
+        expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), TOWER.environmentId)).toBe(
+          false,
+        );
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toBe(
+          undefined,
+        );
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("an introduction over the Mac's encrypted session lets Tower in with its key", () =>
+    Effect.gen(function* () {
+      const keyAtRegistration: Array<Uint8Array | undefined> = [];
+      let trust: ReturnType<typeof memoryTrust>["trust"] | undefined;
+      const device = yield* deviceWithMac({
+        configs: [configWith(undefined), configWith(towerIntroduction(7))],
+        beforeRegister: (registration) =>
+          registration.target.environmentId === TOWER.environmentId
+            ? Effect.promise(() => trust!.readServerKey(TOWER.environmentId)).pipe(
+                Effect.map((remembered) => void keyAtRegistration.push(remembered)),
+              )
+            : Effect.void,
+      });
+      trust = device.trust;
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const introductions = yield* Introductions.Introductions;
+        expect([...(yield* SubscriptionRef.get(introductions.state)).introduced]).toEqual([
+          TOWER.environmentId,
+        ]);
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        // Remembered before it was saved: its first T3 Connect handshake is checked against it.
+        expect(keyAtRegistration).toEqual([key(7)]);
+        expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), TOWER.environmentId)).toBe(
+          true,
+        );
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("an introduction over T3 Connect without encryption is ignored", () =>
+    Effect.gen(function* () {
+      // Bug covered: the relay itself writes an introduction into a config it carries in the
+      // clear, and so vouches for the computer it then impersonates.
+      const device = yield* deviceWithMac({
+        macEncrypted: false,
+        configs: [configWith(towerIntroduction(7))],
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        expect(yield* Effect.promise(() => device.trust.readIntroductions())).toEqual([]);
+        const refused = yield* registry.register(TOWER_REGISTRATION).pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a conflicting introduction changes nothing and is reported once", () =>
+    Effect.gen(function* () {
+      const device = yield* deviceWithMac({
+        configs: [configWith(towerIntroduction(9)), configWith(towerIntroduction(9))],
+      });
+      // This device reached Tower before, with another key.
+      yield* Effect.promise(() =>
+        device.trust.rememberServerKey(TOWER.environmentId, key(5), "2026-12-01"),
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const introductions = yield* Introductions.Introductions;
+        const state = yield* SubscriptionRef.get(introductions.state);
+        // The alert names the saved computer that made the introduction, and says the key this
+        // device already trusts stays in use.
+        expect(state.conflicts).toEqual([
+          {
+            environmentId: TOWER.environmentId,
+            label: "Tower",
+            introducerLabel: "Mac",
+            keepsRememberedKey: true,
+          },
+        ]);
+        expect(Introductions.introductionConflictTitle(state.conflicts[0]!)).toBe(
+          "Key conflict for Tower",
+        );
+        expect(Introductions.introductionConflictMessage(state.conflicts[0]!)).toBe(
+          "Mac reports a different key for Tower. Nothing changed: this device keeps the key it already trusts.",
+        );
+        expect(state.introduced.size).toBe(0);
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
+          key(5),
+        );
+        // Once shown, the same conflict arriving again raises nothing.
+        yield* introductions.dismissConflict(TOWER.environmentId);
+        yield* learnIntroductions(
+          { e2e: Option.some(yield* E2eClient.E2eClient), service: Option.some(introductions) },
+          { environmentId: MAC.environmentId, label: "Mac" },
+          { trusted: true, introductions: towerIntroduction(9) },
+        );
+        expect((yield* SubscriptionRef.get(introductions.state)).conflicts).toEqual([]);
+        // Adding Tower checks it against the key it remembered, never the new one.
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
+          key(5),
+        );
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("two introducers that disagree are both named, and Tower is not added", () =>
+    Effect.gen(function* () {
+      // Bug covered: the alert blamed whichever introducer reported second and said this
+      // device would use neither key, as if it held one.
+      const laptop = EnvironmentId.make("environment-laptop");
+      const device = yield* deviceWithMac({ configs: [configWith(towerIntroduction(7))] });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const introductions = yield* Introductions.Introductions;
+        yield* learnIntroductions(
+          { e2e: Option.some(yield* E2eClient.E2eClient), service: Option.some(introductions) },
+          {
+            environmentId: laptop,
+            label: "Laptop",
+            labelOf: (id) => (id === MAC.environmentId ? "Mac" : undefined),
+          },
+          { trusted: true, introductions: towerIntroduction(9) },
+        );
+        const [conflict] = (yield* SubscriptionRef.get(introductions.state)).conflicts;
+        expect(conflict).toEqual({
+          environmentId: TOWER.environmentId,
+          label: "Tower",
+          introducerLabel: "Laptop",
+          otherIntroducerLabel: "Mac",
+          keepsRememberedKey: false,
+        });
+        expect(Introductions.introductionConflictMessage(conflict!)).toBe(
+          "Mac and Laptop report different keys for Tower. It was not added.",
+        );
+        const refused = yield* registry.register(TOWER_REGISTRATION).pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("removing a computer's remembered key lets the kept introduction take effect", () =>
+    Effect.gen(function* () {
+      // Bug covered: after Tower was re-keyed on purpose and removed from the device, the Mac's
+      // introduction of the new key stayed unused until the Mac reconnected.
+      const device = yield* deviceWithMac({
+        saved: [MAC, TOWER],
+        configs: [configWith(towerIntroduction(9))],
+      });
+      yield* Effect.promise(() =>
+        device.trust.rememberServerKey(TOWER.environmentId, key(5), "2026-12-01"),
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const introductions = yield* Introductions.Introductions;
+        expect((yield* SubscriptionRef.get(introductions.state)).introduced.size).toBe(0);
+        yield* registry.remove(TOWER.environmentId);
+        expect([...(yield* SubscriptionRef.get(introductions.state)).introduced]).toEqual([
+          TOWER.environmentId,
+        ]);
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
+          key(9),
+        );
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a device with no saved computer adds its first one as before", () =>
+    Effect.gen(function* () {
+      const device = yield* deviceWithMac({ saved: [] });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        expect(yield* registry.register(new RelayConnectionRegistration({ target: MAC }))).toBe(
+          true,
+        );
+        // The second one is held to rule K.
+        const refused = yield* registry.register(TOWER_REGISTRATION).pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  // Tower saved over its LAN address only, as a LAN pairing link from before `sk` leaves it.
+  const TOWER_LAN = new BearerConnectionTarget({
+    environmentId: TOWER.environmentId,
+    label: "Tower",
+    connectionId: "bearer:tower-lan",
+  });
+  const TOWER_LAN_PROFILE = new BearerConnectionProfile({
+    connectionId: TOWER_LAN.connectionId,
+    environmentId: TOWER.environmentId,
+    label: "Tower",
+    httpBaseUrl: "http://192.168.1.20:3773/",
+    wsBaseUrl: "ws://192.168.1.20:3773/",
+  });
+  const towerSavedOnLan = {
+    saved: [MAC, TOWER_LAN],
+    profiles: [TOWER_LAN_PROFILE],
+    credentials: [[TOWER_LAN.connectionId, BEARER_CREDENTIAL]] as const,
+  };
+  const relayRoutes = (targets: ReadonlyArray<ConnectionTarget>) =>
+    routesOf(targets, TOWER.environmentId).filter(
+      (target) => target._tag === "RelayConnectionTarget",
+    );
+
+  it.effect("a T3 Connect route for a saved computer without a key is refused", () =>
+    Effect.gen(function* () {
+      // Bug covered: a computer paired on the LAN without `sk` got a T3 Connect route whose
+      // first handshake the relay carried, so the relay could answer in its place.
+      const device = yield* deviceWithMac({ ...towerSavedOnLan, configs: [configWith(undefined)] });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        const refused = yield* registry.register(TOWER_REGISTRATION).pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "needs-confirming" });
+        expect(refused.message).toBe(Introductions.RELAY_NEEDS_CONFIRMING.phone);
+        expect(relayRoutes(yield* Ref.get(device.harness.storedTargets))).toEqual([]);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a T3 Connect route for a saved computer remembers the introduced key first", () =>
+    Effect.gen(function* () {
+      const keyAtRegistration: Array<Uint8Array | undefined> = [];
+      let trust: ReturnType<typeof memoryTrust>["trust"] | undefined;
+      const device = yield* deviceWithMac({
+        ...towerSavedOnLan,
+        configs: [configWith(towerIntroduction(7))],
+        beforeRegister: (registration) =>
+          registration._tag === "RelayConnectionRegistration" &&
+          registration.target.environmentId === TOWER.environmentId
+            ? Effect.promise(() => trust!.readServerKey(TOWER.environmentId)).pipe(
+                Effect.map((remembered) => void keyAtRegistration.push(remembered)),
+              )
+            : Effect.void,
+      });
+      trust = device.trust;
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        expect(keyAtRegistration).toEqual([key(7)]);
+        expect(relayRoutes(yield* Ref.get(device.harness.storedTargets))).toHaveLength(1);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("signing out of T3 Connect and back in keeps a saved computer's key", () =>
+    Effect.gen(function* () {
+      // Bug covered: signing out removed Tower's T3 Connect route and forgot its key although
+      // Tower stayed saved on the LAN, so rule K refused its T3 Connect route after signing in.
+      const device = yield* deviceWithMac({
+        ...towerSavedOnLan,
+        saved: [...towerSavedOnLan.saved, TOWER],
+      });
+      yield* Effect.promise(() =>
+        device.trust.rememberServerKey(TOWER.environmentId, key(7), "2026-12-11"),
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* registry.removeRelayEnvironments();
+        const targets = yield* Ref.get(device.harness.storedTargets);
+        expect(relayRoutes(targets)).toEqual([]);
+        expect(hasRoutes(targets, TOWER.environmentId)).toBe(true);
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
+          key(7),
+        );
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        expect(relayRoutes(yield* Ref.get(device.harness.storedTargets))).toHaveLength(1);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("needsConfirming says exactly what register would refuse", () =>
+    Effect.gen(function* () {
+      const device = yield* deviceWithMac({ ...towerSavedOnLan });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        const e2e = Option.some(yield* E2eClient.E2eClient);
+        const saved = yield* SubscriptionRef.get(registry.entries);
+        const other = EnvironmentId.make("environment-other");
+        const ask = (
+          entries: ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>,
+          id: EnvironmentId,
+        ) => Introductions.needsConfirming(e2e, entries, id, true);
+        // Nothing saved: the first computer is exempt.
+        expect(yield* ask(new Map(), other)).toBe(false);
+        // A new computer, and a saved one without T3 Connect, with no key.
+        expect(yield* ask(saved, other)).toBe(true);
+        expect(yield* ask(saved, TOWER.environmentId)).toBe(true);
+        // A computer that already has its T3 Connect route is not an addition.
+        expect(yield* ask(saved, MAC.environmentId)).toBe(false);
+        // A remembered key, or one introduced, lets either in.
+        yield* Effect.promise(() => device.trust.rememberServerKey(other, key(3), "2026-12-11"));
+        expect(yield* ask(saved, other)).toBe(false);
+        yield* Effect.promise(() =>
+          device.trust.replaceIntroductions(MAC.environmentId, [
+            { environmentId: TOWER.environmentId, publicKey: key(7), label: "Tower" },
+          ]),
+        );
+        expect(yield* ask(saved, TOWER.environmentId)).toBe(false);
+        // And register agrees with each answer.
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+        expect(
+          yield* registry.register(
+            new RelayConnectionRegistration({
+              target: new RelayConnectionTarget({ environmentId: other, label: "Other" }),
+            }),
+          ),
+        ).toBe(true);
+        const stranger = EnvironmentId.make("environment-stranger");
+        expect(yield* ask(yield* SubscriptionRef.get(registry.entries), stranger)).toBe(true);
+        const refused = yield* registry
+          .register(
+            new RelayConnectionRegistration({
+              target: new RelayConnectionTarget({ environmentId: stranger, label: "Stranger" }),
+            }),
+          )
+          .pipe(Effect.flip);
+        expect(refused).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a T3 Connect addition waits for the platform's first reconciliation", () =>
+    Effect.gen(function* () {
+      // Bug covered: on desktop the welcome wizard registered before the local computer was
+      // reconciled, so the device looked empty and the relay's computer came in on first use.
+      const platform = yield* Queue.unbounded<ReadonlyArray<PlatformConnectionRegistration>>();
+      const device = yield* deviceWithMac({ saved: [], platform: Stream.fromQueue(platform) });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        const adding = yield* registry
+          .register(new RelayConnectionRegistration({ target: MAC }))
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(adding.pollUnsafe()).toBeUndefined();
+        expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), MAC.environmentId)).toBe(
+          false,
+        );
+        yield* Queue.offer(platform, [new PrimaryConnectionRegistration({ target: TARGET })]);
+        expect(yield* Fiber.join(adding)).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a T3 Connect addition waits at most 10 seconds for the platform, then refuses", () =>
+    Effect.gen(function* () {
+      // Bug covered: the wait had no end, so a local lookup that never finished held every
+      // registration queued behind it, and rows said nothing needed confirming meanwhile.
+      const platform = yield* Queue.unbounded<ReadonlyArray<PlatformConnectionRegistration>>();
+      const device = yield* deviceWithMac({ saved: [], platform: Stream.fromQueue(platform) });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        const e2e = Option.some(yield* E2eClient.E2eClient);
+        const ask = Effect.gen(function* () {
+          return yield* Introductions.needsConfirming(
+            e2e,
+            yield* SubscriptionRef.get(registry.entries),
+            MAC.environmentId,
+            yield* SubscriptionRef.get(registry.platformSettled),
+          );
+        });
+        // Nothing is saved yet, but the local computer is not known either.
+        expect(yield* ask).toBe(true);
+        const adding = yield* registry
+          .register(new RelayConnectionRegistration({ target: MAC }))
+          .pipe(Effect.flip, Effect.forkChild);
+        // Other registrations do not wait behind it.
+        expect(
+          yield* registry.register(
+            new BearerConnectionRegistration({
+              target: BEARER_TARGET,
+              profile: BEARER_PROFILE,
+              credential: BEARER_CREDENTIAL,
+            }),
+          ),
+        ).toBe(true);
+        yield* TestClock.adjust("9 seconds");
+        expect(adding.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        const refused = yield* Fiber.join(adding);
+        expect(refused).toMatchObject({ reason: "unavailable", startingUp: true });
+        expect(refused.message).toBe("Still starting up. Try again in a moment.");
+        expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), MAC.environmentId)).toBe(
+          false,
+        );
+        // Once the platform is known, rule K decides as usual.
+        yield* Queue.offer(platform, [new PrimaryConnectionRegistration({ target: TARGET })]);
+        yield* SubscriptionRef.changes(registry.platformSettled).pipe(
+          Stream.filter((settled) => settled),
+          Stream.runHead,
+        );
+        expect(yield* ask).toBe(true);
+        const later = yield* registry
+          .register(new RelayConnectionRegistration({ target: MAC }))
+          .pipe(Effect.flip);
+        expect(later).toMatchObject({ reason: "needs-confirming" });
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a platform computer leaving takes its introductions with it", () =>
+    Effect.gen(function* () {
+      // Bug covered: the local server (the Mac's own desktop app) introduced Tower and was then
+      // removed by the platform, but its introduction stayed in effect.
+      const platform = yield* Queue.unbounded<ReadonlyArray<PlatformConnectionRegistration>>();
+      const device = yield* deviceWithMac({
+        saved: [MAC],
+        platform: Stream.fromQueue(platform),
+        introducer: TARGET.environmentId,
+        configs: [configWith(towerIntroduction(7))],
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* Queue.offer(platform, [new PrimaryConnectionRegistration({ target: TARGET })]);
+        yield* device.delivered;
+        const introductions = yield* Introductions.Introductions;
+        expect([...(yield* SubscriptionRef.get(introductions.state)).introduced]).toEqual([
+          TOWER.environmentId,
+        ]);
+        yield* Queue.offer(platform, []);
+        yield* SubscriptionRef.changes(registry.entries).pipe(
+          Stream.filter((entries) => !entries.has(TARGET.environmentId)),
+          Stream.runHead,
+        );
+        expect((yield* SubscriptionRef.get(introductions.state)).introduced.size).toBe(0);
+        expect(yield* Effect.promise(() => device.trust.readIntroductions())).toEqual([]);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a platform source that ends without computers leaves the first addition free", () =>
+    Effect.gen(function* () {
+      const device = yield* deviceWithMac({ saved: [], platform: Stream.empty });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        expect(yield* registry.register(new RelayConnectionRegistration({ target: MAC }))).toBe(
+          true,
+        );
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("a crash between remembering Tower's key and saving Tower leaves a safe state", () =>
+    Effect.gen(function* () {
+      let failOnce = true;
+      const device = yield* deviceWithMac({
+        configs: [configWith(towerIntroduction(7))],
+        beforeRegister: (registration) =>
+          registration.target.environmentId === TOWER.environmentId && failOnce
+            ? Effect.sync(() => {
+                failOnce = false;
+              }).pipe(Effect.andThen(Effect.die(new Error("killed"))))
+            : Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* start;
+        yield* device.delivered;
+        yield* registry.register(TOWER_REGISTRATION).pipe(Effect.exit);
+        // Not saved, but its key is the introduced one, so adding it later checks Tower
+        // against exactly what the Mac vouched for.
+        expect(hasRoutes(yield* Ref.get(device.harness.storedTargets), TOWER.environmentId)).toBe(
+          false,
+        );
+        expect(yield* Effect.promise(() => device.trust.readServerKey(TOWER.environmentId))).toEqual(
+          key(7),
+        );
+        expect(yield* registry.register(TOWER_REGISTRATION)).toBe(true);
+      }).pipe(Effect.provide(device.layer), Effect.scoped);
     }),
   );
 });

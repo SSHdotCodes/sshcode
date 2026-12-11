@@ -16,6 +16,8 @@ export type ThreadSettingsSessionProps = {
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
   readonly providerInstanceId?: ProviderInstanceId;
+  /** A turn is running: the sheet says a pick does not change it. */
+  readonly turnRunning?: boolean;
   /** Only existing chats pin model changes to their current account. */
   readonly currentThreadInstanceId?: ProviderInstanceId | undefined;
   /** The user picked a new chat's account by name: it is kept while other models are tried. */

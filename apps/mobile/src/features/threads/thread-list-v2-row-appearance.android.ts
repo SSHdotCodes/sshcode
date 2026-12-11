@@ -3,7 +3,6 @@ import type { MobileThemeVariables } from "../../lib/mobileTheme";
 
 export const THREAD_LIST_V2_MONO_FONT = "monospace";
 export const THREAD_LIST_V2_ROW_CONTENT_CLASS_NAME = "px-3 py-2.5";
-export const THREAD_LIST_V2_ROW_DIVIDERS = false;
 export const THREAD_LIST_V2_SIDEBAR_ROW_STYLE = {
   borderRadius: 20,
   paddingHorizontal: 12,
@@ -23,6 +22,14 @@ export const selectedThreadRowColors = {
   mutedIconTintClassName: "accent-thread-selected-foreground-muted",
 };
 
+/** Where a row's animated background sits: the row's own rounded shape. */
+export function threadListV2AuraFrame(_sidebarPane: boolean) {
+  return {
+    inset: { top: 0, right: 0, bottom: 0, left: 0 },
+    radius: THREAD_LIST_V2_SIDEBAR_ROW_STYLE.borderRadius,
+  };
+}
+
 export function getThreadListV2NewBranchMenuTitle(branch: string) {
   return `New chat on ${branch}`;
 }
@@ -31,6 +38,7 @@ export function getThreadListV2RowAppearance(
   theme: MobileThemeVariables,
   sidebarPane: boolean,
   selected: boolean,
+  _dark = false,
 ) {
   const selectedBackgroundColor = theme["--color-thread-selected"];
   const backgroundColor = theme[sidebarPane ? "--color-drawer" : "--color-screen"];
@@ -61,6 +69,7 @@ export function getThreadListV2RowAppearance(
     cardStyle: sidebarPane ? { ...style, ...THREAD_LIST_V2_SIDEBAR_ROW_STYLE } : style,
     swipeContainerStyle,
     swipeBackgroundColor: backgroundColor,
+    surfaceColor: selected ? selectedBackgroundColor : backgroundColor,
     providerIconSurfaceColor: selected ? selectedBackgroundColor : backgroundColor,
   };
 }

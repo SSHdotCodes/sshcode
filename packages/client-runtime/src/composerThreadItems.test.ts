@@ -1,4 +1,4 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -105,6 +105,50 @@ it("offers recent chats for bare @ in Overview, with working chats first", () =>
 });
 
 describe("a chat described in brackets", () => {
+  it("offers a remote archived keyword hit without a shell, ahead of local meaning", () => {
+    const hit = {
+      threadId: ThreadId.make("same-id"),
+      projectId: ProjectId.make("project"),
+      source: "assistant" as const,
+      messageCreatedAt: null,
+      snippet: "Published at blur.example.dev",
+      title: "Build Prompt Based Image Redaction App",
+      archived: true,
+    };
+    const items = rankComposerChatMentions({
+      shells: [
+        shell("same-id", "Review Nadir Model Quality"),
+        shell("partial", "Example notes"),
+        shell("offline", "Blur Example Dev", { environmentId: EnvironmentId.make("offline") }),
+      ],
+      environmentId: env,
+      excludeThreadId: null,
+      query: "blur example.dev",
+      matches: [
+        { ...hit, environmentId: env, literal: false, matchStrength: 0 },
+        { ...hit, environmentId: otherEnv, literal: true, matchStrength: 1 },
+      ],
+      otherEnvironmentLabel: (id: EnvironmentId) => (id === otherEnv ? "Mac Studio" : null),
+    });
+    expect(items.map((item) => [item.thread.environmentId, item.label])).toEqual([
+      [otherEnv, "Build Prompt Based Image Redaction App"],
+      [env, "Review Nadir Model Quality"],
+    ]);
+    expect(items[0]?.description).toContain("Mac Studio");
+  });
+
+  it("does not offer partial title matches when nothing qualifies", () => {
+    expect(
+      rankComposerChatMentions({
+        shells: [shell("partial", "Example Notes")],
+        environmentId: env,
+        excludeThreadId: null,
+        query: "blur example.dev",
+        matches: [],
+      }),
+    ).toEqual([]);
+  });
+
   const onMuse = { providerInstanceId: "muse", modelSelection: { model: "muse-wonder-1.0" } };
   const onClaude = {
     providerInstanceId: "claudeAgent",
@@ -145,16 +189,20 @@ describe("a chat described in brackets", () => {
     // Filler alone is asked as written rather than as nothing.
     expect(chatMentionSearchQuery("  that one chat ")).toBe("that one chat");
     expect(chatMentionSearchQuery("word ".repeat(80))).toHaveLength(4);
+    expect(chatMentionSearchQuery("the Blur example.dev chat")).toBe("blur example.dev");
   });
 
   it("puts the chat whose title and model carry the words first", () => {
     // Both black hole chats match the title; only one of them ran on Muse Wonder.
-    expect(rank("chat with black hole muse wonder")).toEqual(["sim-muse", "sim-claude", "bench"]);
-    expect(rank("black hole on claude")).toEqual(["sim-claude", "sim-muse", "taxes"]);
+    expect(rank("chat with black hole muse wonder")).toEqual(["sim-muse", "gone"]);
+    expect(rank("black hole on claude")).toEqual(["sim-claude"]);
   });
 
   it("finds a chat by meaning when its title says nothing of the words", () => {
-    const matches = [{ threadId: ThreadId.make("taxes") }, { threadId: ThreadId.make("bench") }];
+    const matches = [
+      { environmentId: env, threadId: ThreadId.make("taxes"), messageCreatedAt: null },
+      { environmentId: env, threadId: ThreadId.make("bench"), messageCreatedAt: null },
+    ];
     expect(rank("money owed to the government", matches)).toEqual(["taxes", "bench"]);
   });
 
@@ -187,22 +235,17 @@ describe("a chat described in brackets", () => {
       workingThreadIds: new Set([ThreadId.make("on-gemini")]),
       age: (updatedAt) => (updatedAt.startsWith("2026-01-09") ? "1h ago" : null),
     });
-    // Wonder is named by its model; Ember only shares "muse" with the description.
     expect(found.map((item) => [item.thread.threadId, item.description])).toEqual([
       ["on-wonder", "muse-wonder-full-1.0"],
-      ["on-ember", "muse-ember-1.0 · 1h ago"],
-      ["on-gemini", "Working · gemini-4-carbon"],
-      ["on-qwen", "qwen-latest-series-invite-1102"],
     ]);
   });
 
   it("lets every word in the title outrank a chat that is only close in meaning", () => {
     const matches = [
-      { threadId: ThreadId.make("taxes") },
-      { threadId: ThreadId.make("sim-claude") },
+      { environmentId: env, threadId: ThreadId.make("taxes"), messageCreatedAt: null },
+      { environmentId: env, threadId: ThreadId.make("sim-claude"), messageCreatedAt: null },
     ];
-    // Three of three words in a title beat two of three, which beat meaning alone.
-    expect(rank("black hole stuff", matches)).toEqual(["sim-claude", "sim-muse", "taxes"]);
+    expect(rank("black hole stuff", matches)).toEqual(["sim-claude", "taxes"]);
   });
 
   it("matches a word begun or given an ending, not a longer word that starts the same", () => {
@@ -247,7 +290,7 @@ describe("a chat described in brackets", () => {
       environmentId: env,
       excludeThreadId: null,
       query: "marking a student's homework",
-      matches: [{ threadId: ThreadId.make("grade") }],
+      matches: [{ environmentId: env, threadId: ThreadId.make("grade"), messageCreatedAt: null }],
     }).map((item) => item.thread.threadId);
     expect(found).toEqual(["grade"]);
   });
@@ -273,7 +316,10 @@ describe("a chat described in brackets", () => {
       excludeThreadId: null,
       query: "chat with black hole muse wonder",
       // What was said in the Ember chat is closest; its model is not the one asked for.
-      matches: [{ threadId: ThreadId.make("ember") }, { threadId: ThreadId.make("site") }],
+      matches: [
+        { environmentId: env, threadId: ThreadId.make("ember"), messageCreatedAt: null },
+        { environmentId: env, threadId: ThreadId.make("site"), messageCreatedAt: null },
+      ],
     }).map((item) => item.thread.threadId);
     expect(found).toEqual(["wonder-new", "wonder-old", "ember", "site"]);
   });
@@ -288,9 +334,9 @@ describe("a chat described in brackets", () => {
       environmentId: env,
       excludeThreadId: null,
       query: "homework sheet marking",
-      matches: [{ threadId: ThreadId.make("grade") }],
+      matches: [{ environmentId: env, threadId: ThreadId.make("grade"), messageCreatedAt: null }],
     }).map((item) => item.thread.threadId);
-    expect(found).toEqual(["grade", "pet"]);
+    expect(found).toEqual(["grade"]);
   });
 
   it("leaves out subagent chats, which repeat their lead's words", () => {
@@ -306,16 +352,14 @@ describe("a chat described in brackets", () => {
       environmentId: env,
       excludeThreadId: null,
       query: "black hole",
-      matches: [{ threadId: ThreadId.make("child") }],
+      matches: [{ environmentId: env, threadId: ThreadId.make("child"), messageCreatedAt: null }],
     }).map((item) => item.thread.threadId);
     expect([...found].sort()).toEqual(["fork", "lead"]);
   });
 
-  it("leaves out archived chats, other machines and the chat being written in", () => {
+  it("includes archived chats and skips disconnected machines and the chat being written in", () => {
     const found = rank("black hole", [], { excludeThreadId: ThreadId.make("sim-muse") });
-    expect(found).toEqual(["sim-claude"]);
-    // The server may still name them.
-    expect(rank("zzz", [{ threadId: ThreadId.make("gone") }])).toEqual([]);
+    expect(found).toEqual(["sim-claude", "gone"]);
   });
 
   it("lists the chats in use and the latest ones before anything is described", () => {

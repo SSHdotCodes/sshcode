@@ -1,3 +1,4 @@
+import { DraftSyncCoordinator } from "./state/DraftSyncCoordinator";
 import {
   createV5StackNavigator as createNativeStackNavigator,
   createV5SheetStackNavigator,
@@ -59,6 +60,7 @@ import {
 } from "./features/sharing/incoming-share-presentation";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "./native/native-glass";
 import { deriveLayout } from "./lib/layout";
+import { keepOpenRoutePresentation } from "./lib/sheet-presentation";
 import { useNativeLayoutMetrics } from "./native/native-layout-metrics";
 import { nativeHeaderScrollEdgeEffects } from "./native/StackHeader";
 import { FORM_SHEET_PRESENTATION_OPTIONS } from "./native/sheet-surface";
@@ -669,6 +671,8 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
 
 // A navigator container leaves horizontal safe-area handling to its leaf screens.
 const NESTED_NAVIGATOR_OPTIONS = { nativeContentInsetHorizontally: false, headerShown: false };
+// The home chat list pads itself, so the home sky can run under a side strip (iPhone Duo).
+const HOME_COLUMN_OPTIONS = { nativeContentInsetHorizontally: false };
 
 const SettingsContentStack = createV5SheetStackNavigator({
   initialRouteName: "Settings",
@@ -844,7 +848,7 @@ const SettingsContentStack = createV5SheetStackNavigator({
       screen: SettingsScheduledTasksRouteScreen,
       linking: "scheduled-tasks",
       options: {
-        title: "Scheduled Tasks",
+        title: "Scheduled tasks",
         // Leave room to center UIKit's title beside the two trailing actions.
         headerTitleStyle: { fontSize: 16, fontWeight: "800" },
       },
@@ -1163,6 +1167,7 @@ function RootStackLayout(props: {
   return (
     <HardwareKeyboardCommandProvider pathname={pathname}>
       <ThreadOutboxDrainWorker />
+      <DraftSyncCoordinator />
       <ShowcaseCaptureCoordinator pathname={pathname} />
       <ExistingThreadSettingsRouteProvider>
         <AndroidWorkspaceTabsProvider>
@@ -1233,6 +1238,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
         ...GLASS_HEADER_OPTIONS,
         contentStyle: { backgroundColor: "transparent" },
         headerBackVisible: false,
+        ...HOME_COLUMN_OPTIONS,
         ...getCompactBrandHeaderOptions(),
       },
     }),
@@ -1680,18 +1686,27 @@ export const RootStack = RootStackConfig.with(function AdaptiveRootStack({ Navig
   const nativeMetrics = useNativeLayoutMetrics();
   const usesWorkspaceFlowScreens =
     Platform.OS === "android" || deriveLayout({ width, height, nativeMetrics }).usesSplitView;
+  // Each open Settings or New task screen's presentation, kept through folds and resizes.
+  const openSheetPresentations = useRef<Map<string, boolean>>(null);
 
   return (
     <Navigator
       screenLayout={GuardedScreenLayout}
-      screenOptions={({ route }) => {
+      screenOptions={({ route, navigation }) => {
         if (route.name !== "SettingsSheet" && route.name !== "NewTaskSheet") {
           return {};
         }
 
         // Follow the workspace viewport as it resizes; compact iOS keeps sheets.
         // Full height, like Claude's and Codex's new-chat and settings sheets.
-        return usesWorkspaceFlowScreens
+        // An open one keeps its presentation, so a fold never closes and reopens it.
+        openSheetPresentations.current ??= new Map();
+        const flowScreen = keepOpenRoutePresentation(openSheetPresentations.current, {
+          routeKey: route.key,
+          openRouteKeys: navigation.getState().routes.map((openRoute) => openRoute.key),
+          current: usesWorkspaceFlowScreens,
+        });
+        return flowScreen
           ? { presentation: "card" }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,

@@ -1,3 +1,4 @@
+import { SideStripBackground } from "../../components/SideStripBackground";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import { shouldRetryThreadOutboxDelivery } from "../../state/thread-outbox-model";
@@ -250,6 +251,7 @@ function ThreadSideChatContent({ route }: StaticScreenProps<ThreadSideChatParams
 
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
+      <SideStripBackground className="bg-sheet" />
       <KeyboardAvoidingView automaticOffset behavior="padding" className="flex-1">
         <View
           className="flex-row items-start gap-3 px-5 pb-2"

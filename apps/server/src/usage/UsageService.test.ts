@@ -3080,3 +3080,60 @@ describe("UsageService Codex rollouts that move", () => {
     }).pipe(Effect.scoped),
   );
 });
+
+describe("UsageService idle corpus release", () => {
+  it.effect(
+    "flushes and releases fileCache and latestThreadRecords after idle TTL, then reloads seamlessly from disk",
+    () =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 50)));
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const summary = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(summary), 50);
+          const records = yield* service.readThreadRecords;
+          assert.equal(
+            records.sources.flatMap((source) => source.files ?? []).flatMap((file) => file.records)
+              .length,
+            1,
+          );
+          yield* service.awaitPersisted;
+          assert.deepStrictEqual(yield* service.inMemoryCorpusStats, {
+            cachedFiles: 1,
+            hasLatestThreadRecords: true,
+          });
+
+          // Reading within the idle window keeps the corpus resident.
+          yield* TestClock.adjust(Duration.millis(UsageService.USAGE_CORPUS_IDLE_TTL_MS - 1_000));
+          assert.deepStrictEqual(yield* service.inMemoryCorpusStats, {
+            cachedFiles: 1,
+            hasLatestThreadRecords: true,
+          });
+
+          // Passing the full idle window flushes and releases the in-memory corpus.
+          yield* TestClock.adjust(Duration.seconds(2));
+          assert.deepStrictEqual(yield* service.inMemoryCorpusStats, {
+            cachedFiles: 0,
+            hasLatestThreadRecords: false,
+          });
+
+          // Even if the raw transcript was deleted, the next read reloads the persisted scan cache.
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          const reloadedSummary = yield* service.readSummary(WINDOW);
+          assert.strictEqual(totalOutputTokens(reloadedSummary), 50);
+          const reloadedRecords = yield* service.readThreadRecords;
+          assert.equal(
+            reloadedRecords.sources
+              .flatMap((source) => source.files ?? [])
+              .flatMap((file) => file.records).length,
+            1,
+          );
+          assert.deepStrictEqual(yield* service.inMemoryCorpusStats, {
+            cachedFiles: 1,
+            hasLatestThreadRecords: true,
+          });
+        }).pipe(Effect.provide(layerService({ prefix: "usage-idle-release", home, settings })));
+      }).pipe(Effect.scoped),
+  );
+});

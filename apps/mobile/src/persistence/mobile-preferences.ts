@@ -1,3 +1,4 @@
+import { readSearchQueryHistory } from "@t3tools/client-runtime/search-query-history";
 import { profileImage } from "@t3tools/shared/discordProfile";
 import type { UiMode, HarnessThemeSettings } from "@t3tools/shared/harnessThemes";
 import { resolveMobileHarnessThemeSettings } from "../lib/harnessThemes";
@@ -9,6 +10,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
+  type ChatRowLook,
   EnvironmentId,
   PullRequestInvolvement,
   PullRequestListFilters,
@@ -119,10 +121,16 @@ export interface Preferences {
   /** Device-local counterpart of web's `sidebarWorkingShelfEnabled` beta. */
   readonly workingShelfEnabled?: boolean;
   /** The Overview prototype's switch; unset means on. */
+  readonly overviewLastLookedAt?: number;
+  readonly overviewDoneActions?: ReadonlyArray<string>;
   readonly overviewEnabled?: boolean;
   /** The empty new-chat dashboard; unset means on for this device. */
   readonly newChatDashboardEnabled?: boolean;
   readonly chatBackdropEnabled?: boolean;
+  /** Details hidden from chat list rows (ids from @t3tools/client-runtime/chat-row-details). */
+  readonly hiddenChatRowDetails?: ReadonlyArray<string>;
+  /** How chat list rows look on this device; unset means bold. Web keeps its own. */
+  readonly chatRowLook?: ChatRowLook;
   /** Network site icons on tool activity; unset follows `WEBSITE_ICONS_DEFAULT`. */
   readonly websiteIconsEnabled?: boolean;
   /** The charging clock over the chat list after a minute idle; unset means on. */
@@ -151,6 +159,7 @@ export interface Preferences {
   readonly relayRouteIds?: ReadonlyArray<string>;
   /** Home list filters, restored on the next launch. */
   readonly threadListFilters?: ThreadListFilters;
+  readonly threadSearchHistory?: ReadonlyArray<string>;
   readonly pullRequestListFilters?: PullRequestListPreferences;
 }
 
@@ -225,8 +234,12 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     planModeEnabled?: boolean;
     workingShelfEnabled?: boolean;
     overviewEnabled?: boolean;
+    overviewLastLookedAt?: number;
+    overviewDoneActions?: ReadonlyArray<string>;
     newChatDashboardEnabled?: boolean;
     chatBackdropEnabled?: boolean;
+    hiddenChatRowDetails?: ReadonlyArray<string>;
+    chatRowLook?: ChatRowLook;
     websiteIconsEnabled?: boolean;
     bedsideScreenEnabled?: boolean;
     autoModelEnabled?: boolean;
@@ -239,6 +252,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     threadListChatTab?: string;
     relayRouteIds?: ReadonlyArray<string>;
     threadListFilters?: ThreadListFilters;
+    threadSearchHistory?: ReadonlyArray<string>;
     pullRequestListFilters?: PullRequestListPreferences;
   } = {};
 
@@ -317,6 +331,18 @@ function sanitizePreferences(parsed: Preferences): Preferences {
       (account): account is string => typeof account === "string",
     );
   }
+  if (Array.isArray(parsed.hiddenChatRowDetails)) {
+    preferences.hiddenChatRowDetails = parsed.hiddenChatRowDetails.filter(
+      (id): id is string => typeof id === "string",
+    );
+  }
+  if (
+    parsed.chatRowLook === "bold" ||
+    parsed.chatRowLook === "quiet" ||
+    parsed.chatRowLook === "classic"
+  ) {
+    preferences.chatRowLook = parsed.chatRowLook;
+  }
   if (Array.isArray(parsed.collapsedProjectGroups)) {
     preferences.collapsedProjectGroups = parsed.collapsedProjectGroups.filter(
       (key): key is string => typeof key === "string",
@@ -366,6 +392,17 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (typeof parsed.workingShelfEnabled === "boolean") {
     preferences.workingShelfEnabled = parsed.workingShelfEnabled;
+  }
+  if (
+    typeof parsed.overviewLastLookedAt === "number" &&
+    Number.isFinite(parsed.overviewLastLookedAt)
+  ) {
+    preferences.overviewLastLookedAt = parsed.overviewLastLookedAt;
+  }
+  if (Array.isArray(parsed.overviewDoneActions)) {
+    preferences.overviewDoneActions = parsed.overviewDoneActions.filter(
+      (key) => typeof key === "string",
+    );
   }
   if (typeof parsed.overviewEnabled === "boolean") {
     preferences.overviewEnabled = parsed.overviewEnabled;
@@ -421,6 +458,9 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
     preferences.threadListFilters = parsed.threadListFilters;
+  }
+  if (Array.isArray(parsed.threadSearchHistory)) {
+    preferences.threadSearchHistory = readSearchQueryHistory(parsed.threadSearchHistory);
   }
   if (isPullRequestListPreferences(parsed.pullRequestListFilters)) {
     preferences.pullRequestListFilters = parsed.pullRequestListFilters;

@@ -46,10 +46,10 @@ export function buildDayActivity(
   let subagents = 0;
   let working = 0;
   const hoursBySource = new Map<string, number>();
+  // `now` is the minute clock, so a chat made since its last tick reads as "after now";
+  // it belongs to the current hour, not to nowhere until the next tick.
   const hourOf = (instant: number) =>
-    instant >= start && instant <= now
-      ? Math.min(currentHour, Math.floor((instant - start) / HOUR))
-      : null;
+    instant >= start ? Math.min(currentHour, Math.floor((instant - start) / HOUR)) : null;
   for (const thread of threads) {
     const subagent = thread.lineage.relationshipToParent === "subagent";
     const active = threadRuntimeIsActive(thread.runtime);

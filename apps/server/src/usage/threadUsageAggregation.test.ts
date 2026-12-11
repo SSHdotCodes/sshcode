@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off -- Fixed test instants.
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { ThreadId, ProviderInstanceId } from "@t3tools/contracts";
 import { EMPTY_TOTALS, type UsageRecord } from "@t3tools/provider-core/server/usage";
 import { aggregateThreadUsage, type UsageThreadBinding } from "./threadUsageAggregation.ts";
@@ -78,6 +78,44 @@ describe("chat usage attribution", () => {
     expect(result.subagents).toEqual([{ model: "test", runs: 1, tokens: 50 }]);
     expect(result.weeklyShare?.percent).toBe(100);
   });
+  it("prices only records contributing to the chat or the account's weekly share", () => {
+    const priceOverrides = new Map(options.rates);
+    const rateLookup = vi.spyOn(priceOverrides, "get");
+    const old = now - 8 * 86400000;
+    const otherAccount = ProviderInstanceId.make("codex-other");
+    const result = aggregateThreadUsage({
+      ...options,
+      priceOverrides,
+      bindings: [binding("chat", "main"), binding("other", "other")],
+      sources: [
+        {
+          instanceId: instance,
+          files: [
+            {
+              path: "/account",
+              records: [
+                record("main", 2, old, "main-old"),
+                record("main", 3, now, "main-now"),
+                record("unmapped", 6),
+                ...Array.from({ length: 128 }, (_, index) =>
+                  record("other", 100, old, String(index)),
+                ),
+              ],
+            },
+          ],
+        },
+        {
+          instanceId: otherAccount,
+          files: [{ path: "/other-account", records: [record("other", 100)] }],
+        },
+      ],
+    });
+    expect(result.allTime.costUsd).toBe(5);
+    expect(result.today.costUsd).toBe(3);
+    expect(result.weeklyShare?.percent).toBeCloseTo((3 / 9) * 100);
+    expect(rateLookup).toHaveBeenCalledTimes(3);
+  });
+
   it("counts a copied rollout once across two homes for the same account", () => {
     const alternate = ProviderInstanceId.make("codex-alternate");
     const occurrences = [record("main", 100, now, "event:1"), record("main", 100, now, "event:2")];

@@ -12,6 +12,10 @@ import {
 
 import { AppText as Text } from "../../components/AppText";
 import { SymbolView } from "../../components/AppSymbol";
+import {
+  TrailingFadeScroll,
+  type TrailingFadeScrollHandlers,
+} from "../../components/TrailingFadeScroll";
 import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSymbol";
 import { cn } from "../../lib/cn";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -43,8 +47,9 @@ export function HomeMachines(props: {
       : props.machines.keys()),
   ];
   const pinned = !props.rail && props.trailing != null;
-  const list = (
+  const renderList = (fade?: TrailingFadeScrollHandlers) => (
     <ScrollView
+      {...fade}
       horizontal={!props.rail}
       showsHorizontalScrollIndicator={false}
       showsVerticalScrollIndicator={false}
@@ -235,12 +240,12 @@ export function HomeMachines(props: {
       {pinned ? null : props.trailing}
     </ScrollView>
   );
-  if (!pinned) return list;
+  if (!pinned) return renderList();
   // Shortcuts (Overview) stay pinned at the trailing edge; the machine pills scroll under them,
   // so several machines never push Overview off screen.
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
-      {list}
+      <TrailingFadeScroll>{renderList}</TrailingFadeScroll>
       <View
         style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingRight: 14, height: 32 }}
       >

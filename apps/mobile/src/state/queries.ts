@@ -179,6 +179,7 @@ export function useComposerPullRequestSearch(input: {
 export function useThreadSearch(
   environmentIds: ReadonlyArray<EnvironmentId>,
   query: string,
+  retainPreviousMatches = true,
 ): {
   readonly matches: ReadonlyArray<EnvironmentThreadSearchMatch>;
   readonly failed: boolean;
@@ -208,7 +209,9 @@ export function useThreadSearch(
       ? result.matches
       : null;
   const [lastMatches, setLastMatches] = useState(EMPTY_THREAD_SEARCH_MATCHES);
-  const shownMatches = canSearch ? (settledMatches ?? lastMatches) : EMPTY_THREAD_SEARCH_MATCHES;
+  const shownMatches = canSearch
+    ? (settledMatches ?? (retainPreviousMatches ? lastMatches : EMPTY_THREAD_SEARCH_MATCHES))
+    : EMPTY_THREAD_SEARCH_MATCHES;
   if (shownMatches !== lastMatches) setLastMatches(shownMatches);
   return {
     failed: settledQuery !== null && !result.isLoading && result.failed,

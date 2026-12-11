@@ -70,6 +70,12 @@ export function readEnvironmentScope(
   );
 }
 
+/** This client's session on one environment, or null until it is known. */
+export function readEnvironmentSession(environmentId: EnvironmentId): AuthSessionState | null {
+  const result = appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId));
+  return result._tag === "Failure" ? null : Option.getOrNull(AsyncResult.value(result));
+}
+
 const EMPTY_PREPARED_CONNECTION_ATOM = Atom.make(Option.none()).pipe(
   Atom.withLabel("web-prepared-connection:empty"),
 );

@@ -107,6 +107,9 @@ export function deferredMcpHarness(
 }
 
 const descriptions: Readonly<Record<string, string>> = {
+  t3_mcp_servers_read: "List MCP settings or projectId overrides (unshared/unlinked).",
+  t3_mcp_server_update:
+    "Full-access/default interaction mode, unshared/unlinked. command/args/env or url/headers/oauth. ${ENV} or all-chats {{KEY}}. null removes. projectId scopes; {enabled} switches inherited.",
   bot_memory: "Add, edit or remove your dated notes.",
   ask_user:
     "Ask up to 4 user questions on a card with '(Recommended)' first; answers arrive as messages.",
@@ -132,7 +135,7 @@ const descriptions: Readonly<Record<string, string>> = {
     "Run a background command (full-access/default) with output/exit wakes. Own process over 10m: durable; waits on anything else: restartable.",
   monitor_stop: "Stop a monitor and its process group.",
   orchestrator_capabilities:
-    "Find provider instances and model IDs (check recentFailure/yourRuns); filter with modelSearch, page via nextCursor.",
+    "Model IDs. Check recentFailure and yourRuns (taskKind for similar work). Use modelSearch, nextCursor.",
   prepare_api_key:
     "Prepare saved keys; run the returned one-use 60s commands on the server host, keeping values private.",
   preview_act: "Act on a tab via aria-ref from preview_snapshot or paired x/y.",
@@ -142,15 +145,14 @@ const descriptions: Readonly<Record<string, string>> = {
   preview_navigate: "Navigate a tab via url or target ({kind:'environment-port',port}).",
   preview_open:
     "Open a collaborative tab; parallel subagents set reuseExistingTab=false and pass their own tabId.",
-  preview_recording_start: "Start recording a collaborative browser tab.",
-  preview_recording_stop: "Stop a tab recording and save it locally.",
+  preview_recording_start: "Record a shared tab.",
+  preview_recording_stop: "Stop and save tab recording locally.",
   preview_resize:
     "Set viewport via mode=fill, freeform (width, height), or preset (device, orientation).",
   preview_snapshot:
     "Read semantic tree with aria-ref locators; since returns patches (apply last to first); save writes PNG.",
-  preview_wait_for: "Wait until a preview tab satisfies conditions.",
-  qa_sandbox:
-    "Start, check, or stop isolated T3 Code UI sandboxes with fake models and a background tab.",
+  preview_wait_for: "Wait for tab conditions.",
+  qa_sandbox: "Start/check/stop isolated UI QA with fake models in a background tab.",
   report_progress: "Update the user's progress card.",
   request_api_key: "Ask for a reusable named API key on a private card; never ask in chat.",
   request_secret:
@@ -170,17 +172,16 @@ const descriptions: Readonly<Record<string, string>> = {
   t3_thread_organize: "Pin, archive, settle, or snooze a thread; snooze needs snoozedUntil.",
   t3_thread_list: "List T3 threads and task IDs; filter by project and page via cursor=nextCursor.",
   t3_thread_read:
-    "Read bounded thread history/activity by threadId or taskId; page via afterPosition/beforePosition.",
+    "Read chat/activity by threadId or taskId. view=user for feedback. Older: beforePosition=prevPosition.",
   t3_thread_send:
     "Message a thread or subagent (peer runs wake on completion). Answer questions via t3_pending_request_respond; reviews use delegate_task.",
   t3_thread_update: "Edit thread metadata.",
   t3_thread_wait:
-    "Wait for a thread run to finish (prefer wakes for subagents/peer sends); timeout leaves it running.",
+    "Wait for a run. Prefer wakes for peers and subagents. Timeout leaves it running.",
   task_cancel: "Stop an owned subagent, later turns and nested work, or remove a queued send.",
-  merge_task: "Validate a finished subagent merge and return the exact apply command.",
-  task_status:
-    "Read one subagent’s status or clipped report (don’t poll—wakes deliver results); pass nextSummaryOffset as summaryOffset.",
-  usage_limits: "Read provider usage limits, remaining capacity, and reset times.",
+  merge_task: "Check subagent merge and return apply command.",
+  task_status: "Subagent status/report. Wait for wakes. Page summaryOffset=nextSummaryOffset.",
+  usage_limits: "Provider limits, capacity and resets.",
   workflow: "Run or manage a multi-phase workflow via action and action-specific fields.",
 };
 
@@ -233,7 +234,7 @@ const toolFieldGuidance: Readonly<Record<string, Readonly<Record<string, string>
     itemId: "Read full item text; pass nextTextOffset as textOffset to continue.",
   },
   t3_thread_send: {
-    mode: "Leave auto (steers busy). queue only when asked to wait; steer or restart force.",
+    mode: "Use auto across computers. For local chats, auto steers and queue waits if busy.",
   },
 };
 

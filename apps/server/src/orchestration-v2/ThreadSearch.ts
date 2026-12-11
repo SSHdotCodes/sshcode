@@ -537,11 +537,14 @@ export const make = Effect.gen(function* () {
       const keywordById = new Map(keyword.matches.map((match) => [match.threadId, match]));
       let semanticSlots = limit - keyword.matches.length;
       // The worker returns the eligible semantic chats in activity order.
-      const semanticMatches = semantic.matches.filter(
-        (match) =>
+      const semanticMatches = semantic.matches.filter((match) => {
+        const keywordMatch = keywordById.get(match.threadId);
+        return (
+          !keywordMatch?.literal &&
           !isExcludedSearchThreadId(match.threadId) &&
-          (keywordById.has(match.threadId) || semanticSlots-- > 0),
-      );
+          (keywordMatch !== undefined || semanticSlots-- > 0)
+        );
+      });
       const matches = fuseSearchResults(
         input.query,
         keyword.matches,
@@ -554,6 +557,7 @@ export const make = Effect.gen(function* () {
           ? {
               ...match,
               about: keywordMatch.about ?? false,
+              literal: keywordMatch.literal ?? false,
               matchStrength: keywordMatch.matchStrength ?? 1,
             }
           : match;

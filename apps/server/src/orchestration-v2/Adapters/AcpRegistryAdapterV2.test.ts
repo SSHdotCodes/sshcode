@@ -1,4 +1,5 @@
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import { toolGroupAction } from "@t3tools/client-runtime/work-log/presentation";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -173,7 +174,358 @@ const startDevinStopFixture = Effect.fnUntraced(function* (cwd: string, cancelFi
   return { runtime, providerThread, providerTurnId: turn.providerTurn.id };
 });
 
+const startHermesReplay = Effect.fnUntraced(function* (
+  instanceId: ProviderInstanceId,
+  settings: { readonly agentId?: string; readonly commandPath?: string },
+  messageText?: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const cwd = yield* fs.makeTempDirectoryScoped();
+  const script = yield* (yield* Path.Path).fromFileUrl(
+    new URL("../testkit/fixtures/hermes_acp/agent.mjs", import.meta.url),
+  );
+  const adapter = yield* makeAcpRegistryAdapterV2({
+    selfInvocation: yield* resolveSelfInvocation(),
+    instanceId,
+    settings: yield* decodeAcpRegistryAdapterSettings({ source: "local", ...settings }),
+    environment: {},
+  }).pipe(
+    Effect.provide(
+      Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({
+        resolve: () =>
+          Effect.succeed({
+            distribution: "local" as const,
+            spawn: { command: process.execPath, args: [script] },
+          }),
+      }),
+    ),
+  );
+  const threadId = ThreadId.make("hermes-replay");
+  const modelSelection = { instanceId, model: "default" };
+  const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    cwd,
+  });
+  const runtime = yield* adapter.openSession({
+    threadId,
+    providerSessionId: ProviderSessionId.make("hermes-replay"),
+    modelSelection,
+    runtimePolicy,
+  });
+  const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
+  yield* runtime.startTurn(
+    makeTurnInput({
+      threadId,
+      providerThread,
+      instanceId,
+      runtimePolicy,
+      now: yield* DateTime.now,
+      ...(messageText === undefined ? {} : { messageText }),
+    }),
+  );
+  const turn = Option.getOrThrow(
+    yield* runtime.events.pipe(
+      Stream.filter((event) => event.type === "provider_turn.updated"),
+      Stream.runHead,
+    ),
+  );
+  return { runtime, providerThread, providerTurnId: turn.providerTurn.id };
+});
+
 describe("AcpRegistryAdapterV2", () => {
+  it.effect.each([
+    { id: "acpRegistry_hermes_open", settings: { commandPath: "/opt/bin/hermes" }, hermes: true },
+    { id: "custom-hermes", settings: { agentId: "hermes" }, hermes: true },
+    {
+      id: "other-agent",
+      settings: { agentId: "fixture-agent", commandPath: "/opt/bin/hermes" },
+      hermes: false,
+    },
+  ])("replays the Hermes ACP timeline for $id", ({ id, settings, hermes }) =>
+    Effect.gen(function* () {
+      const { runtime } = yield* startHermesReplay(ProviderInstanceId.make(id), settings);
+      const events = yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+            ? runtime.respondToRuntimeRequest({
+                requestId: event.runtimeRequest.id,
+                decision: event.runtimeRequest.kind === "command" ? "acceptForSession" : "accept",
+              })
+            : Effect.void,
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const items = new Map(
+        events.flatMap((event) =>
+          event.type === "turn_item.updated" ? [[event.turnItem.id, event.turnItem] as const] : [],
+        ),
+      );
+      const item = (nativeId: string) =>
+        [...items.values()].find((item) => item.nativeItemRef?.nativeId === nativeId);
+      const command = item("call-terminal");
+      const edit = item("call-edit");
+      const read = item("call-read");
+      const answer = [...items.values()].find((item) => item.type === "assistant_message");
+      if (hermes) {
+        assert.include(command ?? {}, {
+          type: "command_execution",
+          title: null,
+          input: "printf 'ready\\n'",
+          output: "ready",
+          exitCode: 0,
+          status: "completed",
+        });
+        assert.include(item("call-terminal-failed") ?? {}, {
+          type: "command_execution",
+          output: "ls: missing.txt: No such file or directory",
+          exitCode: 1,
+          status: "failed",
+        });
+        const commandStarted = events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.nativeItemRef?.nativeId === "call-terminal" &&
+            event.turnItem.status === "pending",
+        );
+        assert.exists(commandStarted);
+        if (
+          commandStarted?.type === "turn_item.updated" &&
+          commandStarted.turnItem.type === "command_execution"
+        ) {
+          assert.equal(commandStarted.turnItem.input, "printf 'ready\\n'");
+          assert.isUndefined(commandStarted.turnItem.output);
+        }
+        assert.equal(edit?.type, "file_change");
+        if (edit?.type === "file_change") {
+          assert.deepEqual(edit.changes, [{ operation: "modify", path: "notes.txt" }]);
+          assert.include(edit.diffStr ?? "", "-draft\n+ready");
+        }
+        assert.include(read ?? {}, {
+          type: "dynamic_tool",
+          toolName: "Read",
+          output: "draft",
+        });
+        assert.deepEqual(read?.type === "dynamic_tool" ? read.input : null, {
+          file_path: "notes.txt",
+        });
+        assert.equal(answer?.text, "Updated and verified `notes.txt`.\n\nThe check passed.");
+        assert.isFalse(
+          [...items.values()].some(
+            (item) =>
+              item.type === "dynamic_tool" &&
+              /^(?:edit-approval-|perm-check-|call-todo)/u.test(item.nativeItemRef?.nativeId ?? ""),
+          ),
+        );
+        const approvals = [...items.values()].filter((item) => item.type === "approval_request");
+        assert.deepEqual(
+          approvals.map((item) => item.requestKind),
+          ["file-change", "command"],
+        );
+        assert.equal(approvals[0]?.prompt, "Approve edit: notes.txt");
+        assert.deepEqual(
+          approvals[0]?.options?.map((option) => option.decision),
+          ["cancel", "decline", "accept"],
+        );
+        assert.include(
+          approvals[1]?.options?.map((option) => option.decision) ?? [],
+          "acceptForSession",
+        );
+      } else {
+        assert.equal(
+          command?.type === "command_execution" ? command.exitCode : undefined,
+          undefined,
+        );
+        assert.include(edit?.type === "file_change" ? (edit.diffStr ?? "") : "", "patch completed");
+        assert.isArray(read?.type === "dynamic_tool" ? read.output : undefined);
+        assert.match(answer?.text ?? "", /^\n\n/u);
+        assert.isTrue(
+          [...items.values()].some(
+            (item) =>
+              item.type === "dynamic_tool" && item.nativeItemRef?.nativeId === "edit-approval-1",
+          ),
+        );
+      }
+      assert.isTrue(
+        [...items.values()].some(
+          (item) => item.type === "reasoning" && item.text === "Read and verify the edit.",
+        ),
+      );
+      assert.isTrue(
+        [...items.values()].some(
+          (item) =>
+            item.type === "todo_list" &&
+            item.steps.some(
+              (step) => step.text === "Verify the edit" && step.status === "completed",
+            ),
+        ),
+      );
+      assert.include(events.at(-1) ?? {}, { type: "turn.terminal", status: "completed" });
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("classifies Hermes reads, searches, web fetches and non-shell tools", () =>
+    Effect.gen(function* () {
+      const { runtime } = yield* startHermesReplay(
+        ProviderInstanceId.make("hermes-test"),
+        { agentId: "hermes" },
+        "fixture:tool-kinds",
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const items = new Map(
+        events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.nativeItemRef?.nativeId != null
+            ? [[event.turnItem.nativeItemRef.nativeId, event.turnItem] as const]
+            : [],
+        ),
+      );
+      assert.deepEqual(
+        Object.fromEntries(
+          [...items]
+            .filter(([, item]) => item.type !== "assistant_message")
+            .map(([id, item]) => [
+              id,
+              toolGroupAction({
+                id,
+                createdAt: DateTime.formatIso(item.updatedAt),
+                label: item.title ?? "",
+                tone: "tool",
+                itemType: item.type,
+                structuredPayload: item,
+              }),
+            ]),
+        ),
+        {
+          "read-numbered": "read",
+          "read-mixed": "read",
+          grep: "code-search",
+          glob: "code-search",
+          "web-search": "search",
+          "web-fetch": "search",
+          browser: "browser",
+          process: "other",
+        },
+      );
+      assert.deepInclude(items.get("read-numbered") ?? {}, {
+        toolName: "Read",
+        input: { file_path: "indented.txt" },
+        output: "draft\n  ready\n",
+      });
+      assert.include(items.get("read-mixed") ?? {}, {
+        output: "  1|this is file content\nno prefix",
+      });
+      assert.include(items.get("grep") ?? {}, {
+        type: "file_search",
+        pattern: "draft",
+        title: "Searched draft in src",
+      });
+      assert.include(items.get("glob") ?? {}, { type: "file_search", pattern: "*.txt" });
+      assert.deepInclude(items.get("web-search") ?? {}, {
+        title: "Web search: example docs",
+        patterns: ["example docs"],
+        results: [{ url: "https://example.test/docs" }],
+      });
+      assert.deepInclude(items.get("web-fetch") ?? {}, {
+        type: "web_search",
+        patterns: ["https://example.test/docs"],
+      });
+      assert.include(items.get("browser") ?? {}, {
+        type: "dynamic_tool",
+        toolSurface: "browser",
+        toolName: "browser_navigate",
+      });
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("Hermes reports a denied edit without an applied diff", () =>
+    Effect.gen(function* () {
+      const { runtime } = yield* startHermesReplay(ProviderInstanceId.make("hermes-test"), {
+        agentId: "hermes",
+      });
+      const events = yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+            ? runtime.respondToRuntimeRequest({
+                requestId: event.runtimeRequest.id,
+                decision: "decline",
+              })
+            : Effect.void,
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const failedEdit = events.find(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "file_change" &&
+          event.turnItem.status === "failed",
+      );
+      assert.include(failedEdit?.type === "turn_item.updated" ? failedEdit.turnItem : {}, {
+        diffStr: "Edit approval denied by ACP client; file was not modified.",
+      });
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("Hermes cancellation settles the running command as interrupted", () =>
+    Effect.gen(function* () {
+      const { runtime, providerThread, providerTurnId } = yield* startHermesReplay(
+        ProviderInstanceId.make("hermes-test"),
+        { agentId: "hermes" },
+        "fixture:cancel",
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.tap((event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          (event.turnItem.status === "running" || event.turnItem.status === "pending")
+            ? runtime.interruptTurn({ providerThread, providerTurnId, requestRuntimeRestart: true })
+            : Effect.void,
+        ),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      assert.isTrue(
+        events.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.status === "interrupted" &&
+            event.turnItem.exitCode === undefined,
+        ),
+      );
+      const terminal = events.at(-1);
+      assert.include(terminal ?? {}, { type: "turn.terminal", status: "interrupted" });
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("Hermes prompt errors use the standard provider failure", () =>
+    Effect.gen(function* () {
+      const { runtime } = yield* startHermesReplay(
+        ProviderInstanceId.make("hermes-test"),
+        { agentId: "hermes" },
+        "fixture:error",
+      );
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      const terminal = events.at(-1);
+      assert.deepInclude(terminal ?? {}, {
+        type: "turn.terminal",
+        status: "failed",
+      });
+      assert.equal(
+        terminal?.type === "turn.terminal" ? terminal.failure?.message : undefined,
+        "Hermes fixture model unavailable",
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "Devin Stop reaps the foreground client terminal group and preserves a completed call's terminal",
     () =>

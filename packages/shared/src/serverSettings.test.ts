@@ -739,7 +739,7 @@ describe("serverSettings helpers", () => {
     });
   });
 
-  it("keeps a project's providerInstances override when a patch entry omits the key", () => {
+  it("keeps a project's provider and tool overrides on an old-client patch", () => {
     // An older client that predates per-project provider overrides reads and
     // resends a project's whole entry without knowing about the field. A
     // naive whole-entry replace would silently wipe it.
@@ -751,6 +751,8 @@ describe("serverSettings helpers", () => {
         [projectId]: {
           newWorktreesStartFromOrigin: true,
           providerInstances: { [instanceId]: { enabled: false } },
+          mcpServers: { docs: { enabled: false } },
+          disabledSkills: { review: true },
         },
       },
     };
@@ -764,6 +766,8 @@ describe("serverSettings helpers", () => {
     expect(patched.projectSettingsOverrides[projectId]).toEqual({
       newWorktreesStartFromOrigin: false,
       providerInstances: { [instanceId]: { enabled: false } },
+      mcpServers: { docs: { enabled: false } },
+      disabledSkills: { review: true },
     });
   });
 
@@ -779,19 +783,28 @@ describe("serverSettings helpers", () => {
         [projectId]: {
           newWorktreesStartFromOrigin: true,
           providerInstances: { [instanceId]: { enabled: false } },
+          mcpServers: { docs: { enabled: false } },
+          disabledSkills: { review: true },
         },
       },
     };
 
     const patched = applyServerSettingsPatch(current, {
       projectSettingsOverrides: {
-        [projectId]: { newWorktreesStartFromOrigin: true, providerInstances: {} },
+        [projectId]: {
+          newWorktreesStartFromOrigin: true,
+          providerInstances: {},
+          mcpServers: {},
+          disabledSkills: {},
+        },
       },
     });
 
     expect(patched.projectSettingsOverrides[projectId]).toEqual({
       newWorktreesStartFromOrigin: true,
       providerInstances: {},
+      mcpServers: {},
+      disabledSkills: {},
     });
   });
 

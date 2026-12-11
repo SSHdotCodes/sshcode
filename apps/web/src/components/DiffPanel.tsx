@@ -193,6 +193,30 @@ function DiffFileHeaderSuffix({
   );
 }
 
+function useRetainedScopedValue<T>(
+  scopeKey: string | null,
+  value: T | null,
+  retain: boolean,
+): T | null {
+  const [retained, setRetained] = useState<{ readonly scopeKey: string; readonly value: T } | null>(
+    null,
+  );
+  if (
+    scopeKey !== null &&
+    value !== null &&
+    (retained?.scopeKey !== scopeKey || retained.value !== value)
+  ) {
+    setRetained({ scopeKey, value });
+  } else if (
+    retained !== null &&
+    (scopeKey === null || (value === null && retained.scopeKey !== scopeKey))
+  ) {
+    setRetained(null);
+  }
+  if (value !== null) return value;
+  return retain && scopeKey !== null && retained?.scopeKey === scopeKey ? retained.value : null;
+}
+
 interface DiffPanelProps {
   mode?: DiffPanelMode;
   composerDraftTarget: ScopedThreadRef | DraftId;
@@ -218,6 +242,7 @@ export default function DiffPanel({
     Schema.Boolean,
   );
   const [baseRefQuery, setBaseRefQuery] = useState("");
+  const [baseRefPickerOpen, setBaseRefPickerOpen] = useState(false);
   const [collapsedDiffFiles, setCollapsedDiffFiles] = useState<CollapsedDiffFilesState>(() => ({
     scopeKey: null,
     fileKeys: EMPTY_COLLAPSED_DIFF_FILE_KEYS,
@@ -256,18 +281,23 @@ export default function DiffPanel({
     serverConfig?.availableEditors ?? [],
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
-  const gitStatusQuery = useEnvironmentQuery(
+  const gitStatusScopeKey =
     activeThread !== null && activeThread !== undefined && activeCwd != null
+      ? `${activeThread.environmentId}:${activeCwd}`
+      : null;
+  const gitStatusQuery = useEnvironmentQuery(
+    visible && activeThread !== null && activeThread !== undefined && activeCwd != null
       ? vcsEnvironment.status({
           environmentId: activeThread.environmentId,
           input: { cwd: activeCwd },
         })
       : null,
   );
+  const gitStatusData = useRetainedScopedValue(gitStatusScopeKey, gitStatusQuery.data, !visible);
   const diffSelection = useDiffPanelStore((state) =>
     selectThreadDiffPanelSelection(state.byThreadKey, routeThreadRef),
   );
-  const isGitRepo = gitStatusQuery.data?.isRepo ?? true;
+  const isGitRepo = gitStatusData?.isRepo ?? true;
   const { turnDiffSummaries, inferredCheckpointTurnCountByRunId } =
     useTurnDiffSummaries(activeThreadProjection);
   const orderedTurnDiffSummaries = useMemo(
@@ -345,10 +375,19 @@ export default function DiffPanel({
       ignoreWhitespace: diffIgnoreWhitespace,
       cacheScope: selectedTurn ? `turn:${selectedTurn.runId}` : null,
     },
-    { enabled: isGitRepo && selectedTurn !== undefined },
+    { enabled: visible && isGitRepo && selectedTurn !== undefined },
   );
-  const branchDiffPreview = useEnvironmentQuery(
+  const branchDiffPreviewScopeKey =
     canReadFiles && selectedRunId === null && activeThread && activeCwd
+      ? JSON.stringify([
+          activeThread.environmentId,
+          activeCwd,
+          selectedBaseRef,
+          diffIgnoreWhitespace,
+        ])
+      : null;
+  const branchDiffPreview = useEnvironmentQuery(
+    visible && canReadFiles && selectedRunId === null && activeThread && activeCwd
       ? reviewEnvironment.diffPreview({
           environmentId: activeThread.environmentId,
           input: {
@@ -359,20 +398,25 @@ export default function DiffPanel({
         })
       : null,
   );
+  const branchDiffPreviewData = useRetainedScopedValue(
+    branchDiffPreviewScopeKey,
+    branchDiffPreview.data,
+    !visible,
+  );
   const canRefreshGitDiff =
     isGitRepo && selectedRunId === null && activeThread != null && activeCwd != null;
   const activeThreadRefreshKey = routeThreadRef
     ? `${routeThreadRef.environmentId}:${routeThreadRef.threadId}`
     : null;
 
-  const selectedGitSource = branchDiffPreview.data?.sources.find(
+  const selectedGitSource = branchDiffPreviewData?.sources.find(
     (source) => source.kind === (selectedGitScope === "unstaged" ? "working-tree" : "branch-range"),
   );
   const refreshPreviewQuery = branchDiffPreview.refresh;
   const refreshDiffFromUserAction = refreshPreviewQuery;
 
   const currentLoadDiffFiles = useMemo<FileDiffContentsLoader | undefined>(() => {
-    const preview = branchDiffPreview.data;
+    const preview = branchDiffPreviewData;
     if (selectedRunId !== null || !activeThread || !preview || !selectedGitSource) {
       return undefined;
     }
@@ -388,7 +432,7 @@ export default function DiffPanel({
     });
   }, [
     activeThread,
-    branchDiffPreview.data,
+    branchDiffPreviewData,
     getDiffFileContents,
     canReadFiles,
     selectedGitSource,
@@ -401,15 +445,19 @@ export default function DiffPanel({
     if (!loader) throw new Error("Diff file contents are unavailable for this selection.");
     return loader(fileDiff);
   }, []);
-  const localBranchRefs = useEnvironmentQuery(
+  const shouldLoadBaseRefs =
+    visible &&
+    baseRefPickerOpen &&
     selectedRunId === null &&
-      selectedGitScope === "branch" &&
-      activeThread &&
-      branchDiffPreview.data?.cwd
+    selectedGitScope === "branch" &&
+    activeThread != null &&
+    branchDiffPreviewData?.cwd != null;
+  const localBranchRefs = useEnvironmentQuery(
+    shouldLoadBaseRefs && activeThread && branchDiffPreviewData?.cwd
       ? vcsEnvironment.listRefs({
           environmentId: activeThread.environmentId,
           input: {
-            cwd: branchDiffPreview.data.cwd,
+            cwd: branchDiffPreviewData.cwd,
             includeMatchingRemoteRefs: true,
             refKind: "local",
             ...(baseRefQuery.trim().length > 0 ? { query: baseRefQuery.trim() } : {}),
@@ -419,14 +467,11 @@ export default function DiffPanel({
       : null,
   );
   const remoteBranchRefs = useEnvironmentQuery(
-    selectedRunId === null &&
-      selectedGitScope === "branch" &&
-      activeThread &&
-      branchDiffPreview.data?.cwd
+    shouldLoadBaseRefs && activeThread && branchDiffPreviewData?.cwd
       ? vcsEnvironment.listRefs({
           environmentId: activeThread.environmentId,
           input: {
-            cwd: branchDiffPreview.data.cwd,
+            cwd: branchDiffPreviewData.cwd,
             includeMatchingRemoteRefs: true,
             refKind: "remote",
             ...(baseRefQuery.trim().length > 0 ? { query: baseRefQuery.trim() } : {}),
@@ -487,14 +532,15 @@ export default function DiffPanel({
     settledFileCount,
     loadNextFiles,
   } = useReviewFilePatches({
+    enabled: visible,
     environmentId: activeThread?.environmentId,
-    cwd: branchDiffPreview.data?.cwd,
+    cwd: branchDiffPreviewData?.cwd,
     source: lazySource,
     baseRef: lazySource?.baseRef ?? selectedBaseRef,
     ignoreWhitespace: diffIgnoreWhitespace,
     theme: resolvedTheme,
-    revision: branchDiffPreview.data
-      ? DateTime.formatIso(branchDiffPreview.data.generatedAt)
+    revision: branchDiffPreviewData
+      ? DateTime.formatIso(branchDiffPreviewData.generatedAt)
       : undefined,
     preview: renderablePatch,
   });
@@ -507,7 +553,7 @@ export default function DiffPanel({
 
   // A mutation refresh also satisfies revalidation for the current opening.
   useWorkspaceMutationRefresh({
-    enabled: canRefreshGitDiff,
+    enabled: visible && canRefreshGitDiff,
     mutationId: workspaceMutationId,
     refresh: refreshDiffForWorkspaceMutation,
     resourceKey: `diff:${activeThreadRefreshKey ?? ""}`,
@@ -533,11 +579,11 @@ export default function DiffPanel({
   ]);
 
   useEffect(() => {
-    if (!canRefreshGitDiff) return;
+    if (!visible || !canRefreshGitDiff) return;
     const refreshOnFocus = () => refreshBranchDiffPreview();
     window.addEventListener("focus", refreshOnFocus);
     return () => window.removeEventListener("focus", refreshOnFocus);
-  }, [canRefreshGitDiff, refreshBranchDiffPreview]);
+  }, [canRefreshGitDiff, refreshBranchDiffPreview, visible]);
 
   const isRefreshingDiff = branchDiffPreview.isPending || areFilePatchesPending;
   const renderableFileEntries = useMemo(
@@ -874,6 +920,7 @@ export default function DiffPanel({
               filteredItems={filteredBaseRefItems}
               value={selectedBaseRef ?? AUTOMATIC_BASE_REF}
               onOpenChange={(open) => {
+                setBaseRefPickerOpen(open);
                 if (!open) setBaseRefQuery("");
               }}
               onValueChange={(value) => {

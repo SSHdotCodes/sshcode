@@ -27,6 +27,7 @@ import {
   RuntimeMode,
   ThreadContextRecord,
   type ServerProvider,
+  type NewComposerDraft,
   type ScopedProjectRef,
   type ScopedThreadRef,
   ThreadId,
@@ -4749,6 +4750,45 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
 
 export const useComposerDraftStore = composerDraftStore;
 export const readComposerDraftStore = composerDraftStore.getState;
+
+/** Import a new chat in one update, without switching the selected draft in this project. */
+export function applySyncedNewDraft(
+  environmentId: EnvironmentId,
+  target: NewComposerDraft,
+  prompt: string,
+): void {
+  const id = DraftId.make(target.draftId);
+  const current = readComposerDraftStore();
+  const session = current.draftThreadsByThreadKey[id];
+  if (session) {
+    if (
+      session.environmentId === environmentId &&
+      session.projectId === target.projectId &&
+      session.createdAt === target.createdAt &&
+      !session.promotedTo
+    )
+      current.setPrompt(id, prompt);
+    return;
+  }
+  if (!prompt || current.draftsByThreadKey[id]) return;
+  const project = scopeProjectRef(environmentId, target.projectId);
+  useComposerDraftStore.setState({
+    draftThreadsByThreadKey: {
+      ...current.draftThreadsByThreadKey,
+      [id]: createDraftThreadState(
+        project,
+        ThreadId.make(id),
+        projectDraftKey(project),
+        undefined,
+        { createdAt: target.createdAt },
+      ),
+    },
+    draftsByThreadKey: {
+      ...current.draftsByThreadKey,
+      [id]: { ...createEmptyThreadDraft(), prompt },
+    },
+  });
+}
 
 export function beginBackgroundDraftSubmissionByRef(threadRef: ScopedThreadRef): void {
   const threadKey = scopedThreadKey(threadRef);

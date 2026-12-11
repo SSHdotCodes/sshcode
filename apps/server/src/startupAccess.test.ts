@@ -68,6 +68,13 @@ it("builds a pairing URL that embeds the token in the hash", () => {
   );
 });
 
+it("adds the server key next to the token when there is one", () => {
+  const key = "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+  expect(buildPairingUrl("http://192.168.1.42:3773", "PAIRCODE", key)).toBe(
+    `http://192.168.1.42:3773/pair#token=PAIRCODE&sk=${key}`,
+  );
+});
+
 it("renders terminal QR codes as a multi-line unicode block grid", () => {
   const qrCode = renderTerminalQrCode("http://192.168.1.42:3773/pair#token=PAIRCODE");
 

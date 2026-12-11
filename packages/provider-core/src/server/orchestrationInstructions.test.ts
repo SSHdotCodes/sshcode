@@ -74,6 +74,8 @@ describe("T3 orchestration provider instructions", () => {
       "Skip subagents for small or tightly coupled work",
       "control and export scripts included",
       "supply the design if delegating UI code",
+      // A Neon lead designed a site itself and Opus only copied its look (2026-12-09).
+      "hand the design or writing itself to a model you have that clearly does it better",
       "verify on the real surface (not just proxy checks)",
       "Give a reviewer the code/diff and acceptance criteria, not your conclusion",
       "verify other work yourself by running or inspecting it",

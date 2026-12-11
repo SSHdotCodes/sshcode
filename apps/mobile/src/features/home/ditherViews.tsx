@@ -4,7 +4,7 @@
  * first.
  */
 import type { ChatPace } from "@t3tools/client-runtime/new-chat-dashboard";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { PixelRatio, StyleSheet, View } from "react-native";
 import Animated, {
   Easing,
@@ -43,9 +43,9 @@ const CELL_GAP = 2;
 
 /**
  * Dither layers, appearing in dither order (sparse dots first) once `progress` runs, and
- * with `wipe`, swept in from the left edge at the same time.
+ * with `wipe`, swept in from the left edge using GPU transforms (no Yoga layout per frame).
  */
-export function DitherLayers({
+export const DitherLayers = memo(function DitherLayers({
   width,
   height,
   layers,
@@ -58,33 +58,53 @@ export function DitherLayers({
   progress: SharedValue<number>;
   wipe?: boolean;
 }) {
-  const slices = Array.from({ length: REVEAL_SLICES }, (_, slice) =>
-    layers.filter((layer) => layer.slice === slice),
+  const slices = useMemo(
+    () =>
+      Array.from({ length: REVEAL_SLICES }, (_, slice) =>
+        layers.filter((layer) => layer.slice === slice),
+      ),
+    [layers],
   );
-  const wipeStyle = useAnimatedStyle(() =>
-    wipe ? { width: width * Math.min(1, progress.get() * 1.35) } : { width },
+  // Clip left-to-right with opposing transforms so the content stays stationary
+  // while revealing at zero Yoga layout cost on every animation frame.
+  const clipStyle = useAnimatedStyle(() => {
+    if (!wipe) return { transform: [{ translateX: 0 }] };
+    const hidden = width * (1 - Math.min(1, progress.get() * 1.35));
+    return { transform: [{ translateX: -hidden }] };
+  });
+  const counterStyle = useAnimatedStyle(() => {
+    if (!wipe) return { transform: [{ translateX: 0 }] };
+    const hidden = width * (1 - Math.min(1, progress.get() * 1.35));
+    return { transform: [{ translateX: hidden }] };
+  });
+  const content = slices.map((sliceLayers, slice) =>
+    sliceLayers.length === 0 ? null : (
+      <RevealSlice key={slice} slice={slice} progress={progress} width={width}>
+        <Svg width={width} height={height}>
+          {sliceLayers.map((layer) => (
+            <Path
+              key={`${layer.color}:${layer.opacity}`}
+              d={layer.d}
+              fill={layer.color}
+              fillOpacity={layer.opacity}
+            />
+          ))}
+        </Svg>
+      </RevealSlice>
+    ),
   );
   return (
-    <Animated.View style={[{ height, overflow: "hidden" }, wipeStyle]} pointerEvents="none">
-      {slices.map((sliceLayers, slice) =>
-        sliceLayers.length === 0 ? null : (
-          <RevealSlice key={slice} slice={slice} progress={progress} width={width}>
-            <Svg width={width} height={height}>
-              {sliceLayers.map((layer) => (
-                <Path
-                  key={`${layer.color}:${layer.opacity}`}
-                  d={layer.d}
-                  fill={layer.color}
-                  fillOpacity={layer.opacity}
-                />
-              ))}
-            </Svg>
-          </RevealSlice>
-        ),
+    <View style={{ width, height, overflow: "hidden" }} pointerEvents="none">
+      {wipe ? (
+        <Animated.View style={[{ width, height, overflow: "hidden" }, clipStyle]}>
+          <Animated.View style={[{ width, height }, counterStyle]}>{content}</Animated.View>
+        </Animated.View>
+      ) : (
+        content
       )}
-    </Animated.View>
+    </View>
   );
-}
+});
 
 function RevealSlice({
   slice,
@@ -149,7 +169,7 @@ export interface HeatmapDay {
  * dither as full as the day was busy for one with them. Centred at the measured width,
  * with cells no larger than `maxCell`.
  */
-export function DitherHeatmap({
+export const DitherHeatmap = memo(function DitherHeatmap({
   days,
   weeks,
   progress,
@@ -195,13 +215,13 @@ export function DitherHeatmap({
       <DitherLayers width={gridWidth} height={height} layers={layers} progress={progress} wipe />
     </View>
   );
-}
+});
 
 /**
  * This month's running total as a line over dithered light that thins toward the floor,
  * last month's as a dashed line on the same scale, and a dot on today.
  */
-export function DitherPaceChart({
+export const DitherPaceChart = memo(function DitherPaceChart({
   pace,
   tint,
   height,
@@ -331,4 +351,4 @@ export function DitherPaceChart({
       ) : null}
     </View>
   );
-}
+});

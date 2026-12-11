@@ -1536,6 +1536,12 @@ export {
 } from "@t3tools/shared/chatControls";
 export { resolveThreadLastActivityAt as resolveLastActivityAt } from "@t3tools/client-runtime/state/models";
 
+/** Quantize elapsed duration to the unit shown by `formatWorkingDurationLabel` so callers stop re-rendering every second after 1m. */
+export function workingDurationShownMs(elapsedMs: number): number {
+  const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
+  return seconds < 60 ? seconds * 1000 : Math.floor(seconds / 60) * 60_000;
+}
+
 export function formatWorkingDurationLabel(elapsedMs: number): string {
   const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
   if (seconds < 60) return `${seconds}s`;
@@ -1924,4 +1930,14 @@ export function parseSidebarThreadCapabilities(
     });
   }
   return map;
+}
+
+/**
+ * The row status slot's identity. Within one identity a status change crossfades; across
+ * identities the slot remounts, so the old label is gone at once. A timestamp never fades
+ * into a status, and a failure never lingers beside the run that replaced it.
+ */
+export function statusSlotIdentity(icon: string | null): "timestamp" | "failed" | "status" {
+  if (icon === null) return "timestamp";
+  return icon === "failed" ? "failed" : "status";
 }

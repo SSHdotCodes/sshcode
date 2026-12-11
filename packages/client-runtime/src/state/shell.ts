@@ -292,19 +292,26 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                 cursor === undefined &&
                 heldCursor !== undefined;
               awaitingIncrementalDecorationCursor = false;
+              const heldSnapshot = next.snapshot.value;
+              const snapshot =
+                item.throughSequence !== undefined &&
+                item.throughSequence > heldSnapshot.snapshotSequence
+                  ? { ...heldSnapshot, snapshotSequence: item.throughSequence }
+                  : heldSnapshot;
               let synchronizedNextSnapshot: Option.Option<OrchestrationV2ShellSnapshot>;
               if (lostDecorationJournal) {
-                const { decorationCursor: _dropped, ...withoutCursor } = next.snapshot.value;
+                const { decorationCursor: _dropped, ...withoutCursor } = snapshot;
                 synchronizedNextSnapshot = Option.some(withoutCursor);
               } else if (
                 cursor === undefined ||
                 (cursor.epoch === heldCursor?.epoch && cursor.revision === heldCursor.revision)
               ) {
-                synchronizedNextSnapshot = next.snapshot;
+                synchronizedNextSnapshot =
+                  snapshot === heldSnapshot ? next.snapshot : Option.some(snapshot);
               } else {
                 synchronizedNextSnapshot = Option.some(
-                  carryOmittedShellDecorations(next.snapshot.value, {
-                    ...next.snapshot.value,
+                  carryOmittedShellDecorations(heldSnapshot, {
+                    ...snapshot,
                     decorationCursor: cursor,
                   }),
                 );

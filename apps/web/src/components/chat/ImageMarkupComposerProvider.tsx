@@ -61,6 +61,7 @@ export function ImageMarkupComposerProvider(props: {
         ) {
           throw new Error("The attachment limit has been reached.");
         }
+        return { src: image.previewUrl, name: image.name, draftTarget: destination };
       },
     }),
     [target],

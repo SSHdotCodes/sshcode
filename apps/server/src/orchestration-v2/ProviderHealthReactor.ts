@@ -145,17 +145,17 @@ export function providerHealthUpdate(
     const modelSpecific =
       item.failure.usageLimitScope === "model" ||
       (context.provider?.driver === "opencode" && item.failure.code === "provider.free-limit");
-    if (modelSpecific) {
-      if (context.model === undefined) return null;
-      modelIds = [context.model];
-    } else if (context.provider) {
-      modelIds = usageLimitModelIds(
-        context.provider,
-        context.model,
-        occurredAt,
-        item.failure.usageLimitWindowIds,
-      );
-    }
+    if (modelSpecific && context.model === undefined) return null;
+    modelIds = context.provider
+      ? usageLimitModelIds(
+          context.provider,
+          context.model,
+          occurredAt,
+          item.failure.usageLimitWindowIds,
+          modelSpecific,
+        )
+      : undefined;
+    if (modelSpecific && context.model !== undefined) modelIds ??= [context.model];
   }
   return {
     instanceId,
@@ -272,9 +272,15 @@ export const layer = Layer.effectDiscard(
             if (update.failure?.kind === "usage_limit") {
               update = providerHealthUpdate(event, { provider, model });
             }
+            // Output on a healthy provider has nothing to clear; avoid a traced call per chunk.
             // Output on an unrelated model does not clear a scoped limit.
             if (
               update !== null &&
+              !(
+                update.failure === null &&
+                provider !== undefined &&
+                provider.recentFailure === undefined
+              ) &&
               !(
                 update.failure === null &&
                 provider?.recentFailure?.modelIds !== undefined &&

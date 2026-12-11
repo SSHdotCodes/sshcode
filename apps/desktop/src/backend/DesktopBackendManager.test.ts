@@ -1587,6 +1587,7 @@ describe("DesktopBackendManager", () => {
           primary: Effect.die(new Error("primary not implemented")),
           register: () => Effect.die(new Error("register not implemented")),
           unregister: () => Effect.die(new Error("unregister not implemented")),
+          topologyChanges: Stream.empty,
         });
 
         // Mirror the quit path: register stopAllPoolInstances as a scope

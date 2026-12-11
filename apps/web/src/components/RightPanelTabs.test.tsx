@@ -223,26 +223,6 @@ describe("surface shortcut typing contexts", () => {
 });
 
 describe("RightPanelTabs audio indicator", () => {
-  // A muted tab only shows the indicator while it is actually making sound:
-  // arming mute on a quiet tab is deliberate and stays invisible until there
-  // is something to suppress.
-  const cases = [
-    { audible: false, audioMuted: false, label: null },
-    { audible: false, audioMuted: true, label: null },
-    { audible: true, audioMuted: false, label: "Mute Local site" },
-    { audible: true, audioMuted: true, label: "Unmute Local site" },
-  ] as const;
-
-  it.each(cases)("audible=$audible muted=$audioMuted", ({ audible, audioMuted, label }) => {
-    const html = renderTabs(null, undefined, { audible, audioMuted });
-    if (label === null) {
-      expect(html).not.toContain("Mute Local site");
-      expect(html).not.toContain("Unmute Local site");
-    } else {
-      expect(html).toContain(`aria-label="${label}"`);
-    }
-  });
-
   it("addresses the desktop by runtime tab id, never the server session id", () => {
     // Session ids are only unique per server process; sending one to the
     // Electron manager raises PreviewTabNotFoundError and silently no-ops.

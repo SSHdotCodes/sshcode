@@ -1,3 +1,4 @@
+import * as Predicate from "effect/Predicate";
 import { ServerSettingsPatch, requiredScopesForServerSettingsPatch } from "./settings.ts";
 import { ProviderInstanceMutation } from "./providerInstance.ts";
 import * as Schema from "effect/Schema";
@@ -9,7 +10,6 @@ import {
   AuthProvidersManageScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
-  AuthRelayWriteScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
   type AuthEnvironmentScope,
@@ -19,8 +19,10 @@ import { WS_METHODS } from "./rpc.ts";
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.overviewGetSummary]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverRecordAutoModelFeedback]: AuthSettingsWriteScope,
   [WS_METHODS.serverDecideAutoModelTask]: AuthSettingsWriteScope,
+  [WS_METHODS.toolsAgentMcpServers]: AuthProvidersManageScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
   // Shared-key and provider environment settings use the provider-management grant.
@@ -39,6 +41,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.apiKeysManage]: AuthSettingsWriteScope,
   [WS_METHODS.secretsAnswerRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.harnessDefaultsUpdate]: AuthSettingsWriteScope,
+  // Unsent prompts are private to trusted devices.
+  [WS_METHODS.draftsSubscribe]: AuthSettingsWriteScope,
+  [WS_METHODS.draftsWrite]: AuthSettingsWriteScope,
   [WS_METHODS.notesMutate]: AuthOrchestrationOperateScope,
   [WS_METHODS.subagentRankingsToggleThumb]: AuthOrchestrationOperateScope,
   [WS_METHODS.teamBoardSubscribe]: AuthOrchestrationReadScope,
@@ -54,6 +59,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.casualVoice]: AuthOrchestrationOperateScope,
   [WS_METHODS.modelManagerRequest]: AuthOrchestrationOperateScope,
   [WS_METHODS.chatTabsCommand]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadAppearanceSet]: AuthOrchestrationOperateScope,
   [WS_METHODS.chatControlsCommand]: AuthOrchestrationOperateScope,
   [WS_METHODS.chatControlsFirstSubagentVerdict]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
@@ -110,6 +116,17 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+    Predicate.isObject(input) &&
+    input.type === "thread.create" &&
+    Predicate.isObject(input.toolOverrides) &&
+    [input.toolOverrides.skills, input.toolOverrides.mcpServers].some(
+      (map) => Predicate.isObject(map) && Object.values(map).includes(true),
+    )
+  ) {
+    return [AuthOrchestrationOperateScope, AuthSettingsWriteScope];
+  }
   if (
     method === WS_METHODS.serverRefreshProviders &&
     typeof input === "object" &&

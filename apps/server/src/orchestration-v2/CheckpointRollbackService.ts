@@ -126,7 +126,6 @@ export const layer: Layer.Layer<
         "checkpointScopes",
         "runs",
         "attempts",
-        "nodes",
         "providerTurns",
       ]);
       const providerThread = projection.providerThreads.find(
@@ -264,6 +263,17 @@ export const layer: Layer.Layer<
             run.status === "failed" ||
             run.status === "cancelled"),
       );
+      // Only the discarded runs' root nodes receive rollback events. A long thread
+      // can have tens of thousands of unrelated tool and message nodes.
+      const rootIds = runsToRollback.flatMap((run) =>
+        run.rootNodeId === null ? [] : [run.rootNodeId],
+      );
+      const roots =
+        rootIds.length === 0
+          ? []
+          : (yield* projections.getThreadRecords(input.threadId, ["nodes"], { nodeIds: rootIds }))
+              .nodes;
+      const rootsById = new Map(roots.map((node) => [node.id, node]));
       // Rolled-back turns stay in the audit history, but no longer exist in
       // the provider conversation and must not be counted by a later rewind.
       const rolledBackRunIds = new Set(
@@ -348,7 +358,7 @@ export const layer: Layer.Layer<
             );
           }
           for (const run of runsToRollback) {
-            const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+            const rootNode = run.rootNodeId === null ? undefined : rootsById.get(run.rootNodeId);
             events.push(
               yield* makeEvent({
                 type: "run.updated",

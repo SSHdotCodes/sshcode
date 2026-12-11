@@ -101,6 +101,25 @@ describe("connection doctor", () => {
     expect(diagnose(directRoute("vpn", "100.64.12.1"), unavailable("network"))).toMatchObject({
       label: "VPN",
       reason: "vpn-unreachable",
+      summary: "Your Mac’s VPN address is unreachable",
+    });
+  });
+
+  it("names Tailscale for a shared address the server reports on its Tailscale interface", () => {
+    const route = directRoute("ts-ip", "100.64.12.1");
+    const marked: ConnectionRoute = {
+      target: route.target,
+      profile: Option.some(
+        new BearerConnectionProfile({
+          ...(Option.getOrThrow(route.profile) as BearerConnectionProfile),
+          network: "tailscale",
+        }),
+      ),
+    };
+    expect(diagnose(marked, unavailable("network"))).toMatchObject({
+      label: "Tailscale",
+      reason: "vpn-unreachable",
+      summary: "Your Mac’s Tailscale address is unreachable",
     });
   });
 

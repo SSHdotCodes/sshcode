@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./draftFingerprint": {
+      "types": "./src/draftFingerprint.ts",
+      "import": "./src/draftFingerprint.ts"
+    },
     "./acpComposer": {
       "types": "./src/acpComposer.ts",
       "import": "./src/acpComposer.ts"
@@ -90,6 +94,10 @@
     "./harnessThemes": {
       "types": "./src/harnessThemes.ts",
       "import": "./src/harnessThemes.ts"
+    },
+    "./picturePng": {
+      "types": "./src/picturePng.ts",
+      "import": "./src/picturePng.ts"
     },
     "./projectFavicon": {
       "types": "./src/projectFavicon.ts",
@@ -282,6 +290,10 @@
     "./serverSettings": {
       "types": "./src/serverSettings.ts",
       "import": "./src/serverSettings.ts"
+    },
+    "./agentTools": {
+      "types": "./src/agentTools.ts",
+      "import": "./src/agentTools.ts"
     },
     "./backgroundActivitySettings": {
       "types": "./src/backgroundActivitySettings.ts",

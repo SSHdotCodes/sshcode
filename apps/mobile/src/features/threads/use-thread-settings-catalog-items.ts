@@ -107,6 +107,13 @@ export interface ThreadSettingsCatalogSession {
   readonly showLegacy: boolean;
 }
 
+function modelHasOptionMatch(
+  model: ModelOptionMakerGroup["models"][number],
+  predicate: (option: ModelOption) => boolean,
+): boolean {
+  return model.routes.some((route) => route.sources.some((source) => predicate(source.option)));
+}
+
 /**
  * The catalog by model maker. Browsing lists each model once, staging its best
  * route; search and favorites list every route, named "model" then "route".
@@ -117,6 +124,7 @@ function makerCatalogItems(
 ): ReadonlyArray<ThreadSettingsCatalogRowItem> {
   const filter = session.providerFilter;
   const favoritesOnly = filter === FAVORITES_PROVIDER_FILTER;
+  if (favoritesOnly && session.favoriteKeys.size === 0) return [];
   const searching = session.searchQuery.trim().length > 0;
   const perRoute = searching || favoritesOnly;
   const isNarrowed = filter !== null || searching;
@@ -124,10 +132,51 @@ function makerCatalogItems(
   const items = session.makerGroups.flatMap((group): ThreadSettingsCatalogRowItem[] => {
     const key = `${MAKER_FILTER_PREFIX}${group.maker.id}`;
     if (filter !== null && !favoritesOnly && filter !== key) return [];
+    const collapsed = providerSectionIsCollapsed({
+      defaultExpanded:
+        PRIMARY_MAKERS.has(group.maker.id) ||
+        group.models.some((model) => modelHasOptionMatch(model, session.isApplied)),
+      hasExpansionOverride: session.providerExpansionOverrides.has(key),
+      isNarrowed,
+    });
+    // When browsing collapsed makers (e.g. folded OpenRouter catalogs), skip
+    // staging per-model routes until the user expands that maker.
+    if (!perRoute && collapsed) {
+      let modelCount = 0;
+      for (const model of group.models) {
+        if (model.routes.length > 0) modelCount += 1;
+      }
+      if (modelCount === 0) return [];
+      const icon = makerIcon(group);
+      return [
+        {
+          kind: "provider",
+          key: `provider:${key}`,
+          provider: {
+            key,
+            driver: icon.driver,
+            iconUrl: icon.iconUrl,
+            logo: icon.logo,
+            monogram: icon.monogram,
+            label: group.maker.label,
+            collapsible: !isNarrowed,
+            collapsed: true,
+            modelCount,
+            models: [],
+            health: null,
+          },
+        },
+      ];
+    }
     type Row = { readonly option: ModelOption; readonly routes?: ReadonlyArray<ModelOption> };
     const rows = group.models.flatMap((model): Row[] => {
-      const options = routeOptions(model);
       if (perRoute) {
+        if (
+          favoritesOnly &&
+          !modelHasOptionMatch(model, (option) => session.favoriteKeys.has(option.key))
+        ) {
+          return [];
+        }
         const isRunnable = (route: ModelRoute<ModelOptionRoute>) =>
           !route.source.option.isUnavailable && !route.source.option.isHidden;
         // One row per model per provider across all plans,
@@ -161,17 +210,15 @@ function makerCatalogItems(
       }
       const route = makerModelRoute(model, session.displayedOption, session.routeMemory, account);
       return route
-        ? [{ option: routeRowOption(model, route, model.routes.length - 1), routes: options }]
+        ? [
+            {
+              option: routeRowOption(model, route, model.routes.length - 1),
+              routes: routeOptions(model),
+            },
+          ]
         : [];
     });
     if (rows.length === 0) return [];
-    const collapsed = providerSectionIsCollapsed({
-      defaultExpanded:
-        PRIMARY_MAKERS.has(group.maker.id) ||
-        group.models.some((model) => routeOptions(model).some(session.isApplied)),
-      hasExpansionOverride: session.providerExpansionOverrides.has(key),
-      isNarrowed,
-    });
     const icon = makerIcon(group);
     const shownRows = collapsed ? [] : rows;
     return [
@@ -205,7 +252,10 @@ function makerCatalogItems(
   });
   // Browsing every maker: the starred models first, as their own section, each on its
   // starred route; the makers below still list them in place.
-  const favorites = filter === null && !searching ? favoriteCatalogItems(session, isNarrowed) : [];
+  const favorites =
+    filter === null && !searching && session.favoriteKeys.size > 0
+      ? favoriteCatalogItems(session, isNarrowed)
+      : [];
   // Models a harness is too old to run name no maker until they arrive, so they list last.
   const notices = favoritesOnly
     ? []

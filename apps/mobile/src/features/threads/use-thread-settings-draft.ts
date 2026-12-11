@@ -12,8 +12,9 @@ import {
   resolveProviderOptionDescriptors,
 } from "../../lib/providerOptions";
 
-/** All model controls belong to one presentation; dismissing it discards the draft. */
+/** Existing chats publish edits on tap. New chats stage settings until Save. */
 export function useThreadSettingsDraft(props: {
+  readonly applyImmediately?: boolean;
   readonly selectedModel: ModelSelection | null;
   readonly optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly runtimeMode: RuntimeMode;
@@ -38,7 +39,10 @@ export function useThreadSettingsDraft(props: {
   );
   const prompt = props.prompt ?? "";
   const displayedPrompt = pendingPrompt?.source === prompt ? pendingPrompt.value : prompt;
-  const stagePrompt = (value: string) => setPendingPrompt({ source: prompt, value });
+  const stagePrompt = (value: string) =>
+    props.applyImmediately
+      ? props.onPromptChange?.(value)
+      : setPendingPrompt({ source: prompt, value });
   if (pendingPrompt && pendingPrompt.source !== prompt) setPendingPrompt(null);
   const modelKey = JSON.stringify(props.selectedModel);
   const [previousModelKey, setPreviousModelKey] = useState(modelKey);
@@ -57,7 +61,9 @@ export function useThreadSettingsDraft(props: {
   }
   const runtimeMode = pendingRuntimeMode ?? props.runtimeMode;
   const setRuntimeMode = (mode: RuntimeMode) =>
-    setPendingRuntimeMode(mode === props.runtimeMode ? null : mode);
+    props.applyImmediately
+      ? props.onUpdateRuntimeMode(mode)
+      : setPendingRuntimeMode(mode === props.runtimeMode ? null : mode);
   const selection = useMemo(
     () =>
       pendingModel?.selection ??
@@ -100,11 +106,13 @@ export function useThreadSettingsDraft(props: {
     }
     const next = applyProviderOptionSelection(descriptors, { id, value });
     if (!next) return;
-    if (pendingModel)
+    if (props.applyImmediately) props.onUpdateOptionSelections(next);
+    else if (pendingModel)
       setPendingModel({ ...pendingModel, selection: { ...pendingModel.selection, options: next } });
     else setPendingOptions(next);
   };
   const save = (compatibleRuntimeMode: RuntimeMode, accountPinned = false) => {
+    if (props.applyImmediately) return;
     if (pendingModel) props.onSelectModel(pendingModel, accountPinned);
     else if (pendingOptions) props.onUpdateOptionSelections(pendingOptions);
     if (compatibleRuntimeMode !== props.runtimeMode) {

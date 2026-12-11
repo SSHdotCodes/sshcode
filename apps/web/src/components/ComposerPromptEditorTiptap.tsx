@@ -21,13 +21,7 @@ import { ReactNodeViewRenderer, NodeViewWrapper, type NodeViewProps } from "@tip
 import StarterKit from "@tiptap/starter-kit";
 import { type Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { newlineInCode, splitBlockKeepMarks } from "@tiptap/pm/commands";
-import {
-  type EditorState,
-  NodeSelection,
-  Plugin,
-  PluginKey,
-  TextSelection,
-} from "@tiptap/pm/state";
+import { EditorState, NodeSelection, Plugin, PluginKey, TextSelection } from "@tiptap/pm/state";
 import { Decoration, DecorationSet, type EditorView } from "@tiptap/pm/view";
 import type { NodeType, ResolvedPos } from "@tiptap/pm/model";
 import type {
@@ -875,6 +869,65 @@ const ComposerMarkersExtension = Extension.create({
 
 type TiptapEditor = Editor;
 
+// Pausing native caret blink after 15s of rest keeps Chromium's compositor idle when nothing changes.
+function installSteadyIdleCaret(editor: TiptapEditor) {
+  if (typeof CSS === "undefined" || !CSS.supports?.("caret-animation", "manual")) return;
+  const { view } = editor;
+  const controller = new AbortController();
+  const idleDelayMs = 15_000;
+  let timer: number | undefined;
+  let activeUntil = 0;
+
+  const clearIdle = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    view.dom.removeAttribute("data-idle-caret");
+  };
+
+  const settle = () => {
+    const remaining = activeUntil - performance.now();
+    if (remaining > 0) {
+      timer = window.setTimeout(settle, remaining);
+      return;
+    }
+    timer = undefined;
+    if (view.hasFocus() && !view.composing) {
+      view.dom.setAttribute("data-idle-caret", "");
+    }
+  };
+
+  const wake = () => {
+    activeUntil = performance.now() + idleDelayMs;
+    if (timer !== undefined) return;
+    view.dom.removeAttribute("data-idle-caret");
+    timer = window.setTimeout(settle, idleDelayMs);
+  };
+
+  const onSelectionUpdate = () => {
+    if (view.hasFocus()) wake();
+  };
+
+  for (const eventType of [
+    "focus",
+    "keydown",
+    "pointerdown",
+    "beforeinput",
+    "compositionstart",
+    "compositionend",
+  ]) {
+    view.dom.addEventListener(eventType, wake, { signal: controller.signal });
+  }
+  view.dom.addEventListener("blur", clearIdle, { signal: controller.signal });
+  editor.on("selectionUpdate", onSelectionUpdate);
+  if (view.hasFocus()) wake();
+
+  return () => {
+    controller.abort();
+    editor.off("selectionUpdate", onSelectionUpdate);
+    clearIdle();
+  };
+}
+
 export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
   // Extensions are creation-time, so changing text mode remounts the editor.
   // Every mode initializes from the controlled value, preserving the draft.
@@ -1066,7 +1119,6 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       const fromFlat = pmToFlat(map, from);
       const toFlat = pmToFlat(map, to);
       const nextValue = map.value;
-      const nextCursor = clampEditorCursor(map.value, flatToCollapsed(map, fromFlat));
       const nextExpandedCursor = Math.max(
         0,
         Math.min(map.value.length, flatToMarkdown(map, fromFlat)),
@@ -1081,7 +1133,6 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       const previousSnapshot = snapshotRef.current;
       const snapshotChanged = !(
         previousSnapshot.value === nextValue &&
-        previousSnapshot.cursor === nextCursor &&
         previousSnapshot.expandedCursor === nextExpandedCursor &&
         previousSnapshot.contextIds.length === contextIds.length &&
         previousSnapshot.contextIds.every((id, index) => id === contextIds[index])
@@ -1099,6 +1150,8 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
       if (previousSnapshot.value === nextValue && nextValue !== latestValueRef.current) {
         return;
       }
+      // Tiptap fires both onUpdate and onSelectionUpdate for one edit; clamp after deduping.
+      const nextCursor = clampEditorCursor(nextValue, flatToCollapsed(map, fromFlat));
       snapshotRef.current = {
         value: nextValue,
         cursor: nextCursor,
@@ -1123,7 +1176,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
   const editorAttributes = useMemo(
     () => ({
       class: cn(
-        "composer-tiptap -m-1 block max-h-52 min-h-19.5 overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none",
+        "composer-tiptap -m-1 block max-h-52 min-h-19.5 overflow-y-auto p-1 whitespace-pre-wrap wrap-break-word bg-transparent leading-relaxed text-foreground focus:outline-none data-idle-caret:[caret-animation:manual]",
         !literalText && "pe-8",
         className,
       ),
@@ -1271,25 +1324,6 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
           ]
         : []),
     ],
-    content: buildDocJson(
-      value,
-      (name) => {
-        const normalized = name.startsWith("$") ? name.slice(1) : name;
-        const found = skills.find((candidate) => candidate.name === normalized);
-        if (!found) {
-          return {
-            label: skillCommandLabel({ name: normalized }),
-            description: null,
-          };
-        }
-        const shortDescription = found.shortDescription?.trim();
-        return {
-          label: skillCommandLabel(found),
-          description: shortDescription || found.description?.trim() || null,
-        };
-      },
-      { styling: richText, literalText, modelExists },
-    ),
     editable: !disabled,
     editorProps: {
       attributes: editorAttributes,
@@ -1639,6 +1673,10 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     editorHolder.current = editor;
   }, [editor]);
 
+  useEffect(() => {
+    if (editor) return installSteadyIdleCaret(editor);
+  }, [editor]);
+
   // Tiptap forwards option changes to the view from a passive effect, so a
   // class change here would reach the ProseMirror element one tick after
   // React commits. The chat composer measures its resting and expanded
@@ -1737,7 +1775,17 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     isApplyingControlledUpdateRef.current = true;
     const pendingCitation =
       citationRequestRef.current?.value === value ? citationRequestRef.current : null;
-    if (previousSnapshot.value !== value) {
+    if (initialSelection && value.length > 0) {
+      // Hydrate initial drafts here instead of passing content to useEditor, which would rebuild doc JSON on every render.
+      editor.view.updateState(
+        EditorState.create({
+          doc: editor.schema.nodeFromJSON(
+            buildDocJson(value, skillLabelFor, { styling: richText, literalText, modelExists }),
+          ),
+          plugins: editor.state.plugins,
+        }),
+      );
+    } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
         buildDocJson(value, skillLabelFor, { styling: richText, literalText, modelExists }),

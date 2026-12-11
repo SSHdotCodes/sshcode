@@ -342,10 +342,14 @@ export class ProviderAdapterSteerRunUnsupportedError extends Schema.TaggedError<
   {
     driver: ProviderDriverKind,
     providerThreadId: ProviderThreadId,
+    /** The running turn refused this steer only; later steers may still land. */
+    refused: Schema.optionalKey(Schema.Literal(true)),
   },
 ) {
   override get message(): string {
-    return `${this.driver} provider thread ${this.providerThreadId} does not support active-run steering.`;
+    return this.refused === true
+      ? `${this.driver} provider thread ${this.providerThreadId} refused a steer while its turn was busy.`
+      : `${this.driver} provider thread ${this.providerThreadId} does not support active-run steering.`;
   }
 }
 
@@ -825,6 +829,13 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly unloadThread?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /**
+   * False when releasing this session forces a follow-up turn into a fresh
+   * native session (for example, an ACP agent advertising neither `loadSession`
+   * nor `sessionCapabilities.resume`). Absent means a later open resumes with
+   * full native context.
+   */
+  readonly canResumeAfterRelease?: boolean;
   readonly respondToRuntimeRequest: (
     input: ProviderAdapterV2RuntimeRequestResponseInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

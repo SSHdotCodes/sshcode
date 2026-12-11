@@ -38,6 +38,7 @@ const delegatedMessageId = MessageId.make("message-provider-continuation-delegat
 const projection = {
   thread: { archivedAt: null, deletedAt: null },
   messages: [],
+  providerTurns: [],
 } as unknown as OrchestrationV2ThreadProjection;
 
 const request = (
@@ -117,6 +118,44 @@ function layerTest(input: {
 }
 
 describe("ProviderContinuationService", () => {
+  it.effect.each(["buffered", "message_text", "delegated"] as const)(
+    "drops a %s continuation for Overview",
+    (delivery) =>
+      Effect.gen(function* () {
+        const dispatched = yield* Queue.unbounded<unknown>();
+        const outcome = yield* Deferred.make<"dropped" | "dispatched">();
+        const overviewId = ThreadId.make("overview-continuation");
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          yield* requests.offer({
+            ...request(),
+            threadId: overviewId,
+            ...(delivery === "buffered" ? {} : { delivery: "message_text" as const }),
+            ...(delivery === "delegated"
+              ? {
+                  delegatedCompletion: {
+                    parentRunId,
+                    generation: 1,
+                    messageId: delegatedMessageId,
+                  },
+                }
+              : {}),
+            clearIfCurrent: () => Deferred.succeed(outcome, "dropped").pipe(Effect.asVoid),
+          });
+          assert.strictEqual(yield* Deferred.await(outcome), "dropped");
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              dispatched,
+              getThreadRecords: () => Effect.succeed(delegatedProjection()),
+              beforeDispatch: () => Deferred.succeed(outcome, "dispatched").pipe(Effect.asVoid),
+            }),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
+
   it.effect("recovers an unaccepted persisted steer using the same delivery identity", () =>
     Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();

@@ -707,6 +707,7 @@ describe("connection pipeline review 1", () => {
           Layer.mock(EnvironmentRegistry.EnvironmentRegistry)({
             entries,
             networkStatus,
+            platformSettled: yield* SubscriptionRef.make(true),
             setCompatibility: (_id, error) =>
               Effect.sync(() => {
                 compatibilityCalls.push(error);

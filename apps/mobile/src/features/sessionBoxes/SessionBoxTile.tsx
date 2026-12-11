@@ -70,8 +70,9 @@ function PaintedIcon(props: {
 }
 
 /**
- * A chat's painting for the start of a list row: its topic face, which never changes, and
- * a badge with what it is doing now. The same art as the boxes, at a size that reads.
+ * A chat's painting for the start of a list row: its topic face, which never changes. The
+ * picture is the chat's identity, so it carries no status; the row's words say what it is doing.
+ * The same art as the boxes, at a size that reads.
  */
 export const SessionBoxPainting = memo(function SessionBoxPainting(props: {
   readonly box: SessionBoxPresentation;
@@ -84,19 +85,6 @@ export const SessionBoxPainting = memo(function SessionBoxPainting(props: {
       <Animated.View key={props.box.face} entering={ZoomIn.duration(380)}>
         <PaintedIcon id={props.box.face} size={props.size} color={palette.paint} />
       </Animated.View>
-      {props.box.badge !== null ? (
-        <Animated.View
-          key={props.box.badge}
-          entering={ZoomIn.duration(420)}
-          style={[styles.badge, { backgroundColor: palette.surface, borderColor: palette.edge }]}
-        >
-          <PaintedIcon
-            id={props.box.badge}
-            size={Math.round(props.size * 0.5)}
-            color={palette.paint}
-          />
-        </Animated.View>
-      ) : null}
     </View>
   );
 });

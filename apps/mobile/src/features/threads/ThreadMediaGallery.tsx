@@ -5,6 +5,7 @@ import { Image } from "expo-image";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { FlatList, Modal, Pressable, View, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { usableHorizontalWidth } from "../../lib/reserved-regions";
 import { AppText } from "../../components/AppText";
 import {
   FilePreviewModal,
@@ -164,7 +165,8 @@ export function ThreadMediaGallery(props: {
       ),
     [mediaItems, props.environmentId, props.onShowInChat],
   );
-  const size = Math.max(1, (width - 20) / 3);
+  const usableWidth = usableHorizontalWidth(width, insets);
+  const size = Math.max(1, (usableWidth - 20) / 3);
   return (
     <Modal
       visible
@@ -172,14 +174,23 @@ export function ThreadMediaGallery(props: {
       presentationStyle="fullScreen"
       onRequestClose={props.onClose}
     >
-      <View className="flex-1 bg-screen" style={{ paddingTop: insets.top }}>
+      <View
+        className="flex-1 bg-screen"
+        style={{
+          paddingTop: insets.top,
+          paddingLeft: insets.left,
+          paddingRight: insets.right,
+          paddingBottom: insets.bottom,
+        }}
+      >
         <View className="min-h-14 flex-row items-center px-4">
           <AppText className="flex-1 font-t3-semibold text-lg text-foreground">Media</AppText>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close media"
             onPress={props.onClose}
-            className="p-3"
+            className="p-2"
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           >
             <SymbolView name="xmark" size={18} type="monochrome" />
           </Pressable>

@@ -15,6 +15,8 @@ import { MaterialSearchField } from "../../components/MaterialSearchField";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { WorkspaceConnectionTitle } from "./WorkspaceConnectionTitle";
 import { useMaterialToolbarLayout } from "../../components/useMaterialToolbarLayout";
+import { ChatSearchHistoryMenu } from "./ChatSearchHistoryMenu";
+import { useChatSearchHistory } from "./useChatSearchHistory";
 
 /** One toolbar height for the compact list and expanded sidebar, including search. */
 export function MaterialThreadListToolbar(props: {
@@ -34,6 +36,7 @@ export function MaterialThreadListToolbar(props: {
     homeFocused && (workspace === null || workspace.state.selectedTab === "threads");
   const { height: toolbarHeight, ...headerPadding } = useMaterialToolbarLayout();
   const { onRequestVisibility, onSearchQueryChange } = props;
+  const { queries, remember, clear } = useChatSearchHistory();
   const searchRef = useRef<TextInputInstance>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const searching = searchOpen || props.searchQuery.length > 0;
@@ -46,10 +49,11 @@ export function MaterialThreadListToolbar(props: {
   useHardwareKeyboardCommand("focusSearch", openSearch);
 
   const closeSearch = useCallback(() => {
+    remember(props.searchQuery);
     onSearchQueryChange("");
     setSearchOpen(false);
     Keyboard.dismiss();
-  }, [onSearchQueryChange]);
+  }, [remember, onSearchQueryChange, props.searchQuery]);
 
   useEffect(() => {
     if (!searching || !listFocused) return;
@@ -77,6 +81,7 @@ export function MaterialThreadListToolbar(props: {
       placeholder="Search"
       value={props.searchQuery}
       onChangeText={onSearchQueryChange}
+      onSubmitEditing={remember}
     />
   );
 
@@ -95,6 +100,18 @@ export function MaterialThreadListToolbar(props: {
               onPress={closeSearch}
             />
             {searchField}
+            <ChatSearchHistoryMenu
+              queries={queries}
+              onRecall={(query) => {
+                remember(query);
+                onSearchQueryChange(query);
+                Keyboard.dismiss();
+              }}
+              onClear={() => {
+                onSearchQueryChange("");
+                clear();
+              }}
+            />
           </>
         ) : (
           <>

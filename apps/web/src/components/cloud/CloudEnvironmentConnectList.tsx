@@ -1,6 +1,8 @@
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
 import {
   type EnvironmentConnectionPresentation,
+  RELAY_NEEDS_CONFIRMING,
+  RelayAdditionRefusedError,
   RelayConnectionRegistration,
   RelayConnectionTarget,
   orchestrationProtocolCompatibilityError,
@@ -19,7 +21,9 @@ import type {
   RelayClientEnvironmentRecord,
   RelayEnvironmentStatusResponse,
 } from "@t3tools/contracts/relay";
+import { useAtomValue } from "@effect/atom-react";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { type ReactNode, useCallback, useEffect, useEffectEvent, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
@@ -54,6 +58,24 @@ export interface SavedCloudEnvironmentConnection {
   /** Present once connected; carries the user's icon override. */
   readonly serverConfig?: ServerConfig | null;
 }
+
+/**
+ * Whether this browser may add a computer T3 Connect lists (rule K, client-runtime
+ * `connection/introductions.ts`). The registry refuses anyway; this lets the row say so first.
+ */
+function WithRelayAdmission(props: {
+  readonly environmentId: EnvironmentId;
+  readonly children: (needsConfirming: boolean) => ReactNode;
+}) {
+  const needsConfirming = useAtomValue(
+    environmentCatalog.relayAdditionNeedsConfirmingAtom(props.environmentId),
+  );
+  return props.children(needsConfirming);
+}
+
+const isRelayAdditionRefused = Schema.is(RelayAdditionRefusedError);
+const showNeedsConfirming = () =>
+  toastManager.add({ type: "info", title: RELAY_NEEDS_CONFIRMING.browser });
 
 function RemoteEnvironmentRowsSkeleton() {
   return (
@@ -147,7 +169,11 @@ export function CloudEnvironmentConnectRows({
     };
   }, [refreshRelayEnvironments, refreshWhileEmpty, onDiscoveryReady]);
 
-  const connectEnvironment = async (environment: RelayClientEnvironmentRecord) => {
+  /** `quiet`: the welcome wizard's own selection, which says nothing when refused or early. */
+  const connectEnvironment = async (
+    environment: RelayClientEnvironmentRecord,
+    options?: { readonly quiet?: boolean },
+  ) => {
     if (
       discoveredCompatibilityError(
         environmentsState.environments.get(environment.environmentId)?.status,
@@ -177,6 +203,14 @@ export function CloudEnvironmentConnectRows({
       return false;
     }
     const cause = squashAtomCommandFailure(result);
+    if (isRelayAdditionRefused(cause) && cause.reason === "needs-confirming") {
+      if (options?.quiet !== true) showNeedsConfirming();
+      return false;
+    }
+    // Still starting up: the wizard's selection tries again on the next change, as when refused.
+    if (isRelayAdditionRefused(cause) && cause.startingUp === true && options?.quiet === true) {
+      return false;
+    }
     const message =
       cause instanceof Error ? cause.message : "Could not connect the T3 Connect environment.";
     const traceId = findErrorTraceId(cause);
@@ -224,8 +258,12 @@ export function CloudEnvironmentConnectRows({
       seen.add(id);
       selection.onChange(id, true);
       if (!savedById.has(id)) {
-        void connectEnvironment(environment).then((connected) => {
-          if (!connected) selection.onChange(id, false);
+        void connectEnvironment(environment, { quiet: true }).then((connected) => {
+          if (connected) return;
+          selection.onChange(id, false);
+          // Refused under rule K: the next discovery change tries again, once the Mac has
+          // introduced it or its pairing code was scanned.
+          seen.delete(id);
         });
       }
     }
@@ -317,8 +355,20 @@ export function CloudEnvironmentConnectRows({
     return empty;
   }
 
-  return visibleEnvironments.map(({ environment, availability, error, status }) => {
+  return visibleEnvironments.map(({ environment, availability, error, status }) => (
+    <WithRelayAdmission key={environment.environmentId} environmentId={environment.environmentId}>
+      {(needsConfirming) =>
+        renderRow({ environment, availability, error, status }, needsConfirming)
+      }
+    </WithRelayAdmission>
+  ));
+
+  function renderRow(
+    { environment, availability, error, status }: (typeof visibleEnvironments)[number],
+    needsConfirmingNow: boolean,
+  ) {
     const savedEnvironment = savedById.get(environment.environmentId);
+    const needsConfirming = needsConfirmingNow && savedEnvironment === undefined;
     const compatibilityError = discoveredCompatibilityError(status);
     const unsupported =
       compatibilityError !== null || savedEnvironment?.connection.phase === "unsupported";
@@ -369,18 +419,20 @@ export function CloudEnvironmentConnectRows({
     const statusText =
       unsupported && !savedEnvironment
         ? `T3 Connect · ${notAdded} · Client not supported`
-        : offlineReason !== null
-          ? offlineReason
-          : savedConnection
-            ? savedConnection.statusText
-            : availability === "online"
-              ? `T3 Connect · ${notAdded} · Relay online`
-              : availability === "offline"
-                ? `T3 Connect · ${notAdded} · Relay offline`
-                : availability === "checking"
-                  ? `T3 Connect · ${notAdded} · Checking relay status…`
-                  : (Option.getOrNull(error)?.message ??
-                    `T3 Connect · ${notAdded} · Relay status unavailable`);
+        : needsConfirming
+          ? `T3 Connect · ${notAdded} · Needs confirming`
+          : offlineReason !== null
+            ? offlineReason
+            : savedConnection
+              ? savedConnection.statusText
+              : availability === "online"
+                ? `T3 Connect · ${notAdded} · Relay online`
+                : availability === "offline"
+                  ? `T3 Connect · ${notAdded} · Relay offline`
+                  : availability === "checking"
+                    ? `T3 Connect · ${notAdded} · Checking relay status…`
+                    : (Option.getOrNull(error)?.message ??
+                      `T3 Connect · ${notAdded} · Relay status unavailable`);
     if (selection) {
       return (
         <label
@@ -392,6 +444,10 @@ export function CloudEnvironmentConnectRows({
             disabled={unsupported || connectingEnvironmentIds.has(environment.environmentId)}
             onCheckedChange={async (checked) => {
               if (unsupported) return;
+              if (checked && needsConfirming) {
+                showNeedsConfirming();
+                return;
+              }
               selection.onChange(environment.environmentId, checked);
               if (checked && !savedEnvironment) {
                 const connected = await connectEnvironment(environment);
@@ -416,13 +472,15 @@ export function CloudEnvironmentConnectRows({
               {connectingEnvironmentIds.has(environment.environmentId)
                 ? "Connecting…"
                 : (savedConnection?.buttonLabel ??
-                  (availability === "online"
-                    ? "Available"
-                    : availability === "offline"
-                      ? "Offline"
-                      : availability === "error"
-                        ? "Unavailable"
-                        : "Checking…"))}
+                  (needsConfirming
+                    ? "Needs confirming"
+                    : availability === "online"
+                      ? "Available"
+                      : availability === "offline"
+                        ? "Offline"
+                        : availability === "error"
+                          ? "Unavailable"
+                          : "Checking…"))}
             </TooltipTrigger>
             <TooltipPopup>{unsupportedDetail ?? statusText}</TooltipPopup>
           </Tooltip>
@@ -495,7 +553,9 @@ export function CloudEnvironmentConnectRows({
             <Button
               size="sm"
               disabled={connectingEnvironmentIds.size > 0}
-              onClick={() => void connectEnvironment(environment)}
+              onClick={() =>
+                needsConfirming ? showNeedsConfirming() : void connectEnvironment(environment)
+              }
             >
               {connectingEnvironmentIds.has(environment.environmentId)
                 ? "Adding…"
@@ -507,5 +567,5 @@ export function CloudEnvironmentConnectRows({
         </div>
       </div>
     );
-  });
+  }
 }

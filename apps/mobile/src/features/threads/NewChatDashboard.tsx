@@ -1,5 +1,5 @@
 import { useWithoutBotThreads } from "../bots/state";
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import type { EnvironmentId, ModelSelection, ServerConfig } from "@t3tools/contracts";
 import {
@@ -26,7 +26,7 @@ const MIN_BOTTOM_INSET = 12;
  * height up to `maxHeight`, giving up the home indicator's inset before it ever scrolls, so the
  * cards don't slide under the composer and get cut off at its edge.
  */
-export function NewChatDashboard({
+export const NewChatDashboard = memo(function NewChatDashboard({
   environmentId,
   config,
   driver,
@@ -154,7 +154,7 @@ export function NewChatDashboard({
                     key={account.instanceId}
                     accessibilityRole="button"
                     accessibilityState={{ selected: account.current }}
-                    accessibilityLabel={`${account.name}, ${account.limit ? `${used}% used` : "no limits reported"}${account.current ? ", this chat" : ""}`}
+                    accessibilityLabel={`${account.name}, ${account.limit ? `${used}% used` : account.limitsUnknown ? "limits unknown" : "no limits reported"}${account.current ? ", this chat" : ""}`}
                     accessibilityHint={account.current ? undefined : "Starts this chat on it"}
                     hitSlop={4}
                     onPress={() => {
@@ -168,7 +168,11 @@ export function NewChatDashboard({
                         {account.current && !compact ? " · this chat" : ""}
                       </Text>
                       <Text className={ink} style={styles.caption} numberOfLines={1}>
-                        {account.limit ? `${used}% used` : "No limits"}
+                        {account.limit
+                          ? `${used}% used`
+                          : account.limitsUnknown
+                            ? "Unknown"
+                            : "No limits"}
                       </Text>
                     </View>
                     <View className="bg-border/40" style={styles.track}>
@@ -288,7 +292,7 @@ export function NewChatDashboard({
       </View>
     </ScrollView>
   );
-}
+});
 
 const styles = StyleSheet.create({
   dashboard: { paddingHorizontal: 12, paddingTop: 10, gap: 10 },

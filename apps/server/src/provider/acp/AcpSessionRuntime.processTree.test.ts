@@ -161,60 +161,60 @@ describe("terminatePosixOwnedProcessTree", () => {
       const scratchRoot = NodePath.join(process.cwd(), "tmp");
       NodeFS.mkdirSync(scratchRoot, { recursive: true });
       const scratch = NodeFS.mkdtempSync(NodePath.join(scratchRoot, "acp-cgroup-wrapper-"));
-      const linkedNode = NodePath.join(scratch, "SSHCode AppImage 'quoted'");
-      const bareGrok = NodePath.join(scratch, "grok");
-      const relativeBin = NodePath.join(scratch, "relative-bin");
-      const directoryBin = NodePath.join(scratch, "directory-bin");
-      const validBin = NodePath.join(scratch, "valid-bin");
-      const outputPath = NodePath.join(scratch, "argv.json");
-      NodeFS.mkdirSync(relativeBin);
-      NodeFS.mkdirSync(NodePath.join(directoryBin, "grok"), { recursive: true });
-      NodeFS.mkdirSync(validBin);
-      NodeFS.symlinkSync(process.execPath, linkedNode);
-      NodeFS.symlinkSync(process.execPath, bareGrok);
-      NodeFS.symlinkSync(process.execPath, NodePath.join(relativeBin, "grok"));
-      NodeFS.symlinkSync(process.execPath, NodePath.join(validBin, "grok"));
-      expect(
-        AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: scratch }),
-      ).toBe(bareGrok);
-      expect(AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: "" })).toBe(
-        bareGrok,
-      );
-      // Undefined PATH uses Node's default search path (/usr/bin:/bin), not cwd alone
-      // (bareGrok lives only in cwd / PATH=scratch).
-      expect(
-        AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: undefined }),
-      ).toBeUndefined();
-      expect(
-        AcpSessionRuntime.resolveLinuxCgroupTargetCommand("node", scratch, { PATH: undefined }),
-      ).toBeDefined();
-      expect(
-        AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, {
-          PATH: "relative-bin",
-        }),
-      ).toBe(NodePath.join(relativeBin, "grok"));
-      expect(
-        AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, {
-          PATH: `directory-bin${NodePath.delimiter}valid-bin`,
-        }),
-      ).toBe(NodePath.join(validBin, "grok"));
-      const target = [
-        'const fs = require("node:fs");',
-        "fs.writeFileSync(process.argv[1], JSON.stringify({",
-        "  args: process.argv.slice(2),",
-        "  electron: process.env.ELECTRON_RUN_AS_NODE,",
-        "  wrapper: process.env.T3_ACP_CGROUP_WRAPPER,",
-        "}));",
-      ].join("\n");
-      const wrapped = AcpSessionRuntime.wrapCommandForLinuxCgroup(lease, linkedNode, [
-        "-e",
-        target,
-        outputPath,
-        "space value",
-        "single'quote",
-        'double"quote',
-      ]);
       try {
+        const linkedNode = NodePath.join(scratch, "SSHCode AppImage 'quoted'");
+        const bareGrok = NodePath.join(scratch, "grok");
+        const relativeBin = NodePath.join(scratch, "relative-bin");
+        const directoryBin = NodePath.join(scratch, "directory-bin");
+        const validBin = NodePath.join(scratch, "valid-bin");
+        const outputPath = NodePath.join(scratch, "argv.json");
+        NodeFS.mkdirSync(relativeBin);
+        NodeFS.mkdirSync(NodePath.join(directoryBin, "grok"), { recursive: true });
+        NodeFS.mkdirSync(validBin);
+        NodeFS.symlinkSync(process.execPath, linkedNode);
+        NodeFS.symlinkSync(process.execPath, bareGrok);
+        NodeFS.symlinkSync(process.execPath, NodePath.join(relativeBin, "grok"));
+        NodeFS.symlinkSync(process.execPath, NodePath.join(validBin, "grok"));
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: scratch }),
+        ).toBe(bareGrok);
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: "" }),
+        ).toBe(bareGrok);
+        // Undefined PATH uses Node's default search path (/usr/bin:/bin), not cwd alone
+        // (bareGrok lives only in cwd / PATH=scratch).
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, { PATH: undefined }),
+        ).toBeUndefined();
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("sh", scratch, { PATH: undefined }),
+        ).toBeDefined();
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, {
+            PATH: "relative-bin",
+          }),
+        ).toBe(NodePath.join(relativeBin, "grok"));
+        expect(
+          AcpSessionRuntime.resolveLinuxCgroupTargetCommand("grok", scratch, {
+            PATH: `directory-bin${NodePath.delimiter}valid-bin`,
+          }),
+        ).toBe(NodePath.join(validBin, "grok"));
+        const target = [
+          'const fs = require("node:fs");',
+          "fs.writeFileSync(process.argv[1], JSON.stringify({",
+          "  args: process.argv.slice(2),",
+          "  electron: process.env.ELECTRON_RUN_AS_NODE,",
+          "  wrapper: process.env.T3_ACP_CGROUP_WRAPPER,",
+          "}));",
+        ].join("\n");
+        const wrapped = AcpSessionRuntime.wrapCommandForLinuxCgroup(lease, linkedNode, [
+          "-e",
+          target,
+          outputPath,
+          "space value",
+          "single'quote",
+          'double"quote',
+        ]);
         const result = NodeChildProcess.spawnSync(wrapped.command, wrapped.args, {
           encoding: "utf8",
           env: {

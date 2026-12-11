@@ -1,0 +1,569 @@
+{
+  "beforePermission": [
+    {
+      "content": {
+        "text": "Read and verify the edit.",
+        "type": "text"
+      },
+      "sessionUpdate": "agent_thought_chunk"
+    },
+    {
+      "kind": "read",
+      "locations": [
+        {
+          "line": 1,
+          "path": "notes.txt"
+        }
+      ],
+      "title": "read_file: notes.txt L1",
+      "toolCallId": "call-read",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Read notes.txt (from line 1) — 1 total lines\n\n```\n     1|draft\n```",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "read",
+      "status": "completed",
+      "toolCallId": "call-read",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Preparing replace edit for notes.txt. Approval prompt shows the diff.",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "edit",
+      "locations": [
+        {
+          "path": "notes.txt"
+        }
+      ],
+      "title": "patch: notes.txt",
+      "toolCallId": "call-edit",
+      "sessionUpdate": "tool_call"
+    }
+  ],
+  "editPermission": {
+    "toolCall": {
+      "content": [
+        {
+          "newText": "ready\n",
+          "oldText": "draft\n",
+          "path": "notes.txt",
+          "type": "diff"
+        }
+      ],
+      "kind": "edit",
+      "rawInput": {
+        "tool": "patch",
+        "arguments": {
+          "path": "notes.txt",
+          "old_string": "draft",
+          "new_string": "ready"
+        }
+      },
+      "status": "pending",
+      "title": "Approve edit: notes.txt",
+      "toolCallId": "edit-approval-1",
+      "sessionUpdate": "tool_call_update"
+    },
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "Allow once",
+        "optionId": "allow_once"
+      },
+      {
+        "kind": "reject_once",
+        "name": "Deny",
+        "optionId": "deny"
+      }
+    ]
+  },
+  "afterPermission": [
+    {
+      "status": "completed",
+      "toolCallId": "edit-approval-1",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "✅ patch completed for `notes.txt`",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "edit",
+      "status": "completed",
+      "toolCallId": "call-edit",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "$ printf 'ready\\n'",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "locations": [],
+      "title": "terminal: printf 'ready\\n'",
+      "toolCallId": "call-terminal",
+      "sessionUpdate": "tool_call"
+    }
+  ],
+  "commandPermission": {
+    "toolCall": {
+      "content": [
+        {
+          "content": {
+            "text": "Confirm command\n$ printf 'ready\\n'",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "rawInput": {
+        "command": "printf 'ready\\n'",
+        "description": "Confirm command"
+      },
+      "status": "pending",
+      "title": "Confirm command: printf 'ready\\n'",
+      "toolCallId": "perm-check-1",
+      "sessionUpdate": "tool_call_update"
+    },
+    "options": [
+      {
+        "kind": "allow_once",
+        "name": "Allow once",
+        "optionId": "allow_once"
+      },
+      {
+        "kind": "allow_always",
+        "name": "Allow for session",
+        "optionId": "allow_session"
+      },
+      {
+        "kind": "allow_always",
+        "name": "Allow always",
+        "optionId": "allow_always"
+      },
+      {
+        "kind": "reject_once",
+        "name": "Deny",
+        "optionId": "deny"
+      },
+      {
+        "kind": "reject_always",
+        "name": "Deny always",
+        "optionId": "deny_always"
+      }
+    ]
+  },
+  "afterCommandPermission": [
+    {
+      "status": "completed",
+      "toolCallId": "perm-check-1",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "terminal result\n- **output:** ready\n- **exit_code:** 0\n- **approval:** Command was flagged and auto-approved by smart approval.",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "status": "completed",
+      "toolCallId": "call-terminal",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "$ ls missing.txt",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "locations": [],
+      "title": "terminal: ls missing.txt",
+      "toolCallId": "call-terminal-failed",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "terminal result\n- **output:** ls: missing.txt: No such file or directory\n- **exit_code:** 1",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "status": "failed",
+      "toolCallId": "call-terminal-failed",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Updating todo list\n\n- completed: Verify the edit",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "other",
+      "locations": [],
+      "title": "todo",
+      "toolCallId": "call-todo",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "**Todo list**\n\n- ✅ Verify the edit",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "other",
+      "status": "completed",
+      "toolCallId": "call-todo",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "entries": [
+        {
+          "content": "Verify the edit",
+          "priority": "medium",
+          "status": "completed"
+        }
+      ],
+      "sessionUpdate": "plan"
+    },
+    {
+      "content": {
+        "text": "\n\n",
+        "type": "text"
+      },
+      "messageId": "7fd819af-c41d-49ec-ae77-f81cd5396d38",
+      "sessionUpdate": "agent_message_chunk"
+    },
+    {
+      "content": {
+        "text": "Updated and verified ",
+        "type": "text"
+      },
+      "messageId": "7fd819af-c41d-49ec-ae77-f81cd5396d38",
+      "sessionUpdate": "agent_message_chunk"
+    },
+    {
+      "content": {
+        "text": "`notes.txt`.\n\nThe check passed.",
+        "type": "text"
+      },
+      "messageId": "7fd819af-c41d-49ec-ae77-f81cd5396d38",
+      "sessionUpdate": "agent_message_chunk"
+    }
+  ],
+  "beforeCancel": {
+    "content": [
+      {
+        "content": {
+          "text": "$ sleep 5",
+          "type": "text"
+        },
+        "type": "content"
+      }
+    ],
+    "kind": "execute",
+    "locations": [],
+    "title": "terminal: sleep 5",
+    "toolCallId": "call-interrupt",
+    "sessionUpdate": "tool_call"
+  },
+  "afterCancel": {
+    "content": [
+      {
+        "content": {
+          "text": "This tool call ended without a result (blocked, denied, or interrupted).",
+          "type": "text"
+        },
+        "type": "content"
+      }
+    ],
+    "kind": "execute",
+    "status": "failed",
+    "toolCallId": "call-interrupt",
+    "sessionUpdate": "tool_call_update"
+  },
+  "toolKinds": [
+    {
+      "kind": "read",
+      "locations": [
+        {
+          "path": "indented.txt"
+        }
+      ],
+      "title": "read_file: indented.txt",
+      "toolCallId": "read-numbered",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Read indented.txt — 3 total lines\n\n```\n     1|draft\n     2|  ready\n     3|\n```",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "read",
+      "status": "completed",
+      "toolCallId": "read-numbered",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "kind": "read",
+      "locations": [
+        {
+          "path": "mixed.txt"
+        }
+      ],
+      "title": "read_file: mixed.txt",
+      "toolCallId": "read-mixed",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Read mixed.txt — 2 total lines\n\n```\n  1|this is file content\nno prefix\n```",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "read",
+      "status": "completed",
+      "toolCallId": "read-mixed",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Searching for 'draft' (content) in src",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "search",
+      "locations": [
+        {
+          "path": "src"
+        }
+      ],
+      "title": "search_files: draft",
+      "toolCallId": "grep",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Search results\nFound 1 match; showing 1.\n\n- src/notes.txt:1\n  draft",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "search",
+      "status": "completed",
+      "toolCallId": "grep",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Searching for '*.txt' (files) in src",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "search",
+      "locations": [
+        {
+          "path": "src"
+        }
+      ],
+      "title": "search_files: *.txt",
+      "toolCallId": "glob",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "File search results\nFound 1 file; showing 1.\n\n- src/notes.txt",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "search",
+      "status": "completed",
+      "toolCallId": "glob",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Searching the web for: example docs",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "fetch",
+      "locations": [],
+      "title": "web_search: example docs",
+      "toolCallId": "web-search",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Web results: 1\n• Docs — https://example.test/docs",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "fetch",
+      "status": "completed",
+      "toolCallId": "web-search",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "kind": "fetch",
+      "locations": [],
+      "title": "web_extract: https://example.test/docs",
+      "toolCallId": "web-fetch",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "kind": "fetch",
+      "status": "completed",
+      "toolCallId": "web-fetch",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "{\n  \"url\": \"https://example.test/docs\"\n}",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "fetch",
+      "locations": [],
+      "title": "browser_navigate: https://example.test/docs",
+      "toolCallId": "browser",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Docs\nhttps://example.test/docs",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "fetch",
+      "status": "completed",
+      "toolCallId": "browser",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Process action: list",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "locations": [],
+      "title": "process",
+      "toolCallId": "process",
+      "sessionUpdate": "tool_call"
+    },
+    {
+      "content": [
+        {
+          "content": {
+            "text": "Processes: 0",
+            "type": "text"
+          },
+          "type": "content"
+        }
+      ],
+      "kind": "execute",
+      "status": "completed",
+      "toolCallId": "process",
+      "sessionUpdate": "tool_call_update"
+    },
+    {
+      "content": {
+        "text": "Checked tool kinds.",
+        "type": "text"
+      },
+      "messageId": "7fd819af-c41d-49ec-ae77-f81cd5396d38",
+      "sessionUpdate": "agent_message_chunk"
+    }
+  ]
+}

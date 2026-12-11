@@ -140,6 +140,7 @@ const makeHarness = Effect.fn("TestThreadAtoms.makeHarness")(function* (options?
       new Map(),
     ),
     networkStatus: yield* SubscriptionRef.make<NetworkStatus>("online"),
+    platformSettled: yield* SubscriptionRef.make(true),
     start: Effect.void,
     register: () => Effect.die("Unexpected environment registration"),
     registerPlatform: () => Effect.die("Unexpected environment registration"),

@@ -22,7 +22,15 @@ export function messagePreviewLine(text: string): string | null {
     if (fenced || trimmed === "") continue;
     // Rules and table separator rows carry no words.
     if (/^[-|:\s*_=]+$/.test(trimmed)) continue;
-    const plain = trimmed
+    // A table row reads as its cells: "| Mac | 12 |" becomes "Mac · 12".
+    const row = trimmed.startsWith("|")
+      ? trimmed
+          .split("|")
+          .map((cell) => cell.trim())
+          .filter((cell) => cell !== "")
+          .join(" · ")
+      : trimmed;
+    const plain = row
       .replace(/^(#{1,6}|>+|[-*+]|\d+[.)])\s+/, "")
       .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
       .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")

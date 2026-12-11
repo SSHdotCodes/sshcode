@@ -1,6 +1,7 @@
 import * as NodeOS from "node:os";
 
 import { QrCode } from "@t3tools/shared/qrCode";
+import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import * as Effect from "effect/Effect";
 import { HttpServer } from "effect/http";
 
@@ -89,12 +90,15 @@ export const resolveListeningPort = (address: unknown, fallbackPort: number): nu
   return fallbackPort;
 };
 
-export const buildPairingUrl = (connectionString: string, token: string): string => {
+/** `serverKey`: the server's end-to-end key, which the pairing device then checks (`sk`). */
+export const buildPairingUrl = (
+  connectionString: string,
+  token: string,
+  serverKey?: string,
+): string => {
   const url = new URL(connectionString);
   url.pathname = "/pair";
-  url.searchParams.delete("token");
-  url.hash = new URLSearchParams([["token", token]]).toString();
-  return url.toString();
+  return setPairingTokenOnUrl(url, token, serverKey).toString();
 };
 
 export const renderTerminalQrCode = (value: string, margin = 2): string => {
@@ -147,7 +151,7 @@ const issueHeadlessServeAccessInfo = Effect.fn("issueHeadlessServeAccessInfo")(f
   return {
     connectionString,
     token: issued.credential,
-    pairingUrl: buildPairingUrl(connectionString, issued.credential),
+    pairingUrl: buildPairingUrl(connectionString, issued.credential, issued.e2eServerKey),
   } satisfies HeadlessServeAccessInfo;
 });
 

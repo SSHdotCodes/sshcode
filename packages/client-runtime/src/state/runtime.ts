@@ -542,6 +542,9 @@ const refreshOnSignalWhileRead =
       (get) => {
         const current = get(signal);
         get.subscribe(self, (value) => get.setSelf(value));
+        // Upstream #49750 skipped this refresh when the query's cache had been dropped, and gave
+        // the wrappers a zero idle TTL. Both broke file metadata here: a path invalidated while
+        // off screen came back stale (fileMetadata.test.ts), so SSHCode keeps the old behavior.
         const changed =
           readUnder.has(get.registry) && !Object.is(readUnder.get(get.registry), current);
         readUnder.set(get.registry, current);
@@ -891,7 +894,7 @@ export function createEnvironmentSubscriptionAtomFamily<R, ER, Input, A, E>(
     Input,
     A,
     E,
-    EnvironmentSupervisor.EnvironmentSupervisor | R
+    EnvironmentSupervisor.EnvironmentSupervisor | AtomRegistry.AtomRegistry | R
   >,
 ) {
   const family = Atom.family((key: string) => {

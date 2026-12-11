@@ -33,6 +33,9 @@ import {
   ServerSettings,
   ServerSettingsError,
   type ServerSettingsPatch,
+  McpServerName,
+  McpServerConfig,
+  McpServerProjectOverride,
 } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -50,6 +53,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -62,7 +66,11 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { defaultHeavySlots } from "./heavy/slots.ts";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
-import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
+import {
+  formatSchemaError,
+  fromJsonStringPretty,
+  fromLenientJson,
+} from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
   deriveLegacyProjectOverrides,
@@ -89,7 +97,8 @@ export {
 
 const machineSettingsDefaults = { ...DEFAULT_SERVER_SETTINGS, heavySlots: defaultHeavySlots };
 const encodeServerSettings = Schema.encodeEffect(ServerSettings);
-const encodeServerSettingsJson = Schema.encodeUnknownEffect(fromJsonStringPretty(ServerSettings));
+const encodeSparseServerSettings = Schema.encodeUnknownEffect(ServerSettings);
+const encodeSettingsFile = Schema.encodeUnknownEffect(fromJsonStringPretty(Schema.Unknown));
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeLegacyWorkflowsBeta = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Struct({ workflowsBeta: Schema.optional(Schema.Boolean) })),
@@ -398,24 +407,29 @@ const PersistedResponseStreamingMode = Schema.Union([
     }),
   ),
 );
-const ServerSettingsJson = fromLenientJson(
-  Schema.Struct({
-    ...ServerSettings.fields,
-    heavySlots: Schema.optionalKey(HeavySlots),
-    defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
-    responseStreamingMode: PersistedResponseStreamingMode.pipe(
-      Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
-    ),
-    projectSettingsOverrides: Schema.Record(
-      ProjectId,
-      Schema.Struct({
-        ...ProjectSettingsOverrides.fields,
-        responseStreamingMode: Schema.optionalKey(PersistedResponseStreamingMode),
-      }),
-    ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
-  }),
-);
-const decodeServerSettingsJsonExit = Schema.decodeUnknownExit(ServerSettingsJson);
+const PersistedServerSettings = Schema.Struct({
+  ...ServerSettings.fields,
+  heavySlots: Schema.optionalKey(HeavySlots),
+  defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
+  responseStreamingMode: PersistedResponseStreamingMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("paragraph" as const)),
+  ),
+  projectSettingsOverrides: Schema.Record(
+    ProjectId,
+    Schema.Struct({
+      ...ProjectSettingsOverrides.fields,
+      responseStreamingMode: Schema.optionalKey(PersistedResponseStreamingMode),
+    }),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+});
+const decodeSettingsJson = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
+const decodePersistedSettings = Schema.decodeUnknownExit(PersistedServerSettings);
+const decodeServerSettingsJsonExit = (raw: string, dropped: DroppedMcpEntry[]) => {
+  const parsed = decodeSettingsJson(raw);
+  return parsed._tag === "Failure"
+    ? parsed
+    : decodePersistedSettings(readMcpServerSnippets(parsed.value, dropped));
+};
 // Keep the initialized value explicit even when it matches this build's default.
 const sparseServerSettingsDefaults = REMEMBER_CHAT_RUNTIME_MODE
   ? { ...DEFAULT_SERVER_SETTINGS, defaultRuntimeMode: undefined }
@@ -440,6 +454,161 @@ const LEGACY_BITBUCKET_SECRET_NAMES: Readonly<Record<string, string>> = {
   accessToken: "bitbucket-access-token",
   apiToken: "bitbucket-api-token",
 };
+function readMcpServerSnippet(entry: unknown): unknown {
+  if (!Predicate.isObject(entry) || "transport" in entry) return entry;
+  const variables = (values: unknown) =>
+    Predicate.isObject(values)
+      ? Object.entries(values).map(([name, value]) => ({ name, value }))
+      : values;
+  const enabled = "enabled" in entry ? { enabled: entry.enabled } : {};
+  if (typeof entry.command === "string") {
+    const { args, env } = entry;
+    const transport = { type: "stdio", command: entry.command, args, env: variables(env) };
+    return { ...enabled, transport: withoutUndefined(transport) };
+  }
+  // Google's docs and some editors write `serverUrl`.
+  const url = typeof entry.url === "string" ? entry.url : entry.serverUrl;
+  if (typeof url === "string") {
+    const { oauth } = entry;
+    const transport = {
+      type: "http",
+      url,
+      headers: variables(entry.headers),
+      oauth:
+        Predicate.isObject(oauth) && typeof oauth.clientSecret === "string"
+          ? { ...oauth, clientSecret: { value: oauth.clientSecret } }
+          : oauth,
+    };
+    return { ...enabled, transport: withoutUndefined(transport) };
+  }
+  return entry;
+}
+
+const withoutUndefined = (value: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined));
+
+// Raw entries travel only from a disk read to its corresponding disk write.
+interface DroppedMcpEntry {
+  readonly projectId: string | undefined;
+  readonly name: string | null; // null means the map itself was malformed.
+  readonly reason: string;
+  readonly raw: unknown;
+}
+
+const mcpIssue = ({ projectId, name, reason }: DroppedMcpEntry) => ({
+  name: name ?? "mcpServers",
+  reason,
+  ...(projectId !== undefined && { projectId }),
+});
+
+function withMcpIssues(
+  settings: ServerSettings,
+  dropped: readonly DroppedMcpEntry[],
+): ServerSettings {
+  const { mcpServerIssues: _previous, ...effective } = settings;
+  return dropped.length ? { ...effective, mcpServerIssues: dropped.map(mcpIssue) } : effective;
+}
+
+function restoreMcpEntries(
+  file: typeof ServerSettings.Encoded,
+  dropped: readonly DroppedMcpEntry[],
+): unknown {
+  if (!dropped.length) return file;
+  let servers: unknown = file.mcpServers;
+  const projects = new Map<string, Record<string, unknown>>(
+    Object.entries(file.projectSettingsOverrides ?? {}),
+  );
+  for (const [id, entries] of Map.groupBy(dropped, (entry) => entry.projectId)) {
+    const project = id === undefined ? undefined : projects.get(id);
+    const valid = id === undefined ? servers : project?.mcpServers;
+    const restored =
+      entries[0]?.name === null
+        ? entries[0].raw
+        : {
+            ...Object.fromEntries(
+              entries.flatMap((entry) => (entry.name === null ? [] : [[entry.name, entry.raw]])),
+            ),
+            ...(Predicate.isObject(valid) && valid),
+          };
+    if (id === undefined) servers = restored;
+    else projects.set(id, { ...project, mcpServers: restored });
+  }
+  return {
+    ...file,
+    ...(servers !== undefined && { mcpServers: servers }),
+    ...(projects.size && { projectSettingsOverrides: Object.fromEntries(projects) }),
+  };
+}
+
+function stillDropped(entry: DroppedMcpEntry, patch: ServerSettingsPatch): boolean {
+  const project =
+    entry.projectId === undefined
+      ? undefined
+      : patch.projectSettingsOverrides?.[entry.projectId as ProjectId];
+  if (project === null) return false;
+  const changes = entry.projectId === undefined ? patch.mcpServers : project?.mcpServers;
+  return changes === undefined || (entry.name !== null && !Object.hasOwn(changes, entry.name));
+}
+const validServerName = Schema.is(McpServerName);
+const decodeServer = Schema.decodeUnknownExit(McpServerConfig);
+const decodeProjectServer = Schema.decodeUnknownExit(McpServerProjectOverride);
+function readMcpServerSnippets(file: unknown, dropped: DroppedMcpEntry[]): unknown {
+  if (!Predicate.isObject(file)) return file;
+  const servers = (value: unknown, projectId?: string) => {
+    if (value === undefined) return undefined;
+    if (!Predicate.isObject(value) || Array.isArray(value)) {
+      dropped.push({ name: null, reason: "Expected an object", raw: value, projectId });
+      return {};
+    }
+    return Object.fromEntries(
+      Object.entries(value).flatMap(([name, raw]) => {
+        if (!validServerName(name)) {
+          dropped.push({ name, reason: "Invalid or reserved server name", raw, projectId });
+          return [];
+        }
+        const entry = readMcpServerSnippet(raw);
+        if (
+          projectId !== undefined &&
+          Predicate.isObject(entry) &&
+          !("transport" in entry) &&
+          (typeof entry.enabled !== "boolean" ||
+            Object.keys(entry).some((key) => key !== "enabled"))
+        ) {
+          dropped.push({
+            name,
+            reason: "Expected a transport or an enabled switch",
+            raw,
+            projectId,
+          });
+          return [];
+        }
+        const decoded = (projectId === undefined ? decodeServer : decodeProjectServer)(entry);
+        if (decoded._tag === "Failure") {
+          dropped.push({ name, reason: formatSchemaError(decoded.cause), raw, projectId });
+          return [];
+        }
+        return [[name, decoded.value] as const];
+      }),
+    );
+  };
+  const projects = file.projectSettingsOverrides;
+  return withoutUndefined({
+    ...file,
+    mcpServerIssues: undefined,
+    mcpServers: servers(file.mcpServers),
+    projectSettingsOverrides: Predicate.isObject(projects)
+      ? Object.fromEntries(
+          Object.entries(projects).map(([id, overrides]) => [
+            id,
+            Predicate.isObject(overrides) && overrides.mcpServers !== undefined
+              ? { ...overrides, mcpServers: servers(overrides.mcpServers, id) }
+              : overrides,
+          ]),
+        )
+      : projects,
+  });
+}
+
 const legacyGitHubTokenSecretName = (host: string) =>
   `github-token-${Buffer.from(host.trim().toLowerCase(), "utf8").toString("base64url")}`;
 
@@ -787,14 +956,20 @@ const make = Effect.gen(function* () {
   );
 
   const writeSettingsAtomically = Effect.fnUntraced(
-    function* (settings: ServerSettings, storedHeavySlots: number | undefined) {
-      const sparseSettingsJson = yield* encodeServerSettingsJson(
-        stripDefaultServerSettings(settings, {
+    function* (
+      settings: ServerSettings,
+      storedHeavySlots: number | undefined,
+      dropped: readonly DroppedMcpEntry[],
+    ) {
+      const { mcpServerIssues: _issues, ...effective } = settings;
+      const file = yield* encodeSparseServerSettings(
+        stripDefaultServerSettings(effective, {
           ...sparseServerSettingsDefaults,
           heavySlots: storedHeavySlots === undefined ? settings.heavySlots : undefined,
         }) ?? {},
       );
 
+      const sparseSettingsJson = yield* encodeSettingsFile(restoreMcpEntries(file, dropped));
       return yield* writeFileStringAtomically({
         filePath: settingsPath,
         contents: `${sparseSettingsJson}\n`,
@@ -889,7 +1064,7 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  const loadSettingsFromDisk = Effect.gen(function* () {
+  const loadSettingsFromDisk = Effect.fnUntraced(function* (dropped: DroppedMcpEntry[] = []) {
     let settings = machineSettingsDefaults;
     let storedHeavySlots: number | undefined;
     let legacyProviders: Readonly<Record<string, unknown>> | undefined;
@@ -900,7 +1075,9 @@ const make = Effect.gen(function* () {
 
     if (hasSettingsFile) {
       const raw = yield* readRawConfig;
-      const decoded = decodeServerSettingsJsonExit(raw);
+      const decoded = decodeServerSettingsJsonExit(raw, dropped);
+      for (const entry of dropped)
+        yield* Effect.logWarning("Dropped invalid MCP server from settings.json", mcpIssue(entry));
       const legacySettings = decodeLegacyProviderSettingsJsonExit(raw);
       if (legacySettings._tag === "Success") {
         legacyProviders = legacySettings.value.providers;
@@ -914,11 +1091,11 @@ const make = Effect.gen(function* () {
         // The file may hold an opt-out we can no longer read; never resume threads on a guess.
         settings = { ...machineSettingsDefaults, continueThreadsAfterServerUpdate: false };
         if (failure._tag === "Failure") {
-          parseFailure = Option.some(Cause.squash(failure.cause));
+          const issues = formatSchemaError(failure.cause);
+          parseFailure = Option.some(new Error(issues));
           yield* Effect.logWarning("failed to parse settings.json, using defaults", {
+            issues,
             path: settingsPath,
-            issues: Cause.pretty(failure.cause),
-            cause: failure.cause,
           });
         }
       } else {
@@ -954,7 +1131,7 @@ const make = Effect.gen(function* () {
 
     // A file that failed to decode must stay on disk for the user to repair.
     const settingsFileTrusted = Option.isNone(parseFailure);
-    const providerHistory = yield* sql<{
+    const readProviderHistory = sql<{
       readonly providerName: string;
       readonly providerInstanceId: string | null;
     }>`
@@ -1006,7 +1183,7 @@ const make = Effect.gen(function* () {
     const loaded = foldProviderInstanceEnabledFlags(
       legacyProviders === undefined
         ? settings
-        : migrateLegacyProviderSettings(settings, legacyProviders, providerHistory),
+        : migrateLegacyProviderSettings(settings, legacyProviders, yield* readProviderHistory),
     );
     const familyRankings = settingsFileTrusted
       ? migrateModelRankings(loaded.modelRankings, loaded.providerInstances)
@@ -1059,16 +1236,21 @@ const make = Effect.gen(function* () {
       (settingsFileTrusted && legacyProviders !== undefined) ||
       hasLegacySourceControl
     ) {
-      yield* writeSettingsAtomically(migrated, storedHeavySlots);
+      yield* writeSettingsAtomically(migrated, storedHeavySlots, dropped);
       for (const move of sourceControlMigration.secretMoves) {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }
-    return { settings: migrated, storedHeavySlots, parseFailure, fromFile: hasSettingsFile };
+    return {
+      settings: withMcpIssues(migrated, dropped),
+      storedHeavySlots,
+      parseFailure,
+      fromFile: hasSettingsFile,
+    };
   });
 
   // A failed read is not kept: the next read retries instead of replaying the failure.
-  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
+  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk(), {
     capacity: 1,
     timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
   });
@@ -1297,7 +1479,12 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         // Read past the cache: a file that does not parse refuses the save and
         // leaves the cached last good settings in place.
-        const { settings: current, storedHeavySlots, parseFailure } = yield* loadSettingsFromDisk;
+        const dropped: DroppedMcpEntry[] = [];
+        const {
+          settings: current,
+          storedHeavySlots,
+          parseFailure,
+        } = yield* loadSettingsFromDisk(dropped);
         if (Option.isSome(parseFailure)) {
           return yield* new ServerSettingsError({
             settingsPath,
@@ -1310,7 +1497,8 @@ const make = Effect.gen(function* () {
         const updated = mutation ? applyProviderInstanceMutation(patched, mutation) : patched;
         const slots = patch.heavySlots ?? storedHeavySlots;
         const persisted = yield* persistSettingsSecrets(current, updated);
-        const next = yield* normalizeServerSettings(persisted.settings);
+        const remaining = dropped.filter((entry) => stillDropped(entry, patch));
+        const next = withMcpIssues(yield* normalizeServerSettings(persisted.settings), remaining);
         const materialized = yield* Effect.uninterruptibleMask(() =>
           Effect.gen(function* () {
             const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
@@ -1319,7 +1507,7 @@ const make = Effect.gen(function* () {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(materializedExit.cause);
             }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next, slots));
+            const writeExit = yield* Effect.exit(writeSettingsAtomically(next, slots, remaining));
             if (Exit.isFailure(writeExit)) {
               yield* rollbackSecretChanges;
               return yield* Effect.failCause(writeExit.cause);
@@ -1354,7 +1542,7 @@ const make = Effect.gen(function* () {
   // The next valid write is picked up as usual. Returns the settings it cached.
   const reloadKeepingLastGood = Effect.gen(function* () {
     const previous = yield* Cache.getSuccess(settingsCache, cacheKey);
-    const loaded = yield* loadSettingsFromDisk;
+    const loaded = yield* loadSettingsFromDisk();
     if (
       Option.isSome(loaded.parseFailure) &&
       Option.isSome(previous) &&

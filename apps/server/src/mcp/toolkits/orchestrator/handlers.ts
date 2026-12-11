@@ -27,8 +27,8 @@ import {
   linksOf,
   remoteLinkIdOf,
 } from "../../../orchestration-v2/ThreadLinks.ts";
-import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./tools.ts";
 import * as ApiKeyStore from "../../../secrets/ApiKeyStore.ts";
 import { requireThreadScope } from "../../McpInvocationContext.ts";
@@ -44,6 +44,7 @@ import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as MergeTaskMcpService from "../../MergeTaskMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+import { offerOverviewAction } from "../../../overview/OverviewActions.ts";
 import * as TeamBoard from "../../../teamBoard/TeamBoard.ts";
 import { TEAM_BOARD_TOOL } from "../../../teamBoard/model.ts";
 
@@ -111,6 +112,16 @@ const withBoardCompletion = (
   });
 
 const handlers = {
+  overview_offer_action: McpToolAccess.readsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const offer = yield* offerOverviewAction(
+        scope.capabilities.has("orchestration") ? scope.thread?.threadId : undefined,
+        input,
+      ).pipe(Effect.mapError(({ code, message }) => new OrchestratorMcpFailure({ code, message })));
+      return { offer };
+    }),
+  ),
   team_board: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

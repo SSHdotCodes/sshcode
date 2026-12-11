@@ -77,10 +77,12 @@ import * as McpHttpServer from "./McpHttpServer.ts";
 import * as AgentToolPolicy from "./AgentToolPolicy.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as MergeTaskMcpServiceTestkit from "./MergeTaskMcpService.testkit.ts";
+import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpLiveNotifications from "./McpLiveNotifications.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
+import * as ChatControls from "../sessionBoxes/chatControls.ts";
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 
 const ownerScope: McpInvocationContext.McpInvocationScope = {
@@ -663,9 +665,8 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
     );
     const live = Context.get(context, McpLiveNotifications.McpLiveNotifications);
     const registry = Context.get(context, McpSessionRegistry.McpSessionRegistry);
-    // Node's server.close waits for every socket. The SDK keeps the idle GET
-    // and its POST connections open, so this agent is destroyed before the
-    // test scope closes the server.
+    // The SDK keeps the idle GET and its POST sockets open. The inner scope
+    // destroys this dispatcher before the provided HTTP server waits for them.
     const dispatcher = new Agent();
     const address = HttpServer.formatAddress((yield* HttpServer.HttpServer).address);
     const threadId = ThreadId.make("thread-live-notify");
@@ -777,20 +778,20 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
       providerInstanceId: pi,
     });
     const connectCached = () =>
-      Effect.acquireRelease(
-        Effect.promise(async () => {
-          const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
-            requestInit: {
-              headers: { authorization: cachedCredential.config.authorizationHeader },
-            },
-            fetch: fetchWithMarker,
-          });
-          const cached = new Client({ name: "startup-catalog", version: "1.0.0" });
-          await cached.connect(transport as Transport);
-          return { cached, transport };
-        }),
-        ({ cached }) => Effect.promise(() => cached.close()),
-      );
+      Effect.gen(function* () {
+        const transport = new StreamableHTTPClientTransport(new URL(`${address}/mcp`), {
+          requestInit: {
+            headers: { authorization: cachedCredential.config.authorizationHeader },
+          },
+          fetch: fetchWithMarker,
+        });
+        const cached = yield* Effect.acquireRelease(
+          Effect.sync(() => new Client({ name: "startup-catalog", version: "1.0.0" })),
+          (client) => Effect.promise(() => client.close()),
+        );
+        yield* Effect.promise(() => cached.connect(transport as Transport));
+        return { cached, transport };
+      });
     const { cached } = yield* connectCached();
     expect(namesOf((yield* Effect.promise(() => cached.listTools())).tools)).not.toContain(
       "t3_link_files",
@@ -943,7 +944,7 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
       );
     expect(yield* cachedIndex(cached)).not.toContain("t3_link_files");
     expect(yield* cachedIndex(fresh)).toContain("t3_link_files");
-    expect(yield* linkNote).toContain("Read files: t3_link_files.");
+    expect(yield* linkNote).toContain("t3_link_files");
     yield* files.setRemoteAvailable(false);
     expect(yield* cachedIndex(fresh)).not.toContain("t3_link_files");
     yield* files.setRemoteAvailable(true);
@@ -951,7 +952,7 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
     expect(yield* cachedIndex(fresh)).toContain("t3_link_files");
     // Short-lived discovery transports can close while the provider keeps the catalog.
     yield* Effect.promise(() => freshTransport.terminateSession());
-    expect(yield* linkNote).toContain("Read files: t3_link_files.");
+    expect(yield* linkNote).toContain("t3_link_files");
     expect(transport.sessionId).toBe(sessionId);
     expect(listedAuthorization.length).toBeGreaterThan(0);
     expect(listedAuthorization.every((header) => header === authorization)).toBe(true);
@@ -979,4 +980,365 @@ it.effect("tracks live and startup catalogs as linked folders change", () =>
       ).pipe(Layer.provideMerge(ThreadLinkFiles.layer)),
     ),
   ),
+);
+
+it.effect("scopes per-chat subagent switch tool-list notifications to that thread", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const publishing = yield* makePublishingSettings;
+      const controls = yield* ChatControls.ChatControls;
+      const layerRoutes = McpHttpServer.layer.pipe(
+        Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, publishing.service)),
+        Layer.provide(Layer.mock(DeviceService.DeviceService)({})),
+        Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+        Layer.provide(Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({})),
+        Layer.provide(
+          Layer.mock(MonitorService.MonitorService)({
+            canDeliver: () => true,
+            ownsCwd: () => false,
+            hasOpenWork: () => false,
+          }),
+        ),
+        Layer.provideMerge(
+          McpSessionRegistry.layer.pipe(
+            Layer.provide(AgentToolPolicy.layerDiscovery),
+            Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, publishing.service)),
+          ),
+        ),
+      );
+      yield* HttpRouter.serve(layerRoutes, {
+        disableListenLog: true,
+        disableLogger: true,
+      }).pipe(
+        Layer.provide(
+          Layer.mock(ServerEnvironment.ServerEnvironment)({
+            getEnvironmentId: Effect.succeed("environment-subagents" as never),
+          }),
+        ),
+        Layer.provide(PreviewAutomationBroker.layer),
+        Layer.provide(Layer.mock(QaSandbox)({ touch: () => Effect.void })),
+        Layer.provide(PreviewBrowser.layer),
+        Layer.provide(layerStubServices),
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+      const threadA = ThreadId.make("thread-subagents-a");
+      const threadB = ThreadId.make("thread-subagents-b");
+      const readers: Array<Fiber.Fiber<void, unknown>> = [];
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(readers, (fiber) => Fiber.interrupt(fiber), { discard: true }),
+      );
+
+      const openSession = (threadId: ThreadId) =>
+        Effect.gen(function* () {
+          const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+            threadId,
+            providerInstanceId,
+          });
+          const authorization = credential!.config.authorizationHeader;
+          const init = yield* httpClient.post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization,
+            },
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"${threadId}","version":"1.0.0"}}}`,
+              "application/json",
+            ),
+          });
+          expect(init.status).toBe(200);
+          const sessionId = init.headers["mcp-session-id"]!;
+          yield* init.text;
+          yield* Effect.addFinalizer(() =>
+            httpClient
+              .del("/mcp", { headers: { authorization, "mcp-session-id": sessionId } })
+              .pipe(
+                Effect.flatMap((res) => res.text),
+                Effect.ignore,
+              ),
+          );
+
+          const stream = yield* httpClient.get("/mcp", {
+            headers: {
+              accept: "text/event-stream",
+              authorization,
+              "mcp-session-id": sessionId,
+              "mcp-protocol-version": "2025-06-18",
+            },
+          });
+          expect(stream.status).toBe(200);
+          const frames = yield* Queue.unbounded<string>();
+          readers.push(
+            yield* stream.stream.pipe(
+              Stream.runForEach((chunk) => {
+                const text = decodeChunk(chunk);
+                return text.includes("notifications/tools/list_changed")
+                  ? Queue.offer(frames, text).pipe(Effect.asVoid)
+                  : Effect.void;
+              }),
+              Effect.forkChild,
+            ),
+          );
+          return { authorization, sessionId, frames };
+        });
+
+      const sessionA = yield* openSession(threadA);
+      const sessionB = yield* openSession(threadB);
+      yield* Deferred.await(publishing.subscribed);
+
+      // Turning subagents off then back on in thread A notifies thread A only.
+      yield* controls.command({ action: "subagents", threadId: threadA, enabled: false });
+      expect(yield* Queue.take(sessionA.frames)).toContain("notifications/tools/list_changed");
+      yield* controls.command({ action: "subagents", threadId: threadA, enabled: true });
+      expect(yield* Queue.take(sessionA.frames)).toContain("notifications/tools/list_changed");
+      expect(yield* Queue.size(sessionB.frames)).toBe(0);
+
+      // Turning subagents off in thread B notifies thread B without waking thread A.
+      yield* controls.command({ action: "subagents", threadId: threadB, enabled: false });
+      expect(yield* Queue.take(sessionB.frames)).toContain("notifications/tools/list_changed");
+      expect(yield* Queue.size(sessionA.frames)).toBe(0);
+    }),
+  ).pipe(
+    Effect.provide(
+      Layer.merge(ThreadLinkFiles.layer, ChatControls.layer).pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            NodeHttpServer.layerTest,
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-subagents-scope-" }).pipe(
+              Layer.provide(NodeServices.layer),
+            ),
+            NodeServices.layer,
+            Layer.succeed(HostProcess.Platform, "darwin"),
+            EventSink.layer.pipe(
+              Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+              Layer.provide(SqlitePersistence.layerMemory),
+            ),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
+it.effect.each(["no-listener", "unread-listener", "evicted-session"] as const)(
+  "delivers subagent-switch list_changed to an in-flight POST (%s) without waking other chats' idle GET listeners",
+  (mode) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const publishing = yield* makePublishingSettings;
+        const controls = yield* ChatControls.ChatControls;
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const layerRoutes = McpHttpServer.layer.pipe(
+          Layer.provide(Layer.succeed(ServerSettings.ServerSettingsService, publishing.service)),
+          Layer.provide(
+            Layer.mock(DeviceService.DeviceService)({
+              list: Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as({
+                  onboardingCompleted: true,
+                  agentAccessEnabled: true,
+                  hubBasePath: "/unused",
+                  revision: 0,
+                  hostStatus: "ready" as const,
+                  hostStatuses: {},
+                  hosts: [],
+                  devices: [],
+                  sessions: [],
+                }),
+              ),
+            }),
+          ),
+          Layer.provide(Layer.mock(ApiKeyStore.ApiKeyStore)({})),
+          Layer.provide(Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({})),
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              canDeliver: () => true,
+              ownsCwd: () => false,
+              hasOpenWork: () => false,
+            }),
+          ),
+          Layer.provideMerge(
+            McpSessionRegistry.layer.pipe(
+              Layer.provide(AgentToolPolicy.layerDiscovery),
+              Layer.provide(
+                Layer.succeed(ServerSettings.ServerSettingsService, publishing.service),
+              ),
+            ),
+          ),
+        );
+        yield* HttpRouter.serve(layerRoutes, {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(
+          Layer.provide(
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getEnvironmentId: Effect.succeed(`environment-subagents-${mode}` as never),
+            }),
+          ),
+          Layer.provide(PreviewAutomationBroker.layer),
+          Layer.provide(Layer.mock(QaSandbox)({ touch: () => Effect.void })),
+          Layer.provide(PreviewBrowser.layer),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(layerStubServices),
+          Layer.build,
+        );
+        const httpClient = yield* HttpClient.HttpClient;
+        const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+        const threadA = ThreadId.make(`thread-inflight-${mode}-a`);
+        const threadB = ThreadId.make(`thread-inflight-${mode}-b`);
+        const readers: Array<Fiber.Fiber<void, unknown>> = [];
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            yield* Deferred.succeed(release, undefined).pipe(Effect.ignore);
+            yield* Effect.forEach(readers, (fiber) => Fiber.interrupt(fiber), { discard: true });
+          }),
+        );
+
+        const initSession = (threadId: ThreadId) =>
+          Effect.gen(function* () {
+            const credential = yield* McpSessionRegistry.issueActiveMcpCredential({
+              threadId,
+              providerInstanceId,
+              capabilities: new Set(["device"]),
+            });
+            const authorization = credential!.config.authorizationHeader;
+            const init = yield* httpClient.post("/mcp", {
+              headers: {
+                accept: "application/json, text/event-stream",
+                authorization,
+              },
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"${threadId}","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            expect(init.status).toBe(200);
+            const sessionId = init.headers["mcp-session-id"]!;
+            yield* init.text;
+            yield* Effect.addFinalizer(() =>
+              httpClient
+                .del("/mcp", { headers: { authorization, "mcp-session-id": sessionId } })
+                .pipe(
+                  Effect.flatMap((res) => res.text),
+                  Effect.ignore,
+                ),
+            );
+            return { authorization, sessionId };
+          });
+
+        const sessionA = yield* initSession(threadA);
+        if (mode === "unread-listener") {
+          // A registered but dead/unread GET listener on thread A must not suppress open-POST delivery.
+          const deadStream = yield* httpClient.get("/mcp", {
+            headers: {
+              accept: "text/event-stream",
+              authorization: sessionA.authorization,
+              "mcp-session-id": sessionA.sessionId,
+              "mcp-protocol-version": "2025-06-18",
+            },
+          });
+          expect(deadStream.status).toBe(200);
+        } else if (mode === "evicted-session") {
+          // Session A drops out of McpLiveNotifications' 24h idle map while turns keep its credential alive.
+          yield* TestClock.adjust("12 hours");
+          yield* McpSessionRegistry.touchActiveMcpThread(threadA);
+          yield* TestClock.adjust("13 hours");
+          yield* McpSessionRegistry.touchActiveMcpThread(threadA);
+        }
+
+        // Thread B initializes WITH a live idle GET listener.
+        const sessionB = yield* initSession(threadB);
+        const streamB = yield* httpClient.get("/mcp", {
+          headers: {
+            accept: "text/event-stream",
+            authorization: sessionB.authorization,
+            "mcp-session-id": sessionB.sessionId,
+            "mcp-protocol-version": "2025-06-18",
+          },
+        });
+        expect(streamB.status).toBe(200);
+        const framesB = yield* Queue.unbounded<string>();
+        const sawKeepaliveB = yield* Deferred.make<string>();
+        readers.push(
+          yield* streamB.stream.pipe(
+            Stream.runForEach((chunk) => {
+              const text = decodeChunk(chunk);
+              if (text.includes("notifications/tools/list_changed")) {
+                return Queue.offer(framesB, text).pipe(Effect.asVoid);
+              }
+              if (text.includes(": keepalive")) {
+                return Deferred.succeed(sawKeepaliveB, text).pipe(Effect.asVoid);
+              }
+              return Effect.void;
+            }),
+            Effect.forkChild,
+          ),
+        );
+        yield* Deferred.await(publishing.subscribed);
+
+        // Start an in-flight POST on thread A that blocks inside device_list.
+        const sawInFlight = yield* Deferred.make<string>();
+        const postFiber = yield* httpClient
+          .post("/mcp", {
+            headers: {
+              accept: "application/json, text/event-stream",
+              authorization: sessionA.authorization,
+              "mcp-session-id": sessionA.sessionId,
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"device_list","arguments":{}}}`,
+              "application/json",
+            ),
+          })
+          .pipe(
+            Effect.flatMap((response) => {
+              expect(response.status).toBe(200);
+              return response.stream.pipe(
+                Stream.runForEach((chunk) => {
+                  const text = decodeChunk(chunk);
+                  return text.includes("notifications/tools/list_changed")
+                    ? Deferred.succeed(sawInFlight, text).pipe(Effect.ignore)
+                    : Effect.void;
+                }),
+              );
+            }),
+            Effect.forkChild,
+          );
+        readers.push(postFiber);
+
+        yield* Deferred.await(entered);
+        yield* controls.command({ action: "subagents", threadId: threadA, enabled: false });
+        expect(yield* Deferred.await(sawInFlight)).toContain("notifications/tools/list_changed");
+
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(postFiber);
+        // Flush B's FIFO SSE stream with a keepalive frame so any list_changed
+        // frame emitted for B during A's toggle must arrive before the check.
+        yield* TestClock.adjust(McpLiveNotifications.MCP_SSE_KEEPALIVE);
+        expect(yield* Deferred.await(sawKeepaliveB)).toContain(": keepalive");
+        expect(yield* Queue.size(framesB)).toBe(0);
+      }),
+    ).pipe(
+      Effect.provide(
+        Layer.merge(ThreadLinkFiles.layer, ChatControls.layer).pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              NodeHttpServer.layerTest,
+              ServerConfig.layerTest(process.cwd(), {
+                prefix: `t3-mcp-subagents-${mode}-`,
+              }).pipe(Layer.provide(NodeServices.layer)),
+              NodeServices.layer,
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              EventSink.layer.pipe(
+                Layer.provide(Layer.merge(EventStore.layer, ProjectionStore.layer)),
+                Layer.provide(SqlitePersistence.layerMemory),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
 );

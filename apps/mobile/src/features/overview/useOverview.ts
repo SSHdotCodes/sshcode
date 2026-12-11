@@ -2,9 +2,9 @@ import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   currentOverviewThread,
   makeOverviewThreadId,
-  overviewEntries,
+  overviewRetryMessageId,
+  overviewConversation,
   overviewFailure,
-  overviewIsWorking,
   type OverviewEntry,
 } from "@t3tools/client-runtime/overview";
 import {
@@ -14,12 +14,13 @@ import {
 import {
   MessageId,
   OVERVIEW_THREAD_TITLE,
+  isLiveSubagentShell,
   type EnvironmentId,
   type ModelSelection,
   type OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { uuidv4 } from "../../lib/uuid";
 import { mobilePreferencesAtom, updateMobilePreferencesAtom } from "../../state/preferences";
@@ -54,13 +55,17 @@ export function useOverviewEnvironmentId(): EnvironmentId | null {
   );
 }
 
+function useOverviewSnapshot(environmentId: EnvironmentId | null) {
+  return useAtomValue(
+    environmentId === null ? NO_SNAPSHOT_ATOM : threadEnvironment.snapshotAtom(environmentId),
+  );
+}
+
 export function useOverviewThread(
   environmentId: EnvironmentId | null,
   instanceId?: ModelSelection["instanceId"],
 ) {
-  const snapshot = useAtomValue(
-    environmentId === null ? NO_SNAPSHOT_ATOM : threadEnvironment.snapshotAtom(environmentId),
-  );
+  const snapshot = useOverviewSnapshot(environmentId);
   return useMemo(
     () => currentOverviewThread(snapshot?.threads ?? [], instanceId),
     [snapshot, instanceId],
@@ -75,8 +80,10 @@ export function useOverview(
   environmentId: EnvironmentId | null,
   selection: ModelSelection | null,
   now: number,
+  fallback?: ModelSelection,
 ) {
-  const thread = useOverviewThread(environmentId, selection?.instanceId);
+  const snapshot = useOverviewSnapshot(environmentId);
+  const thread = useMemo(() => currentOverviewThread(snapshot?.threads ?? []), [snapshot]);
   const projection = useThreadProjection({
     environmentId,
     threadId: thread?.id ?? null,
@@ -84,25 +91,41 @@ export function useOverview(
   const startTurn = useAtomCommand(threadEnvironment.startTurn, COMMAND_OPTIONS);
   const openScratch = useAtomCommand(projectEnvironment.openScratch, COMMAND_OPTIONS);
   // Shown until the server echoes the message back.
-  const [pending, setPending] = useState<{ id: MessageId; text: string } | null>(null);
+  const [pending, setPending] = useState<{
+    id: MessageId;
+    text: string;
+    retry: boolean;
+    instanceId: ModelSelection["instanceId"];
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const stored = useMemo(() => (projection ? overviewEntries(projection) : []), [projection]);
-  const awaitingEcho = pending !== null && !stored.some((entry) => entry.id === pending.id);
-  const entries: ReadonlyArray<OverviewEntry> = awaitingEcho
-    ? [...stored, { id: pending.id, role: "user", text: pending.text, streaming: false }]
-    : stored;
-  const working = awaitingEcho || (projection ? overviewIsWorking(projection) : false);
+  const conversation = useMemo(
+    () => overviewConversation(projection ?? { messages: [] }),
+    [projection],
+  );
+  const stored = conversation.entries;
+  const awaitingEcho =
+    pending !== null &&
+    error === null &&
+    !projection?.messages.some((message) => message.id === pending.id);
+  const entries: ReadonlyArray<OverviewEntry> =
+    awaitingEcho && !pending.retry
+      ? [...stored, { id: pending.id, role: "user", text: pending.text, streaming: false }]
+      : stored;
+  const working =
+    awaitingEcho ||
+    (projection
+      ? conversation.working
+      : thread !== null && (thread.activeRunId !== null || isLiveSubagentShell(thread)));
 
-  const send = useCallback(
-    async (text: string) => {
+  const submit = useCallback(
+    async (text: string, messageId: MessageId, chosen: ModelSelection, retry: boolean) => {
       const trimmed = text.trim();
-      if (environmentId === null || selection === null || trimmed.length === 0) return;
-      const messageId = MessageId.make(uuidv4());
+      if (environmentId === null || trimmed.length === 0) return;
       const createdAt = new Date().toISOString();
       const message = { messageId, role: "user" as const, text: trimmed, attachments: [] };
       setError(null);
-      setPending({ id: messageId, text: trimmed });
+      setPending({ id: messageId, text: trimmed, retry, instanceId: chosen.instanceId });
       let result;
       if (thread !== null) {
         result = await startTurn({
@@ -110,6 +133,7 @@ export function useOverview(
           input: {
             threadId: thread.id,
             message,
+            modelSelection: chosen,
             runtimeMode: "full-access",
             interactionMode: "default",
             createdAt,
@@ -118,8 +142,8 @@ export function useOverview(
       } else {
         const project = await openScratch({ environmentId, input: {} });
         if (project._tag === "Failure") {
-          setPending(null);
-          if (!isAtomCommandInterrupted(project)) setError("Couldn't start Overview. Try again.");
+          if (isAtomCommandInterrupted(project)) setPending(null);
+          else setError("Couldn't start Overview. Try again.");
           return;
         }
         result = await startTurn({
@@ -127,14 +151,14 @@ export function useOverview(
           input: {
             threadId: makeOverviewThreadId(uuidv4()),
             message,
-            modelSelection: selection,
+            modelSelection: chosen,
             runtimeMode: "full-access",
             interactionMode: "default",
             bootstrap: {
               createThread: {
                 projectId: project.value.id,
                 title: OVERVIEW_THREAD_TITLE,
-                modelSelection: selection,
+                modelSelection: chosen,
                 runtimeMode: "full-access",
                 interactionMode: "default",
                 branch: null,
@@ -147,18 +171,56 @@ export function useOverview(
         });
       }
       if (result._tag === "Failure") {
-        setPending(null);
-        if (!isAtomCommandInterrupted(result)) {
+        if (isAtomCommandInterrupted(result)) setPending(null);
+        else {
           const cause = squashAtomCommandFailure(result);
           setError(cause instanceof Error ? cause.message : "Overview couldn't send that.");
         }
       }
     },
-    [environmentId, openScratch, selection, startTurn, thread],
+    [environmentId, openScratch, startTurn, thread],
+  );
+
+  const retrySelection = selection?.model === "gemini-4-neon" ? selection : fallback;
+  const mayFallback =
+    pending !== null &&
+    !pending.retry &&
+    retrySelection !== undefined &&
+    pending.instanceId !== retrySelection.instanceId &&
+    (error !== null ||
+      projection?.runs.some(
+        (run) => run.userMessageId === pending.id && run.status === "failed",
+      ) === true);
+  useEffect(() => {
+    if (!mayFallback || pending === null || retrySelection === undefined) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) {
+        void submit(pending.text, overviewRetryMessageId(pending.id), retrySelection, true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mayFallback, pending, retrySelection, submit]);
+
+  const send = useCallback(
+    (text: string) =>
+      selection === null ? undefined : submit(text, MessageId.make(uuidv4()), selection, false),
+    [selection, submit],
   );
 
   // A run that fails inside the conversation says why instead of going quiet.
-  const failure = working ? null : overviewFailure(thread, now);
+  const failure = !working && conversation.questionFailed ? overviewFailure(thread, now) : null;
 
-  return { threadId: thread?.id ?? null, entries, working, error, failure, send };
+  return {
+    ...conversation,
+    shellsReady: snapshot !== null,
+    threadId: thread?.id ?? null,
+    entries,
+    working: working || mayFallback,
+    error: mayFallback ? null : error,
+    failure: mayFallback ? null : failure,
+    send,
+  };
 }

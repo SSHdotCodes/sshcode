@@ -27,19 +27,38 @@ import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as AzureDevOpsCli from "@t3tools/source-control-azure-devops/server/AzureDevOpsCli";
 import * as AzureDevOpsPullRequestCli from "@t3tools/source-control-azure-devops/server/AzureDevOpsPullRequestCli";
+import * as AzureDevOpsDriver from "@t3tools/source-control-azure-devops/server/driver";
 import * as BitbucketApi from "@t3tools/source-control-bitbucket/server/BitbucketApi";
 import * as BitbucketPullRequestApi from "@t3tools/source-control-bitbucket/server/BitbucketPullRequestApi";
+import * as BitbucketDriver from "@t3tools/source-control-bitbucket/server/driver";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as GitHubApi from "@t3tools/source-control-github/server/GitHubApi";
 import * as GitHubPullRequestApi from "@t3tools/source-control-github/server/GitHubPullRequestApi";
 import * as GitHubCredentials from "@t3tools/source-control-github/server/GitHubCredentials";
+import * as GitHubDriver from "@t3tools/source-control-github/server/driver";
 import * as GitLabCli from "@t3tools/source-control-gitlab/server/GitLabCli";
 import * as GitLabPullRequestCli from "@t3tools/source-control-gitlab/server/GitLabPullRequestCli";
+import * as GitLabDriver from "@t3tools/source-control-gitlab/server/driver";
 import * as ForgejoCli from "@t3tools/source-control-forgejo/server/ForgejoCli";
+import * as ForgejoDriver from "@t3tools/source-control-forgejo/server/driver";
 import * as GitCafeApi from "@t3tools/source-control-gitcafe/server/GitCafeApi";
 import * as GitCafeCredentials from "@t3tools/source-control-gitcafe/server/GitCafeCredentials";
+import * as GitCafeDriver from "@t3tools/source-control-gitcafe/server/driver";
+import * as BuiltInDrivers from "./builtInDrivers.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as ServerSourceControlHost from "./ServerSourceControlHost.ts";
+
+const layerTestDrivers = Layer.effect(
+  BuiltInDrivers.SourceControlDrivers,
+  Effect.all([
+    GitHubDriver.driver.make,
+    GitLabDriver.driver.make,
+    AzureDevOpsDriver.driver.make,
+    BitbucketDriver.driver.make,
+    ForgejoDriver.driver.make,
+    GitCafeDriver.driver.make,
+  ]).pipe(Effect.map(BuiltInDrivers.fromInstances)),
+);
 
 const TEST_EPOCH = DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
 
@@ -113,47 +132,52 @@ function makeRegistry(input: {
 
   return SourceControlProviderRegistry.make.pipe(
     Effect.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        layerRegistry,
-        layerProcess,
-        ServerSourceControlHost.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              layerProcess,
-              layerRegistry,
-              ServerSettings.ServerSettingsService.layerTest(),
-              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+      layerTestDrivers.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            NodeServices.layer,
+            layerRegistry,
+            layerProcess,
+            ServerSourceControlHost.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  layerProcess,
+                  layerRegistry,
+                  ServerSettings.ServerSettingsService.layerTest(),
+                  Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+                ),
+              ),
             ),
+            Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
+            Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({}),
+            Layer.mock(BitbucketApi.BitbucketApi)({}),
+            Layer.mock(BitbucketPullRequestApi.BitbucketPullRequestApi)({}),
+            input.settings
+              ? Layer.mock(ServerSettings.ServerSettingsService)(input.settings)
+              : ServerSettings.ServerSettingsService.layerTest(),
+            Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({}),
+            Layer.mock(GitHubApi.GitHubApi)({
+              // No GitHub credential unless a test supplies one, so custom hosts stay unclaimed.
+              credential: (host) =>
+                Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
+              ...input.githubApi,
+            }),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+            Layer.mock(GitLabCli.GitLabCli)(input.gitlab ?? {}),
+            Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({}),
+            Layer.mock(ForgejoCli.ForgejoCli)({
+              listLogins: () => Effect.succeed([]),
+              ...input.forgejo,
+            }),
+            Layer.mock(GitCafeApi.GitCafeApi)({}),
+            Layer.mock(GitCafeCredentials.GitCafeCredentials)({
+              cliEnv: () => Effect.succeed({}),
+            }),
+            ServerConfig.layerTest(process.cwd(), {
+              prefix: "t3-source-control-registry-test-",
+            }).pipe(Layer.provide(NodeServices.layer)),
           ),
         ),
-        Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({}),
-        Layer.mock(AzureDevOpsPullRequestCli.AzureDevOpsPullRequestCli)({}),
-        Layer.mock(BitbucketApi.BitbucketApi)({}),
-        Layer.mock(BitbucketPullRequestApi.BitbucketPullRequestApi)({}),
-        input.settings
-          ? Layer.mock(ServerSettings.ServerSettingsService)(input.settings)
-          : ServerSettings.ServerSettingsService.layerTest(),
-        Layer.mock(GitHubPullRequestApi.GitHubPullRequestApi)({}),
-        Layer.mock(GitHubApi.GitHubApi)({
-          // No GitHub credential unless a test supplies one, so custom hosts stay unclaimed.
-          credential: (host) => Effect.fail(new GitHubCredentials.GitHubNotSignedInError({ host })),
-          ...input.githubApi,
-        }),
-        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-        Layer.mock(GitLabCli.GitLabCli)(input.gitlab ?? {}),
-        Layer.mock(GitLabPullRequestCli.GitLabPullRequestCli)({}),
-        Layer.mock(ForgejoCli.ForgejoCli)({
-          listLogins: () => Effect.succeed([]),
-          ...input.forgejo,
-        }),
-        Layer.mock(GitCafeApi.GitCafeApi)({}),
-        Layer.mock(GitCafeCredentials.GitCafeCredentials)({
-          cliEnv: () => Effect.succeed({}),
-        }),
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3-source-control-registry-test-",
-        }).pipe(Layer.provide(NodeServices.layer)),
       ),
     ),
   );
@@ -402,7 +426,7 @@ it.effect(
           { title: "GitLab MR", body: "Nested project" },
         ],
       ] as const) {
-        const lookup = registry.resolveLink({ cwd: "/unrelated", url: new URL(url) });
+        const lookup = yield* registry.resolveLink({ cwd: "/unrelated", url: new URL(url) });
         assert.ok(lookup);
         assert.deepStrictEqual(yield* lookup, expected);
       }
@@ -418,7 +442,7 @@ it.effect(
         "https://user:secret@github.com/team/project/issues/1",
       ]) {
         assert.strictEqual(
-          registry.resolveLink({ cwd: "/unrelated", url: new URL(url) }),
+          yield* registry.resolveLink({ cwd: "/unrelated", url: new URL(url) }),
           undefined,
         );
       }

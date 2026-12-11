@@ -1835,4 +1835,34 @@ describe("attention jumps", () => {
       ),
     );
   });
+
+  it("reads context only once a binding the caller handles matches the key", () => {
+    let reads = 0;
+    const readContext = () => {
+      reads += 1;
+      return { composerFocus: true, editableFocus: true };
+    };
+    const options = { platform: "MacIntel", readContext };
+
+    assert.isNull(
+      resolveShortcutCommand(event({ key: "a" }), DEFAULT_RESOLVED_KEYBINDINGS, options),
+    );
+    assert.isFalse(
+      isDiffToggleShortcut(
+        event({ key: "k", metaKey: true }),
+        DEFAULT_RESOLVED_KEYBINDINGS,
+        options,
+      ),
+    );
+    assert.strictEqual(reads, 0);
+
+    assert.isTrue(
+      isDiffToggleShortcut(
+        event({ key: "d", metaKey: true }),
+        DEFAULT_RESOLVED_KEYBINDINGS,
+        options,
+      ),
+    );
+    assert.isAbove(reads, 0);
+  });
 });

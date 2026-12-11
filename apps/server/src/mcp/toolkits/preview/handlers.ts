@@ -15,7 +15,6 @@ import {
   PreviewAutomationInvalidSelectorError,
   type PreviewAutomationActInput,
   OrchestratorMcpFailure,
-  type ToolActivityIcon,
   type ThreadId,
   type PreviewAutomationOperation,
   type PreviewAutomationWaitForInput,
@@ -131,14 +130,45 @@ const resolvePreviewAccess = (
     return yield* callerThreadAccessById(threads, scope.thread?.threadId);
   });
 
+const normalizeStatusPageUrl = (url: string | null | undefined): string | undefined =>
+  url && /^https?:\/\//i.test(url) && url.length <= 4096 ? url : undefined;
+
+const readPageUrl = Effect.fn("PreviewToolkit.readPageUrl")(function* (
+  scope: McpInvocationContext.McpThreadInvocationScope,
+  restrictedCaller: boolean,
+  tabId?: PreviewTabId,
+) {
+  const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+  const rawPage = yield* broker
+    .invoke<PreviewAutomationStatus>({
+      scope,
+      operation: "status",
+      input: {},
+      timeoutMs: 500,
+      updateCurrentTab: false,
+      ...(restrictedCaller ? { restrictedCaller: true } : {}),
+      ...(tabId === undefined ? {} : { tabId }),
+    })
+    .pipe(Effect.orElseSucceed(() => null));
+  const page =
+    restrictedCaller && isPreviewStatusResult(rawPage)
+      ? sanitizeRestrictedStatus(rawPage)
+      : rawPage;
+  return normalizeStatusPageUrl(page?.url);
+});
+
 const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   operation: PreviewAutomationOperation,
   input: unknown,
   timeoutMs?: number,
   tabId?: PreviewTabId,
-  options?: { readonly caller?: Caller; readonly access?: CallerThreadAccess },
+  options?: {
+    readonly caller?: Caller;
+    readonly access?: CallerThreadAccess;
+    readonly skipStatusUrl?: boolean;
+  },
 ): Effect.fn.Return<
-  { result: A; toolIcon?: ToolActivityIcon },
+  { result: A; url?: string },
   import("@t3tools/contracts").PreviewAutomationError | OrchestratorMcpFailure,
   | McpInvocationContext.McpInvocationContext
   | ThreadManagementService.ThreadManagementService
@@ -185,27 +215,21 @@ const invoke = Effect.fn("PreviewToolkit.invoke")(function* <A>(
   if (operation === "snapshot" && typeof result === "object" && result !== null) {
     return { result: { ...result, ...(targetTabId === undefined ? {} : { tabId: targetTabId }) } };
   }
-  if (["status", "open", "navigate"].includes(operation)) return { result };
+  // status, open, navigate, and dialog already return PreviewAutomationStatus (including url).
+  if (
+    options?.skipStatusUrl === true ||
+    ["status", "open", "navigate", "dialog"].includes(operation)
+  ) {
+    return { result };
+  }
   const statusTabId =
     (operation !== "evaluate" && typeof result === "object" && result !== null
       ? (result as { tabId?: PreviewTabId }).tabId
       : undefined) ?? targetTabId;
-  const page = yield* broker
-    .invoke<PreviewAutomationStatus>({
-      scope,
-      operation: "status",
-      input: {},
-      timeoutMs: 500,
-      updateCurrentTab: false,
-      ...(restrictedCaller ? { restrictedCaller: true } : {}),
-      ...(statusTabId === undefined ? {} : { tabId: statusTabId }),
-    })
-    .pipe(Effect.orElseSucceed(() => null));
+  const url = yield* readPageUrl(scope, restrictedCaller, statusTabId);
   return {
     result,
-    ...(page?.url && /^https?:\/\//i.test(page.url) && page.url.length <= 4096
-      ? { toolIcon: { _tag: "website" as const, pageUrl: page.url } }
-      : {}),
+    ...(url === undefined ? {} : { url }),
   };
 });
 
@@ -216,13 +240,17 @@ const invokeTargeted = <A extends object>(
     readonly [key: string]: unknown;
   },
   timeoutMs?: number,
-  options?: { readonly caller?: Caller; readonly access?: CallerThreadAccess },
+  options?: {
+    readonly caller?: Caller;
+    readonly access?: CallerThreadAccess;
+    readonly skipStatusUrl?: boolean;
+  },
 ) => {
   const { tabId, ...operationInput } = input;
   return invoke<A>(operation, operationInput, timeoutMs, tabId, options).pipe(
-    Effect.map(({ result, toolIcon }) => ({
+    Effect.map(({ result, url }) => ({
       ...result,
-      ...(toolIcon ? { toolIcon } : {}),
+      ...(url === undefined ? {} : { url }),
     })),
   );
 };
@@ -245,7 +273,10 @@ const decodeActInput = Record.map(PreviewAutomationActInputs, (schema) =>
 
 const runPreviewAct = (
   { action, ...input }: PreviewAutomationActInput,
-  options?: { readonly caller?: Caller; readonly access?: CallerThreadAccess },
+  options?: {
+    readonly caller?: Caller;
+    readonly access?: CallerThreadAccess;
+  },
 ) =>
   Effect.gen(function* () {
     if (action === "upload") {
@@ -260,12 +291,14 @@ const runPreviewAct = (
         (cause) => new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message }),
       ),
     );
-    return yield* invokeTargeted<object>(
+    const { tabId, ...operationInput } = decoded;
+    return yield* invoke<object>(
       action,
-      decoded,
+      operationInput,
       "timeoutMs" in decoded ? decoded.timeoutMs : undefined,
-      options,
-    );
+      tabId,
+      { ...options, skipStatusUrl: true },
+    ).pipe(Effect.map(({ result }) => ({ ...result })));
   });
 
 const UploadedRecordingArtifact = Schema.Struct({
@@ -389,9 +422,9 @@ const handlers = {
   preview_act: McpToolAccess.actsAsCaller((input, caller) => runPreviewAct(input, { caller })),
   preview_evaluate: McpToolAccess.actsAsCaller(({ tabId, ...input }, caller) =>
     invoke<unknown>("evaluate", input, undefined, tabId, { caller }).pipe(
-      Effect.map(({ result, toolIcon }) => ({
+      Effect.map(({ result, url }) => ({
         value: result ?? null,
-        ...(toolIcon ? { toolIcon } : {}),
+        ...(url === undefined ? {} : { url }),
       })),
     ),
   ),
@@ -413,7 +446,7 @@ const handlers = {
         { caller },
       );
       const artifact = yield* claimPreviewRecording(scope.thread.threadId, response.result);
-      return { ...artifact, ...(response.toolIcon ? { toolIcon: response.toolIcon } : {}) };
+      return { ...artifact, ...(response.url === undefined ? {} : { url: response.url }) };
     }),
   ),
 } satisfies McpToolAccess.Handlers<typeof PreviewToolkit.tools>;
@@ -465,6 +498,8 @@ const previewActWithPageChange = (
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.requireThreadMcpCapability("preview");
       const access = yield* resolvePreviewAccess(scope, caller);
+      // Skip the redundant status IPC on the action itself: the post-action snapshot below
+      // already returns the page URL (and falls back to status only if snapshot fails).
       const result = yield* runPreviewAct(payload, { caller, access }).pipe(
         Effect.catchTags({
           PreviewAutomationInvalidSelectorError: (error) =>
@@ -480,10 +515,24 @@ const previewActWithPageChange = (
         { access },
       ).pipe(
         Effect.flatMap(({ result: snapshot }) =>
-          observations.observeActionChange(invocation.requestNamespace, snapshot),
+          observations.observeActionChange(invocation.requestNamespace, snapshot).pipe(
+            Effect.map((observed) => {
+              if (observed !== undefined) return observed;
+              return typeof snapshot?.url === "string" &&
+                snapshot.url.length > 0 &&
+                snapshot.url.length <= 4096
+                ? { url: snapshot.url }
+                : undefined;
+            }),
+          ),
         ),
-        // The action already succeeded; a page that can't be read leaves it unreported.
-        Effect.orElseSucceed(() => undefined),
+        // The action already succeeded; if the post-action snapshot fails or times out,
+        // fall back to a lightweight status read so a navigation URL is still not lost.
+        Effect.catch(() =>
+          readPageUrl(scope, access.restricted, payload.tabId).pipe(
+            Effect.map((url) => (url === undefined ? undefined : { url })),
+          ),
+        ),
       );
       return page === undefined ? result : { ...result, page };
     }),

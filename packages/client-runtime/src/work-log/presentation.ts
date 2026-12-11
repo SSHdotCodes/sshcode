@@ -595,6 +595,8 @@ export function toolGroupAction(entry: WorkLogPresentationEntry): ToolGroupActio
   if (presentation?.icon === "computer") return "computer";
   if (presentation?.icon === "x-logo") return "x";
   if (presentation?.icon === "device") return "device";
+  const item = entry.structuredPayload;
+  if (item?.type === "dynamic_tool" && item.toolSurface !== undefined) return item.toolSurface;
   if (entry.requestKind === "file-read" || entry.viewedImagePath !== undefined) return "read";
   // Approvals and questions describe requested work, not work that ran.
   if (entry.itemType === "approval_request" || entry.itemType === "user_input_request") {
@@ -826,7 +828,7 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
   }
 }
 
-/** Summarizes at most two action categories; every omitted call still counts in the remainder. */
+/** Uses the overflow clause for a third native action when all three have their own labels. */
 export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEntry>): {
   summary: string;
   hasFailure: boolean;
@@ -867,6 +869,7 @@ export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEnt
     index,
     count: group.entries.length,
     priority: summaryActionPriority(action),
+    native: group.t3Action === null,
     ...(group.t3Action
       ? summarizeT3ToolCalls(group.t3Action, group.entries.map(t3ToolSummaryCall))
       : {
@@ -877,9 +880,13 @@ export function summarizeToolGroup(entries: ReadonlyArray<WorkLogPresentationEnt
           failedCount: group.entries.filter(workEntryDisplayIndicatesToolFailure).length,
         }),
   }));
+  const allThreeNamed =
+    summaries.length === 3 &&
+    sources.size === 0 &&
+    summaries.every((group) => group.native && group.priority < 2);
   const selected = [...summaries]
     .sort((a, b) => a.priority - b.priority || a.index - b.index)
-    .slice(0, 2)
+    .slice(0, allThreeNamed ? 3 : 2)
     .sort((a, b) => a.index - b.index);
   const labels = selected.map(({ label }) => label);
   if (sources.size > 0) {

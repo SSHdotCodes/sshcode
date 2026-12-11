@@ -194,6 +194,36 @@ describe("Pi MCP tool exposure", () => {
     },
   );
 
+  it("registers chat servers beside the built-in tools and skips reserved names", async () => {
+    const local = { command: "fixture-mcp", args: ["daily"] };
+    const remote = { url: "https://fixture.invalid/mcp" };
+    const folder = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "fixture-mcp-"));
+    const path = NodePath.join(folder, "servers.json");
+    const bridge = await (async () => {
+      try {
+        await NodeFSP.writeFile(
+          path,
+          JSON.stringify({ local, remote, "t3-code": remote, "t3-code-direct": local }),
+          { mode: 0o600 },
+        );
+        const loaded = await loadMcpBridge({
+          modern: true,
+          env: { SSHC_APP_SESSION_MCP_FILE: path },
+        });
+        await expect(NodeFSP.stat(path)).rejects.toMatchObject({ code: "ENOENT" });
+        return loaded;
+      } finally {
+        await NodeFSP.rm(folder, { recursive: true, force: true });
+      }
+    })();
+    assert.deepEqual(bridge.servers, [
+      { name: "local", config: local },
+      { name: "remote", config: remote },
+    ]);
+    await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+    assert.isTrue(bridge.tools.some((tool) => tool.name.startsWith("mcp__t3-code__")));
+  });
+
   it("lists every tool's purpose before Pi loads any T3 schemas", async () => {
     const bridge = await loadMcpBridge({ modern: true, toolSearchAvailable: true });
     await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);

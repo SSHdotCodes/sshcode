@@ -360,6 +360,8 @@ const config: ExpoConfig = {
     ],
     "expo-secure-store",
     "expo-sqlite",
+    // Must be listed BEFORE expo-sharing and expo-widgets (see the plugin).
+    "./plugins/withUniqueGroupFileRefs.cjs",
     ...(isIosPersonalTeamBuild
       ? [sharingPlugin]
       : ["./plugins/withShareExtensionDisplayName.cjs", sharingPlugin]),

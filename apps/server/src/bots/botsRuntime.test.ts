@@ -88,13 +88,13 @@ describe("bot tool visibility", () => {
       active: true,
       threads: new Map([[BOT, { permissions: DEFAULT_BOT_PERMISSIONS }]]),
     });
-    const instances = { claudeAgent_2: { driver: "claudeAgent" }, codex: { driver: "codex" } };
+    const instances = { claudeAgent_work: { driver: "claudeAgent" }, codex: { driver: "codex" } };
     const on = (threadId: string, providerInstanceId: string) =>
       callerIsClaudeBot(instances, { thread: { threadId, providerInstanceId } } as never);
-    expect(on(BOT, "claudeAgent_2")).toBe(true);
+    expect(on(BOT, "claudeAgent_work")).toBe(true);
     expect(on(BOT, "claudeAgent")).toBe(true);
     expect(on(BOT, "codex")).toBe(false);
-    expect(on("chat", "claudeAgent_2")).toBe(false);
+    expect(on("chat", "claudeAgent_work")).toBe(false);
     expect(withBotAlwaysLoad({ name: "watch_chats", _meta: { other: 1 } })).toEqual({
       name: "watch_chats",
       _meta: { other: 1, "anthropic/alwaysLoad": true },

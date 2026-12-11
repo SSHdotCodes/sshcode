@@ -66,6 +66,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   COMPOSER_DRAFT_STORAGE_KEY,
+  applySyncedNewDraft,
   clearComposerDraftsEnvironment,
   composerDraftHasUserContent,
   beginBackgroundDraftSubmissionByRef,
@@ -1327,6 +1328,29 @@ describe("composerDraftStore project draft thread mapping", () => {
     } finally {
       URL.revokeObjectURL = originalRevokeObjectUrl;
     }
+  });
+
+  it("imports a Duo draft without replacing the selected Mac draft or its workspace", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, localDraftId, { threadId, branch: "private" });
+    store.setPrompt(localDraftId, "Mac");
+    const target = { draftId, projectId, createdAt: "2026-12-11T21:00:00.000Z" };
+    applySyncedNewDraft(TEST_ENVIRONMENT_ID, target, "Duo");
+    expect(store.getDraftThreadByProjectRef(projectRef)).toMatchObject({
+      threadId,
+      branch: "private",
+    });
+    expect(store.getDraftThread(draftId)).toMatchObject({
+      projectId,
+      createdAt: target.createdAt,
+      branch: null,
+    });
+    expect(draftByKey(draftId)?.prompt).toBe("Duo");
+    applySyncedNewDraft(OTHER_TEST_ENVIRONMENT_ID, target, "different computer");
+    expect(draftByKey(draftId)?.prompt).toBe("Duo");
+    applySyncedNewDraft(TEST_ENVIRONMENT_ID, target, "");
+    expect(draftByKey(draftId)).toBeUndefined();
+    expect(draftByKey(localDraftId)?.prompt).toBe("Mac");
   });
 
   it("stores and reads project draft thread ids via actions", () => {

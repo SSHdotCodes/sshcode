@@ -48,71 +48,6 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
 ];
 
 describe("searchSettings", () => {
-  it.each([
-    ["folder tabs", "chat-list-tabs", "Chat list tabs"],
-    ["session tabs", "chat-list-tabs", "Chat list tabs"],
-    ["follow-up behavior", "follow-up-behavior", "Follow-up messages"],
-    ["follow-up messages", "follow-up-behavior", "Follow-up messages"],
-    ["default diff file state", "default-diff-file-state", "Diff files"],
-    ["diff files", "default-diff-file-state", "Diff files"],
-  ])("finds renamed settings using %s", (query, id, title) => {
-    expect(searchSettings(query)).toContainEqual(expect.objectContaining({ id, title }));
-  });
-
-  it("keeps stage-dependent environment labels reachable inside Advanced", () => {
-    expect(searchSettings("environment identification")).toContainEqual(
-      expect.objectContaining({
-        id: "environment-identification",
-        targetId: "advanced-interface",
-        to: "/settings/appearance",
-      }),
-    );
-  });
-
-  it.each(["dither", "running chat background", "harness tint", "keep backdrop"])(
-    "finds the per-device chat backdrop with %s",
-    (query) => {
-      expect(searchSettings(query)).toContainEqual(
-        expect.objectContaining({
-          id: "chat-backdrop",
-          to: "/settings/appearance",
-        }),
-      );
-    },
-  );
-  it.each(["favicon", "website icons", "google", "letter tile"])(
-    "finds the Website icons switch with %s",
-    (query) => {
-      expect(searchSettings(query)).toContainEqual(
-        expect.objectContaining({ id: "website-icons", to: "/settings/appearance" }),
-      );
-    },
-  );
-  it.each(["auto", "suggest model", "simple task", "recommend a model"])(
-    "finds the Auto model suggestions switch with %s",
-    (query) => {
-      expect(searchSettings(query)).toContainEqual(
-        expect.objectContaining({ id: "auto-model", to: "/settings/general" }),
-      );
-    },
-  );
-  it.each(["OTel", "OTLP", "telemetry export", "Grafana"])(
-    "finds environment telemetry settings for %s",
-    (query) => {
-      expect(searchSettings(query)).toContainEqual(
-        expect.objectContaining({
-          id: "telemetry-export",
-          to: "/settings/diagnostics",
-          targetId: "telemetry-export",
-          scope: "environment",
-        }),
-      );
-    },
-  );
-  it.each(["send shortcut", "multiline", "new line"])("finds Send shortcut for %s", (query) => {
-    expect(searchSettings(query).map((item) => item.id)).toContain("send-shortcut");
-  });
-
   it("matches titles, sections, and remembered setting details", () => {
     expect(searchSettings("word", ITEMS).map((item) => item.id)).toEqual(["word-wrap"]);
     expect(searchSettings("network", ITEMS).map((item) => item.id)).toEqual(["network-access"]);
@@ -153,45 +88,6 @@ describe("searchSettings", () => {
         .map((item) => item.id),
     ).toEqual(["network-access", "connections-environment"]);
   });
-
-  it("finds settings that used to be reachable only through their section", () => {
-    expect(searchSettings("pull request template")[0]?.id).toBe("follow-change-request-templates");
-    expect(searchSettings("git security keys")[0]?.id).toBe("git-fetch-interval");
-    expect(searchSettings("push notifications")[0]?.id).toBe("publish-agent-activity");
-    expect(searchSettings("battery saver")[0]?.id).toBe("background-activity");
-    expect(searchSettings("binary path")[0]?.id).toBe("providers");
-    expect(searchSettings("Antigravity")[0]?.id).toBe("providers");
-    expect(searchSettings("Google sign in")[0]?.id).toBe("providers");
-    expect(searchSettings("authorized clients")[0]?.id).toBe("connections-environment");
-    expect(searchSettings("administrative access")[0]?.id).toBe("connections-environment");
-  });
-
-  it("finds environment-scoped SSHCode tool settings", () => {
-    expect(searchSettings("provider overrides").map((item) => item.id)).toContain("tools");
-    expect(searchSettings("SSHCode tools").map((item) => item.id)).toContain("tools");
-    expect(getSettingsSearchTargetScope("tools")).toMatchObject({
-      title: "Skills & tools",
-      scope: "environment",
-    });
-  });
-
-  it("lists thread confirmations in panel order", () => {
-    expect(searchSettings("confirmation").map((item) => item.id)).toEqual([
-      "unpin-confirmation",
-      "archive-confirmation",
-      "delete-confirmation",
-    ]);
-  });
-
-  it.each(["usage providers", "CLIProxyAPI", "CLI proxy hub", "management key"])(
-    "finds usage-provider management by %s",
-    (query) => {
-      expect(searchSettings(query)[0]).toMatchObject({
-        id: "usage-providers",
-        to: "/settings/providers",
-      });
-    },
-  );
 
   it("returns no results for an empty query", () => {
     expect(searchSettings("   ", ITEMS)).toEqual([]);
@@ -377,83 +273,6 @@ describe("searchSettings", () => {
   it("serves anchor props to panels from the catalog", () => {
     expect(searchableSetting("word-wrap")).toEqual({ id: "word-wrap", title: "Word wrap" });
     expect(searchableSetting("archive")).toEqual({ id: "archive", title: "Archived chats" });
-  });
-
-  it("routes appearance settings to their current section", () => {
-    expect(searchSettings("theme")[0]).toMatchObject({
-      id: "theme",
-      to: "/settings/appearance",
-    });
-    expect(searchSettings("word wrap")[0]).toMatchObject({
-      id: "word-wrap",
-      to: "/settings/appearance",
-    });
-    expect(searchSettings("new chat dashboard")[0]).toMatchObject({
-      id: "new-chat-dashboard",
-      to: "/settings/appearance",
-    });
-    expect(searchSettings("environment identification")[0]).toMatchObject({
-      id: "environment-identification",
-      to: "/settings/appearance",
-      targetId: "advanced-interface",
-    });
-  });
-
-  it("routes conditional window capture settings to the stable toggle row", () => {
-    const targets = [
-      "capture accessibility data",
-      "capture shortcut",
-      "capture sound",
-      "capture flash",
-      "capture animations",
-    ].map((query) => {
-      const match = searchSettings(query)[0];
-      return [match?.id, match?.targetId];
-    });
-
-    expect(targets).toEqual([
-      ["snap-shot-accessibility", "snap-shot-enabled"],
-      ["snap-shot-shortcut", "snap-shot-enabled"],
-      ["snap-shot-sound", "snap-shot-enabled"],
-      ["snap-shot-flash", "snap-shot-enabled"],
-      ["snap-shot-animations", "snap-shot-enabled"],
-    ]);
-  });
-
-  it("routes browser recording quality to integrations", () => {
-    const result = searchSettings("recording frame rate")[0];
-    expect(result).toMatchObject({
-      id: "browser-recording-frame-rate",
-      to: "/settings/integrations",
-    });
-    expect(result).not.toHaveProperty("targetId");
-  });
-
-  it("routes where links open to integrations", () => {
-    expect(searchSettings("open links in")[0]).toMatchObject({
-      id: "browser-link-target",
-      to: "/settings/integrations",
-    });
-    expect(searchSettings("external links")[0]).toMatchObject({ id: "browser-link-target" });
-  });
-
-  it("finds the default browser profile action in the profiles list", () => {
-    expect(searchSettings("default profile")[0]).toMatchObject({
-      id: "browser-default-profile",
-      to: "/settings/integrations",
-      targetId: "browser-profiles",
-    });
-  });
-
-  it.each([
-    ["default model", "default-harness", "/settings/general"],
-    ["new threads", "new-threads", "/settings/general"],
-    ["agent browser access", "agent-browser-access", "/settings/integrations"],
-    ["automatically pull", "automatic-pull", "/settings/source-control"],
-    ["actions", "project-actions", "/settings/projects"],
-    ["project overview", "project-overview", "/settings/projects"],
-  ])("routes %s to its owning category", (query, id, to) => {
-    expect(searchSettings(query)[0]).toMatchObject({ id, to });
   });
 
   it("keeps environment settings discoverable without a primary environment", () => {

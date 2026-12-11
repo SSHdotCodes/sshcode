@@ -67,6 +67,11 @@ export function ConnectionDoctor({ environmentId }: { readonly environmentId: En
                 : encryption}
             </Text>
           )}
+          {presented.identityWarning === undefined ? null : (
+            <Text selectable className="text-sm text-danger-foreground">
+              {presented.identityWarning}
+            </Text>
+          )}
         </View>
         {presented.plaintextOffer ? (
           <SettingsActionRow

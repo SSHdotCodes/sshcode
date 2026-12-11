@@ -475,90 +475,103 @@ describe("platform startup isolation", { concurrent: false }, () => {
       Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
     );
   });
-  it.effect("keeps polling the primary while a desktop secondary accepts but never answers", () => {
-    let primaryPort = 42123;
-    const bootstrapReads = vi.fn(() => [
-      {
-        id: PRIMARY_LOCAL_ENVIRONMENT_ID,
-        label: "This Mac",
-        httpBaseUrl: `http://127.0.0.1:${primaryPort}/`,
-        wsBaseUrl: `ws://127.0.0.1:${primaryPort}/`,
-      },
-      {
-        id: "wsl:test",
-        label: "Stalled secondary",
-        httpBaseUrl: "http://127.0.0.1:42124/",
-        wsBaseUrl: "ws://127.0.0.1:42124/",
-        bootstrapToken: "fake-bootstrap",
-      },
-    ]);
-    vi.stubGlobal("window", {
-      location: { href: "http://127.0.0.1:42123/", origin: "http://127.0.0.1:42123" },
-      desktopBridge: {
-        getLocalEnvironmentBootstraps: bootstrapReads,
-        getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
-      },
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string | URL | Request, init?: RequestInit) => {
-        const address = new URL(String(url));
-        if (address.port === "42124")
-          return new Promise<Response>((_resolve, reject) => {
-            init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-              once: true,
+  it.effect(
+    "updates the primary immediately on main-process push while a desktop secondary stalls",
+    () => {
+      let primaryPort = 42123;
+      let notifyBootstrapsChanged: (() => void) | undefined;
+      const bootstrapReads = vi.fn(() => [
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: "This Mac",
+          httpBaseUrl: `http://127.0.0.1:${primaryPort}/`,
+          wsBaseUrl: `ws://127.0.0.1:${primaryPort}/`,
+        },
+        {
+          id: "wsl:test",
+          label: "Stalled secondary",
+          httpBaseUrl: "http://127.0.0.1:42124/",
+          wsBaseUrl: "ws://127.0.0.1:42124/",
+          bootstrapToken: "fake-bootstrap",
+        },
+      ]);
+      vi.stubGlobal("window", {
+        location: { href: "http://127.0.0.1:42123/", origin: "http://127.0.0.1:42123" },
+        desktopBridge: {
+          getLocalEnvironmentBootstraps: bootstrapReads,
+          onLocalEnvironmentBootstrapsChanged: (listener: () => void) => {
+            notifyBootstrapsChanged = listener;
+            return () => {
+              notifyBootstrapsChanged = undefined;
+            };
+          },
+          getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
+        },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string | URL | Request, init?: RequestInit) => {
+          const address = new URL(String(url));
+          if (address.port === "42124")
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+                once: true,
+              });
             });
-          });
-        return Promise.resolve(
-          Response.json({
-            environmentId: `local-${address.port}`,
-            label: "This Mac",
-            platform: { os: "darwin", arch: "arm64" },
-            serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
-          }),
-        );
-      }),
-    );
-    return Effect.gen(function* () {
-      const source = yield* PlatformConnectionSource.PlatformConnectionSource;
-      const snapshots: string[][] = [];
-      const firstPrimary = yield* Deferred.make<void>();
-      const changedPrimary = yield* Deferred.make<void>();
-      yield* source.registrations.pipe(
-        Stream.runForEach((entries) =>
-          Effect.gen(function* () {
-            const ids = entries.map((entry) => String(entry.target.environmentId));
-            snapshots.push(ids);
-            if (ids.includes("local-42123")) yield* Deferred.succeed(firstPrimary, undefined);
-            if (ids.includes("local-42125")) yield* Deferred.succeed(changedPrimary, undefined);
-          }),
-        ),
-        Effect.forkChild,
+          return Promise.resolve(
+            Response.json({
+              environmentId: `local-${address.port}`,
+              label: "This Mac",
+              platform: { os: "darwin", arch: "arm64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            }),
+          );
+        }),
       );
-      yield* Deferred.await(firstPrimary);
-      expect(snapshots.some((ids) => ids.includes("local-42123"))).toBe(true);
-      primaryPort = 42125;
-      yield* Effect.yieldNow;
-      yield* TestClock.adjust("3 seconds");
-      yield* Deferred.await(changedPrimary);
-      expect(snapshots.some((ids) => ids.includes("local-42125"))).toBe(true);
-      expect(bootstrapReads.mock.calls.length).toBeGreaterThanOrEqual(3);
-    }).pipe(
-      Effect.provide(layerPlatformConnectionSource),
-      Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
-    );
-  });
+      return Effect.gen(function* () {
+        const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+        const snapshots: string[][] = [];
+        const firstPrimary = yield* Deferred.make<void>();
+        const changedPrimary = yield* Deferred.make<void>();
+        yield* source.registrations.pipe(
+          Stream.runForEach((entries) =>
+            Effect.gen(function* () {
+              const ids = entries.map((entry) => String(entry.target.environmentId));
+              snapshots.push(ids);
+              if (ids.includes("local-42123")) yield* Deferred.succeed(firstPrimary, undefined);
+              if (ids.includes("local-42125")) yield* Deferred.succeed(changedPrimary, undefined);
+            }),
+          ),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(firstPrimary);
+        expect(snapshots.some((ids) => ids.includes("local-42123"))).toBe(true);
+        expect(notifyBootstrapsChanged).toBeDefined();
+        primaryPort = 42125;
+        notifyBootstrapsChanged?.();
+        yield* Deferred.await(changedPrimary);
+        expect(snapshots.some((ids) => ids.includes("local-42125"))).toBe(true);
+      }).pipe(
+        Effect.provide(layerPlatformConnectionSource),
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      );
+    },
+  );
 
   it.effect(
-    "retries primary discovery after the local server initially refuses connections",
+    "retries primary discovery after the local server initially refuses connections, and emits nothing until it answers",
     () => {
       vi.stubGlobal("window", {
         location: { href: "http://127.0.0.1:42123/", origin: "http://127.0.0.1:42123" },
       });
+      const refused = Deferred.makeUnsafe<void>();
       const fetchMock = vi
         .fn()
-        .mockRejectedValueOnce(new TypeError("connection refused"))
+        .mockImplementationOnce(async () => {
+          Deferred.doneUnsafe(refused, Effect.void);
+          throw new TypeError("connection refused");
+        })
         .mockImplementation(async () =>
           Response.json({
             environmentId: "local-recovered",
@@ -571,26 +584,18 @@ describe("platform startup isolation", { concurrent: false }, () => {
       vi.stubGlobal("fetch", fetchMock);
       return Effect.gen(function* () {
         const source = yield* PlatformConnectionSource.PlatformConnectionSource;
-        const refused = yield* Deferred.make<void>();
-        const pending = yield* source.registrations.pipe(
-          Stream.tap((entries) =>
-            entries.length === 0 && fetchMock.mock.calls.length > 0
-              ? Deferred.succeed(refused, undefined)
-              : Effect.void,
-          ),
-          Stream.filter((entries) =>
-            entries.some((entry) => entry.target.environmentId === "local-recovered"),
-          ),
-          Stream.runHead,
-          Effect.forkChild,
-        );
+        // The first emission settles the registry (rule K): an empty one would say this device
+        // saves nothing while its local computer is still starting.
+        const pending = yield* source.registrations.pipe(Stream.runHead, Effect.forkChild);
         yield* Deferred.await(refused);
-        yield* Effect.yieldNow;
         // Fast initial discovery retry recovers in 100ms instead of waiting a full 3s poll tick.
-        yield* TestClock.adjust("100 millis");
-        expect(Option.getOrThrow(yield* Fiber.join(pending))[0]?.target.environmentId).toBe(
-          "local-recovered",
-        );
+        for (let step = 0; step < 20 && pending.pollUnsafe() === undefined; step += 1) {
+          yield* TestClock.adjust("100 millis");
+          yield* Effect.yieldNow;
+        }
+        expect(
+          Option.getOrThrow(yield* Fiber.join(pending)).map((entry) => entry.target.environmentId),
+        ).toEqual(["local-recovered"]);
         expect(fetchMock).toHaveBeenCalledTimes(2);
       }).pipe(
         Effect.provide(layerPlatformConnectionSource),
@@ -647,6 +652,281 @@ describe("platform startup isolation", { concurrent: false }, () => {
       Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
     );
   });
+
+  it.effect(
+    "uses a 60s fallback instead of 3s sendSync polling and does not re-emit unchanged registrations",
+    () => {
+      const bootstrapReads = vi.fn(() => [
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: "This Mac",
+          httpBaseUrl: "http://127.0.0.1:42123/",
+          wsBaseUrl: "ws://127.0.0.1:42123/",
+        },
+      ]);
+      vi.stubGlobal("window", {
+        location: { href: "http://127.0.0.1:42123/", origin: "http://127.0.0.1:42123" },
+        desktopBridge: {
+          getClientPlatform: () => "darwin",
+          getLocalEnvironmentBootstraps: bootstrapReads,
+          onLocalEnvironmentBootstrapsChanged: () => () => undefined,
+          getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
+        },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          Response.json({
+            environmentId: "local-mac",
+            label: "This Mac",
+            platform: { os: "darwin", arch: "arm64" },
+            serverVersion: "0.0.0-test",
+            capabilities: { repositoryIdentity: true },
+          }),
+        ),
+      );
+      return Effect.gen(function* () {
+        const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+        const emissions: Array<ReadonlyArray<string>> = [];
+        const discovered = yield* Deferred.make<void>();
+        yield* source.registrations.pipe(
+          Stream.runForEach((entries) => {
+            const ids = entries.map((entry) => String(entry.target.environmentId));
+            emissions.push(ids);
+            return ids.includes("local-mac")
+              ? Deferred.succeed(discovered, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(discovered);
+        const countAfterDiscovery = emissions.length;
+        expect(bootstrapReads).toHaveBeenCalledTimes(1);
+        // Advancing 59s with unchanged topology triggers zero extra sync IPC polls.
+        yield* TestClock.adjust("59 seconds");
+        expect(bootstrapReads).toHaveBeenCalledTimes(1);
+        // At 60s, the single slow fallback check runs, without re-emitting unchanged registrations.
+        yield* TestClock.adjust("1 seconds");
+        expect(bootstrapReads).toHaveBeenCalledTimes(2);
+        expect(emissions.length).toBe(countAfterDiscovery);
+      }).pipe(
+        Effect.provide(layerPlatformConnectionSource),
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps a 3-second retry while a secondary backend fails transiently and drops back to 60s once resolved",
+    () => {
+      const bootstraps = [
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: "Windows",
+          httpBaseUrl: "http://127.0.0.1:3773/",
+          wsBaseUrl: "ws://127.0.0.1:3773/",
+          bootstrapToken: "primary-token",
+        },
+        {
+          id: "wsl:ubuntu",
+          label: "Ubuntu (WSL)",
+          httpBaseUrl: "http://127.0.0.1:4773/",
+          wsBaseUrl: "ws://127.0.0.1:4773/",
+          bootstrapToken: "secondary-token",
+        },
+      ];
+      const bootstrapReads = vi.fn(() => bootstraps);
+      vi.stubGlobal("window", {
+        location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
+        desktopBridge: {
+          getClientPlatform: () => "win32",
+          getLocalEnvironmentBootstraps: bootstrapReads,
+          onLocalEnvironmentBootstrapsChanged: () => () => undefined,
+          getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
+        },
+      });
+      let wslDescriptorAttempts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.startsWith("http://127.0.0.1:3773/")) {
+            return Response.json({
+              environmentId: "local-win",
+              label: "Windows",
+              platform: { os: "windows", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            });
+          }
+          if (url.includes("/.well-known/t3/environment")) {
+            wslDescriptorAttempts += 1;
+            if (wslDescriptorAttempts === 1) {
+              throw new TypeError("transient connection refused");
+            }
+            return Response.json({
+              environmentId: "wsl-ubuntu-env",
+              label: "Ubuntu (WSL)",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            });
+          }
+          return Response.json({
+            access_token: "wsl-bearer",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            expires_in: 3600,
+            scope: AuthStandardClientScopes.join(" "),
+          });
+        }),
+      );
+      return Effect.gen(function* () {
+        const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+        const initialPassesDone = yield* Deferred.make<void>();
+        const wslReady = yield* Deferred.make<void>();
+        yield* source.registrations.pipe(
+          Stream.runForEach((entries) => {
+            const ids = new Set(entries.map((entry) => String(entry.target.environmentId)));
+            // Nothing is emitted before the primary pass; the secondary pass has failed once
+            // by the time the primary's emission arrives, or emits right after it.
+            if (ids.has("local-win") && wslDescriptorAttempts >= 1) {
+              Deferred.doneUnsafe(initialPassesDone, Effect.void);
+            }
+            return ids.has("wsl-ubuntu-env")
+              ? Deferred.succeed(wslReady, undefined).pipe(Effect.asVoid)
+              : Effect.void;
+          }),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(initialPassesDone);
+        expect(wslDescriptorAttempts).toBe(1);
+        yield* Effect.yieldNow;
+        // After the first transient failure, advancing 3s (not 60s) retries and discovers WSL.
+        yield* TestClock.adjust("3 seconds");
+        yield* Deferred.await(wslReady);
+        expect(wslDescriptorAttempts).toBe(2);
+        // Once all backends are resolved, advancing 55s triggers zero extra sync bootstrap polls.
+        const readsAfterResolved = bootstrapReads.mock.calls.length;
+        yield* TestClock.adjust("55 seconds");
+        expect(bootstrapReads.mock.calls.length).toBe(readsAfterResolved);
+      }).pipe(
+        Effect.provide(layerPlatformConnectionSource),
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      );
+    },
+  );
+
+  it.effect(
+    "a renewal that fails keeps the 3-second cadence instead of reading ten times a second",
+    () => {
+      // Bug covered: a registration kept after a failed renewal still carried its elapsed
+      // refresh deadline, which won over the retry interval and re-ran the pass every 100 ms.
+      const bootstraps = [
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: "Windows",
+          httpBaseUrl: "http://127.0.0.1:3773/",
+          wsBaseUrl: "ws://127.0.0.1:3773/",
+          bootstrapToken: "primary-token",
+        },
+        {
+          id: "wsl:ubuntu",
+          label: "Ubuntu (WSL)",
+          httpBaseUrl: "http://127.0.0.1:4773/",
+          wsBaseUrl: "ws://127.0.0.1:4773/",
+          bootstrapToken: "secondary-token",
+        },
+      ];
+      const bootstrapReads = vi.fn(() => bootstraps);
+      vi.stubGlobal("window", {
+        location: { href: "http://127.0.0.1:3773/", origin: "http://127.0.0.1:3773" },
+        desktopBridge: {
+          getClientPlatform: () => "win32",
+          getLocalEnvironmentBootstraps: bootstrapReads,
+          onLocalEnvironmentBootstrapsChanged: () => () => undefined,
+          getLocalEnvironmentBearerToken: async () => "fake-primary-bearer",
+        },
+      });
+      let outage = false;
+      let wslDescriptorAttempts = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: string | URL | Request) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (url.startsWith("http://127.0.0.1:3773/")) {
+            return Response.json({
+              environmentId: "local-win",
+              label: "Windows",
+              platform: { os: "windows", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            });
+          }
+          if (url.includes("/.well-known/t3/environment")) {
+            wslDescriptorAttempts += 1;
+            if (outage) throw new TypeError("connection refused during the outage");
+            return Response.json({
+              environmentId: "wsl-ubuntu-env",
+              label: "Ubuntu (WSL)",
+              platform: { os: "linux", arch: "x64" },
+              serverVersion: "0.0.0-test",
+              capabilities: { repositoryIdentity: true },
+            });
+          }
+          if (outage) throw new TypeError("connection refused during the outage");
+          return Response.json({
+            access_token: "wsl-bearer",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            // Renewal is due five seconds before this: 55 s after it was issued.
+            expires_in: 60,
+            scope: AuthStandardClientScopes.join(" "),
+          });
+        }),
+      );
+      return Effect.gen(function* () {
+        const source = yield* PlatformConnectionSource.PlatformConnectionSource;
+        const wslReady = yield* Deferred.make<void>();
+        yield* source.registrations.pipe(
+          Stream.runForEach((entries) =>
+            entries.some((entry) => String(entry.target.environmentId) === "wsl-ubuntu-env")
+              ? Deferred.succeed(wslReady, undefined).pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(wslReady);
+        outage = true;
+        // Up to the renewal deadline, where the first renewal attempt fails.
+        yield* TestClock.adjust("55 seconds");
+        yield* Effect.yieldNow;
+        const attemptsAtDeadline = wslDescriptorAttempts;
+        const readsAtDeadline = bootstrapReads.mock.calls.length;
+        expect(attemptsAtDeadline).toBe(2);
+        // The old bearer is still valid for five more seconds. Two and a half of them pass,
+        // in steps so each pass's requests can settle: at 100 ms a pass that is about 25
+        // more attempts; at the retry cadence it is none.
+        for (let step = 0; step < 25; step++) {
+          yield* TestClock.adjust("100 millis");
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        }
+        expect(wslDescriptorAttempts).toBe(attemptsAtDeadline);
+        expect(bootstrapReads.mock.calls.length).toBe(readsAtDeadline);
+        // And the retry does come, three seconds after the failure.
+        for (let step = 0; step < 6; step++) {
+          yield* TestClock.adjust("100 millis");
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        }
+        expect(wslDescriptorAttempts).toBe(attemptsAtDeadline + 1);
+      }).pipe(
+        Effect.provide(layerPlatformConnectionSource),
+        Effect.provideService(FetchHttpClient.Fetch, globalThis.fetch),
+      );
+    },
+  );
 });
 
 describe("desktop and visibility wakeups", () => {

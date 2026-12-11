@@ -4,6 +4,7 @@ import {
   type DesktopSshEnvironmentTarget,
 } from "@t3tools/contracts";
 import { RelayClientTracer } from "@t3tools/shared/relayTracing";
+import { webCryptoNoisePrimitives } from "@t3tools/shared/e2e/webCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -12,6 +13,9 @@ import * as Ref from "effect/Ref";
 import * as Tracer from "effect/Tracer";
 
 import * as ConnectionResolver from "./resolver.ts";
+import { vi } from "vite-plus/test";
+import { createBrowserTrustStore, createUnavailableTrustStore } from "../e2e/browserStore.ts";
+import * as E2eClient from "../e2e/client.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import {
@@ -55,6 +59,57 @@ const SSH_TARGET: DesktopSshEnvironmentTarget = {
   port: 22,
 };
 
+class FakeChannel {
+  postMessage() {}
+  addEventListener() {}
+  removeEventListener() {}
+  close() {}
+}
+
+/** An IndexedDB that opens and holds nothing: every read finds no item. */
+function emptyIndexedDb() {
+  const later = (fire: () => void) => queueMicrotask(fire);
+  const request = <A>(result: A) => {
+    const listeners = new Map<string, () => void>();
+    const req = {
+      result,
+      addEventListener: (type: string, listener: () => void) => {
+        listeners.set(type, listener);
+        if (type === "success") later(() => listeners.get("success")?.());
+      },
+    };
+    return req;
+  };
+  const db = {
+    addEventListener() {},
+    close() {},
+    transaction: () => {
+      const listeners = new Map<string, () => void>();
+      let pending = 0;
+      return {
+        addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
+        objectStore: () => ({
+          get: () => {
+            pending++;
+            const req = request(undefined);
+            const add = req.addEventListener;
+            req.addEventListener = (type, listener) =>
+              add(type, () => {
+                listener();
+                if (--pending === 0) later(() => listeners.get("complete")?.());
+              });
+            return req;
+          },
+          put() {},
+          delete() {},
+        }),
+        abort: () => later(() => listeners.get("abort")?.()),
+      };
+    },
+  };
+  return { open: () => request(db) };
+}
+
 function catalogEntry(
   target: ConnectionTarget,
   profile: Option.Option<ConnectionProfile> = Option.none(),
@@ -87,6 +142,8 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly descriptorProtocolVersion?: number | null | undefined;
   readonly onDescriptorFetch?: () => void;
   readonly recentDescriptors?: Layer.Layer<RecentEnvironmentDescriptors>;
+  /** The app's E2E client layer, when the test builds one. */
+  readonly e2e?: Layer.Layer<E2eClient.E2eClient>;
 }) => {
   const profiles = new Map(
     (options?.profiles ?? []).map((profile) => [profile.connectionId, profile]),
@@ -189,6 +246,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
     ),
     Layer.succeed(RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization, remote),
     Layer.succeed(ClientCapabilities.SshEnvironmentGateway, ssh),
+    options?.e2e ?? Layer.empty,
   );
 
   return Effect.succeed(
@@ -203,6 +261,138 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
 });
 
 describe("ConnectionResolver", () => {
+  describe("a browser's key storage decides T3 Connect, never its direct routes", () => {
+    // Regressions covered: a page whose key store always failed broke every direct route,
+    // which read pins on each attempt (every plain `http://<lan-ip>:3773` page: no Web Locks
+    // outside a secure context); and a secure page without site storage reached T3 Connect in
+    // plaintext without a word. The platform is made as the web app makes it
+    // (apps/web/src/lib/e2eClient.ts).
+    const browsers = [
+      {
+        name: "plain-http LAN page (IndexedDB, no navigator.locks)",
+        globals: { indexedDB: emptyIndexedDb(), navigator: {}, BroadcastChannel: FakeChannel },
+        encrypts: false,
+      },
+      {
+        name: "locked-down HTTPS page (no IndexedDB, Web Locks or BroadcastChannel)",
+        globals: { indexedDB: undefined, navigator: {}, BroadcastChannel: undefined },
+        encrypts: false,
+      },
+      {
+        name: "browser with everything",
+        globals: {
+          indexedDB: emptyIndexedDb(),
+          navigator: { locks: { request: (_name: string, run: () => unknown) => run() } },
+          BroadcastChannel: FakeChannel,
+        },
+        encrypts: true,
+      },
+    ] as const;
+
+    it.effect.each(browsers)("$name", (browser) =>
+      Effect.gen(function* () {
+        for (const [name, value] of Object.entries(browser.globals)) vi.stubGlobal(name, value);
+        let trust: E2eClient.E2ePlatform["trust"] | undefined;
+        try {
+          trust = createBrowserTrustStore();
+        } catch {
+          trust = undefined;
+        }
+        const layerE2e = E2eClient.layer(
+          {
+            trust: trust ?? createUnavailableTrustStore(),
+            primitives: trust === undefined ? undefined : webCryptoNoisePrimitives(),
+            enrolledAt: () => "2026-12-10",
+            openSocket: () => {
+              throw new Error("No socket opens in this test.");
+            },
+            client: { surface: "web", appVersion: "test" },
+          },
+          globalThis.fetch,
+        );
+        expect(trust !== undefined).toBe(browser.encrypts);
+        const lan = {
+          httpBaseUrl: "http://192.168.1.20:3773",
+          wsBaseUrl: "ws://192.168.1.20:3773",
+        };
+        const profile = new BearerConnectionProfile({
+          connectionId: "lan",
+          environmentId: ENVIRONMENT_ID,
+          label: "Saved",
+          ...lan,
+        });
+        let relayContacted = 0;
+        const layerBroker = yield* makeDependencies({
+          profiles: [profile],
+          credentials: [["lan", new BearerConnectionCredential({ token: "lan-bearer" })]],
+          e2e: layerE2e,
+          authorizeDpop: (input) =>
+            Effect.sync(() => {
+              relayContacted++;
+              return {
+                environmentId: input.expectedEnvironmentId,
+                label: "Relay",
+                httpBaseUrl: ENDPOINT.httpBaseUrl,
+                socketUrl: "wss://environment.example.test/ws?wsTicket=dpop",
+                httpAuthorization: {
+                  _tag: "Dpop" as const,
+                  accessToken: "dpop-access-token",
+                  expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+                },
+              };
+            }),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(layerBroker),
+        );
+        const primary = yield* broker.prepare(
+          catalogEntry(
+            new PrimaryConnectionTarget({
+              environmentId: ENVIRONMENT_ID,
+              label: "Primary",
+              ...lan,
+            }),
+          ),
+        );
+        expect(primary.httpBaseUrl).toBe(lan.httpBaseUrl);
+        expect(primary.e2e).toBeUndefined();
+        const bearer = yield* broker.prepare(
+          catalogEntry(
+            new BearerConnectionTarget({
+              environmentId: ENVIRONMENT_ID,
+              label: "Saved",
+              connectionId: "lan",
+            }),
+            Option.some(profile),
+          ),
+        );
+        expect(bearer.httpAuthorization).toEqual({ _tag: "Bearer", token: "lan-bearer" });
+        expect(bearer.e2e).toBeUndefined();
+
+        // T3 Connect: never plaintext without a choice. A browser that cannot encrypt is
+        // refused before anything reaches the relay, and says why.
+        const relay = catalogEntry(
+          new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Studio" }),
+        );
+        const refused = yield* broker.prepare(relay).pipe(Effect.flip);
+        const updater = yield* broker.prepareForUpdate(relay).pipe(Effect.flip);
+        if (browser.encrypts) {
+          expect(relayContacted).toBeGreaterThan(0);
+          expect(refused.detail).not.toContain("This browser");
+        } else {
+          expect(relayContacted).toBe(0);
+          for (const error of [refused, updater]) {
+            expect(error).toMatchObject({
+              _tag: "ConnectionBlockedError",
+              reason: "configuration",
+            });
+            expect(error.detail).toContain("This browser can't make encrypted connections");
+          }
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => vi.unstubAllGlobals()))),
+    );
+  });
+
   it.effect("blocks an old host during discovery before opening orchestration RPC", () =>
     Effect.gen(function* () {
       const layerBroker = yield* makeDependencies({ descriptorProtocolVersion: null });

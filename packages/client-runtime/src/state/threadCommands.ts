@@ -77,6 +77,7 @@ import {
   revertThreadCheckpoint,
   setThreadInteractionMode,
   setThreadRuntimeMode,
+  setThreadToolOverrides,
   pinThread,
   reorderPinnedThread,
   reorderActiveThread,
@@ -306,6 +307,12 @@ export function createThreadEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    setToolOverrides: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-tool-overrides",
+      execute: setThreadToolOverrides,
+      scheduler,
+      concurrency,
+    }),
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
       execute: (input: StartThreadTurnInput) => startThreadTurn(input),
@@ -440,6 +447,12 @@ export function createThreadEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.threadId, "history"]),
       },
     }),
+    setAppearance: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:commands:thread:appearance",
+      tag: WS_METHODS.threadAppearanceSet,
+      scheduler,
+      concurrency,
+    }),
     uploadFeedback: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:commands:thread:upload-feedback",
       tag: WS_METHODS.providerUploadFeedback,
@@ -459,6 +472,7 @@ export function createThreadEnvironmentAtoms<R, E>(
       ...(input.modelSelection === undefined
         ? {}
         : {
+            ...(input.fallbackRuntimeMode && { runtimeMode: input.fallbackRuntimeMode }),
             modelSelection: input.modelSelection,
             providerInstanceId: input.modelSelection.instanceId,
           }),

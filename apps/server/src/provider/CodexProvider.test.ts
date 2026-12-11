@@ -61,7 +61,14 @@ it("maps current Codex model capability fields", () => {
       id: "reasoningEffort",
       label: "Reasoning",
       type: "select",
-      options: [{ id: "super-high", label: "super-high", isDefault: true }],
+      options: [
+        {
+          id: "super-high",
+          label: "Super-high",
+          description: "Maximum reasoning",
+          isDefault: true,
+        },
+      ],
       currentValue: "super-high",
     },
     {
@@ -83,6 +90,44 @@ it("maps current Codex model capability fields", () => {
         },
       ],
       currentValue: "flex",
+    },
+  ]);
+});
+
+it("names Persistent and keeps its catalog line, while ranked efforts stay bare", () => {
+  const capabilities = mapCodexModelCapabilities({
+    additionalSpeedTiers: [],
+    defaultReasoningEffort: "medium",
+    defaultServiceTier: null,
+    description: "Test model",
+    displayName: "GPT-6.3-Astra",
+    hidden: false,
+    id: "gpt-6.3-astra",
+    isDefault: true,
+    model: "gpt-6.3-astra",
+    serviceTiers: [],
+    supportedReasoningEfforts: [
+      { description: "Balances speed and reasoning depth", reasoningEffort: "medium" },
+      { description: "Maximum reasoning with automatic task delegation", reasoningEffort: "ultra" },
+      { description: "Keep working on long-running tasks", reasoningEffort: "persistent" },
+    ],
+  });
+
+  assert.deepStrictEqual(capabilities.optionDescriptors, [
+    {
+      id: "reasoningEffort",
+      label: "Reasoning",
+      type: "select",
+      options: [
+        { id: "medium", label: "Medium", isDefault: true },
+        { id: "ultra", label: "Ultra" },
+        {
+          id: "persistent",
+          label: "Persistent",
+          description: "Keep working on long-running tasks",
+        },
+      ],
+      currentValue: "medium",
     },
   ]);
 });

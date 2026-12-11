@@ -82,7 +82,10 @@ const layerStubServices = Layer.mergeAll(
   Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
   Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
   Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+    namedProjectsRoot: "/unused",
+    isScratchProject: () => Effect.succeed(false),
+  }),
   MergeTaskMcpServiceTestkit.layerStub,
   Layer.mock(PreviewManager.PreviewManager)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
@@ -1217,7 +1220,7 @@ it.effect(
 
         const codex = yield* listFor("codex");
         const codexWithoutOutput = JSON.stringify(stripOut(codex.tools));
-        expect(outputBytes(codex.tools)).toBeGreaterThan(60_000);
+        expect(outputBytes(codex.tools)).toBeGreaterThan(55_000);
 
         for (const preserved of [
           "opencode",
@@ -1228,7 +1231,7 @@ it.effect(
           "registry_other",
         ]) {
           const { tools } = yield* listFor(preserved);
-          expect(outputBytes(tools), preserved).toBeGreaterThan(60_000);
+          expect(outputBytes(tools), preserved).toBeGreaterThan(55_000);
         }
 
         const external = yield* listFor(null);

@@ -65,7 +65,6 @@ import {
 } from "~/confirmDialog";
 import {
   ServerUpdateAction,
-  ServerUpdateProgress,
   ServerUpdatesAction,
   type ServerUpdateTarget,
 } from "./ServerUpdateAction";
@@ -503,63 +502,5 @@ describe("ServerUpdatesAction", () => {
     });
     expect(testState.updateServer).not.toHaveBeenCalled();
     expect(button.props.disabled).toBe(false);
-  });
-});
-
-describe("ServerUpdateProgress", () => {
-  it("shows one calm status row for the restart wait", () => {
-    const markup = renderToStaticMarkup(
-      <ServerUpdateProgress
-        state={{
-          status: "running",
-          stage: "resuming",
-          fromVersion: "0.0.30",
-          targetVersion: "0.0.31",
-        }}
-      />,
-    );
-
-    expect(markup).toContain("Restarting…");
-    // The wait state is monochrome and calm: no versions, no step rail, no
-    // success/warning colors, and a static dot that never repaints.
-    expect(markup).not.toContain("0.0.30");
-    expect(markup).not.toContain("Resum");
-    expect(markup).not.toContain("text-success");
-    expect(markup).not.toContain("text-primary");
-    expect(markup).not.toContain("animate-");
-  });
-
-  it("folds the sub-second installing handoff into the download phase", () => {
-    const markup = renderToStaticMarkup(
-      <ServerUpdateProgress
-        state={{
-          status: "running",
-          stage: "installing",
-          fromVersion: "0.0.30",
-          targetVersion: "0.0.31",
-        }}
-      />,
-    );
-
-    expect(markup).toContain("Downloading…");
-    expect(markup).not.toContain("Install");
-  });
-
-  it("keeps the failure visible with its retryable error", () => {
-    const markup = renderToStaticMarkup(
-      <ServerUpdateProgress
-        state={{
-          status: "failed",
-          stage: "installing",
-          fromVersion: "0.0.30",
-          targetVersion: "0.0.31",
-          message: "The package could not be verified.",
-        }}
-      />,
-    );
-
-    expect(markup).toContain('role="alert"');
-    expect(markup).toContain("The package could not be verified.");
-    expect(markup).not.toContain("animate-status-pulse");
   });
 });

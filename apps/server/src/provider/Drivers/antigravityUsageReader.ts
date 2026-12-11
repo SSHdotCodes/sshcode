@@ -1,5 +1,9 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's File.Info has no ctime, which the cache fingerprint needs.
 import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Atomic temp-file naming for on-disk cache persistence.
+import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Atomic temp-file directory resolution.
+import * as NodePath from "node:path";
 
 import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -458,6 +462,217 @@ function filterMergedFiles(
   });
 }
 
+export const ANTIGRAVITY_USAGE_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
+
+const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+
+const PersistedTotalsSchema = Schema.Struct({
+  uncachedInputTokens: NonNegativeFinite,
+  cachedInputTokens: NonNegativeFinite,
+  cacheCreationTokens: NonNegativeFinite,
+  outputTokens: NonNegativeFinite,
+  reasoningTokens: NonNegativeFinite,
+});
+
+const PersistedCandidateSchema = Schema.Struct({
+  timestampMs: Schema.Finite,
+  model: Schema.String,
+  totals: PersistedTotalsSchema,
+  dedupeKey: Schema.NullOr(Schema.String),
+  modelId: Schema.Finite,
+  modelQuality: NonNegativeFinite,
+  keys: Schema.Array(Schema.String),
+  timestampQuality: NonNegativeFinite,
+});
+
+const PersistedCachedDatabaseSchema = Schema.Struct({
+  fingerprint: Schema.String,
+  data: Schema.NullOr(
+    Schema.Struct({
+      candidates: Schema.Array(PersistedCandidateSchema),
+      models: Schema.Array(Schema.Tuple([Schema.Finite, Schema.NullOr(Schema.String)])),
+    }),
+  ),
+});
+
+type PersistedCachedDatabase = typeof PersistedCachedDatabaseSchema.Type;
+
+interface SerializedAntigravityDiskCache {
+  readonly version: 2;
+  readonly entries: ReadonlyArray<readonly [string, PersistedCachedDatabase]>;
+}
+
+const antigravityDiskCacheJsonSchema = Schema.fromJsonString(Schema.Unknown);
+const decodeAntigravityDiskCacheJson = Schema.decodeUnknownSync(antigravityDiskCacheJsonSchema);
+const encodeAntigravityDiskCacheJson = Schema.encodeSync(antigravityDiskCacheJsonSchema);
+const decodePersistedCachedDatabase = Schema.decodeUnknownOption(PersistedCachedDatabaseSchema);
+
+function serializeCachedDatabase(entry: CachedDatabase): PersistedCachedDatabase {
+  return {
+    fingerprint: entry.fingerprint,
+    data:
+      entry.data === null
+        ? null
+        : {
+            candidates: entry.data.candidates.map((candidate) => ({
+              timestampMs: candidate.record.timestampMs,
+              model: candidate.record.model,
+              totals: candidate.record.totals,
+              dedupeKey: candidate.record.dedupeKey,
+              modelId: candidate.modelId,
+              modelQuality: candidate.modelQuality,
+              keys: candidate.keys,
+              timestampQuality: candidate.timestampQuality,
+            })),
+            models: [...entry.data.models.entries()],
+          },
+  };
+}
+
+function hydrateCachedDatabase(canonical: string, entry: PersistedCachedDatabase): CachedDatabase {
+  if (entry.data === null) {
+    return { fingerprint: entry.fingerprint, data: null };
+  }
+  const sessionId = NodePath.basename(canonical, ".db");
+  const models = new Map<number, string | null>();
+  for (const [modelId, modelName] of entry.data.models) {
+    models.set(modelId, modelName);
+  }
+  return {
+    fingerprint: entry.fingerprint,
+    data: {
+      candidates: entry.data.candidates.map((candidate) => ({
+        record: {
+          provider: "antigravity" as const,
+          sessionId,
+          timestampMs: candidate.timestampMs,
+          model: candidate.model,
+          totals: candidate.totals,
+          reportedCostUsd: null,
+          speed: "standard" as const,
+          dedupeKey: candidate.dedupeKey,
+        },
+        modelId: candidate.modelId,
+        modelQuality: candidate.modelQuality,
+        keys: [...candidate.keys],
+        timestampQuality: candidate.timestampQuality,
+      })),
+      models,
+    },
+  };
+}
+
+function readValidPersistedEntriesSync(raw: string): Map<string, PersistedCachedDatabase> {
+  const result = new Map<string, PersistedCachedDatabase>();
+  const parsed = decodeAntigravityDiskCacheJson(
+    raw,
+  ) as Partial<SerializedAntigravityDiskCache> | null;
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    parsed.version !== 2 ||
+    !Array.isArray(parsed.entries)
+  ) {
+    return result;
+  }
+  for (const pair of parsed.entries) {
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [canonical, entry] = pair;
+    if (typeof canonical !== "string" || canonical.length === 0) continue;
+    const decoded = decodePersistedCachedDatabase(entry);
+    if (decoded._tag === "None") continue;
+    result.set(canonical, decoded.value);
+  }
+  return result;
+}
+
+/**
+ * Loads previously parsed Antigravity database entries from disk into `cache`
+ * so a server restart only decodes `.db` files whose inode, size, mtime, ctime or WAL changed.
+ * Malformed entries are individually discarded and re-read from SQLite on the next scan.
+ */
+export const loadAntigravityUsageDiskCache = Effect.fn("loadAntigravityUsageDiskCache")(function* (
+  cachePath: string,
+  cache: Map<string, CachedDatabase>,
+) {
+  const raw = yield* Effect.tryPromise(() => NodeFSP.readFile(cachePath, "utf8")).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+  if (raw === null) return 0;
+  return yield* Effect.try(() => {
+    const valid = readValidPersistedEntriesSync(raw);
+    for (const [canonical, entry] of valid) {
+      cache.set(canonical, hydrateCachedDatabase(canonical, entry));
+    }
+    return valid.size;
+  }).pipe(Effect.orElseSucceed(() => 0));
+});
+
+/**
+ * Atomically persists parsed Antigravity database cache entries to disk with
+ * owner-only permissions (`0o600`), merging with existing valid on-disk entries
+ * so concurrent writers for other root sets never lose their warm entries.
+ */
+export const saveAntigravityUsageDiskCache = Effect.fn("saveAntigravityUsageDiskCache")(function* (
+  cachePath: string,
+  cache: ReadonlyMap<string, CachedDatabase>,
+  options?: { readonly ownedRoots?: ReadonlyArray<string> },
+) {
+  const existingRaw = yield* Effect.tryPromise(() => NodeFSP.readFile(cachePath, "utf8")).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+  const merged = new Map<string, PersistedCachedDatabase>();
+  if (existingRaw !== null) {
+    try {
+      const existing = readValidPersistedEntriesSync(existingRaw);
+      const ownedRoots = options?.ownedRoots;
+      for (const [canonical, entry] of existing) {
+        const ownedByWriter =
+          ownedRoots !== undefined &&
+          ownedRoots.some(
+            (root) => canonical === root || canonical.startsWith(`${root}${NodePath.sep}`),
+          );
+        // Preserve entries outside this writer's roots, or still present in `cache`.
+        if (!ownedByWriter || cache.has(canonical)) {
+          merged.set(canonical, entry);
+        }
+      }
+    } catch {
+      // Ignore corrupt on-disk file and overwrite cleanly with validated entries.
+    }
+  }
+  for (const [canonical, entry] of cache) {
+    merged.set(canonical, serializeCachedDatabase(entry));
+  }
+  const payload: SerializedAntigravityDiskCache = {
+    version: 2,
+    entries: [...merged.entries()],
+  };
+  const serialized = encodeAntigravityDiskCacheJson(payload);
+  yield* Effect.tryPromise(async () => {
+    const dir = NodePath.dirname(cachePath);
+    await NodeFSP.mkdir(dir, { recursive: true, mode: 0o700 });
+    const tempPath = `${cachePath}.${process.pid}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await NodeFSP.writeFile(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
+      await NodeFSP.chmod(tempPath, 0o600).catch(() => undefined);
+      await NodeFSP.rename(tempPath, cachePath);
+    } catch (cause) {
+      await NodeFSP.rm(tempPath, { force: true }).catch(() => undefined);
+      throw cause;
+    }
+  }).pipe(Effect.ignore);
+});
+
+export interface ReadAntigravityUsageOptions {
+  /**
+   * When set and more than this many `.db` files are missing or stale in `cache`,
+   * skips decoding the uncached files in this call and returns `needsRefresh: true`
+   * with already-cached records so latency-sensitive callers never block on a cold rescan.
+   */
+  readonly maxUncachedReads?: number;
+}
+
 /**
  * Parsed databases keyed by canonical path. An entry is reused only while both
  * the database and its `-wal` sidecar keep the same size, mtime and ctime: new
@@ -475,6 +690,7 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
   conversationsDirectories: string | readonly string[],
   sinceMs: number,
   cache?: Map<string, CachedDatabase>,
+  options?: ReadAntigravityUsageOptions,
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
@@ -496,8 +712,9 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         NodeFSP.stat(path),
         NodeFSP.stat(`${path}-wal`).catch(() => null),
       ]);
-      const part = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-      const walPart = wal === null ? "-" : `${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
+      const part = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      const walPart =
+        wal === null ? "-" : `${wal.dev}:${wal.ino}:${wal.size}:${wal.mtimeMs}:${wal.ctimeMs}`;
       return { mtimeMs: stat.mtimeMs, fingerprint: `${part}/${walPart}` };
     });
   const readUncachedFile = Effect.fn("readAntigravityUsage.readFile")(function* (
@@ -511,7 +728,11 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         Effect.provide(NodeSqliteClient.layer({ filename: path, readonly: true })),
       ),
     );
-    cache?.set(canonical, { fingerprint, data });
+    // Verify file identity/metadata did not move during the SQLite read before caching.
+    const after = yield* statPair(path).pipe(Effect.orElseSucceed(() => null));
+    if (after !== null && after.fingerprint === fingerprint) {
+      cache?.set(canonical, { fingerprint, data });
+    }
     return data;
   });
   const walk = (directory: string, root: string): Effect.Effect<void> =>
@@ -567,33 +788,103 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         }
       }
     });
-  for (const root of roots) yield* walk(root, root);
+  const canonicalRoots: string[] = [];
+  for (const root of roots) {
+    canonicalRoots.push(yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)));
+    yield* walk(root, root);
+  }
   const walkErrors = errors.slice();
-  // Fingerprint and read discovered databases concurrently while preserving
-  // exact sorted discovery order for model learning and alias merging.
-  const loaded = yield* Effect.forEach(
+  // Stat all discovered databases first so callers with `maxUncachedReads` can
+  // decide whether to decode inline or return cached data while refreshing asynchronously.
+  const statted = yield* Effect.forEach(
     discovered,
     ({ root, path, canonical }) =>
-      Effect.gen(function* () {
-        const { mtimeMs, fingerprint } = yield* statPair(path);
-        const cached = cache?.get(canonical);
-        if (cached?.fingerprint === fingerprint) {
-          return {
+      statPair(path).pipe(
+        Effect.map(({ mtimeMs, fingerprint }) => ({
+          root,
+          path,
+          canonical,
+          mtimeMs,
+          fingerprint: fingerprint as string | null,
+          error: null as string | null,
+        })),
+        Effect.catch(() =>
+          Effect.succeed({
             root,
             path,
             canonical,
-            fingerprint: fingerprint as string | null,
+            mtimeMs: 0,
+            fingerprint: null as string | null,
+            error: path as string | null,
+          }),
+        ),
+      ),
+    { concurrency: 64 },
+  );
+  let uncachedCount = 0;
+  for (const item of statted) {
+    if (item.error !== null || item.fingerprint === null) continue;
+    if (cache?.get(item.canonical)?.fingerprint !== item.fingerprint) {
+      uncachedCount += 1;
+    }
+  }
+  const skipUncached =
+    cache !== undefined &&
+    options?.maxUncachedReads !== undefined &&
+    uncachedCount > options.maxUncachedReads;
+  let decodedCount = 0;
+  // Decode uncached databases concurrently while preserving exact sorted
+  // discovery order for model learning and alias merging.
+  const loaded = yield* Effect.forEach(
+    statted,
+    (item) =>
+      Effect.gen(function* () {
+        if (item.error !== null || item.fingerprint === null) {
+          return {
+            root: item.root,
+            path: item.path,
+            canonical: item.canonical,
+            fingerprint: null as string | null,
+            data: null,
+            fromCache: false,
+            error: item.error,
+          };
+        }
+        const cached = cache?.get(item.canonical);
+        if (cached?.fingerprint === item.fingerprint) {
+          return {
+            root: item.root,
+            path: item.path,
+            canonical: item.canonical,
+            fingerprint: item.fingerprint,
             data: cached.data,
             fromCache: true,
             error: null as string | null,
           };
         }
-        const data = yield* readUncachedFile(path, canonical, fingerprint, mtimeMs);
+        if (skipUncached) {
+          return {
+            root: item.root,
+            path: item.path,
+            canonical: item.canonical,
+            fingerprint: item.fingerprint,
+            data: cached?.data ?? null,
+            fromCache: true,
+            error: null as string | null,
+          };
+        }
+        const data = yield* readUncachedFile(
+          item.path,
+          item.canonical,
+          item.fingerprint,
+          item.mtimeMs,
+        );
+        decodedCount += 1;
         return {
-          root,
-          path,
-          canonical,
-          fingerprint: fingerprint as string | null,
+          root: item.root,
+          path: item.path,
+          canonical: item.canonical,
+          fingerprint: item.fingerprint,
           data,
           fromCache: false,
           error: null as string | null,
@@ -601,20 +892,29 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
       }).pipe(
         Effect.catch(() =>
           Effect.succeed({
-            root,
-            path,
-            canonical,
+            root: item.root,
+            path: item.path,
+            canonical: item.canonical,
             fingerprint: null as string | null,
             data: null,
             fromCache: false,
-            error: path as string | null,
+            error: item.path as string | null,
           }),
         ),
       ),
     { concurrency: 64 },
   );
-  if (cache !== undefined) {
-    for (const key of cache.keys()) if (!visited.has(key)) cache.delete(key);
+  let evictedCount = 0;
+  if (cache !== undefined && !skipUncached) {
+    for (const key of cache.keys()) {
+      const withinScannedRoots = canonicalRoots.some(
+        (root) => key === root || key.startsWith(`${root}${pathService.sep}`),
+      );
+      if (withinScannedRoots && !visited.has(key)) {
+        cache.delete(key);
+        evictedCount += 1;
+      }
+    }
     const prevMerged = mergedUsageCache.get(cache);
     if (
       prevMerged !== undefined &&
@@ -633,7 +933,12 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
         );
       })
     ) {
-      return { files: filterMergedFiles(prevMerged.files, sinceMs), errors };
+      return {
+        files: filterMergedFiles(prevMerged.files, sinceMs),
+        errors,
+        changed: evictedCount > 0,
+        needsRefresh: false,
+      };
     }
   }
   const mergedFiles: Array<{
@@ -772,7 +1077,7 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
       if (record.timestampMs > file.maxTimestampMs) file.maxTimestampMs = record.timestampMs;
     }
   }
-  if (cache !== undefined) {
+  if (cache !== undefined && !skipUncached) {
     if (!hasFileError) {
       mergedUsageCache.set(cache, {
         walkErrors,
@@ -788,5 +1093,10 @@ export const readAntigravityUsage = Effect.fn("readAntigravityUsage")(function* 
       mergedUsageCache.delete(cache);
     }
   }
-  return { files: filterMergedFiles(mergedFiles, sinceMs), errors };
+  return {
+    files: filterMergedFiles(mergedFiles, sinceMs),
+    errors,
+    changed: decodedCount > 0 || evictedCount > 0,
+    needsRefresh: skipUncached,
+  };
 });

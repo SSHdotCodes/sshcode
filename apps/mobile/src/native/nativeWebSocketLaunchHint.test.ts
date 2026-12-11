@@ -10,6 +10,7 @@ import {
   addressKeepsItsHost,
   launchHintFor,
   launchHintJson,
+  LAUNCH_HINT_FORMAT,
   MAX_LAUNCH_HINT_BOOTSTRAP_FRAME_BYTES,
   MAX_LAUNCH_HINT_BOOTSTRAP_FRAMES,
   validateBootstrapFrames,
@@ -59,6 +60,9 @@ describe("nativeWebSocketLaunchHint", () => {
       },
     );
     expect(hint).toEqual({
+      format: LAUNCH_HINT_FORMAT,
+      route: "direct",
+      address: "mac.ts.net:3773",
       url: "wss://mac.ts.net:3773/ws?messageCompression=deflate-raw&messageFraming=chunks-v1",
       protocols: [],
       environmentId: ENV_ID,
@@ -72,7 +76,7 @@ describe("nativeWebSocketLaunchHint", () => {
     expect(JSON.stringify(hint)).not.toContain("secret-token");
   });
 
-  it("maps DPoP connections (relay or learned Tailscale t3-connect) to remoteDpopTokens", () => {
+  it("marks a learned tailnet DPoP route as direct and maps it to remoteDpopTokens", () => {
     const prepared = makePrepared({
       httpAuthorization: {
         _tag: "Dpop",
@@ -83,14 +87,13 @@ describe("nativeWebSocketLaunchHint", () => {
         authorization: "DPoP dpop-access-token",
         dpop: "signed-proof",
       },
-      target: new RelayConnectionTarget({
-        environmentId: ENV_ID,
-        label: "Mac",
-      }),
     });
-    const hint = launchHintFor(prepared, "wss://relay.t3.codes/ws");
+    const hint = launchHintFor(prepared, "wss://mac.ts.net/ws");
     expect(hint).toEqual({
-      url: "wss://relay.t3.codes/ws",
+      format: LAUNCH_HINT_FORMAT,
+      route: "direct",
+      address: "mac.ts.net:443",
+      url: "wss://mac.ts.net/ws",
       protocols: [],
       environmentId: ENV_ID,
       scheme: "DPoP",
@@ -98,6 +101,22 @@ describe("nativeWebSocketLaunchHint", () => {
     });
     expect(JSON.stringify(hint)).not.toContain("dpop-access-token");
     expect(JSON.stringify(hint)).not.toContain("signed-proof");
+  });
+
+  it("writes no hint for a T3 Connect route, chosen plaintext or not", () => {
+    // Bug covered (notes F5): a plaintext T3 Connect hint opens that socket at the next cold
+    // launch, before JavaScript tries the encrypted one.
+    const relay = makePrepared({
+      httpAuthorization: {
+        _tag: "Dpop",
+        accessToken: "dpop-access-token",
+        expiresAtEpochMs: Date.now() + 300_000,
+      },
+      socketHeaders: { authorization: "DPoP dpop-access-token", dpop: "signed-proof" },
+      target: new RelayConnectionTarget({ environmentId: ENV_ID, label: "Mac" }),
+    });
+    expect(launchHintFor(relay, "wss://env.t3.codes/ws")).toBeNull();
+    expect(launchHintFor({ ...relay, plaintextChosen: true }, "wss://env.t3.codes/ws")).toBeNull();
   });
 
   it("rejects plain non-loopback HTTP/WS routes and E2E encrypted routes", () => {

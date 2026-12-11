@@ -665,14 +665,20 @@ export function groupModelsByMaker<T extends ModelRouteSource>(
 
   // A gateway's unversioned alias (`meta/muse-ember`) is the line's one release when the
   // catalog lists exactly one (`muse-ember-1.0`). With several releases it stays its own row.
+  const draftsByBucket = new Map<string, Draft[]>();
+  for (const draft of drafts.values()) {
+    const bucketKey = `${draft.makerId}\u0000${draft.family}`;
+    const bucket = draftsByBucket.get(bucketKey);
+    if (bucket === undefined) draftsByBucket.set(bucketKey, [draft]);
+    else bucket.push(draft);
+  }
   for (const [key, draft] of [...drafts]) {
     if (key.endsWith(":default")) continue;
     const id = key.slice(draft.makerId.length + 1);
     if (id === "" || /\d/.test(id)) continue;
-    const releases = [...drafts.values()].filter((other) => {
-      if (other === draft || other.makerId !== draft.makerId || other.family !== draft.family) {
-        return false;
-      }
+    const bucket = draftsByBucket.get(`${draft.makerId}\u0000${draft.family}`) ?? [];
+    const releases = bucket.filter((other) => {
+      if (other === draft || !drafts.has(other.key)) return false;
       const otherId = other.key.slice(other.makerId.length + 1);
       return otherId.startsWith(`${id}-`) && /^\d+(?:-\d+)*$/.test(otherId.slice(id.length + 1));
     });
@@ -776,14 +782,21 @@ export interface ModelMakerUse {
   readonly at: number;
 }
 
+type MakerUseChatInput = {
+  readonly source: { readonly createdBy: string };
+  readonly modelSelection?: { readonly instanceId: string; readonly model: string } | undefined;
+  readonly createdAt: string;
+};
+
+const makerUsesCache = new WeakMap<
+  ReadonlyArray<MakerUseChatInput>,
+  ReadonlyArray<ModelMakerUse>
+>();
+
 /** The chats someone started themselves, as maker uses: what they pick, not what agents spawn. */
-export function makerUsesOf(
-  chats: ReadonlyArray<{
-    readonly source: { readonly createdBy: string };
-    readonly modelSelection?: { readonly instanceId: string; readonly model: string } | undefined;
-    readonly createdAt: string;
-  }>,
-): ModelMakerUse[] {
+export function makerUsesOf(chats: ReadonlyArray<MakerUseChatInput>): ReadonlyArray<ModelMakerUse> {
+  const cached = makerUsesCache.get(chats);
+  if (cached !== undefined) return cached;
   const uses: ModelMakerUse[] = [];
   for (const chat of chats) {
     if (chat.source.createdBy !== "user" || chat.modelSelection === undefined) continue;
@@ -791,6 +804,7 @@ export function makerUsesOf(
     if (!Number.isFinite(at)) continue;
     uses.push({ instanceId: chat.modelSelection.instanceId, slug: chat.modelSelection.model, at });
   }
+  makerUsesCache.set(chats, uses);
   return uses;
 }
 
@@ -813,18 +827,25 @@ export function orderMakersByUse<M extends ModelMaker>(
   const byRoute = new Map(
     sources.map((source) => [`${source.instanceId}\u0000${source.slug}`, source]),
   );
+  // Thousands of chats typically share a handful of distinct (instance, slug) pairs.
+  const makerIdByRoute = new Map<string, string>();
   const score = new Map<string, number>();
   for (const use of uses) {
     const age = Math.max(0, now - use.at) / DAY_MS;
     if (age > USE_WINDOW_DAYS) continue;
-    const source = byRoute.get(`${use.instanceId}\u0000${use.slug}`) ?? {
-      instanceId: use.instanceId,
-      driver: "",
-      instanceName: "",
-      slug: use.slug,
-      name: use.slug,
-    };
-    const makerId = modelMakerForFamily(modelVendorFamily(source)).id;
+    const routeRef = `${use.instanceId}\u0000${use.slug}`;
+    let makerId = makerIdByRoute.get(routeRef);
+    if (makerId === undefined) {
+      const source = byRoute.get(routeRef) ?? {
+        instanceId: use.instanceId,
+        driver: "",
+        instanceName: "",
+        slug: use.slug,
+        name: use.slug,
+      };
+      makerId = modelMakerForFamily(modelVendorFamily(source)).id;
+      makerIdByRoute.set(routeRef, makerId);
+    }
     score.set(makerId, (score.get(makerId) ?? 0) + 0.5 ** (age / USE_HALF_LIFE_DAYS));
   }
   // Other stays last however often it is used: it is the catch-all, not a maker.
@@ -864,9 +885,8 @@ export function orderMakerModelsByUse<T extends ModelRouteSource>(
       }
     }
   }
-  const bySourceRoute = new Map(
-    sources.map((source) => [`${source.instanceId}\u0000${source.slug}`, source]),
-  );
+  let bySourceRoute: Map<string, ModelRouteSource> | undefined;
+  let currentKeysByLine: Map<string, Set<string>> | undefined;
   // A retired model's chats count for its line's one current model (GPT-6.1 Sol → GPT-6.2 Sol).
   const lineOf = (slug: string) =>
     (slug.split("/").at(-1) ?? slug)
@@ -874,42 +894,60 @@ export function orderMakerModelsByUse<T extends ModelRouteSource>(
       .replace(/[\d.]+/g, "")
       .replace(/-+/g, "-")
       .replace(/^-|-$/g, "");
-  const currentKeysByLine = new Map<string, Set<string>>();
-  for (const group of groups) {
-    for (const model of group.models) {
-      if (model.isLegacy) continue;
-      for (const route of model.routes) {
-        for (const source of route.sources) {
-          const line = lineOf(source.slug);
-          currentKeysByLine.set(line, (currentKeysByLine.get(line) ?? new Set()).add(model.key));
+  const getCurrentKeysByLine = () => {
+    if (currentKeysByLine === undefined) {
+      currentKeysByLine = new Map<string, Set<string>>();
+      for (const group of groups) {
+        for (const model of group.models) {
+          if (model.isLegacy) continue;
+          for (const route of model.routes) {
+            for (const source of route.sources) {
+              const line = lineOf(source.slug);
+              currentKeysByLine.set(
+                line,
+                (currentKeysByLine.get(line) ?? new Set()).add(model.key),
+              );
+            }
+          }
         }
       }
     }
-  }
+    return currentKeysByLine;
+  };
+  const resolvedKeyByRoute = new Map<string, string | null>();
   const scores = new Map<string, number>();
   for (const use of uses) {
     const age = Math.max(0, now - use.at) / DAY_MS;
     if (age > USE_WINDOW_DAYS) continue;
     const routeRef = `${use.instanceId}\u0000${use.slug}`;
-    let modelKey = keyByRoute.get(routeRef);
+    let modelKey: string | null | undefined = keyByRoute.get(routeRef);
     if (modelKey === undefined) {
-      const source = bySourceRoute.get(routeRef) ?? {
-        instanceId: use.instanceId,
-        driver: "",
-        instanceName: "",
-        slug: use.slug,
-        name: use.slug,
-      };
-      const family = modelVendorFamily(source);
-      const maker = modelMakerForFamily(family);
-      const candidate = `${maker.id}:${canonicalModelId(source, family)}`;
-      if (keySet.has(candidate)) modelKey = candidate;
-      else {
-        const current = currentKeysByLine.get(lineOf(use.slug));
-        if (current?.size === 1) modelKey = [...current][0];
+      modelKey = resolvedKeyByRoute.get(routeRef);
+      if (modelKey === undefined) {
+        bySourceRoute ??= new Map(
+          sources.map((source) => [`${source.instanceId}\u0000${source.slug}`, source]),
+        );
+        const source = bySourceRoute.get(routeRef) ?? {
+          instanceId: use.instanceId,
+          driver: "",
+          instanceName: "",
+          slug: use.slug,
+          name: use.slug,
+        };
+        const family = modelVendorFamily(source);
+        const maker = modelMakerForFamily(family);
+        const candidate = `${maker.id}:${canonicalModelId(source, family)}`;
+        let resolved: string | null = null;
+        if (keySet.has(candidate)) resolved = candidate;
+        else {
+          const current = getCurrentKeysByLine().get(lineOf(use.slug));
+          if (current?.size === 1) resolved = [...current][0] ?? null;
+        }
+        resolvedKeyByRoute.set(routeRef, resolved);
+        modelKey = resolved;
       }
     }
-    if (modelKey === undefined) continue;
+    if (modelKey === null) continue;
     scores.set(modelKey, (scores.get(modelKey) ?? 0) + 0.5 ** (age / USE_HALF_LIFE_DAYS));
   }
   if (scores.size === 0) return groups;

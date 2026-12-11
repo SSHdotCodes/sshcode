@@ -50,6 +50,12 @@ import { useConnectionAccessoryStatus } from "./useConnectionAccessoryStatus";
 import { useVisibleMinuteClock } from "../threads/use-visible-second-clock";
 
 const CAPSULE_HEIGHT = 44;
+/** Room a list keeps under its last row for the status row at its foot. */
+export const STATUS_ACCESSORY_CLEARANCE = CAPSULE_HEIGHT + 12;
+/** The sidebar's status row: its bottom offset, and how far above the pane's foot its top sits. */
+const sidebarAccessoryBottom = (bottomInset: number) => Math.max(bottomInset, 12);
+export const sidebarStatusAccessoryTop = (bottomInset: number) =>
+  sidebarAccessoryBottom(bottomInset) + CAPSULE_HEIGHT;
 const ITEM_GAP = 16;
 const CAPSULE_PADDING = 16;
 const RING_SIZE = 24;
@@ -158,10 +164,17 @@ export function useWorkspaceStatusAccessoryVisible() {
   return useStatusAccessoryState().visible;
 }
 
-/** UIKit owns this row's size and position; older iOS uses a row above the tabs. */
+/**
+ * UIKit owns this row's size and position; older iOS uses a row above the tabs. The wide
+ * layout has no tab bar, so its sidebar shows the row at its foot and passes handlers: the
+ * sidebar renders inside a navigation tree without the Settings sheet.
+ */
 export function WorkspaceStatusAccessory(props: {
   readonly hidden: boolean;
   readonly native?: boolean;
+  readonly placement?: "sidebar";
+  readonly onOpenUsage?: () => void;
+  readonly onOpenStatusSettings?: () => void;
 }) {
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
@@ -329,13 +342,19 @@ export function WorkspaceStatusAccessory(props: {
     }
   });
   if (rendered.length === 0) return null;
-  const openUsage = () =>
-    navigation.navigate("SettingsSheet", {
-      screen: "SettingsContent",
-      params: { screen: "SettingsUsage", initial: false },
-    });
+  const openUsage =
+    props.onOpenUsage ??
+    (() =>
+      navigation.navigate("SettingsSheet", {
+        screen: "SettingsContent",
+        params: { screen: "SettingsUsage", initial: false },
+      }));
   const openSettings = () => {
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+    if (props.onOpenStatusSettings) {
+      props.onOpenStatusSettings();
+      return;
+    }
     navigation.navigate("SettingsSheet", {
       screen: "SettingsContent",
       params: { screen: "SettingsStatusAccessory", initial: false },
@@ -376,9 +395,12 @@ export function WorkspaceStatusAccessory(props: {
         chrome="none"
         style={{
           position: "absolute",
-          left: 20,
-          right: 20,
-          bottom: insets.bottom + 74,
+          left: props.placement === "sidebar" ? 12 : 20,
+          right: props.placement === "sidebar" ? 12 : 20,
+          bottom:
+            props.placement === "sidebar"
+              ? sidebarAccessoryBottom(insets.bottom)
+              : insets.bottom + 74,
           height: CAPSULE_HEIGHT,
           borderRadius: CAPSULE_HEIGHT / 2,
         }}

@@ -1,3 +1,4 @@
+import { inheritedChatTools } from "@t3tools/shared/agentTools";
 import {
   isThreadLinkMutationDenied,
   LINK_PEER_WRITE_DENIED,
@@ -216,6 +217,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           modelSelection,
           runtimeMode,
           interactionMode,
+
+          ...inheritedChatTools(caller?.toolOverrides, caller?.projectId === projectId),
           workspaceStrategy: input.workspaceStrategy ?? { type: "root" },
           ...(input.message === undefined && attachments.length === 0
             ? {}

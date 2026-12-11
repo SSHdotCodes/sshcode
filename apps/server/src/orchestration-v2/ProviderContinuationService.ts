@@ -1,4 +1,9 @@
-import { CommandId, type OrchestrationV2ThreadProjection, type ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  isOverviewThreadId,
+  type OrchestrationV2ThreadProjection,
+  type ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -65,6 +70,12 @@ export const layer = Layer.effectDiscard(
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
+        if (isOverviewThreadId(request.threadId)) {
+          yield* (
+            request.clearIfCurrent?.() ?? request.dispatchIfCurrent?.(Effect.void) ?? Effect.void
+          );
+          return;
+        }
         const projection = yield* threads.getThreadRecords(
           request.threadId,
           ["messages", "runs", "providerTurns"],

@@ -1279,8 +1279,13 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     readonly agentVersion: string;
     readonly holdsFirstPrompt: boolean;
     readonly failSteerBeforeDispatch?: boolean;
+    /** agy refuses the first steer: its running prompt is waiting for an answer. */
+    readonly refuseFirstSteer?: boolean;
+    /** Holds that refusal on the wire until `releaseRefusal`. */
+    readonly holdRefusal?: boolean;
     readonly wakeSteerOnWire?: boolean;
     readonly cancelUpdates?: ReadonlyArray<EffectAcpSchema.SessionUpdate>;
+    readonly commandStdin?: AcpSessionRuntime.AcpSessionRuntime["Service"]["commandStdin"];
   },
   childWork?: { readonly directory: string; readonly typeName: string },
   sessionLog?: { readonly directory: string; readonly onPromptEnd: Effect.Effect<void> },
@@ -1312,6 +1317,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   const steered = yield* Deferred.make<void>();
   const firstPromptReady = yield* Deferred.make<void>();
   const releaseSteer = yield* Deferred.make<void>();
+  const steerSent = yield* Deferred.make<void>();
+  const refusal = yield* Deferred.make<void>();
+  const cancelSent = yield* Deferred.make<void>();
+  const acceptedPrompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
   let terminate: AcpAdapterV2RuntimeInput["onTermination"] | undefined;
   const usage = { sessionUpdate: "usage_update", used: 9000, size: 1048576 } as const;
   const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
@@ -1364,8 +1373,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         ),
         Effect.map((runtime): RuntimeService => ({
           ...runtime,
+          ...(steering?.commandStdin === undefined ? {} : { commandStdin: steering.commandStdin }),
           cancel: Effect.gen(function* () {
             cancels += 1;
+            yield* Deferred.succeed(cancelSent, undefined);
             if (steering?.cancelUpdates !== undefined) {
               yield* Effect.forEach(steering.cancelUpdates, send, { discard: true });
               yield* Deferred.succeed(steered, undefined);
@@ -1383,6 +1394,12 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
           prompt: (payload, promptOptions) =>
             Effect.gen(function* () {
               prompts.push({ prompt: payload.prompt, released: promptOptions?.released });
+              if (prompts.length === 2 && promptOptions?.dispatched !== undefined) {
+                yield* Deferred.await(promptOptions.dispatched).pipe(
+                  Effect.andThen(Deferred.succeed(steerSent, undefined)),
+                  Effect.forkDetach,
+                );
+              }
               if (steering?.wakeSteerOnWire) return yield* runtime.prompt(payload, promptOptions);
               if (prompts.length > 1 && steering?.failSteerBeforeDispatch === true) {
                 return yield* new EffectAcpErrors.AcpTransportError({
@@ -1393,6 +1410,16 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
               if (promptOptions?.dispatched !== undefined) {
                 yield* Deferred.succeed(promptOptions.dispatched, undefined);
               }
+              if (prompts.length === 2 && steering?.refuseFirstSteer === true) {
+                if (steering.holdRefusal === true) yield* Deferred.await(refusal);
+                return yield* new EffectAcpErrors.AcpRequestError({
+                  code: -32603,
+                  method: "session/prompt",
+                  errorMessage:
+                    "Can't add this prompt to session mock-session-1: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again",
+                });
+              }
+              acceptedPrompts.push(payload.prompt);
               if (prompts.length > 1) {
                 yield* Deferred.succeed(steered, undefined);
                 yield* Deferred.await(releaseSteer);
@@ -1517,6 +1544,7 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
   return {
     session,
     providerThread,
+    acceptedPrompts,
     command,
     usage,
     offers,
@@ -1548,6 +1576,10 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
     reportedCommands,
     prompts,
     releaseSteer: Deferred.succeed(releaseSteer, undefined),
+    /** The steer's `session/prompt` is on the wire. */
+    awaitSteerSent: Deferred.await(steerSent),
+    releaseRefusal: Deferred.succeed(refusal, undefined),
+    awaitCancel: Deferred.await(cancelSent),
     /** Every event the session sent before its stream ended. */
     restAfterStreamEnds: Deferred.await(streamEnded).pipe(Effect.andThen(Queue.clear(events))),
     runtimeDies: Effect.suspend(
@@ -1557,6 +1589,95 @@ const openSessionWithRunningCommand = Effect.fn("openSessionWithRunningCommand")
         ) ?? Effect.die("the adapter must watch its runtime"),
     ),
   };
+});
+
+describe("Antigravity command stdin recovery", () => {
+  const wait = {
+    pid: 21,
+    key: "pid:21:blocked-on-stdin",
+    lineage: [],
+    evidence: { target: "pipe:[42]", cpu: ["0", "0"] },
+  };
+
+  it.effect(
+    "interrupts a confirmed foreground read and sends one note after the command ends",
+    () =>
+      Effect.gen(function* () {
+        const signals: string[] = [];
+        const opened = yield* openSessionWithRunningCommand(
+          { IsDaemon: false, CommandLine: "modal app stop fixture" },
+          undefined,
+          {
+            agentVersion: "1.5.26",
+            holdsFirstPrompt: true,
+            commandStdin: {
+              sample: () => wait,
+              signal: (_command, _wait, signal) => {
+                signals.push(signal);
+                return true;
+              },
+            },
+          },
+        );
+        yield* opened.startTurn(1, false);
+        yield* opened.awaitFirstPrompt;
+        yield* TestClock.adjust("149 seconds");
+        assert.deepEqual(signals, []);
+        yield* TestClock.adjust("1 second");
+        assert.deepEqual(signals, ["SIGINT"]);
+        assert.lengthOf(opened.acceptedPrompts, 1, "the blocked command still owns the prompt");
+        yield* TestClock.adjust("3 seconds");
+        assert.deepEqual(signals, ["SIGINT", "SIGTERM"]);
+        const completed = {
+          sessionUpdate: "tool_call_update",
+          toolCallId: opened.command.toolCallId,
+          status: "failed",
+        } as const;
+        yield* opened.send(completed);
+        yield* opened.awaitSteerSent;
+        const notice = (yield* opened.until(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "system_notice" &&
+            event.turnItem.title === "Ended a command that was waiting for input",
+        )).at(-1);
+        assert.isDefined(notice);
+        assert.deepEqual(opened.prompts[1]?.prompt, [
+          {
+            type: "text",
+            text: "Your command `modal app stop fixture` was waiting for keyboard input (it looked like a confirmation prompt) and was ended after 2 min. Rerun it non-interactively (for example with --yes / -y, or with input piped in).",
+          },
+        ]);
+        yield* opened.send(completed);
+        yield* opened.releaseSteer;
+        const rest = yield* opened.throughTerminal;
+        assert.lengthOf(opened.acceptedPrompts, 2);
+        assert.isFalse(
+          rest.some(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "system_notice",
+          ),
+        );
+        assert.equal(opened.cancels(), 0);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("does not sample a daemon even when agy leaves its command running", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({ IsDaemon: true }, undefined, {
+        agentVersion: "1.5.26",
+        holdsFirstPrompt: true,
+        commandStdin: {
+          sample: () => assert.fail("a daemon must never be sampled"),
+          signal: () => assert.fail("a daemon must never be signaled"),
+        },
+      });
+      yield* opened.startTurn(1, false);
+      yield* opened.awaitFirstPrompt;
+      yield* TestClock.adjust("5 minutes");
+      assert.lengthOf(opened.prompts, 1);
+    }).pipe(Effect.provide(layerSession)),
+  );
 });
 
 describe("Antigravity assistant turn framing runaway", () => {
@@ -3112,6 +3233,141 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
+  const editPermission = {
+    sessionId: "mock-session-1",
+    toolCall: {
+      toolCallId: "call_edit",
+      kind: "edit",
+      title: "Edit a file outside the session workspace",
+      status: "pending",
+      locations: [{ path: "/other-workspace/script.py" }],
+    },
+    options: [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ],
+  } as const;
+  const monitorSteer = (
+    opened: Effect.Success<ReturnType<typeof openSessionWithRunningCommand>>,
+    providerTurnId: ProviderTurnId,
+  ) =>
+    opened.session.steerTurn({
+      threadId: ThreadId.make("thread-antigravity-wake"),
+      runId: RunId.make("run-antigravity-wake-1"),
+      providerThread: opened.providerThread,
+      providerTurnId,
+      message: {
+        messageId: MessageId.make("message-antigravity-wake-2"),
+        text: "The monitor stopped.",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+      },
+    });
+  const runningTurnId = (
+    opened: Effect.Success<ReturnType<typeof openSessionWithRunningCommand>>,
+  ) =>
+    opened
+      .until((event) => event.type === "provider_turn.updated")
+      .pipe(
+        Effect.map((events) => {
+          const turn = events.at(-1);
+          assert(turn?.type === "provider_turn.updated");
+          return turn.providerTurn.id;
+        }),
+      );
+
+  // agy refuses a prompt sent while its running prompt waits for a permission answer.
+  it.effect("hands back an agy steer refusal without failing the original turn", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({}, undefined, {
+        agentVersion: "1.5.13",
+        holdsFirstPrompt: true,
+        refuseFirstSteer: true,
+      });
+      const { command, send, startTurn } = opened;
+      yield* startTurn(1, false);
+      const providerTurnId = yield* runningTurnId(opened);
+      yield* opened.awaitFirstPrompt;
+      const refused = yield* monitorSteer(opened, providerTurnId).pipe(Effect.flip);
+      assert.deepInclude(refused, {
+        _tag: "ProviderAdapterSteerRunUnsupportedError",
+        refused: true,
+      });
+      const beforeCompletion = yield* opened.drainEvents;
+      assert.isFalse(beforeCompletion.some((event) => event.type === "turn.terminal"));
+      // The original prompt still owns the turn, so its next request is answered there.
+      const permission = yield* opened.requestPermission(editPermission, {
+        requestId: "permission-after-steer",
+        method: "session/request_permission",
+      });
+      assert.deepEqual(permission, { outcome: { outcome: "selected", optionId: "allow" } });
+      assert.isEmpty(opened.offers, "the request is answered on the original turn");
+      yield* send({
+        sessionUpdate: "tool_call_update",
+        ...command,
+        status: "completed",
+        rawOutput: { output: "Command finished.", exit_code: 0 },
+      });
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "The original reply finished." },
+      });
+      yield* send(opened.usage);
+      yield* opened.finishFirstPrompt;
+      const terminal = (yield* opened.throughTerminal).at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
+
+      // The orchestrator queues the same message as the next turn.
+      yield* startTurn(2, false, "The monitor stopped.");
+      yield* send({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "I received the monitor update." },
+      });
+      yield* opened.releaseSteer;
+      const followUp = (yield* opened.throughTerminal).at(-1);
+      assert.equal(followUp?.type === "turn.terminal" && followUp.status, "completed");
+      const message = [{ type: "text", text: "The monitor stopped." }] as const;
+      assert.deepEqual(
+        opened.prompts.slice(1).map(({ prompt }) => prompt),
+        [message, message],
+      );
+      assert.deepEqual(opened.acceptedPrompts.slice(1), [message]);
+      assert.equal(opened.cancels(), 0);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect("ends the turn as interrupted when Stop lands before agy's steer refusal", () =>
+    Effect.gen(function* () {
+      const opened = yield* openSessionWithRunningCommand({}, undefined, {
+        agentVersion: "1.5.13",
+        holdsFirstPrompt: true,
+        refuseFirstSteer: true,
+        holdRefusal: true,
+        // agy answers the cancelled original prompt.
+        cancelUpdates: [],
+      });
+      yield* opened.startTurn(1, false);
+      const providerTurnId = yield* runningTurnId(opened);
+      yield* opened.awaitFirstPrompt;
+      const steering = yield* monitorSteer(opened, providerTurnId).pipe(
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      yield* opened.awaitSteerSent;
+      const stop = yield* opened.session
+        .interruptTurn({ providerThread: opened.providerThread, providerTurnId })
+        .pipe(Effect.forkScoped);
+      yield* opened.awaitCancel;
+      yield* opened.releaseRefusal;
+      // Ends without the interrupt's 10 s acknowledgement timeout.
+      const terminal = (yield* opened.throughTerminal).at(-1);
+      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "interrupted");
+      yield* Fiber.join(stop);
+      yield* Fiber.join(steering);
+    }).pipe(Effect.provide(layerSession)),
+  );
+
   // The prompt already returned and a backgrounded command holds the run open.
   it.effect("steers a run held open by a backgrounded command without stopping it", () =>
     Effect.gen(function* () {
@@ -3127,25 +3383,30 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
       )[0]!;
       yield* TestClock.adjust("10 minutes");
 
-      yield* session.steerTurn({
-        threadId: ThreadId.make("thread-antigravity-wake"),
-        runId: RunId.make("run-antigravity-wake-1"),
-        providerThread,
-        providerTurnId,
-        message: {
-          messageId: MessageId.make("message-antigravity-steer"),
-          text: "Also check the footnotes",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
+      const steering = yield* session
+        .steerTurn({
+          threadId: ThreadId.make("thread-antigravity-wake"),
+          runId: RunId.make("run-antigravity-wake-1"),
+          providerThread,
+          providerTurnId,
+          message: {
+            messageId: MessageId.make("message-antigravity-steer"),
+            text: "Also check the footnotes",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        })
+        .pipe(Effect.forkScoped);
+      yield* opened.awaitSteerSent;
       assert.equal(opened.cancels(), 0, "a steer must not cancel the running command");
       assert.lengthOf(opened.prompts, 2);
       yield* send({
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "I'll have the footnotes checked too." },
       });
+      // Past a settled prompt, agy's first update shows it took the steer.
+      yield* Fiber.join(steering);
       yield* send(usage);
       yield* opened.releaseSteer;
       // The steer's reply is in; the command still holds the run.
@@ -3253,24 +3514,28 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
         assert.equal(wakeFirstItem.runId, runId);
         assert.lengthOf(opened.prompts, 1, "the wake attaches without opening a prompt");
 
-        yield* session.steerTurn({
-          threadId: ThreadId.make("thread-antigravity-wake"),
-          runId,
-          providerThread,
-          providerTurnId,
-          message: {
-            messageId: MessageId.make("message-wake-steer"),
-            text: "Reply to the new prompt",
-            attachments: [],
-            createdBy: "user",
-            creationSource: "web",
-          },
-        });
+        const steering = yield* session
+          .steerTurn({
+            threadId: ThreadId.make("thread-antigravity-wake"),
+            runId,
+            providerThread,
+            providerTurnId,
+            message: {
+              messageId: MessageId.make("message-wake-steer"),
+              text: "Reply to the new prompt",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          })
+          .pipe(Effect.forkScoped);
+        yield* opened.awaitSteerSent;
         assert.lengthOf(opened.prompts, 2, "the new prompt went out before the wake ended");
         assert.equal(opened.cancels(), 0);
 
         yield* mockRequest("_test/finish-antigravity-wake");
         const replies = yield* until((event) => assistantItem(event)?.text === "STEERED");
+        yield* Fiber.join(steering);
         const wakeFinished = replies.find((event) => {
           const item = assistantItem(event);
           return item?.text === "WAKE_BEGIN WAKE_END" && item.status === "completed";
@@ -4500,20 +4765,25 @@ describe("AntigravityAdapterV2 wake steer watchdog, skill dispatch, and async /c
       }
 
       // Steer the promptless wake turn; the fixture holds the steer prompt open silently.
-      yield* session.steerTurn({
-        threadId: ThreadId.make("thread-antigravity-wake"),
-        runId: RunId.make("run-antigravity-wake-2"),
-        providerThread,
-        providerTurnId: providerTurnId.turnItem.providerTurnId,
-        message: {
-          messageId: MessageId.make("message-wake-steer-hang"),
-          text: "Switch to the other branch",
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-        },
-      });
+      const steering = yield* session
+        .steerTurn({
+          threadId: ThreadId.make("thread-antigravity-wake"),
+          runId: RunId.make("run-antigravity-wake-2"),
+          providerThread,
+          providerTurnId: providerTurnId.turnItem.providerTurnId,
+          message: {
+            messageId: MessageId.make("message-wake-steer-hang"),
+            text: "Switch to the other branch",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        })
+        .pipe(Effect.forkScoped);
+      yield* opened.awaitSteerSent;
       yield* TestClock.adjust("15 minutes");
+      // An unanswered steer counts as taken once its answer limit passes.
+      yield* Fiber.join(steering);
       const terminalFiber = yield* throughTerminal.pipe(Effect.forkChild);
       yield* Effect.repeat(Effect.yieldNow, { times: 40 });
       const settled = terminalFiber.pollUnsafe();

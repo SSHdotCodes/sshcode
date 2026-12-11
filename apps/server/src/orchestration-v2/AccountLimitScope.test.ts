@@ -18,6 +18,7 @@ import {
   type OrchestrationV2Run,
   type ServerProviderRecentFailure,
   type ServerProvider,
+  activeProviderFailure,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import {
@@ -250,6 +251,90 @@ it.each(["claudeAgent", "codex", "grok"])(
     ).toBeUndefined();
   },
 );
+// Claude Code rejected a Fable 5.2 turn on Max 2 under
+// `seven_day_overage_included`. The host cannot read `get_usage`, so its adapter never
+// learned that bucket's row name, and the panel still read Fable at 99%.
+it("scopes a Fable bucket refusal named by its stream type to the panel's Fable row", () => {
+  const failedAt = "2026-12-08T04:32:49.938Z";
+  const now = Date.parse(failedAt);
+  const fableReset = "2026-12-10T14:00:00.000Z";
+  const fables = ["claude-fable-5-2", "claude-fable-5-1", "claude-fable-5"];
+  const others = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+  const workAccount: ServerProvider = {
+    ...account(secondary, 0),
+    models: [...others, ...fables].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+    usageLimits: {
+      checkedAt: "2026-12-08T04:30:22.201Z",
+      windows: [
+        {
+          id: "seven_day",
+          kind: "weekly",
+          label: "Weekly",
+          windowDurationMins: 10080,
+          usedPercent: 68,
+          resetsAt: fableReset,
+        },
+        {
+          id: "seven_day_fable",
+          kind: "weekly",
+          label: "Weekly · Fable",
+          windowDurationMins: 10080,
+          usedPercent: 99,
+          resetsAt: fableReset,
+        },
+      ],
+    },
+  };
+  const failed = (failure: Record<string, unknown>) =>
+    providerHealthUpdate(
+      {
+        type: "turn-item.updated",
+        providerInstanceId: secondary,
+        occurredAt: DateTime.makeUnsafe(failedAt),
+        payload: {
+          type: "error",
+          status: "failed",
+          failure: {
+            class: "usage_limit",
+            message: "Claude API rate limit reached. Try again later.",
+            code: "api_error_429",
+            retryable: false,
+            resetAt: fableReset,
+            ...failure,
+          },
+        },
+      } as unknown as OrchestrationV2DomainEvent,
+      { provider: workAccount, model: "claude-fable-5-2" },
+    )?.failure;
+  const failure = failed({
+    usageLimitWindowIds: ["seven_day_overage_included"],
+    usageLimitScope: "model",
+  });
+  expect(failure?.modelIds).toEqual(fables);
+  const limited = { ...workAccount, recentFailure: failure! };
+  for (const model of others) {
+    expect(activeProviderFailure(limited, now, model)).toBeNull();
+    expect(accountUnavailable(limited, now, model)).toBeUndefined();
+    expect(routeStanding([limited], secondary, model, now)).toMatchObject({
+      state: "open",
+      refusal: null,
+    });
+  }
+  expect(accountUnavailable(limited, now)).toBeUndefined();
+  expect(accountUnavailable(limited, now, "claude-fable-5-2")?.recheckAt).toBe(fableReset);
+  expect(accountRoomLabel(routeStanding([limited], secondary, "claude-fable-5-1", now))).toBe(
+    "At limit",
+  );
+  // Not pinned on the model, an unknown window or the account's weekly stays account-wide.
+  for (const ids of [["seven_day_overage_included"], ["seven_day"]]) {
+    expect(failed({ usageLimitWindowIds: ids })?.modelIds).toBeUndefined();
+  }
+});
 it("uses explicit model and provider ids before the window's label", () => {
   const source = account(primary, 10);
   const provider = {

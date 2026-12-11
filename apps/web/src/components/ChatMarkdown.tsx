@@ -34,6 +34,7 @@ import {
 import {
   ChevronRightIcon,
   CodeIcon,
+  EyeIcon,
   FileSpreadsheetIcon,
   FileTextIcon,
   GlobeIcon,
@@ -93,6 +94,7 @@ import React, {
   isValidElement,
   use,
   useCallback,
+  useDeferredValue,
   memo,
   useEffect,
   useMemo,
@@ -178,6 +180,7 @@ import {
   serializeTableElementToCsv,
   serializeTableElementToHtml,
   serializeTableElementToMarkdown,
+  serializeTableElementForChat,
 } from "../markdown-clipboard";
 import {
   resolveInlineCodeFileLinkMeta,
@@ -217,7 +220,11 @@ import {
   useOpenChangeRequestLink,
 } from "~/lib/openPullRequestLink";
 import { useOpenLink } from "../browser/useOpenLink";
-import { ClipboardWriteError, writeTextToClipboard } from "../hooks/useCopyToClipboard";
+import {
+  ClipboardWriteError,
+  writePngToClipboard,
+  writeTextToClipboard,
+} from "../hooks/useCopyToClipboard";
 import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import {
   isBrowserPreviewFile,
@@ -243,6 +250,7 @@ interface ChatMarkdownProps {
   environmentId?: EnvironmentId | undefined;
   onTaskListChange?: ((input: { markerOffset: number; checked: boolean }) => void) | undefined;
   isStreaming?: boolean;
+  previewMarkdownFences?: boolean;
   skills?: ReadonlyArray<Pick<ServerProviderSkill, "name" | "displayName">>;
   className?: string;
   /** Treat single newlines as hard breaks — chat-style user input. */
@@ -387,7 +395,7 @@ const isClipboardWriteError = Schema.is(ClipboardWriteError);
 interface MarkdownActionFailureContext {
   readonly operation: string;
   readonly target?: string;
-  readonly format?: "markdown" | "csv" | "html";
+  readonly format?: TableCopyFormat;
   readonly language?: string;
   readonly fenceTitle?: string;
   readonly copyTarget?: string;
@@ -602,6 +610,8 @@ function readInitialWordWrapSetting(): boolean {
   return getClientSettings().wordWrap;
 }
 
+type TableCopyFormat = "markdown" | "csv" | "html" | "chat" | "png";
+
 function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
   const tableRef = useRef<HTMLTableElement | null>(null);
   const [expanded, setExpanded] = useState(readInitialWordWrapSetting);
@@ -609,6 +619,10 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const expandLabel = expanded ? "Collapse table cells" : "Expand table cells";
   const copyLabel = copied ? "Copied" : "Copy table";
+  const canCopyPng =
+    typeof navigator !== "undefined" &&
+    typeof navigator.clipboard?.write === "function" &&
+    typeof ClipboardItem !== "undefined";
 
   function toggleExpanded() {
     const table = tableRef.current;
@@ -640,20 +654,36 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
     setExpanded((value) => !value);
   }
 
-  const handleCopy = useCallback(async (format: "markdown" | "csv" | "html") => {
+  const handleCopy = useCallback(async (format: TableCopyFormat) => {
     const table = tableRef.current;
     if (!table) return;
     try {
-      const text =
-        format === "csv"
-          ? serializeTableElementToCsv(table)
-          : serializeTableElementToMarkdown(table);
-      const html = format === "html" ? serializeTableElementToHtml(table) : "";
-      const didCopy = await writeTextToClipboard(
-        text,
-        "table",
-        html ? { "text/html": `<meta charset="utf-8">${html}` } : undefined,
-      );
+      let didCopy: boolean;
+      if (format === "png") {
+        didCopy = await writePngToClipboard(
+          () => import("./chat/tablePng").then(({ renderTablePng }) => renderTablePng(table)),
+          "table image",
+        );
+      } else {
+        const { text, html } =
+          format === "chat"
+            ? serializeTableElementForChat(table)
+            : {
+                text:
+                  format === "csv"
+                    ? serializeTableElementToCsv(table)
+                    : serializeTableElementToMarkdown(table),
+                html:
+                  format === "html"
+                    ? `<meta charset="utf-8">${serializeTableElementToHtml(table)}`
+                    : "",
+              };
+        didCopy = await writeTextToClipboard(
+          text,
+          "table",
+          html ? { "text/html": html } : undefined,
+        );
+      }
       if (!didCopy) return;
       if (copiedTimerRef.current != null) {
         clearTimeout(copiedTimerRef.current);
@@ -734,6 +764,8 @@ function MarkdownTable({ children, ...props }: React.ComponentProps<"table">) {
             <MenuItem onClick={() => handleCopy("html")}>Copy table</MenuItem>
             <MenuItem onClick={() => handleCopy("markdown")}>Copy as Markdown</MenuItem>
             <MenuItem onClick={() => handleCopy("csv")}>Copy as CSV</MenuItem>
+            <MenuItem onClick={() => handleCopy("chat")}>Copy as aligned text</MenuItem>
+            {canCopyPng ? <MenuItem onClick={() => handleCopy("png")}>Copy as PNG</MenuItem> : null}
           </MenuPopup>
         </Menu>
       </div>
@@ -2440,6 +2472,8 @@ function useChatMarkdownState({
   environmentId: explicitEnvironmentId,
   onTaskListChange,
   isStreaming = false,
+  previewMarkdownFences = false,
+  parseRawHtml = true,
   plainValues = false,
   skills = EMPTY_MARKDOWN_SKILLS,
   onUseArtifactTemplate,
@@ -2837,6 +2871,8 @@ function useChatMarkdownState({
       assetScope,
       inlineCodeFileLinkMetaByText,
       isStreaming,
+      previewMarkdownFences,
+      parseRawHtml,
       linkTargetPreference,
       markdownFileLinkMetaByHref,
       onTaskListChange,
@@ -2870,6 +2906,8 @@ function useChatMarkdownState({
       assetScope,
       inlineCodeFileLinkMetaByText,
       isStreaming,
+      previewMarkdownFences,
+      parseRawHtml,
       linkTargetPreference,
       markdownFileLinkMetaByHref,
       onTaskListChange,
@@ -3546,14 +3584,27 @@ const CHAT_MARKDOWN_COMPONENTS = {
   table: function MarkdownTableRenderer({ node: _node, ...props }) {
     return <MarkdownTable {...props} />;
   },
+  th: function MarkdownTableHeaderCell({ node: _node, children, ...props }) {
+    const { skills, environmentId } = use(ChatMarkdownRendererContext);
+    return <th {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</th>;
+  },
+  td: function MarkdownTableCell({ node: _node, children, ...props }) {
+    const { skills, environmentId } = use(ChatMarkdownRendererContext);
+    return <td {...props}>{renderSkillInlineMarkdownChildren(children, skills, environmentId)}</td>;
+  },
   details: function MarkdownDetailsRenderer({ node: _node, children, open: detailsOpen }) {
     return <MarkdownDetails open={detailsOpen}>{children}</MarkdownDetails>;
   },
   pre: function MarkdownPre({ node, children, ...props }) {
     const text = use(ChatMarkdownTextContext);
-    const { resolvedTheme, diffThemeName, expandMedia, isStreaming, onRunShellCommand } = use(
-      ChatMarkdownRendererContext,
-    );
+    const {
+      resolvedTheme,
+      diffThemeName,
+      expandMedia,
+      isStreaming,
+      onRunShellCommand,
+      previewMarkdownFences,
+    } = use(ChatMarkdownRendererContext);
     const codeBlock = extractCodeBlock(children);
     if (!codeBlock) {
       return <pre {...props}>{children}</pre>;
@@ -3604,6 +3655,18 @@ const CHAT_MARKDOWN_COMPONENTS = {
         </MarkdownMermaidCodeBlock>
       );
     }
+    if (previewMarkdownFences && /^(?:markdown|md)$/i.test(language)) {
+      return (
+        <PreviewableMarkdownFence
+          code={codeBlock.code}
+          language={language}
+          fenceTitle={fenceTitle}
+          isStreaming={isStreaming}
+        >
+          {highlightedCode}
+        </PreviewableMarkdownFence>
+      );
+    }
     return (
       <MarkdownCodeBlock
         code={codeBlock.code}
@@ -3622,6 +3685,92 @@ const CHAT_MARKDOWN_COMPONENTS = {
     );
   },
 } satisfies Components;
+
+const LEADING_MARKDOWN_FRONTMATTER =
+  /^\uFEFF?---[ \t]*(?:\r\n|\r|\n)(?:[\s\S]*?(?:\r\n|\r|\n))??(?:---|\.\.\.)[ \t]*(?=\r\n|\r|\n|$)/;
+
+function PreviewableMarkdownFence({
+  code,
+  language,
+  fenceTitle,
+  isStreaming,
+  children,
+}: {
+  code: string;
+  language: string;
+  fenceTitle: string | null;
+  isStreaming: boolean;
+  children: ReactNode;
+}) {
+  const [showPreview, setShowPreview] = useState(false);
+  const rendered = showPreview && !isStreaming;
+  const {
+    assetScope,
+    cwd,
+    environmentId,
+    expandMedia,
+    githubMedia,
+    headingLevelOffset,
+    imageBaseDir,
+    parseRawHtml,
+    resolvedTheme,
+    skills,
+    threadRef,
+  } = use(ChatMarkdownRendererContext);
+  const label = rendered ? "Show Markdown source" : "Show rendered Markdown";
+  const ViewIcon = rendered ? CodeIcon : EyeIcon;
+
+  return (
+    <MarkdownCodeBlock
+      code={code}
+      language={language}
+      fenceTitle={fenceTitle}
+      theme={resolvedTheme}
+      isStreaming={isStreaming}
+      canWrap={!rendered}
+      viewToggle={
+        isStreaming ? null : (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  type="button"
+                  variant="ghost-muted"
+                  size="icon-xs"
+                  onClick={() => setShowPreview((value) => !value)}
+                  aria-label={label}
+                  aria-pressed={rendered}
+                />
+              }
+            >
+              <ViewIcon className="size-3" />
+            </TooltipTrigger>
+            <TooltipPopup side="top">{label}</TooltipPopup>
+          </Tooltip>
+        )
+      }
+    >
+      {rendered ? (
+        <ChatMarkdown
+          text={code.replace(LEADING_MARKDOWN_FRONTMATTER, "")}
+          cwd={cwd}
+          environmentId={environmentId ?? undefined}
+          threadRef={threadRef}
+          assetScope={assetScope}
+          imageBaseDir={imageBaseDir}
+          githubMedia={githubMedia}
+          parseRawHtml={parseRawHtml}
+          skills={skills}
+          headingLevelOffset={headingLevelOffset}
+          onImageExpand={expandMedia}
+          className="mt-1 border-t border-border/70 bg-background px-3 py-3"
+        />
+      ) : (
+        children
+      )}
+    </MarkdownCodeBlock>
+  );
+}
 
 type ShellDollarMarkdownNode = {
   type?: string;
@@ -3738,11 +3887,16 @@ function ChatMarkdown({
   ...props
 }: ChatMarkdownProps) {
   const isStreaming = props.isStreaming === true;
+  // Defer streaming text so typing or clicking in the composer preempts
+  // incremental Markdown re-parses; once settled, commit the final text immediately.
+  const deferredText = useDeferredValue(text);
+  const renderedText = isStreaming ? deferredText : text;
   const [hasStreamed, setHasStreamed] = useState(isStreaming);
   if (isStreaming && !hasStreamed) setHasStreamed(true);
-  const emojiSupport = useEmojiSupport(text);
+  const emojiSupport = useEmojiSupport(renderedText);
   const [mathPlugin, setMathPlugin] = useState<typeof import("remark-math").default | null>(null);
-  const mayContainMath = text.includes("$") || text.includes("\\(") || text.includes("\\[");
+  const mayContainMath =
+    renderedText.includes("$") || renderedText.includes("\\(") || renderedText.includes("\\[");
   useEffect(() => {
     if (!mayContainMath || mathPlugin) return;
     let active = true;
@@ -3755,19 +3909,19 @@ function ChatMarkdown({
       active = false;
     };
   }, [mayContainMath, mathPlugin]);
-  const emojiOnly = isEmojiOnlyMessage(emojiSupport?.emojiText(text) ?? text);
+  const emojiOnly = isEmojiOnlyMessage(emojiSupport?.emojiText(renderedText) ?? renderedText);
   const { componentState, handleCopy, markdownRef, localMediaPreview, setLocalMediaPreview } =
-    useChatMarkdownState({ text, ...props });
+    useChatMarkdownState({ text: renderedText, parseRawHtml, ...props });
   // Keep the settled blocks mounted when the final text can still be split safely.
   const streamingBlocks =
     (isStreaming || hasStreamed) && extraRemarkPlugins.length === 0 && !props.onTaskListChange
-      ? splitMarkdownBlocks(text)
+      ? splitMarkdownBlocks(renderedText)
       : null;
   const incrementalParsing =
     isStreaming &&
     streamingBlocks === null &&
     extraRemarkPlugins.length === 0 &&
-    /(?:^|\n) {0,3}(?:`{3}|~{3})/.test(text);
+    /(?:^|\n) {0,3}(?:`{3}|~{3})/.test(renderedText);
   const sharedRemarkPlugins = useMemo(() => {
     const key = `${mathPlugin !== null}:${lineBreaks}`;
     const emojiPlugin = emojiSupport?.remarkEmojiShortcodes;
@@ -3800,7 +3954,7 @@ function ChatMarkdown({
         : withExtraPlugins(sharedRemarkPlugins, extraRemarkPlugins),
     [sharedRemarkPlugins, extraRemarkPlugins, incrementalParsing],
   );
-  const blocks = streamingBlocks ?? [text];
+  const blocks = streamingBlocks ?? [renderedText];
 
   // react-markdown converts unparsed HTML nodes to text when skipHtml is false.
   // Keep that behavior explicit because literal mode depends on escaping the

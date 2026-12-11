@@ -23,6 +23,7 @@ import {
   kimiMcpDiscoveryInstructions,
   kimiSupportsMcpDiscovery,
 } from "./kimiMcpDiscovery.ts";
+import { hermesAcpPresentation } from "./hermesAcp.ts";
 import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
@@ -332,6 +333,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     compactViaAdvertisedCommand: true,
     todoListUpdatesAreSnapshots: true,
     customModels: readCustomModelEntries(options.settings.customModels).map((entry) => entry.slug),
+    ...hermesAcpPresentation(options.settings),
     // glm-acp-agent is the agent whose per-turn response usage was verified upstream.
     ...(registryAgentId === "glm-acp-agent" ? { reportsPerTurnPromptUsage: true } : {}),
     promptFailure: (cause, options) =>

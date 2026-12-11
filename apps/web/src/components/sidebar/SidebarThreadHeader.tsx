@@ -1,8 +1,8 @@
 /**
- * The sidebar header: one row holding search and new chat. Search owns the
- * row's text and spans it; new chat sits at the end.
+ * The sidebar header: one row holding a filled search field, then recent searches (once
+ * there are any) and new chat beside it.
  */
-import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { HistoryIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -15,6 +15,8 @@ import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
 import { SidebarInput, SidebarMenuButton } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { Menu, MenuItem, MenuItemLabel, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { useSearchQueryHistoryStore } from "../../searchQueryHistoryStore";
 
 export interface SidebarThreadHeaderProps {
   /** Receives the click so Shift+click can start in the current project. */
@@ -29,6 +31,7 @@ export interface SidebarThreadHeaderProps {
   searchResultCount: number;
   activeSearchResultIndex: number;
   onClearSearch: () => void;
+  showSearchHistory: boolean;
 }
 
 export function SidebarThreadHeader({
@@ -43,7 +46,9 @@ export function SidebarThreadHeader({
   searchResultCount,
   activeSearchResultIndex,
   onClearSearch,
+  showSearchHistory,
 }: SidebarThreadHeaderProps) {
+  const queries = useSearchQueryHistoryStore((state) => state.queries);
   const resultsVisible = isSearching && searchResultCount > 0;
   // Results shrink as the query narrows, so the active index can outrun the
   // list; pointing aria-activedescendant at a removed option strands the
@@ -54,9 +59,9 @@ export function SidebarThreadHeader({
     : "New chat";
 
   return (
-    <div className="flex items-center gap-1">
-      <div className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-1.5 text-sm font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
-        <SearchIcon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
+    <div className="flex items-center gap-1.5">
+      <div className="flex h-7.5 min-w-0 flex-1 items-center gap-1.75 rounded-lg bg-sidebar-foreground/5 px-2.25 text-sm text-muted-foreground/75 transition-colors hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-2 focus-within:ring-inset focus-within:ring-ring/60">
+        <SearchIcon className="size-3.5 shrink-0 text-(--sidebar-icon-color)" />
         <SidebarInput
           ref={searchInputRef}
           nativeInput
@@ -95,8 +100,38 @@ export function SidebarThreadHeader({
           </Button>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center">
-        <SidebarHeaderIconButton label="New chat" tooltip={newThreadLabel} onClick={onNewThread}>
+      <div className="flex shrink-0 items-center gap-0.5">
+        {showSearchHistory && queries.length > 0 ? (
+          <Menu>
+            <MenuTrigger
+              render={<SidebarHeaderIconButton label="Recent searches" className="size-7.5" />}
+            >
+              <HistoryIcon />
+            </MenuTrigger>
+            <MenuPopup align="end" finalFocus={searchInputRef}>
+              {queries.map((query) => (
+                <MenuItem key={query} onClick={() => onSearchQueryChange(query)}>
+                  <MenuItemLabel>{query}</MenuItemLabel>
+                </MenuItem>
+              ))}
+              <MenuSeparator />
+              <MenuItem
+                onClick={() => {
+                  onSearchQueryChange("");
+                  useSearchQueryHistoryStore.getState().clear();
+                }}
+              >
+                Clear search history
+              </MenuItem>
+            </MenuPopup>
+          </Menu>
+        ) : null}
+        <SidebarHeaderIconButton
+          label="New chat"
+          tooltip={newThreadLabel}
+          onClick={onNewThread}
+          className="size-7.5"
+        >
           <SquarePenIcon />
         </SidebarHeaderIconButton>
       </div>

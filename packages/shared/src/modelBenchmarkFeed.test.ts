@@ -264,6 +264,7 @@ describe("the built-in table", () => {
     ["gpt-6-sol", "gpt-6-sol", "max", 53890],
     ["step-5", "step-5", "high", 53184],
     ["step-5-preview", "step-5-preview", "high", 113473],
+    ["muse-ember-1.1", "muse-ember-1-1", "max", 95920],
   ] as const)("pairs %s with its published task size and live speed", (id, slug, effort, size) => {
     const rows = benchmarkFeedRowsFor(
       MODEL_BENCHMARKS,
@@ -307,6 +308,18 @@ describe("the built-in table", () => {
     const model = benchmarkFor("qwen3.8-max", benchmarksAtEffort(next, "xhigh"));
     expect(model?.outputTokensPerSecond).toBe(80);
     expect(model?.outputTokensPerTask).toBe(170794);
+  });
+
+  it("keeps MiniMax M3.1 Flash's task size when live speed figures arrive", () => {
+    const next = applyBenchmarkFeed(
+      MODEL_BENCHMARKS,
+      feed([row("minimax-m3-1-flash", { outputTokensPerSecond: 119 })]),
+    );
+    const model = benchmarkFor("minimax/MiniMax-M3.1-Flash", benchmarksAtEffort(next, "max"));
+    expect(model).toMatchObject({
+      outputTokensPerSecond: 119,
+      outputTokensPerTask: 138378,
+    });
   });
 
   it("knows where most of its rows' live figures come from", () => {

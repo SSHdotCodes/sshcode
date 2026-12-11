@@ -10,9 +10,11 @@ import { rememberedAccountFailure } from "@t3tools/contracts";
 import {
   collectProviderUsageLimits,
   displayProviderUsageWindows,
+  formatAsOf,
   formatDuration,
   type LimitPace,
   limitsNotice,
+  olderReadingAt,
   paceOf,
   remainingPercent,
   remainingPercentLabel,
@@ -92,7 +94,12 @@ export function ThreadDetailsUsage({
   const health =
     provider && rememberedAccountFailure(provider) ? providerHealthNotice(provider, now) : null;
   if (!limits && !health) return null;
-  const notice = limits ? limitsNotice(limits) : null;
+  const windows =
+    limits && provider
+      ? displayProviderUsageWindows(provider.driver, limits.windows)
+      : (limits?.windows ?? []);
+  const notice = limits && windows.length === 0 ? limitsNotice(limits) : null;
+  const readAt = limits ? olderReadingAt(limits) : null;
 
   return (
     <ThreadDetailsSection
@@ -131,10 +138,12 @@ export function ThreadDetailsUsage({
             tooltip={<span className="text-foreground">{notice}</span>}
           />
         ) : (
-          (limits && provider
-            ? displayProviderUsageWindows(provider.driver, limits.windows)
-            : (limits?.windows ?? [])
-          ).map((window) => <LimitRow key={window.id} window={window} now={now} />)
+          windows.map((window) => <LimitRow key={window.id} window={window} now={now} />)
+        )}
+        {readAt === null ? null : (
+          <p className="col-span-3 px-2.5 pt-1 text-muted-foreground">
+            Reading {formatAsOf(readAt, now)}
+          </p>
         )}
       </div>
     </ThreadDetailsSection>

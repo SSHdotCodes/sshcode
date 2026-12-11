@@ -4,6 +4,7 @@ import * as DateTime from "effect/DateTime";
 import * as NodeCrypto from "node:crypto";
 import {
   DEFAULT_AGENT_BEHAVIOR,
+  isOverviewThreadId,
   type AgentBehaviorLevels,
   type ProviderInteractionMode,
 } from "@t3tools/contracts";
@@ -23,7 +24,7 @@ const DEFAULT_PROACTIVE_DELEGATION_CLAUSE =
 const DEFAULT_PROACTIVE_REVIEW_CLAUSE =
   "Don't over-trust code you wrote: before it drives paid or long unattended runs, training or grading data (control and export scripts included), another provider's review usually pays off, even if your tests pass; verify other work yourself by running or inspecting it.";
 
-const DEFAULT_LEAD_BULLET = `- The user picked your model for this chat, usually the strongest one: you lead and do almost all of the work yourself, keeping the plan, critical path, hard problems, visual design, writing voice and key decisions (supply the design if delegating UI code). ${DEFAULT_PROACTIVE_DELEGATION_CLAUSE}`;
+const DEFAULT_LEAD_BULLET = `- The user picked your model for this chat, usually the strongest one: you lead and do almost all of the work yourself, keeping the plan, critical path, hard problems, visual design, writing voice and key decisions (supply the design if delegating UI code, or hand the design or writing itself to a model you have that clearly does it better). ${DEFAULT_PROACTIVE_DELEGATION_CLAUSE}`;
 
 const DEFAULT_HIGH_SKIP_CLAUSE =
   "- Skip subagents for small or tightly coupled work, self-contained builds/demos the user judges by their result (often a model test, unless you lack a capability), or work sharing one bottleneck (GPU, machine, queue, build or checkout). Spare quota elsewhere, or your own running high, is no reason.";
@@ -490,6 +491,13 @@ const ACP_REVOKED_BLOCKS = {
 
 /** Snapshot the independently delivered blocks before sending to ACP. */
 export function t3AcpInstructionState(state: T3AcpInstructionState): T3AcpInstructionState {
+  // Overview gets its own compact question prompt and no coding-agent instructions.
+  if (state.threadId !== undefined && isOverviewThreadId(state.threadId)) {
+    return {
+      ...state,
+      blocks: { mode: "", policy: "", transport: "", runtime: "", tools: "", bot: "" },
+    };
+  }
   return {
     ...state,
     blocks: {

@@ -61,12 +61,16 @@ it("exports provider-compatible object schemas with described parameters", () =>
 
 it("exports exact object result schemas for preview actions", () => {
   const tool = PreviewToolkit.tools.preview_wait_for;
-  // A wait the user steered past returns only its notice.
+  // A wait the user steered past returns only its notice; completed waits carry the page url.
   expect(Tool.getJsonSchemaFromSchema(tool.successSchema)).toEqual({
     type: "object",
-    properties: { toolIcon: expect.any(Object), notice: expect.any(Object) },
+    properties: { url: expect.any(Object), notice: expect.any(Object) },
     additionalProperties: true,
   });
   const actionSchema = Tool.getJsonSchemaFromSchema(PreviewToolkit.tools.preview_act.successSchema);
   expect(actionSchema).toHaveProperty("anyOf");
+  for (const previewTool of Object.values(PreviewToolkit.tools)) {
+    const out = JSON.stringify(Tool.getJsonSchemaFromSchema(previewTool.successSchema));
+    expect(out, `${previewTool.name} should not advertise dead toolIcon`).not.toContain("toolIcon");
+  }
 });

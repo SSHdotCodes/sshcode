@@ -1,4 +1,5 @@
 import type { ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts";
+import type { findAcpApprovalModes } from "@t3tools/shared/acpComposer";
 import { runtimeModeEnforcementLabel } from "@t3tools/shared/runtimeModeEnforcement";
 
 export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
@@ -31,12 +32,18 @@ export const RUNTIME_MODE_CHOICES: ReadonlyArray<{
 export function runtimeModeChoicesForSupportedModes(
   supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined,
   driver: string | undefined,
+  approvalModes?: ReturnType<typeof findAcpApprovalModes>,
 ) {
   const choices =
     supportedRuntimeModes && supportedRuntimeModes.length > 0
       ? RUNTIME_MODE_CHOICES.filter((choice) => supportedRuntimeModes.includes(choice.mode))
       : RUNTIME_MODE_CHOICES;
-  return choices.map((choice) => ({
+  const nativeChoices = choices.flatMap((choice) => {
+    if (!approvalModes) return [choice];
+    const native = approvalModes.approvals[choice.mode];
+    return native ? [{ ...choice, description: native.description ?? choice.description }] : [];
+  });
+  return nativeChoices.map((choice) => ({
     ...choice,
     enforcement: runtimeModeEnforcementLabel(driver, choice.mode),
   }));

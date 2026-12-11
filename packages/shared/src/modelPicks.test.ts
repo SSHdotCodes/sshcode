@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { MODEL_BENCHMARKS } from "./modelBenchmarks.ts";
 import {
   benchmarkFor,
   benchmarksAtEffort,
@@ -92,6 +93,23 @@ const used = (
 function input(patch: Partial<ModelPicksInput>): ModelPicksInput {
   return { routes: [], grades: [], limits: [], benchmarks, now: NOW, ...patch };
 }
+
+describe("published task speeds for plan models", () => {
+  it.each([
+    { model: "MiniMax-M4", effort: "max", tokensPerTask: 148_699 },
+    { model: "glm-5.4", effort: "max", tokensPerTask: 79_373 },
+    { model: "Qwen4-35B-A3B", effort: "xhigh", tokensPerTask: 205_075 },
+  ])("ranks $model at $effort by time per task", ({ model, effort, tokensPerTask }) => {
+    const { picks } = pickBestModels(
+      input({
+        benchmarks: benchmarksAtEffort(MODEL_BENCHMARKS, effort),
+        routes: [route(model)],
+      }),
+    );
+    expect(picks.speed.winner?.speed).toMatchObject({ tokensPerTask });
+    expect(picks.speed.winner?.speed?.secondsPerTask).toBeGreaterThan(0);
+  });
+});
 
 describe("model ids", () => {
   it("drops harness prefixes, account suffixes and punctuation variants", () => {

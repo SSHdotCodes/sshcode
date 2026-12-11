@@ -49,3 +49,53 @@ export function deriveBottomControlInsets(metrics: NativeLayoutMetrics | null) {
   }
   return { left, right: metrics.width - right, bottom: metrics.height - bottom };
 }
+
+/**
+ * Usable horizontal span after subtracting safe-area insets such as the folded
+ * iPhone Duo's 84 pt right-edge system bar.
+ */
+export function usableHorizontalWidth(
+  width: number,
+  safeArea: { readonly left: number; readonly right: number },
+): number {
+  return Math.max(0, width - safeArea.left - safeArea.right);
+}
+
+/**
+ * Whether UIKit places floating workspace controls at the bottom edge of the
+ * phone column. On devices with a vertical edge strip (folded/unfolded Duo),
+ * UIKit owns the side rail instead, so no bottom fade mask is needed.
+ */
+export function hasFloatingBottomControls(metrics: NativeLayoutMetrics | null): boolean {
+  return (metrics?.verticalBarEdge ?? "none") === "none";
+}
+
+/**
+ * Whether search, filters and compose share one floating bottom toolbar. Needs
+ * Liquid Glass; the unfolded Duo's regular-width panes use the side rail.
+ */
+export function usesMailSearchToolbar(
+  liquidGlass: boolean,
+  metrics: NativeLayoutMetrics | null,
+): boolean {
+  return (
+    liquidGlass &&
+    (metrics === null ||
+      metrics.horizontalSizeClass === "compact" ||
+      metrics.verticalBarEdge === "none")
+  );
+}
+
+/**
+ * Where a sheet with Save or Done in its header puts search. Liquid Glass
+ * phones float it in the bottom toolbar. On the folded Duo's side rail that
+ * toolbar joins the header, where UIKit drops Save to fit it, so the sheet
+ * keeps search in its content. Without the toolbar, search sits in the header.
+ */
+export function sheetSearchPlacement(
+  liquidGlass: boolean,
+  metrics: NativeLayoutMetrics | null,
+): "bottom-toolbar" | "content" | "header" {
+  if (!usesMailSearchToolbar(liquidGlass, metrics)) return "header";
+  return hasFloatingBottomControls(metrics) ? "bottom-toolbar" : "content";
+}

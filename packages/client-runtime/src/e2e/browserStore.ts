@@ -189,3 +189,33 @@ export function createBrowserTrustStore(platform: BrowserTrustStorage = browserS
     },
   };
 }
+
+/**
+ * The key store of a browser that cannot keep keys (no IndexedDB, Web Locks or BroadcastChannel:
+ * every plain-http LAN page, some private windows). It holds nothing: reads find nothing, so
+ * direct routes connect as they always have, and anything that would store a key fails. Pair
+ * it with no primitives, so T3 Connect, which needs both, is refused with a reason.
+ */
+export function createUnavailableTrustStore() {
+  const nothing = {
+    get: () => undefined,
+    set: () => {
+      throw new ClientTrustError("unavailable");
+    },
+    delete: () => {
+      throw new ClientTrustError("unavailable");
+    },
+  };
+  return {
+    ...createClientTrustStore({
+      keyFormat: "bytes",
+      transact: async (_keys, mode, operation) => {
+        if (mode === "readwrite") throw new ClientTrustError("unavailable");
+        return operation(nothing);
+      },
+      announcePinChange: () => {},
+      watchPin: () => () => {},
+    }),
+    close() {},
+  };
+}

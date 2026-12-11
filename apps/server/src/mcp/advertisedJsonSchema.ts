@@ -17,6 +17,18 @@ const isJsonStringSchema = (value: Json) =>
   value.type === "string" &&
   value.contentMediaType === "application/json";
 
+const NON_FINITE_NUMBER_LITERALS = new Set(["Infinity", "-Infinity", "NaN"]);
+
+// Effect's `Schema.Number` advertises string sentinels for non-finite floats.
+// MCP JSON payloads pass finite JSON numbers, never "Infinity"/"NaN" strings.
+const isNonFiniteNumberSchema = (value: Json) =>
+  Predicate.isObject(value) &&
+  value.type === "string" &&
+  Object.keys(value).length === 2 &&
+  Array.isArray(value.enum) &&
+  value.enum.length === 3 &&
+  value.enum.every((item) => typeof item === "string" && NON_FINITE_NUMBER_LITERALS.has(item));
+
 /** Values, not schemas: compacting inside them would change what they allow. */
 const DATA_KEYWORDS = new Set(["const", "enum", "default", "examples"]);
 const BOUND_KEYWORDS = new Set([
@@ -170,8 +182,17 @@ const compact = (schema: Json, mergeTags = true): Json => {
         (branch, index, all) =>
           all.findIndex((other) => JSON.stringify(other) === JSON.stringify(branch)) === index,
       );
-    const ordinary = candidates.filter((branch) => !isJsonStringSchema(branch));
-    const branches = ordinary.some((branch) => !isNullSchema(branch)) ? ordinary : candidates;
+    const hasNumberBranch = candidates.some(
+      (branch) =>
+        Predicate.isObject(branch) &&
+        (branch.type === "number" ||
+          (Array.isArray(branch.type) && branch.type.includes("number"))),
+    );
+    const withoutNonFinite = hasNumberBranch
+      ? candidates.filter((branch) => !isNonFiniteNumberSchema(branch))
+      : candidates;
+    const ordinary = withoutNonFinite.filter((branch) => !isJsonStringSchema(branch));
+    const branches = ordinary.some((branch) => !isNullSchema(branch)) ? ordinary : withoutNonFinite;
     const { anyOf: _anyOf, ...rest } = result;
     const nulls = branches.filter(isNullSchema);
     const objects = branches.filter((branch) => !isNullSchema(branch));

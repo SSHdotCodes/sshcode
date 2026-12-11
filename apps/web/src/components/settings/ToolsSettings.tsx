@@ -35,6 +35,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { searchableSetting } from "./settingsSearch";
+import { McpServersSettings, SkillDefaultsSettings } from "./McpServersSettings";
 import { SharedSkillsSettings } from "./SharedSkillsSettings";
 
 /** `state` greys out the button that would change nothing, so a long list reads at a glance. */
@@ -121,7 +122,23 @@ export function ToolsSettingsPanel() {
       environmentId={environment.environmentId}
       providers={environment.serverConfig.providers}
       supported={environment.serverConfig.agentToolsSettings === true}
-      skills={skills}
+      skills={
+        <>
+          {skills}
+          {environment.serverConfig.mcpServerSettings && (
+            <>
+              <SkillDefaultsSettings
+                key={`skills:${environment.environmentId}`}
+                environmentId={environment.environmentId}
+              />
+              <McpServersSettings
+                key={environment.environmentId}
+                environmentId={environment.environmentId}
+              />
+            </>
+          )}
+        </>
+      }
     />
   );
 }

@@ -168,6 +168,7 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     ["Schedule", "Scheduling", "Scheduled", "a recurring task"],
     "schedule-create",
   ),
+  overview_offer_action: tool(["Offer", "Offering", "Offered", "a chat action"], "thread-update"),
   list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
   scheduled_task_runs: tool(
     ["Read", "Reading", "Read", "scheduled task history"],
@@ -408,6 +409,11 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_environment_read: tool(
     ["Read", "Reading", "Read", "environment preferences"],
     "environment-read",
+  ),
+  t3_mcp_servers_read: tool(["Read", "Reading", "Read", "MCP server settings"], "environment-read"),
+  t3_mcp_server_update: tool(
+    ["Update", "Updating", "Updated", "MCP server settings"],
+    "environment-update",
   ),
   t3_environment_preferences_update: tool(
     ["Update", "Updating", "Updated", "environment preferences"],

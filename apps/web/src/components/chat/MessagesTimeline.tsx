@@ -873,6 +873,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const casualVoice = casualVoiceActive(casualVoiceEnabled);
   const listIdentityKey = displayThreadKey ?? routeThreadKey;
   const presentationNow = useMemo(() => new Date(), [listIdentityKey]);
+  // LegendList keys its WeakMap size cache by keyExtractor; a per-mount instance lets
+  // unmounted timelines and their detached DOM be collected.
+  const [keyExtractor] = useState(createTimelineKeyExtractor);
   const rememberedView = useMemo(() => readTimelineViewState(listIdentityKey), [listIdentityKey]);
   const rememberedPosition = rememberedView?.position;
   const rememberedDisclosures = rememberedView?.disclosures;
@@ -2342,8 +2345,8 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
   return rowIds;
 }
 
-function keyExtractor(item: MessagesTimelineRow) {
-  return item.id;
+function createTimelineKeyExtractor() {
+  return (item: MessagesTimelineRow) => item.id;
 }
 
 function getItemType(item: MessagesTimelineRow) {
@@ -4352,6 +4355,8 @@ function SteerReplyTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "ste
       render={(text) => (
         <ChatMarkdown
           text={text}
+          previewMarkdownFences
+          isStreaming={row.live}
           cwd={ctx.markdownCwd}
           threadRef={ctx.threadRef ?? undefined}
           lineBreaks
@@ -4390,6 +4395,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
         renderBubble={(text) => (
           <ChatMarkdown
             text={text}
+            previewMarkdownFences
             cwd={ctx.markdownCwd}
             threadRef={ctx.threadRef ?? undefined}
             isStreaming={Boolean(row.message.streaming)}
@@ -4415,6 +4421,7 @@ function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           >
             <ChatMarkdown
               text={text}
+              previewMarkdownFences
               cwd={ctx.markdownCwd}
               threadRef={ctx.threadRef ?? undefined}
               isStreaming={Boolean(row.message.streaming)}
@@ -6974,13 +6981,39 @@ function useStableRows(rows: MessagesTimelineRow[], identity: string): MessagesT
     result: [],
   });
   const prevIdentity = useRef(identity);
+  const prevSource = useRef<MessagesTimelineRow[] | null>(null);
+  const cachedBySource = useRef(
+    new WeakMap<
+      MessagesTimelineRow[],
+      { readonly identity: string; readonly stable: StableMessagesTimelineRowsState }
+    >(),
+  );
 
   return useMemo(() => {
+    if (prevIdentity.current === identity && prevSource.current === rows) {
+      return prevState.current.result;
+    }
+    if (prevIdentity.current !== identity) {
+      if (prevSource.current && prevSource.current.length > 0) {
+        cachedBySource.current.set(prevSource.current, {
+          identity: prevIdentity.current,
+          stable: prevState.current,
+        });
+      }
+      const restored = cachedBySource.current.get(rows);
+      if (restored && restored.identity === identity) {
+        prevIdentity.current = identity;
+        prevSource.current = rows;
+        prevState.current = restored.stable;
+        return prevState.current.result;
+      }
+    }
     const previous =
       prevIdentity.current === identity
         ? prevState.current
         : { byId: new Map<string, MessagesTimelineRow>(), result: [] };
     prevIdentity.current = identity;
+    prevSource.current = rows;
     const nextState = computeStableMessagesTimelineRows(rows, previous);
     prevState.current = nextState;
     return nextState.result;

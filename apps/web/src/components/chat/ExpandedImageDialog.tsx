@@ -89,7 +89,14 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
   onRequestOlder,
   historyStatus,
 }: ExpandedImageDialogProps) {
-  const [markup, setMarkup] = useState(false);
+  const [markup, setMarkup] = useState<{
+    item: ExpandedImageItem;
+    source: MediaActionSource;
+    originalItem: ExpandedImageItem;
+  } | null>(null);
+  const [replacedImages, setReplacedImages] = useState<
+    ReadonlyMap<ExpandedImageItem, ExpandedImageItem>
+  >(() => new Map());
   const [imageOffset, setImageOffset] = useState(0);
   const [activeOccurrenceId, setActiveOccurrenceId] = useState(
     () => preview.images[preview.index]?.occurrenceId ?? null,
@@ -101,6 +108,18 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
     document.activeElement instanceof HTMLElement ? document.activeElement : null,
   );
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const pressedEmptyStage = useRef(false);
+  const restoreMarkupFocus = useRef(false);
+  const markupButtonRef = useCallback((button: HTMLButtonElement | null) => {
+    if (button && restoreMarkupFocus.current) {
+      restoreMarkupFocus.current = false;
+      button.focus({ preventScroll: true });
+    }
+  }, []);
+  const exitMarkup = useCallback(() => {
+    restoreMarkupFocus.current = true;
+    setMarkup(null);
+  }, []);
   // The offset accumulates without bound, so wrap it into range in both directions:
   // JavaScript `%` keeps the sign of the dividend, and a negative index blanks the dialog.
   const imageCount = preview.images.length;
@@ -114,7 +133,10 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
       : imageCount > 0
         ? (((preview.index + imageOffset) % imageCount) + imageCount) % imageCount
         : 0;
-  const selectedItem = preview.images[index];
+  const originalItem = preview.images[index];
+  const selectedItem = originalItem
+    ? (replacedImages.get(originalItem) ?? originalItem)
+    : undefined;
   const imageAsset =
     selectedItem?.type === "video" ? undefined : selectedItem?.actionsSource?.asset;
   const imageUrl = useAssetUrlState(
@@ -205,12 +227,12 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
       if (event.key !== "Escape" || isContextMenuOpen()) return;
       event.preventDefault();
       event.stopPropagation();
-      if (markup) setMarkup(false);
+      if (markup) exitMarkup();
       else onClose();
     };
     window.addEventListener("keydown", onEscape, { capture: true });
     return () => window.removeEventListener("keydown", onEscape, { capture: true });
-  }, [onClose, markup]);
+  }, [onClose, markup, exitMarkup]);
 
   if (!item) return null;
   const mediaLabel = item.type === "video" ? "video" : "image";
@@ -244,8 +266,16 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
         onKeyDown={onKeyDown}
         initialFocus={closeButtonRef}
         finalFocus={() => returnFocusTarget}
+        onPointerDown={(event) => {
+          pressedEmptyStage.current = event.target === event.currentTarget;
+        }}
+        onPointerUp={(event) => {
+          if (event.target !== event.currentTarget) pressedEmptyStage.current = false;
+        }}
         onClick={(event) => {
-          if (event.target === event.currentTarget) onClose();
+          if (!markup && pressedEmptyStage.current && event.target === event.currentTarget)
+            onClose();
+          pressedEmptyStage.current = false;
         }}
       >
         <DialogTitle className="sr-only">Expanded {mediaLabel} preview</DialogTitle>
@@ -276,10 +306,15 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
         )}
         {markup ? (
           <ImageMarkupEditor
-            item={item}
-            source={actionsSource}
-            onCancel={() => setMarkup(false)}
+            item={markup.item}
+            source={markup.source}
+            onCancel={exitMarkup}
             onClose={onClose}
+            onReplace={(replacement) => {
+              setReplacedImages((images) => new Map(images).set(markup.originalItem, replacement));
+              setFailedImageSrc(null);
+              exitMarkup();
+            }}
           />
         ) : (
           <MediaActions source={actionsSource}>
@@ -359,11 +394,14 @@ export const ExpandedImageDialog = memo(function ExpandedImageDialog({
                 ) : null}
                 {item.type !== "video" && item.src && failedImageSrc !== item.src && (
                   <Button
+                    ref={markupButtonRef}
                     size="icon-micro"
                     variant="overlay"
                     aria-label="Mark up image"
                     title="Mark up image"
-                    onClick={() => setMarkup(true)}
+                    onClick={() =>
+                      setMarkup({ item, source: actionsSource, originalItem: originalItem ?? item })
+                    }
                   >
                     <PencilIcon className="size-3" />
                   </Button>

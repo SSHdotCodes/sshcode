@@ -91,6 +91,14 @@
       "types": "./src/promptLinks.ts",
       "default": "./src/promptLinks.ts"
     },
+    "./overview-digest": {
+      "types": "./src/overviewDigest.ts",
+      "default": "./src/overviewDigest.ts"
+    },
+    "./overview-actions": {
+      "types": "./src/overviewActions.ts",
+      "default": "./src/overviewActions.ts"
+    },
     "./overview": {
       "types": "./src/overview.ts",
       "default": "./src/overview.ts"
@@ -311,6 +319,10 @@
       "types": "./src/state/usageProgress.ts",
       "default": "./src/state/usageProgress.ts"
     },
+    "./state/composer-sync": {
+      "types": "./src/state/composerSync.ts",
+      "default": "./src/state/composerSync.ts"
+    },
     "./state/server": {
       "types": "./src/state/server.ts",
       "default": "./src/state/server.ts"
@@ -354,6 +366,10 @@
     "./state/terminal": {
       "types": "./src/state/terminal.ts",
       "default": "./src/state/terminal.ts"
+    },
+    "./state/thread-appearance": {
+      "types": "./src/state/threadAppearance.ts",
+      "default": "./src/state/threadAppearance.ts"
     },
     "./state/threads": {
       "types": "./src/state/threads.ts",
@@ -430,6 +446,10 @@
     "./state/thread-search": {
       "types": "./src/state/threadSearch.ts",
       "default": "./src/state/threadSearch.ts"
+    },
+    "./search-query-history": {
+      "types": "./src/searchQueryHistory.ts",
+      "default": "./src/searchQueryHistory.ts"
     },
     "./state/turn-item-presentation": {
       "types": "./src/state/turnItemPresentation.ts",
@@ -626,6 +646,10 @@
     "./new-chat-model": {
       "types": "./src/newChatModel.ts",
       "default": "./src/newChatModel.ts"
+    },
+    "./chat-row-details": {
+      "types": "./src/chatRowDetails.ts",
+      "default": "./src/chatRowDetails.ts"
     },
     "./new-chat-dashboard": {
       "types": "./src/newChatDashboard.ts",

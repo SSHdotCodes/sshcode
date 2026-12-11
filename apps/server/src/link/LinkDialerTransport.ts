@@ -138,6 +138,7 @@ export const wrapNodeWebSocket = (
 
   const closeWithBackpressure = (reason: string) => {
     clearPendingTimer();
+    pendingMessages.length = 0;
     if (ws.readyState === NodeWS.WebSocket.OPEN || ws.readyState === NodeWS.WebSocket.CONNECTING) {
       ws.close(1008, reason);
     }
@@ -183,7 +184,7 @@ export const wrapNodeWebSocket = (
 
   ws.on("close", (code, reasonBuf) => {
     clearPendingTimer();
-    pendingMessages.length = 0;
+    // Replay already received frames in order before reporting close to a late consumer.
     const reason = reasonBuf.toString("utf8");
     closedInfo = { code, reason };
     for (const handler of closeHandlers) handler(code, reason);
@@ -261,6 +262,7 @@ export const wrapNodeWebSocket = (
     close: (code = 1000, reason = "") =>
       Effect.sync(() => {
         clearPendingTimer();
+        pendingMessages.length = 0;
         if (
           ws.readyState === NodeWS.WebSocket.OPEN ||
           ws.readyState === NodeWS.WebSocket.CONNECTING

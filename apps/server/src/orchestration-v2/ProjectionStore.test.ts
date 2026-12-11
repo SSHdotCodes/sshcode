@@ -20,6 +20,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
+  type OrchestrationV2TurnItem,
   NodeId,
   ProjectId,
   ProviderDriverKind,
@@ -44,6 +45,7 @@ import * as Schema from "effect/Schema";
 import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
+import * as SessionBoxes from "@t3tools/shared/sessionBoxes";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -236,6 +238,55 @@ it.effect("reads a full thread projection on the SQLite reader", () =>
       assert.deepEqual(connections, ["reader"]);
     }).pipe(Effect.provide(ProjectionStore.layer.pipe(Layer.provide(database))));
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("reads only live background routes from earlier interrupted attempts", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = yield* addRolledBackRecoveryCandidate("background-routes");
+    const { runs } = yield* store.getThreadRecords(threadId, ["runs"]);
+    const prior = runs[0]!;
+    const providerThreadId = ProviderThreadId.make("provider-thread:background-routes");
+    const currentRunId = RunId.make("run:background-routes:current");
+    const now = yield* DateTime.now;
+    yield* store.apply({
+      id: EventId.make("event:background-routes:current"),
+      type: "run.created",
+      threadId,
+      runId: currentRunId,
+      driver,
+      occurredAt: now,
+      payload: { ...prior, id: currentRunId, ordinal: 2, status: "running", completedAt: null },
+    });
+    const input = { threadId, currentProviderThreadId: providerThreadId, currentRunOrdinal: 2 };
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_turn_items
+        (turn_item_id, thread_id, run_id, provider_thread_id, type, status, ordinal, updated_at, payload_json)
+      VALUES
+        ('route:live', ${threadId}, ${prior.id}, ${providerThreadId}, 'command_execution', 'running', 2, '2026-01-01', '{}'),
+        ('route:done', ${threadId}, ${prior.id}, ${providerThreadId}, 'command_execution', 'completed', 3, '2026-01-01', '{}'),
+        ('route: other-native-session', ${threadId}, ${prior.id}, 'other-provider', 'subagent', 'running', 4, '2026-01-01', '{}'),
+        ('route:current-run', ${threadId}, ${currentRunId}, ${providerThreadId}, 'dynamic_tool', 'waiting', 5, '2026-01-01', '{}')
+    `;
+    assert.deepEqual(yield* store.getInheritedBackgroundTurnItems(input), []);
+    yield* store.apply({
+      id: EventId.make("event:background-routes:interrupted"),
+      type: "run.updated",
+      threadId,
+      runId: prior.id,
+      driver,
+      occurredAt: now,
+      payload: { ...prior, status: "interrupted", completedAt: now },
+    });
+    const { statements, tracer } = traceSqlStatements();
+    const routes = yield* store
+      .getInheritedBackgroundTurnItems(input)
+      .pipe(Effect.withTracer(tracer));
+    assert.deepEqual(routes, [{ id: TurnItemId.make("route:live"), runId: prior.id }]);
+    assert.lengthOf(statements, 2);
+    assert.match(statements[1]!, /SELECT item.turn_item_id, item.run_id/);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("runtime recovery finds retained runs without scanning completed tool history", () =>
@@ -4742,6 +4793,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         occurredAt: now,
         payload: { ...run, status: "completed", completedAt: now },
       });
+      // A full Home load followed by individual chat updates should not classify the
+      // same completed reply again.
+      const classify = vi.spyOn(SessionBoxes, "sessionBoxAttention");
+      try {
+        const snapshot = yield* projectionStore.getShellSnapshot();
+        const refreshed = yield* projectionStore.getThreadShell(threadId);
+        assert.equal(
+          snapshot.threads.find((thread) => thread.id === threadId)?.replyAttention,
+          "decision",
+        );
+        assert.equal(refreshed?.replyAttention, "decision");
+        assert.lengthOf(classify.mock.calls, 1);
+      } finally {
+        classify.mockRestore();
+      }
       for (const shell of yield* shells) {
         assert.isNull(shell.currentStep ?? null);
         assert.equal(shell.replyAttention, "decision");
@@ -9293,6 +9359,7 @@ it.effect.each([
                 Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
                 Layer.mock(UsageLimitSources.UsageLimitSources)({ current: Effect.succeed([]) }),
                 Layer.mock(UsageService.UsageService)({
+                  threadUsageCacheVersion: Effect.succeed(0),
                   readThreadRecords: Effect.succeed({
                     sources: [
                       {
@@ -9328,6 +9395,135 @@ it.effect.each([
         ),
       );
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect("tracks quiet Antigravity commands through running output, a native wait, and Stop", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* addRolledBackRecoveryCandidate("agy-command-wait");
+    const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+    const agy = ProviderDriverKind.make("antigravity");
+    const executingAt = DateTime.makeUnsafe("2026-12-08T07:10:27.421Z");
+    const progressingAt = DateTime.makeUnsafe("2026-12-08T07:35:39.421Z");
+    const provider: OrchestrationV2ProviderThread = {
+      id: ProviderThreadId.make("agy-command-wait:provider"),
+      driver: agy,
+      providerInstanceId: ProviderInstanceId.make("antigravity"),
+      providerSessionId: null,
+      appThreadId: threadId,
+      ownerNodeId: null,
+      nativeThreadRef: null,
+      nativeConversationHeadRef: null,
+      status: "active",
+      firstRunOrdinal: 1,
+      lastRunOrdinal: 1,
+      handoffIds: [],
+      forkedFrom: null,
+      createdAt: executingAt,
+      updatedAt: executingAt,
+    };
+    yield* store.apply({
+      id: EventId.make("agy-command-wait:run"),
+      type: "run.updated",
+      threadId,
+      occurredAt: executingAt,
+      payload: { ...run, status: "running", completedAt: null, providerThreadId: provider.id },
+    });
+    const call = {
+      id: TurnItemId.make("agy-command-wait:call"),
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      providerThreadId: provider.id,
+      providerTurnId: null,
+      nativeItemRef: { driver: agy, nativeId: "call-1", strength: "strong" },
+      parentItemId: null,
+      ordinal: 2,
+      status: "running",
+      title: "Stop a test app",
+      startedAt: executingAt,
+      completedAt: null,
+      updatedAt: executingAt,
+      type: "command_execution",
+      input: "printf '[y/N]'; read answer",
+    } satisfies OrchestrationV2TurnItem;
+    const check = (expected: string | undefined) =>
+      Effect.gen(function* () {
+        for (const shell of [
+          yield* store.getThreadShell(threadId),
+          (yield* store.getShellSnapshot()).threads.find((thread) => thread.id === threadId),
+          ProjectionStore.threadShellFromProjection(yield* store.getThreadProjection(threadId)),
+        ]) {
+          assert.isDefined(shell);
+          assert.equal(shell?.antigravityCommandQuietSince, expected);
+        }
+      });
+    const update = (suffix: string, payload: OrchestrationV2TurnItem) =>
+      store.apply({
+        id: EventId.make(`agy-command-wait:${suffix}`),
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: payload.updatedAt,
+        payload,
+      });
+    yield* update("daemon", call);
+    yield* check(undefined);
+    yield* update("another-provider", {
+      ...call,
+      nativeItemRef: { ...call.nativeItemRef, driver },
+      wakesAgent: true,
+    });
+    yield* check(undefined);
+    const running = { ...call, wakesAgent: true } as const;
+    yield* update("foreground", running);
+    yield* check("2026-12-08T07:11:00.000Z");
+    yield* store.apply({
+      id: EventId.make("agy-command-wait:provider"),
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: executingAt,
+      payload: {
+        ...provider,
+        waitingOnBackgroundWork: true,
+        pendingBackgroundTasks: [{ taskId: "call-1", kind: "command", wakesAgent: true }],
+      },
+    });
+    yield* check("2026-12-08T07:11:00.000Z");
+    const parallelCommand = {
+      ...running,
+      id: TurnItemId.make("agy-command-wait:parallel"),
+      nativeItemRef: { ...call.nativeItemRef, nativeId: "call-2" },
+      ordinal: 3,
+      startedAt: progressingAt,
+      updatedAt: progressingAt,
+      output: "Building…",
+    };
+    yield* update("parallel-output", parallelCommand);
+    yield* check("2026-12-08T07:11:00.000Z");
+    yield* update("parallel-done", {
+      ...parallelCommand,
+      status: "completed",
+      completedAt: progressingAt,
+    });
+    yield* update("output", { ...running, updatedAt: progressingAt, output: "Resuming…" });
+    yield* check("2026-12-08T07:36:00.000Z");
+    yield* update("completed", { ...running, status: "completed", completedAt: progressingAt });
+    yield* check(undefined);
+    yield* update("running-again", running);
+    yield* store.apply({
+      id: EventId.make("agy-command-wait:stopped"),
+      type: "run.updated",
+      threadId,
+      occurredAt: progressingAt,
+      payload: {
+        ...run,
+        status: "interrupted",
+        completedAt: progressingAt,
+        providerThreadId: provider.id,
+      },
+    });
+    yield* check(undefined);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(

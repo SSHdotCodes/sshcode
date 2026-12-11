@@ -34,6 +34,7 @@ export function OverviewComposer(props: {
   environmentId: EnvironmentId;
   onSend: (text: string, context?: OrchestrationMessageContext) => void;
   autoFocus: boolean;
+  busy?: boolean;
 }) {
   const [draft, setDraft] = useState({ text: "", cursor: 0 });
   const [threads, setThreads] = useState<ThreadContextRecord[]>([]);
@@ -100,7 +101,7 @@ export function OverviewComposer(props: {
 
   const send = () => {
     const text = editorRef.current?.readSnapshot().value ?? draft.text;
-    if (text.trim().length === 0 || text.length > 4_000) return;
+    if (props.busy || text.trim().length === 0 || text.length > 4_000) return;
     props.onSend(text, overviewMessageContext(text, threads));
     setDraft({ text: "", cursor: 0 });
     setThreads([]);
@@ -154,7 +155,7 @@ export function OverviewComposer(props: {
             isLoading={describing && described.isPending}
             triggerKind={describing ? "chat" : "path"}
             listLabel="Chats"
-            emptyStateText="No matching chats."
+            emptyStateText="No matching chats"
             activeItemId={activeItemId}
             onHighlightedItemChange={(id) => setHighlight({ query: trigger.query, id })}
             onSelect={select}
@@ -234,7 +235,7 @@ export function OverviewComposer(props: {
           size="icon-sm"
           // Same resting look as the chat composer's send button: grey until there's a question.
           variant="composer-send"
-          disabled={draft.text.trim().length === 0 || draft.text.length > 4_000}
+          disabled={props.busy || draft.text.trim().length === 0 || draft.text.length > 4_000}
           aria-label="Send"
         >
           <ArrowUpIcon />

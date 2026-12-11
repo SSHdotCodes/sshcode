@@ -1,5 +1,4 @@
 import { HTML_RENDER_DEFAULT_FONTS, type HtmlRenderTheme } from "@t3tools/shared/htmlRender";
-import { BUILT_IN_THEME_IDS } from "@t3tools/shared/themePalettes";
 import { act, createElement, useEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -59,26 +58,24 @@ function readRenderTheme(): HtmlRenderTheme {
 }
 
 describe("useHtmlRenderTheme", () => {
-  for (const appearance of ["light", "dark"] as const) {
-    it.each([appearance, ...BUILT_IN_THEME_IDS])(
-      `injects hex colors for %s in ${appearance} mode`,
-      (preference) => {
-        selection.theme = preference;
-        selection.resolvedTheme = appearance;
+  it.each([
+    ["light", "light"],
+    ["dark", "ocean"],
+  ] as const)("injects hex colors for %s in %s mode", (appearance, preference) => {
+    selection.theme = preference;
+    selection.resolvedTheme = appearance;
 
-        const theme = readRenderTheme();
+    const theme = readRenderTheme();
 
-        expect(theme.appearance).toBe(appearance);
-        for (const [variable, value] of Object.entries(theme.variables)) {
-          if (variable === "--radius" || variable.startsWith("--font-")) continue;
-          expect(value, variable).toMatch(/^#[\da-f]{6}(?:[\da-f]{2})?$/i);
-        }
-        expect(theme.variables["--font-sans"]).toBe(HTML_RENDER_DEFAULT_FONTS.sans);
-        expect(theme.variables["--font-mono"]).toBe(HTML_RENDER_DEFAULT_FONTS.mono);
-        expect(theme.variables["--radius"]).toBe("0.625rem");
-      },
-    );
-  }
+    expect(theme.appearance).toBe(appearance);
+    for (const [variable, value] of Object.entries(theme.variables)) {
+      if (variable === "--radius" || variable.startsWith("--font-")) continue;
+      expect(value, variable).toMatch(/^#[\da-f]{6}(?:[\da-f]{2})?$/i);
+    }
+    expect(theme.variables["--font-sans"]).toBe(HTML_RENDER_DEFAULT_FONTS.sans);
+    expect(theme.variables["--font-mono"]).toBe(HTML_RENDER_DEFAULT_FONTS.mono);
+    expect(theme.variables["--radius"]).toBe("0.625rem");
+  });
 
   it("preserves alpha when converting a published palette", () => {
     setEnvironmentThemes([

@@ -67,6 +67,18 @@ describe("buildDayActivity", () => {
     expect(activity.working).toBe(1);
   });
 
+  it("counts a chat made since the minute clock last ticked in the current hour", () => {
+    // NOW is 15:30:00; the chat was made and ran at 15:30:40, before the next tick.
+    const justNow = DateTime.formatIso(DateTime.makeUnsafe(NOW + 40_000));
+    const activity = buildDayActivity(
+      [thread({ createdAt: justNow, wroteAt: justNow, run: [justNow, justNow] })],
+      NOW,
+      DAY_START,
+    );
+    expect(activity.chats).toBe(1);
+    expect(activity.levels[15]).toBeGreaterThan(0);
+  });
+
   it("leaves a subagent that only started, without running, out", () => {
     const activity = buildDayActivity(
       [thread({ createdAt: at(3), subagent: true })],

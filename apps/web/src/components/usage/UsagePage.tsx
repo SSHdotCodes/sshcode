@@ -1403,7 +1403,7 @@ function Metric({
   readonly loading: boolean;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-0.5">
+    <div className="flex min-w-0 flex-col justify-between gap-0.5">
       <span className="text-xs text-muted-foreground">{label}</span>
       <span
         className={cn("text-base font-medium text-foreground tabular-nums", figureClass(loading))}
@@ -1728,7 +1728,7 @@ function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
   return (
     <div className="grid grid-cols-2 gap-x-6 gap-y-4 rounded-xl border border-border/60 bg-card/40 px-4 py-3.5 md:grid-cols-5">
       {labels.map((label) => (
-        <div key={label} className="flex flex-col gap-0.5">
+        <div key={label} className="flex flex-col justify-between gap-0.5">
           <span className="text-xs text-muted-foreground">{label}</span>
           <Skeleton className="h-6 w-16" />
         </div>

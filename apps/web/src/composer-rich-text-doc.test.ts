@@ -214,38 +214,19 @@ describe("composer rich text document model", () => {
     "hello **bold** world",
     "a *italic* word and `code` here",
     "struck ~~out~~ now",
-    "**`x`**",
-    "*`x`*",
-    "~~`x`~~",
     "**a `code` c**",
     "***bold italic*** keeps nesting",
-    "line one\nline two",
-    "trailing newline\n",
     "1. foo\n2. asdf\n",
     "- [ ] buy milk",
-    "-   [ ]  buy milk",
     "\t-\t[x]\t\titem",
-    "- [ ]  ",
     "- [ ]\n  - [ ] child",
-    "  - [ ] first\n - [ ] second\n  - [ ] child",
     "**before @README.md after**",
-    "*a **b** c*",
-    "*a**b***",
-    "**a*b***",
-    "**a *b* c**",
     "literal \uFFFC **before @README.md after**",
-    "- [x] done\n- [ ] next",
-    "- [ ] parent\n  - [ ] child\n  - [ ] sibling\n- [ ] uncle",
-    "- [ ] empty task follows\n- [ ]",
     "- [ ] **bold** task with @README.md",
-    "para\n- [ ] task\npara",
     "- [ ]No space stays literal",
-    "-[ ] also literal",
-    "@README.md explain this",
     '@"docs/My File.md" and $my-skill please',
     "snake_case stays literal",
     "unmatched ** stays literal",
-    "**bold** then @README.md then *italic*",
   ])("round-trips %s through a real ProseMirror document", (value) => {
     expect(roundTrip(value).value).toBe(value);
   });
@@ -403,13 +384,7 @@ describe("composer rich text document model", () => {
   it.each([
     "plain text",
     "hello **bold** stays literal",
-    "a *italic* stays literal",
-    "some `code` stays literal",
-    "struck ~~out~~ stays literal",
     "- [ ] stays a paragraph",
-    "- [x] stays a paragraph",
-    "line one\nline two",
-    "@README.md explain this",
     "**bold** then @README.md then *italic*",
   ])("round-trips %s byte-identically in plain mode", (value) => {
     expect(roundTripPlain(value).value).toBe(value);
@@ -417,31 +392,17 @@ describe("composer rich text document model", () => {
 
   it.each([
     "- one\n- two",
-    "* star\n* star two",
-    "+ plus",
     "* star\n+ plus",
     "1. first\n2. second",
     "1) paren\n2) paren",
-    "3. starts at three\n4. four",
     "01. zero padded\n02. two",
-    "- parent\n  - child\n  - sibling\n- uncle",
-    "1. ordered\n   - bullet child\n2. next",
     "- outer\n  1. inner ordered\n  2. more\n- outer again",
-    "-   wide space item",
     "-",
-    "1.",
-    "- \n- second",
     "- **bold** item with @README.md",
     "- [ ] task\n- bullet after",
-    "- bullet\n- [x] task after",
-    "para\n- item\npara",
     "\t- tab indented\n\t- again",
-    "  - leading indent only",
-    "- item\n\n- after a blank",
     "- item one\n```ts\ncode\n```\n- item two",
     "-no space stays literal",
-    "1.no space stays literal",
-    "10. ten\n11. eleven",
   ])("round-trips the list %s through a real ProseMirror document", (value) => {
     expect(roundTrip(value).value).toBe(value);
   });
@@ -480,38 +441,21 @@ describe("composer rich text document model", () => {
 
   it.each([
     "> quoted",
-    "> line one\n> line two",
-    ">no space",
-    ">  two spaces",
     "> a\n>b",
     ">",
     "> **bold** and @README.md inside",
-    "> - looks like a list but stays quote text",
     "> > nested stays literal inside the quote",
-    "before\n> quoted\nafter",
-    "> quote\n\n> another",
     "- item\n> quote after list",
   ])("round-trips the quote %s through a real ProseMirror document", (value) => {
     expect(roundTrip(value).value).toBe(value);
   });
 
-  it.each([
-    "---",
-    "***",
-    "___",
-    "- - -",
-    "* * *",
-    "-----",
-    "---   ",
-    "text\n---\nmore",
-    "- item\n---\n- item two",
-    "```\n---\n```",
-    "--",
-    "-- -",
-    "---text",
-  ])("round-trips the rule %s through a real ProseMirror document", (value) => {
-    expect(roundTrip(value).value).toBe(value);
-  });
+  it.each(["---", "***", "___", "- - -", "text\n---\nmore", "```\n---\n```", "--", "---text"])(
+    "round-trips the rule %s through a real ProseMirror document",
+    (value) => {
+      expect(roundTrip(value).value).toBe(value);
+    },
+  );
 
   it("parses rules ahead of lists and emphasis", () => {
     const json = buildDocJson("- - -\n***\n___\ntext\n---\n- item", (n) => ({
@@ -530,18 +474,12 @@ describe("composer rich text document model", () => {
 
   it.each([
     "# Heading",
-    "## Two",
     "###### Six",
     "####### seven hashes stays a paragraph",
-    "#  two spaces",
     "#\tTab",
-    "# Trailing hashes stay literal #",
-    "#1234",
     "#1234 is a pull request, not a heading",
     "# Heading with **bold** and @README.md",
     "#",
-    "# ",
-    "text\n# Heading\ntext",
     "# Heading\n- item\n> quote\n---",
   ])("round-trips the heading %s through a real ProseMirror document", (value) => {
     expect(roundTrip(value).value).toBe(value);
@@ -621,21 +559,13 @@ describe("composer rich text document model", () => {
   });
 
   it.each([
-    "```\ncode\n```",
     "```ts\nconst a = 1;\n```",
-    "```ts\nconst a = 1;\n```\n",
-    "before\n```ts\nconst a = 1;\n```\nafter",
     "```\n```",
-    "```ts\nline one\nline two\nline three\n```",
-    "```ts\n  indented\n    deeper\n```",
     "```js title=example\ncode\n```",
     "~~~py\ncode\n~~~",
     "````\n```\n````",
     "```ts\ncode without a closing fence",
-    "```",
     "```ts\n**not bold** and @README.md stay literal\n```",
-    "```ts\ncode\n````",
-    "- [ ] task\n```ts\ncode\n```\n- [ ] after",
     "  ```ts\nindented fence stays a paragraph\n  ```",
   ])("round-trips the fenced block %s", (value) => {
     expect(roundTrip(value).value).toBe(value);

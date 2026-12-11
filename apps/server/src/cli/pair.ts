@@ -16,6 +16,8 @@ import {
   PortSchema,
 } from "@t3tools/contracts";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
+import * as ControlClient from "@t3tools/shared/e2e/controlClient";
+import { decodePairingServerKey } from "@t3tools/shared/remote";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import {
@@ -428,6 +430,38 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
   },
 );
 
+const ServerKeyReply = Schema.Struct({ serverKey: Schema.String });
+const decodeServerKeyReply = Schema.decodeUnknownOption(Schema.fromJsonString(ServerKeyReply));
+
+/**
+ * The running server's encryption key (public half), for the link's `sk`. This process is not
+ * that server, so it asks it over the owner-only local control socket the desktop app uses,
+ * found through the same runtime record and pid. Undefined when the server is too old, its keys
+ * are locked, or anything else fails: the link then goes out without `sk`.
+ */
+export const readRunningServerKey = (target: {
+  readonly statePath: string;
+  readonly state: PersistedServerRuntimeState;
+}) =>
+  ControlClient.request({
+    runtimeStatePaths: [target.statePath],
+    expectedPid: target.state.pid,
+    method: "GET",
+    route: "/e2e/server-key",
+  }).pipe(
+    Effect.map((body) => {
+      const reply = Option.getOrUndefined(decodeServerKeyReply(body));
+      if (reply === undefined) return undefined;
+      try {
+        decodePairingServerKey(reply.serverKey);
+        return reply.serverKey;
+      } catch {
+        return undefined;
+      }
+    }),
+    Effect.orElseSucceed(() => undefined),
+  );
+
 const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
   readonly config: ServerConfig.ServerConfig["Service"];
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
@@ -521,6 +555,13 @@ export const pairCommand = Command.make("pair", {
         }
       }
 
+      const serverKey = yield* readRunningServerKey(target);
+      if (serverKey === undefined) {
+        notes.push(
+          "This link carries no encryption key (the server's could not be read), so a device that pairs with it trusts the first answer over T3 Connect.",
+        );
+      }
+
       const config = yield* makePairServerConfig({ target, logLevel });
       const issued = yield* mintPairingLink({
         config,
@@ -528,7 +569,7 @@ export const pairCommand = Command.make("pair", {
         ttl: flags.ttl,
         label: flags.label,
       });
-      const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential);
+      const pairingUrl = buildPairingUrl(pairingBaseUrl, issued.credential, serverKey);
 
       yield* Console.log(
         formatPairOutput({

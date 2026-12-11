@@ -9,15 +9,21 @@ import {
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { pendingUserQuestion } from "../../pendingQuestions.ts";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
   allowedThreadIdsForCaller,
+  assertTargetWithinLimits,
   callerThreadAccess,
   dispatchFailure,
   linkOwner,
+  loadCaller,
+  peerSideOf,
   refuseLinkedPeerTask,
+  refuseOutsideLinkedTree,
   refuseRestrictedCaller,
   refuseScheduledTaskOutsideTree,
   newCommandId,
@@ -26,6 +32,7 @@ import {
   LINKED_CREATE_THREAD_DENIED,
   unavailable,
 } from "../../threadAccess.ts";
+import { LINK_PEER_WRITE_DENIED } from "../../../orchestration-v2/ThreadLinks.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -57,6 +64,28 @@ const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   return { sequence: result.sequence };
 });
 
+const MAX_OWNED_SUBAGENT_QUESTION_CHECKS = 20;
+const AMBIGUOUS_PENDING_REQUEST_MESSAGE =
+  "More than one subagent has that pending request id. Pass `threadId` to pick one.";
+/**
+ * Best-effort prioritization hint for legacy `runtime-request:ask-user:<threadId>:<key>` ids
+ * when a lead has more than `MAX_OWNED_SUBAGENT_QUESTION_CHECKS` children. Current `q<hex>`
+ * ask-user ids embed no thread id and are found via the waiting/running/recent scan.
+ */
+function extractLegacyAskUserThreadId(requestId: RuntimeRequestId): ThreadId | undefined {
+  const prefix = "runtime-request:ask-user:";
+  if (!requestId.startsWith(prefix)) return undefined;
+  const rest = requestId.slice(prefix.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return undefined;
+  try {
+    const decoded = decodeURIComponent(rest.slice(0, sep));
+    return decoded.length > 0 ? ThreadId.make(decoded) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
   threadId?: OrchestratorMcpThreadReference | undefined;
   requestId: RuntimeRequestId;
@@ -65,26 +94,105 @@ const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
     pendingRuntimeRequestControls: true,
     turnItemTypes: ["user_input_request"],
   });
-  const request = context.projection.runtimeRequests.find(
-    (request) =>
-      request.id === input.requestId &&
-      request.kind === "user_input" &&
-      request.status === "pending",
+  const own = yield* Effect.result(pendingUserQuestion(context.projection, input.requestId));
+  if (Result.isSuccess(own)) {
+    return { ...context, item: own.success, resolvedFromOwnedSubagent: false as const };
+  }
+  if (
+    input.threadId !== undefined ||
+    own.failure.code !== "invalid_request" ||
+    context.caller === undefined
+  ) {
+    return yield* own.failure;
+  }
+  const parentSubagents = yield* context.threads
+    .getThreadRecords(context.caller.id, ["subagents"])
+    .pipe(
+      Effect.map((records) => records.subagents),
+      Effect.orElseSucceed(() => []),
+    );
+  const ownedLocal = parentSubagents.filter(
+    (candidate) =>
+      candidate.origin === "app_owned" &&
+      candidate.remote === undefined &&
+      candidate.childThreadId !== null &&
+      candidate.childThreadId !== context.caller?.id,
   );
-  if (request === undefined)
+  const hintedThreadId = extractLegacyAskUserThreadId(input.requestId);
+  const prioritized: ThreadId[] = [];
+  const seen = new Set<ThreadId>();
+  const pushCandidate = (id: ThreadId | null | undefined) => {
+    if (id == null || seen.has(id) || prioritized.length >= MAX_OWNED_SUBAGENT_QUESTION_CHECKS)
+      return;
+    seen.add(id);
+    prioritized.push(id);
+  };
+  if (hintedThreadId !== undefined) {
+    for (const candidate of ownedLocal) {
+      if (candidate.childThreadId === hintedThreadId) pushCandidate(candidate.childThreadId);
+    }
+  }
+  for (let i = ownedLocal.length - 1; i >= 0; i -= 1) {
+    const candidate = ownedLocal[i]!;
+    if (
+      candidate.status === "waiting" ||
+      candidate.status === "running" ||
+      candidate.status === "pending"
+    ) {
+      pushCandidate(candidate.childThreadId);
+    }
+  }
+  for (let i = ownedLocal.length - 1; i >= 0; i -= 1) {
+    pushCandidate(ownedLocal[i]!.childThreadId);
+  }
+  const candidates = yield* Effect.forEach(prioritized, (childThreadId) =>
+    Effect.gen(function* () {
+      const child = yield* Effect.result(
+        readThread(childThreadId, ["runtimeRequests", "turnItems"], {
+          pendingRuntimeRequestControls: true,
+          turnItemTypes: ["user_input_request"],
+        }),
+      );
+      if (Result.isFailure(child)) return undefined;
+      const item = yield* Effect.result(
+        pendingUserQuestion(child.success.projection, input.requestId),
+      );
+      if (Result.isFailure(item)) return undefined;
+      return { ...child.success, item: item.success, resolvedFromOwnedSubagent: true as const };
+    }),
+  );
+  const matches = candidates.filter((entry) => entry !== undefined);
+  if (matches.length > 1) {
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
-      message: "The pending user-input request was not found.",
+      message: AMBIGUOUS_PENDING_REQUEST_MESSAGE,
     });
-  const item = context.projection.turnItems.find(
-    (item) => item.type === "user_input_request" && item.requestId === input.requestId,
-  );
-  if (item?.type !== "user_input_request")
+  }
+  if (matches.length === 1) {
+    return matches[0]!;
+  }
+  return yield* own.failure;
+});
+
+const assertWritableResolvedTarget = Effect.fn("mcp.assertWritableResolvedTarget")(function* (
+  targetThreadId: ThreadId,
+) {
+  const caller = yield* loadCaller();
+  if (targetThreadId === caller.scope.thread?.threadId) return;
+  const owner = yield* linkOwner(caller.threads, caller.caller);
+  const side = yield* peerSideOf(caller.threads, owner, targetThreadId);
+  if (side !== undefined)
     return yield* new OrchestratorMcpFailure({
-      code: "invalid_request",
-      message: "The pending user-input request was not found.",
+      code: "capability_denied",
+      message: LINK_PEER_WRITE_DENIED,
     });
-  return { ...context, request, item };
+  const target = yield* caller.threads
+    .getThreadShell(targetThreadId)
+    .pipe(Effect.mapError(unavailable));
+  yield* refuseOutsideLinkedTree(caller.threads, caller.caller, targetThreadId, target);
+  if (target !== null && target.deletedAt === null) {
+    yield* assertTargetWithinLimits(caller.limits, target);
+  }
 });
 /** A field the chosen action needs. `null` counts as given, as in `beforeRunId: null`. */
 const required = <A>(value: A | undefined, name: string) =>
@@ -127,7 +235,10 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
   ),
   t3_pending_request_respond: writesThread((input) =>
     Effect.gen(function* () {
-      const { threads, projection, caller } = yield* readQuestion(input);
+      const { threads, projection, caller, resolvedFromOwnedSubagent } = yield* readQuestion(input);
+      if (resolvedFromOwnedSubagent) {
+        yield* assertWritableResolvedTarget(projection.thread.id);
+      }
       // A linked chat's subagent answers as that chat for the link's limits.
       const actor = (yield* linkOwner(threads, caller)) ?? caller;
       const result = yield* threads

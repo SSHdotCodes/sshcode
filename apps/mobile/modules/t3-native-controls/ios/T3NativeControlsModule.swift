@@ -212,6 +212,13 @@ public final class T3NativeControlsModule: Module {
     return device.batteryState == .charging || device.batteryState == .full
   }
 
+  // The chat list's working glow rests while Low Power Mode is on. Read again whenever the app
+  // comes to the front, which is where the switch is changed.
+  @JS
+  func isLowPowerModeEnabled() -> Bool {
+    ProcessInfo.processInfo.isLowPowerModeEnabled
+  }
+
   // Same name as the Android function; honors the iOS 24-Hour Time switch.
   @JS
   func is24HourFormat() -> Bool {

@@ -1,5 +1,5 @@
 import { type PreparedConnection, RelayConnectionTarget } from "@t3tools/client-runtime/connection";
-import { E2eClient } from "@t3tools/client-runtime/e2e/client";
+import { E2eClient, sessionModeApplies } from "@t3tools/client-runtime/e2e/client";
 import { fetchEnvironmentSessionState } from "@t3tools/client-runtime/state/session";
 import {
   AuthOrchestrationOperateScope,
@@ -56,10 +56,63 @@ describe("the app runtime's E2E client", () => {
     expect(desktop.platform.client.surface).toBe("desktop");
   });
 
-  it("is absent where the browser cannot keep keys, so connections are made as before", async () => {
-    vi.stubGlobal("window", {});
-    vi.stubGlobal("indexedDB", undefined);
-    expect(Option.isNone(await runtimeClient())).toBe(true);
+  describe("where the browser cannot keep keys", () => {
+    // Regressions covered: such a browser reached T3 Connect in plaintext without a word, and
+    // an earlier fix gave it a store that always failed, which broke every direct route on a
+    // plain `http://<lan-ip>:3773` page (no Web Locks outside a secure context).
+    const cases = [
+      {
+        name: "plain-http LAN page: IndexedDB but no navigator.locks",
+        stub: () => {
+          vi.stubGlobal("indexedDB", { open: () => ({ addEventListener() {} }) });
+          vi.stubGlobal("navigator", {});
+          vi.stubGlobal("BroadcastChannel", FakeChannel);
+        },
+      },
+      {
+        name: "locked-down HTTPS page: no IndexedDB, Web Locks or BroadcastChannel",
+        stub: () => {
+          vi.stubGlobal("indexedDB", undefined);
+          vi.stubGlobal("navigator", {});
+          vi.stubGlobal("BroadcastChannel", undefined);
+        },
+      },
+    ];
+    it.each(cases)("$name: direct routes read nothing, T3 Connect is refused", async (browser) => {
+      vi.stubGlobal("window", {});
+      browser.stub();
+      const client = Option.getOrThrow(await runtimeClient());
+      // No primitives: the resolver refuses a T3 Connect route with its reason
+      // (packages/client-runtime resolver.test.ts runs this platform through prepare).
+      expect(client.platform.primitives).toBeUndefined();
+      expect(
+        sessionModeApplies(
+          client,
+          new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
+        ),
+      ).toBe(false);
+      // Read-only use finds nothing, as on a device that never enrolled: direct routes go on.
+      const { trust } = client.platform;
+      await expect(trust.readPin("m")).resolves.toBeUndefined();
+      await expect(trust.readServerKey("m")).resolves.toBeUndefined();
+      await expect(trust.readPlaintextChoice("m")).resolves.toBeUndefined();
+      // Nothing can be kept.
+      await expect(
+        trust.setPlaintextChoice("m", { v: 1, hostPort: "m.example.test:443", chosenAt: "now" }),
+      ).rejects.toMatchObject({ reason: "unavailable" });
+    });
+
+    it("a browser with everything keeps its key store and crypto", async () => {
+      stubBrowser({});
+      const client = Option.getOrThrow(await runtimeClient());
+      expect(client.platform.primitives).toBeDefined();
+      expect(
+        sessionModeApplies(
+          client,
+          new RelayConnectionTarget({ environmentId: EnvironmentId.make("m"), label: "M" }),
+        ),
+      ).toBe(true);
+    });
   });
 
   it("has no crypto outside a secure context: the client stays, encrypted routes do not", async () => {

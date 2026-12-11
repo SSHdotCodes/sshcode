@@ -1,6 +1,6 @@
 import { displayThreadTitle } from "@t3tools/client-runtime/privacy";
 import { ThreadSearchMoreButton } from "./ThreadSearchMatch";
-import { openUseInAnotherApp } from "./mcp/UseInAnotherAppDialog";
+import { openUseInAnotherApp } from "./mcp/mcpSetupState";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useOpenChatBeside } from "../hooks/useOpenChatBeside";
 import { sameSplitThread, splitPaneIndex, useSplitChatStore } from "../splitChatStore";
@@ -259,6 +259,7 @@ import {
   deriveProviderInstanceEntries,
   type ProviderInstanceEntry,
 } from "../providerInstances";
+import { useCommandPalettePopupMount } from "../commandPaletteBus";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
 import { Button } from "./ui/button";
@@ -482,19 +483,19 @@ export function CommandPalette({ children }: { children: ReactNode }) {
       // Resolve with the complete shortcut context so customized bindings
       // using any documented `when` condition (e.g. previewFocus) work.
       const command = resolveShortcutCommand(event, keybindings, {
-        context: {
+        readContext: () => ({
           terminalFocus: isTerminalFocused(),
           terminalOpen,
           previewFocus: isPreviewFocused(),
           previewOpen,
           modelPickerOpen: composerHandleRef.current?.isModelPickerOpen() ?? false,
-        },
+        }),
       });
       if (
         command === null &&
         !event.isComposing &&
-        !isTerminalFocused() &&
-        isKeyboardShortcutsHelpEvent(event, navigator.platform)
+        isKeyboardShortcutsHelpEvent(event, navigator.platform) &&
+        !isTerminalFocused()
       ) {
         event.preventDefault();
         event.stopPropagation();
@@ -623,6 +624,11 @@ export function CommandPalette({ children }: { children: ReactNode }) {
   );
 }
 
+function CommandPalettePopupMountMarker() {
+  useCommandPalettePopupMount();
+  return null;
+}
+
 function CommandPaletteDialog(props: {
   readonly returnFocusTarget: Element | null;
   readonly mode: SearchOverlayMode;
@@ -665,6 +671,7 @@ function CommandPaletteDialog(props: {
         props.setOpen(false);
       }}
     >
+      <CommandPalettePopupMountMarker />
       {props.mode === "files" ? (
         <ProjectFilePicker setOpen={props.setOpen} />
       ) : props.mode === "content" ? (

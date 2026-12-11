@@ -83,6 +83,13 @@ it("shows only the structured path in expanded mobile read details", () => {
   expect(activity?.getCopyText()).not.toContain("secret content");
   expect(activity?.getFullDetail()).not.toContain("sourceThreadId");
 
+  const withFetchedOutput = buildThreadFeed([
+    projected({ ...item, outputOmitted: true }, 0),
+  ]).flatMap((entry) => (entry.type === "activity-group" ? entry.activities : []))[0];
+  expect(withFetchedOutput?.canExpand).toBe(true);
+  expect(withFetchedOutput?.getFullDetail()).toBeNull();
+  expect(withFetchedOutput?.getCopyText()).toContain("src/env.ts");
+
   const withoutPath = buildThreadFeed([
     projected({ ...item, id: TurnItemId.make("read-without-path"), input: {} }, 0),
   ]).flatMap((entry) => (entry.type === "activity-group" ? entry.activities : []))[0];

@@ -1,5 +1,6 @@
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  isReservedMcpServerName,
   type AntigravityAuthMethod,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -13,6 +14,7 @@ import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
@@ -44,6 +46,7 @@ export interface AntigravityAcpRuntimeInput extends Omit<
   | "transformSessionUpdate"
   | "transformStdout"
 > {
+  readonly globalMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Device CLI environment supplied for this provider session. */
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
@@ -90,6 +93,47 @@ export const antigravityKeepsPromptOpenForBackgroundWork = (
   initializeResult: EffectAcpSchema.InitializeResponse,
 ): boolean => isAntigravityReleaseAtLeast(initializeResult.agentInfo?.version, [1, 5, 15]);
 
+const GlobalMcpFile = Schema.fromJsonString(
+  Schema.Struct({
+    mcpServers: Schema.Record(Schema.String, Schema.Unknown),
+  }),
+);
+const StringMap = Schema.Record(Schema.String, Schema.String);
+const GlobalMcpEntry = Schema.Struct({
+  disabled: Schema.optionalKey(Schema.Boolean),
+  command: Schema.optionalKey(Schema.String),
+  args: Schema.optionalKey(Schema.Array(Schema.String)),
+  env: Schema.optionalKey(StringMap),
+  serverUrl: Schema.optionalKey(Schema.String),
+  headers: Schema.optionalKey(StringMap),
+});
+const decodeFile = Schema.decodeUnknownOption(GlobalMcpFile);
+const decodeEntry = Schema.decodeUnknownOption(GlobalMcpEntry, { onExcessProperty: "error" });
+
+/** Send native servers with session/new so the first prompt already has them. Entries with
+ * native-only restrictions must stay in Antigravity: ACP cannot represent those restrictions. */
+export function antigravityGlobalMcpServers(
+  text: string,
+): ReadonlyArray<EffectAcpSchema.McpServer> {
+  const config = decodeFile(text);
+  if (Option.isNone(config)) return [];
+  const pairs = (map: Record<string, string> = {}) =>
+    Object.entries(map).map(([name, value]) => ({ name, value }));
+  return Object.entries(config.value.mcpServers).flatMap(
+    ([name, raw]): EffectAcpSchema.McpServer[] => {
+      if (isReservedMcpServerName(name)) return [];
+      const entry = decodeEntry(raw);
+      if (Option.isNone(entry) || entry.value.disabled) return [];
+      const { command, args, env, serverUrl, headers } = entry.value;
+      if (command && !serverUrl)
+        return [{ name, command, args: [...(args ?? [])], env: pairs(env) }];
+      return serverUrl && !command
+        ? [{ name, type: "http", url: serverUrl, headers: pairs(headers) }]
+        : [];
+    },
+  );
+}
+
 /** Older ACP builds keep the compact eager declarations. */
 export const antigravitySupportsMcpDiscovery = (
   initializeResult: EffectAcpSchema.InitializeResponse,
@@ -130,7 +174,17 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
       authenticateEagerly: true,
       resumeMethod: "resume",
       cancelBehavior: "wait-for-prompt",
-      mapMcpServers: antigravityMcpServers,
+      acceptsUnadvertisedHttpMcp: true,
+      mapMcpServers: (servers, agent) => {
+        const names = new Set(servers.map((server) => server.name));
+        return antigravityMcpServers(
+          [
+            ...servers,
+            ...(input.globalMcpServers ?? []).filter((server) => !names.has(server.name)),
+          ],
+          agent,
+        );
+      },
       clientInfo: antigravityClientInfo(input.runtimeVersion),
       clientCapabilities: {
         ...input.clientCapabilities,

@@ -1463,18 +1463,21 @@ describe("orchestration v2 provider switching", () => {
   );
 
   it.live.each(
-    (["failed", "interrupted"] as const).flatMap((status) =>
-      [false, true].flatMap((queued) =>
-        [false, true].flatMap((returning) =>
-          [false, true].map(
-            (native) =>
-              [
-                `${status} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"}`,
-                { status, queued, returning, native },
-              ] as const,
-          ),
-        ),
-      ),
+    (
+      [
+        { status: "failed", queued: false, returning: false, native: false },
+        { status: "failed", queued: false, returning: true, native: true },
+        { status: "failed", queued: true, returning: false, native: true },
+        { status: "interrupted", queued: false, returning: true, native: false },
+        { status: "interrupted", queued: true, returning: false, native: false },
+        { status: "interrupted", queued: true, returning: true, native: true },
+      ] as const
+    ).map(
+      ({ status, queued, returning, native }) =>
+        [
+          `${status} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"}`,
+          { status, queued, returning, native },
+        ] as const,
     ),
   )("hands off %s", ([, { status, queued, returning, native }]) =>
     Effect.scoped(

@@ -3272,6 +3272,48 @@ it.layer(
       }),
   );
 
+  it.effect.each(["attachStream", "observeStream"] as const)(
+    "%s sends only the history the viewer retains",
+    (method) =>
+      Effect.gen(function* () {
+        const { manager, ptyAdapter } = yield* createManager();
+        const opened = yield* manager.open(openInput());
+        const received = yield* Deferred.make<void>();
+        const stop = yield* manager.subscribe((event) =>
+          event.type === "output"
+            ? Deferred.succeed(received, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        const tail = `🌙${"a".repeat(DEFAULT_MAX_TERMINAL_BUFFER_BYTES - 3)}`;
+        const history = `${"x".repeat(DEFAULT_MAX_TERMINAL_BUFFER_BYTES * 3)}${tail}`;
+        ptyAdapter.processes[0]!.emitData(history);
+        yield* Deferred.await(received);
+        const snapshotHistory = (maxHistoryBytes?: number) =>
+          Effect.gen(function* () {
+            const output = yield* Deferred.make<string>();
+            const unsubscribe = yield* manager[method](
+              {
+                threadId: opened.threadId,
+                terminalId: opened.terminalId,
+                ...(maxHistoryBytes === undefined ? {} : { maxHistoryBytes }),
+              },
+              (event) =>
+                event.type === "snapshot"
+                  ? Deferred.succeed(output, event.snapshot.history).pipe(Effect.asVoid)
+                  : Effect.void,
+            );
+            yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+            return yield* Deferred.await(output);
+          });
+        const legacy = yield* snapshotHistory();
+        const limited = yield* snapshotHistory(DEFAULT_MAX_TERMINAL_BUFFER_BYTES);
+        assert.equal(Buffer.byteLength(legacy), Buffer.byteLength(history));
+        assert.equal(Buffer.byteLength(limited), DEFAULT_MAX_TERMINAL_BUFFER_BYTES - 3);
+        assert.isTrue(limited === tail.slice(2));
+      }),
+  );
+
   it.effect("observes terminal history and live output without changing the process", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();

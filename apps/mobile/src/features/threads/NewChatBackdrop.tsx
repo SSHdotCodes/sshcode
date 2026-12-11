@@ -1,4 +1,4 @@
-import { use, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, use, useEffect, useRef, useState, type ReactNode } from "react";
 import { Image, StyleSheet, View } from "react-native";
 import Animated, {
   cancelAnimation,
@@ -30,6 +30,64 @@ const CROWN = 280;
 const SMOKE_WIDTH = 440;
 const SMOKE_HEIGHT = 960;
 
+/**
+ * The new chat's smoke, anchored to the lower right. A scene wider than the image (the folded
+ * Duo's column plus its bar) continues it with a mirror image, so the left edge never shows
+ * bare background; the mirror joins the image at its own edge, so tiles stay on the grid.
+ */
+function Smoke({
+  glow,
+  core,
+  dark,
+  sceneWidth,
+  blurred = false,
+}: {
+  glow: string;
+  core: string;
+  dark: boolean;
+  sceneWidth: number;
+  /** The smoke as UIKit's header blurs it, baked offline (React Native's blur crashes on these masks). */
+  blurred?: boolean;
+}) {
+  const copies = sceneWidth > SMOKE_WIDTH ? [null, styles.mirrored] : [null];
+  return copies.map((placement, copy) => (
+    <View key={copy} pointerEvents="none" style={[styles.smoke, placement]}>
+      <Image
+        source={
+          blurred
+            ? require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud-blur.png")
+            : require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud.png")
+        }
+        resizeMode="stretch"
+        fadeDuration={0}
+        style={[StyleSheet.absoluteFill, { tintColor: glow }]}
+      />
+      <Image
+        source={
+          blurred
+            ? require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core-blur.png")
+            : require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core.png")
+        }
+        resizeMode="stretch"
+        fadeDuration={0}
+        // On a dark screen the pale core at full strength outshines the prompt and frames
+        // the dashboard cards in glare; held back, it stays a glow.
+        style={[StyleSheet.absoluteFill, { tintColor: core, opacity: dark ? 0.6 : 1 }]}
+      />
+    </View>
+  ));
+}
+
+/** How far a backdrop runs past its column into side strips, such as the iPhone Duo's bar. */
+export interface BackdropBleed {
+  readonly left?: number;
+  readonly right?: number;
+}
+
+function bleedStyle(bleed: BackdropBleed | undefined) {
+  return bleed ? { left: -(bleed.left ?? 0), right: -(bleed.right ?? 0) } : null;
+}
+
 function useTint(color: string) {
   const tint = useSharedValue(color);
   useEffect(() => {
@@ -44,12 +102,14 @@ function useTint(color: string) {
  * the glow breathes while the agent works, holds brighter while it waits on you, rises once
  * when a turn you watched finishes, and dims after one that failed.
  */
-export function NewChatBackdrop({
+export const NewChatBackdrop = memo(function NewChatBackdrop({
   docked = false,
   mood = "idle",
   driver,
   agentId,
   crownY,
+  bleed,
+  stripHeaderBlur,
 }: {
   docked?: boolean;
   mood?: ChatBackdropMood;
@@ -57,6 +117,13 @@ export function NewChatBackdrop({
   agentId?: string | null;
   /** Where the arc's crown sits in the scene: just above the measured composer. */
   crownY?: number;
+  /** The smoke runs to the screen's edge; the arc stays centered on the column. */
+  bleed?: BackdropBleed;
+  /**
+   * Height of the native header's band. UIKit blurs the smoke under the header only across
+   * the column, so the side strips blur their share of it too and the band runs edge to edge.
+   */
+  stripHeaderBlur?: number;
 }) {
   const inheritedDriver = use(HarnessMascotDriver);
   const inheritedAgent = use(HarnessMascotAgentId);
@@ -66,6 +133,7 @@ export function NewChatBackdrop({
     driver === undefined ? inheritedDriver : driver,
     driver === undefined && agentId === undefined ? inheritedAgent : agentId,
   );
+  const [scene, setScene] = useState<{ width: number; height: number } | null>(null);
   const glowTint = useTint(palette.glow);
   const rimTint = useTint(dark ? palette.rimDark : palette.rimLight);
   const placement = docked
@@ -135,31 +203,60 @@ export function NewChatBackdrop({
       accessible={false}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={styles.scene}
+      style={[styles.scene, bleedStyle(bleed)]}
+      onLayout={(event) => {
+        const { width, height } = event.nativeEvent.layout;
+        setScene((current) =>
+          current?.width === width && current.height === height ? current : { width, height },
+        );
+      }}
     >
       {docked ? null : (
         <>
-          <Image
-            source={require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-cloud.png")}
-            resizeMode="stretch"
-            fadeDuration={0}
-            style={[styles.smoke, { tintColor: palette.glow }]}
+          <Smoke
+            glow={palette.glow}
+            core={dark ? palette.rimDark : palette.rimLight}
+            dark={dark}
+            sceneWidth={scene?.width ?? 0}
           />
-          <Image
-            source={require("@t3tools/client-runtime/assets/new-chat-smoke-mobile-core.png")}
-            resizeMode="stretch"
-            fadeDuration={0}
-            // On a dark screen the pale core at full strength outshines the prompt and frames
-            // the dashboard cards in glare; held back, it stays a glow.
-            style={[
-              styles.smoke,
-              { tintColor: dark ? palette.rimDark : palette.rimLight, opacity: dark ? 0.6 : 1 },
-            ]}
-          />
+          {scene && stripHeaderBlur
+            ? (["left", "right"] as const).map((side) => {
+                const strip = bleed?.[side] ?? 0;
+                if (strip <= 0) return null;
+                return (
+                  <View
+                    key={side}
+                    // The screen's color hides the sharp smoke; the blurred copy goes over it.
+                    className="bg-sheet"
+                    style={[styles.stripBand, { [side]: 0, width: strip, height: stripHeaderBlur }]}
+                  >
+                    <View
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: side === "left" ? 0 : strip - scene.width,
+                        width: scene.width,
+                        height: scene.height,
+                      }}
+                    >
+                      <Smoke
+                        glow={palette.glow}
+                        core={dark ? palette.rimDark : palette.rimLight}
+                        dark={dark}
+                        sceneWidth={scene.width}
+                        blurred
+                      />
+                    </View>
+                  </View>
+                );
+              })
+            : null}
         </>
       )}
       {docked ? (
-        <>
+        <View
+          style={[StyleSheet.absoluteFill, { left: bleed?.left ?? 0, right: bleed?.right ?? 0 }]}
+        >
           <HorizonImage
             source={require("@t3tools/client-runtime/assets/new-chat-horizon-mobile-glow.png")}
             resizeMode="stretch"
@@ -172,11 +269,11 @@ export function NewChatBackdrop({
             fadeDuration={0}
             style={[styles.image, placement, rimStyle]}
           />
-        </>
+        </View>
       ) : null}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   scene: { ...StyleSheet.absoluteFill, overflow: "hidden" },
@@ -195,6 +292,8 @@ const styles = StyleSheet.create({
     height: SMOKE_HEIGHT,
   },
   strip: { position: "absolute" },
+  stripBand: { position: "absolute", top: 0, overflow: "hidden" },
+  mirrored: { right: SMOKE_WIDTH, transform: [{ scaleX: -1 }] },
   // Before the composer is measured (and on Android): about where it rests.
   hero: { top: "50%", marginTop: -CROWN - 56 },
   // The crown sits just above the thread composer.
@@ -348,9 +447,12 @@ function EmberStrips({
 export function ThreadEmbers({
   threadId,
   activity = "idle",
+  bleed,
 }: {
   threadId: string;
   activity?: EmberActivity;
+  /** The embers sit in the screen's corner, under a side strip when there is one. */
+  bleed?: BackdropBleed;
 }) {
   const driver = use(HarnessMascotDriver);
   const agentId = use(HarnessMascotAgentId);
@@ -375,7 +477,7 @@ export function ThreadEmbers({
       accessible={false}
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
-      style={styles.scene}
+      style={[styles.scene, bleedStyle(bleed)]}
     >
       <EmberStrips tint={palette.glow} light={themeAppearance !== "dark"} activity={activity} />
       {settling ? (

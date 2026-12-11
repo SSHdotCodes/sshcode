@@ -86,6 +86,40 @@ const awaitReadyOrExit = (
   );
 
 describe("LinkSocket protocol & persistence negative tests (§6.6-6.9, §7, §10, §13 L4)", () => {
+  it.effect.each(["before", "after"] as const)(
+    "processes a pending peer's unlink and close received %s session registration",
+    (timing) =>
+      Effect.gen(function* () {
+        const ws = Object.assign(new NodeEvents.EventEmitter(), {
+          readyState: NodeWS.WebSocket.OPEN as number,
+        });
+        const socket = wrapNodeWebSocket(ws as unknown as NodeWS.WebSocket);
+        const unlinkAndClose = Effect.sync(() => {
+          ws.emit("message", JSON.stringify({ t: "unlink" }), false);
+          ws.readyState = NodeWS.WebSocket.CLOSED;
+          ws.emit("close", 1000, Buffer.from(""));
+        });
+        const unlinked = yield* Ref.make(false);
+        if (timing === "before") yield* unlinkAndClose;
+        const result = yield* runLinkSocketSession({
+          linkId: "pending-unlink",
+          role: "host",
+          socket,
+          registry: new LinkSocketRegistry(),
+          getLinkState: () => "pending",
+          lookupSeenMessage: () => undefined,
+          recordSeenMessage: () => Effect.void,
+          checkMessageRate: () => true,
+          checkFileOpRate: () => true,
+          callbacks: { onUnlink: () => Ref.set(unlinked, true) },
+          ...(timing === "after" ? { onRegistered: () => unlinkAndClose } : {}),
+        });
+
+        expect(result.closeCode).toBe(1000);
+        expect(yield* Ref.get(unlinked)).toBe(true);
+      }),
+  );
+
   it.live("second socket replaces the first (one socket per link, §10)", () =>
     Effect.gen(function* () {
       const registry = new LinkSocketRegistry();

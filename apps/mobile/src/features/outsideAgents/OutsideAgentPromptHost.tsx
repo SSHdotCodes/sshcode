@@ -9,6 +9,7 @@ import { useState } from "react";
 import { Modal, Pressable, ScrollView, TextInput, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
+import { NativeSheetContent } from "../../native/NativeSheetContent";
 import { useServerConfigs } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -104,98 +105,105 @@ export function OutsideAgentSheet(props: {
       onRequestClose={props.onLater}
     >
       <View className="flex-1 bg-sheet">
-        <View className="flex-row items-center justify-between border-b border-border p-4">
-          <Text className="text-lg font-semibold">Sign-in request</Text>
-          <Pressable accessibilityRole="button" onPress={props.onLater} disabled={busy !== null}>
-            <Text className="text-foreground-muted">Not now</Text>
-          </Pressable>
-        </View>
-        <ScrollView contentContainerStyle={{ padding: 16, gap: 16, paddingBottom: 40 }}>
-          <View className="gap-2">
-            <Text className="text-sm font-semibold">Type the 4-digit code your browser shows.</Text>
-            <TextInput
-              accessibilityLabel="Type the 4-digit code your browser shows."
-              autoFocus
-              keyboardType="number-pad"
-              autoComplete="off"
-              value={code}
-              editable={busy === null}
-              onChangeText={(value) => setCode(value.replace(/[^0-9]/g, "").slice(0, 4))}
-              className="rounded-[14px] border border-border p-3 text-xl text-foreground"
-            />
+        {/* A full-width sheet on the folded Duo reaches under the status capsule: keep its controls and text clear of it. */}
+        <NativeSheetContent>
+          <View className="flex-row items-center justify-between border-b border-border p-4">
+            <Text className="text-lg font-semibold">Sign-in request</Text>
+            <Pressable accessibilityRole="button" onPress={props.onLater} disabled={busy !== null}>
+              <Text className="text-foreground-muted">Not now</Text>
+            </Pressable>
           </View>
-          {signIn === undefined ? (
-            <Text className="text-sm text-foreground-muted">
-              {code.length === 4
-                ? "No sign-in has that code. Check the page in your browser."
-                : `${props.pending.length} ${props.pending.length === 1 ? "sign-in" : "sign-ins"} waiting`}
-            </Text>
-          ) : (
-            <>
-              <View className="gap-2">
-                <Text className="text-xl font-semibold text-foreground">
-                  {signIn.clientName} wants to use SSHCode
-                </Text>
-                <Text className="text-sm text-foreground-muted">
-                  Approving gives access to whoever runs {signIn.redirectHost}. The name is chosen
-                  by the agent, so only approve a sign-in you just started.
-                </Text>
-              </View>
-              <View className="gap-2">
-                <Text className="text-xs font-semibold text-foreground-muted">WHAT IT MAY DO</Text>
-                <Text className="text-sm text-foreground">
-                  Access: {ACCESS_CHOICES.find((choice) => choice.access === access)?.label}
-                </Text>
-                {ACCESS_CHOICES.map((choice) => {
-                  const selected = choice.access === access;
-                  return (
-                    <Pressable
-                      key={choice.access}
-                      accessibilityRole="radio"
-                      accessibilityState={{ selected, disabled: busy !== null }}
-                      disabled={busy !== null}
-                      onPress={() => setAccess(choice.access)}
-                      className={
-                        selected
-                          ? "rounded-[14px] border-2 border-primary px-3 py-2.5"
-                          : "rounded-[14px] border border-border px-3 py-2.5"
-                      }
-                    >
-                      <Text className="font-semibold text-foreground">{choice.label}</Text>
-                      <Text className="text-xs text-foreground-muted">{choice.description}</Text>
-                    </Pressable>
-                  );
-                })}
-                <Text className="text-xs text-foreground-muted">
-                  You can disconnect it any time in SSHCode on your Mac, under Settings →
-                  Connections → Outside agents.
-                </Text>
-              </View>
-              <View className="flex-row gap-3">
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy !== null}
-                  onPress={() => void decide("deny")}
-                  className="min-h-12 flex-1 items-center justify-center rounded-[14px] border border-border px-4 disabled:opacity-50"
-                >
-                  <Text className="font-semibold text-foreground">
-                    {busy === "deny" ? "Denying…" : "Deny"}
+          <ScrollView contentContainerStyle={{ padding: 16, gap: 16, paddingBottom: 40 }}>
+            <View className="gap-2">
+              <Text className="text-sm font-semibold">
+                Type the 4-digit code your browser shows.
+              </Text>
+              <TextInput
+                accessibilityLabel="Type the 4-digit code your browser shows."
+                autoFocus
+                keyboardType="number-pad"
+                autoComplete="off"
+                value={code}
+                editable={busy === null}
+                onChangeText={(value) => setCode(value.replace(/[^0-9]/g, "").slice(0, 4))}
+                className="rounded-[14px] border border-border p-3 text-xl text-foreground"
+              />
+            </View>
+            {signIn === undefined ? (
+              <Text className="text-sm text-foreground-muted">
+                {code.length === 4
+                  ? "No sign-in has that code. Check the page in your browser."
+                  : `${props.pending.length} ${props.pending.length === 1 ? "sign-in" : "sign-ins"} waiting`}
+              </Text>
+            ) : (
+              <>
+                <View className="gap-2">
+                  <Text className="text-xl font-semibold text-foreground">
+                    {signIn.clientName} wants to use SSHCode
                   </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busy !== null}
-                  onPress={() => void decide("approve")}
-                  className="min-h-12 flex-1 items-center justify-center rounded-[14px] bg-primary px-4 disabled:opacity-50"
-                >
-                  <Text className="font-semibold text-primary-foreground">
-                    {busy === "approve" ? "Allowing…" : "Allow"}
+                  <Text className="text-sm text-foreground-muted">
+                    Approving gives access to whoever runs {signIn.redirectHost}. The name is chosen
+                    by the agent, so only approve a sign-in you just started.
                   </Text>
-                </Pressable>
-              </View>
-            </>
-          )}
-        </ScrollView>
+                </View>
+                <View className="gap-2">
+                  <Text className="text-xs font-semibold text-foreground-muted">
+                    WHAT IT MAY DO
+                  </Text>
+                  <Text className="text-sm text-foreground">
+                    Access: {ACCESS_CHOICES.find((choice) => choice.access === access)?.label}
+                  </Text>
+                  {ACCESS_CHOICES.map((choice) => {
+                    const selected = choice.access === access;
+                    return (
+                      <Pressable
+                        key={choice.access}
+                        accessibilityRole="radio"
+                        accessibilityState={{ selected, disabled: busy !== null }}
+                        disabled={busy !== null}
+                        onPress={() => setAccess(choice.access)}
+                        className={
+                          selected
+                            ? "rounded-[14px] border-2 border-primary px-3 py-2.5"
+                            : "rounded-[14px] border border-border px-3 py-2.5"
+                        }
+                      >
+                        <Text className="font-semibold text-foreground">{choice.label}</Text>
+                        <Text className="text-xs text-foreground-muted">{choice.description}</Text>
+                      </Pressable>
+                    );
+                  })}
+                  <Text className="text-xs text-foreground-muted">
+                    You can disconnect it any time in SSHCode on your Mac, under Settings →
+                    Connections → Outside agents.
+                  </Text>
+                </View>
+                <View className="flex-row gap-3">
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy !== null}
+                    onPress={() => void decide("deny")}
+                    className="min-h-12 flex-1 items-center justify-center rounded-[14px] border border-border px-4 disabled:opacity-50"
+                  >
+                    <Text className="font-semibold text-foreground">
+                      {busy === "deny" ? "Denying…" : "Deny"}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy !== null}
+                    onPress={() => void decide("approve")}
+                    className="min-h-12 flex-1 items-center justify-center rounded-[14px] bg-primary px-4 disabled:opacity-50"
+                  >
+                    <Text className="font-semibold text-primary-foreground">
+                      {busy === "approve" ? "Allowing…" : "Allow"}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
+          </ScrollView>
+        </NativeSheetContent>
       </View>
     </Modal>
   );

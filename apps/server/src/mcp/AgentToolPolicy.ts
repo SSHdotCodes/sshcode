@@ -6,6 +6,7 @@ import {
   DEFAULT_AGENT_BEHAVIOR,
   DEFAULT_AGENT_TOOL_POLICY,
   isAgentToolEnabled,
+  isOverviewThreadId,
   type ServerSettingsError,
   type ProviderInstanceId,
   type ThreadId,
@@ -31,6 +32,7 @@ import { McpSessionRegistry, ToolDiscoveryCatalog } from "./McpSessionRegistry.t
 import * as TeamBoard from "../teamBoard/TeamBoard.ts";
 import * as ThreadLinkFiles from "../orchestration-v2/ThreadLinkFiles.ts";
 import { LINK_FILES_TOOL } from "../orchestration-v2/ThreadLinks.ts";
+import { OVERVIEW_T3_MCP_TOOLS } from "../overview/overviewAgent.ts";
 import { callerSupportsLinkFiles } from "./EagerAgentToolCatalog.ts";
 import { refreshesLinkFilesCatalog } from "./LinkFilesCatalog.ts";
 
@@ -239,6 +241,16 @@ export const refuseUnavailableAgentTool = (name: string) =>
     const disabled = yield* refuseDisabledAgentTool(name);
     if (disabled !== undefined) return disabled;
     const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    const caller = Option.getOrUndefined(scope)?.thread;
+    if (
+      caller !== undefined &&
+      isOverviewThreadId(caller.threadId) &&
+      !OVERVIEW_T3_MCP_TOOLS.includes(`mcp__t3-code__${name}`)
+    )
+      return new McpSchema.CallToolResult({
+        isError: true,
+        content: [{ type: "text", text: "This tool is unavailable in Overview." }],
+      });
     // Bots decide their own tools: a cached list can't call them once Bots are off.
     if (botToolVisible(name, Option.getOrUndefined(scope)) === false)
       return new McpSchema.CallToolResult({

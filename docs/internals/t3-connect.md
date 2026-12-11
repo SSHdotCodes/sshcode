@@ -96,27 +96,28 @@ What this protects, between an updated client and an updated server:
   client's offer is part of the handshake prologue, the server's newest version
   comes back sealed in message 2, and each side drops a peer that could have
   run a newer one. A later version has to keep both bindings.
-- After a device's first encrypted connection, the carrier cannot move it back
-  to plaintext (below).
+- The carrier cannot move a client to plaintext, on its first connection or
+  later (below).
+- A device paired from a link or QR code that carries the server's key (`sk`)
+  checks the first handshake against it, so its first connection is
+  authenticated too ([check](../../packages/client-runtime/src/connection/onboarding.ts)).
 
 What it does not protect:
 
-- The first connection of a device trusts whoever answers. The client remembers
-  the server key it first sees and refuses a different one later; that is all
-  the identity check there is. Static keys authenticate with X25519 alone, so
-  the quantum protection covers recordings, not a live impersonation.
-- Until a device has connected encrypted, the route is opportunistic. The client
-  goes by the `e2eSession` capability, and a client that opens its socket before
-  any descriptor (the phone, the desktop app) learns it from its first
-  `ServerConfig`, so that first connection is plaintext. A carrier that hides
-  the capability or blocks the socket keeps such a device on plaintext.
+- A device that reaches an environment without a keyed pairing link (only T3
+  Connect sign-in on a new device or an older link) trusts whoever answers its first
+  handshake. The client remembers the server key it first sees and refuses a
+  different one later. Its login cannot be replayed (below), but an active
+  carrier can answer that first handshake itself. Static keys authenticate with
+  X25519 alone, so the quantum protection covers recordings, not a live
+  impersonation.
 - The relay holds the signing authority for logins, so its operator can mint a
   login of its own and connect as a client.
 - Sign-in and ticket requests, the public descriptor, Device panel streams, the
   server browser preview (`plainConnection`), and Link stay outside
   the session, as do sizes and timing.
 
-An enrolled device with require mode closes the first three and has to stay
+An enrolled device with require mode closes the first two and has to stay
 available. Require mode is the only thing that locks an owner out: damaged key
 files lock the server only when require mode was on
 ([store](../../apps/server/src/e2e/E2eDeviceStore.ts)).
@@ -124,20 +125,24 @@ files lock the server only when require mode was on
 ### No way back to plaintext through the carrier
 
 Everything that could tell a client to drop the encryption reaches it through
-the relay: the descriptor, a refused or cut socket, a refused login. So once a
-device remembers an environment's server key, its managed route has no
-unencrypted form of its own
-([policy](../../packages/client-runtime/src/e2e/client.ts)). The capability,
-resting and the plaintext retry apply only before that. An unreadable key store
-counts as a remembered key. A failed encrypted socket fails the connection, and
-when the environment still answers the failure carries `plaintextOffer`.
+the relay: the descriptor, a refused or cut socket, a refused login. So a
+managed route has no unencrypted form of its own, from the first connection on
+([policy](../../packages/client-runtime/src/e2e/client.ts)); the `e2eSession`
+capability does not decide it. A failed encrypted socket fails the connection,
+and when the environment still answers the failure carries `plaintextOffer`.
+An older server therefore needs the user's choice below before a device can
+reach it, and says it needs an update. These failures are never `unsupported`,
+which would switch the environment off and hide the choice; the carrier can
+send them. A browser without site storage can use a direct route but cannot
+connect through T3 Connect.
 
 The one way past it is the user's `PlaintextChoice`, stored on the device and
 bound to the tunnel's host. With it the client still tries the encrypted socket
-first and connects without it only when that fails, and the plaintext socket's
+first and connects without it only when that fails; an encrypted connection
+that opens takes the choice back. The plaintext socket's
 DPoP proof carries the claim `t3plain`. The phone saves no launch hint from such
 a socket. The updater for an outdated host opens a bare plaintext socket, so it
-follows the same rule.
+needs that choice already made for the same address; it offers none itself.
 
 The server holds the other half. A proof key that has logged in inside a
 handshake is refused on the plain RPC socket at the same address unless its

@@ -455,8 +455,8 @@ export const OpenCodeDriver: ProviderDriver<
           ? legacy
           : { ...legacy, externalUsage: limits.externalUsage };
       }).pipe(
-        // Includes connection startup and the legacy fallback as well as the HTTP reader's bound.
-        Effect.timeout("10 seconds"),
+        // Startup and both usage readers have their own deadlines. A cold
+        // server must get its startup budget before the usage request begins.
         Effect.orElseSucceed(() => undefined),
         Effect.flatMap((limits) =>
           limits === undefined

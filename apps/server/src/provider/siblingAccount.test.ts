@@ -155,10 +155,10 @@ describe("preferSiblingAccount", () => {
     expect(
       pick(
         account("claudeAgent", null),
-        [account("claudeAgent_work", [fable(80)]), account("claudeAgent_ultra3", [fable(10)])],
+        [account("claudeAgent_work", [fable(80)]), account("claudeAgent_home", [fable(10)])],
         true,
       )?.[0],
-    ).toBe("claudeAgent_ultra3");
+    ).toBe("claudeAgent_home");
   });
 
   it("keeps the requested account with balancing off, including at a quota refusal", () => {

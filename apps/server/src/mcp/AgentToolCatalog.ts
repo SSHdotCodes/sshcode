@@ -1,4 +1,5 @@
 import { botThreadInfo, botToolVisible } from "../bots/botsRuntime.ts";
+import { OVERVIEW_T3_MCP_TOOLS } from "../overview/overviewAgent.ts";
 import { BotToolkit } from "./toolkits/bots/tools.ts";
 import { XPostToolkit } from "./toolkits/xPost/tools.ts";
 import { CardToolkit, cardsAreEager } from "./toolkits/cards/tools.ts";
@@ -15,6 +16,8 @@ import { ComputerToolkit } from "./toolkits/computer/tools.ts";
 import {
   type AgentBehaviorLevels,
   AgentToolDescriptor,
+  isOverviewThreadId,
+  OVERVIEW_OFFER_ACTION_TOOL,
   type AgentToolPolicy,
   isAgentToolEnabled,
 } from "@t3tools/contracts";
@@ -34,6 +37,7 @@ import type * as ChatControls from "../sessionBoxes/chatControls.ts";
 import { DeviceToolkit } from "./toolkits/device/tools.ts";
 import { MergeTaskToolkit, OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
+import { McpServerManagementToolkit } from "./toolkits/environment/tools.ts";
 import { ProjectListToolkit } from "./toolkits/project/tools.ts";
 import { PendingRequestToolkit } from "./toolkits/thread/tools.ts";
 import { TEAM_BOARD_TOOL } from "../teamBoard/model.ts";
@@ -58,6 +62,7 @@ const AGENT_TOOL_GROUPS = [
   ["debug", DebugToolkit],
   ["questions", PendingRequestToolkit],
   ["projects", ProjectListToolkit],
+  ["tools", McpServerManagementToolkit],
   ["device", DeviceToolkit],
   ["browser", PreviewToolkit],
   ["computer", ComputerToolkit],
@@ -147,6 +152,18 @@ export const agentToolListVisible = (
 ) => {
   if (unsupportedHostToolMessage(name, hostPlatform)) return false;
   if (!isAgentToolEnabled(policy, name, scope?.thread?.providerInstanceId)) return false;
+  if (scope?.thread !== undefined && isOverviewThreadId(scope.thread.threadId))
+    return (
+      scope.capabilities.has("orchestration") &&
+      OVERVIEW_T3_MCP_TOOLS.includes(`mcp__t3-code__${name}`)
+    );
+  if (name === OVERVIEW_OFFER_ACTION_TOOL) {
+    return (
+      scope?.thread !== undefined &&
+      scope.capabilities.has("orchestration") &&
+      isOverviewThreadId(scope.thread.threadId)
+    );
+  }
   if (name === LINK_FILES_TOOL) {
     return (
       scope?.thread !== undefined &&

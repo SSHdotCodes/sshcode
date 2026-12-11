@@ -5,6 +5,7 @@ import {
   canRevokeOtherClients,
   isQrShareableEndpoint,
   isWslSettingsRowVisible,
+  savedBackendStatus,
   selectQrEndpointOption,
   togglePairingScopeSelection,
 } from "./ConnectionsSettings.logic";
@@ -230,5 +231,32 @@ describe("canRevokeOtherClients", () => {
     expect(canRevokeOtherClients([])).toBe(false);
     expect(canRevokeOtherClients([{ current: true }])).toBe(false);
     expect(canRevokeOtherClients([{ current: true }, { current: false }])).toBe(true);
+  });
+});
+
+describe("savedBackendStatus", () => {
+  const entry = { enabled: true } as Parameters<typeof savedBackendStatus>[0]["entry"];
+  const refusal =
+    "Studio answered with a different identity. If it was reset on purpose, remove this computer from this device, then add it again.";
+
+  it("reads an identity refusal as a failed connection", () => {
+    expect(
+      savedBackendStatus({
+        entry,
+        connection: { phase: "error", error: refusal, traceId: null },
+      }),
+    ).toEqual({ text: `Connection failed: ${refusal}`, tone: "error" });
+  });
+
+  it("keeps another route's identity refusal on show while connected", () => {
+    expect(
+      savedBackendStatus({
+        entry,
+        connection: { phase: "connected", error: null, traceId: null, identityWarning: refusal },
+      }),
+    ).toEqual({ text: `Connected: ${refusal}`, tone: "error" });
+    expect(
+      savedBackendStatus({ entry, connection: { phase: "connected", error: null, traceId: null } }),
+    ).toEqual({ text: "Connected", tone: "muted" });
   });
 });

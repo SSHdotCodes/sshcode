@@ -1,3 +1,4 @@
+import { ChatTools } from "./ChatTools";
 import { linkedChatRef, LinkChatDialog, useUnlinkChat } from "./LinkChatDialog";
 import {
   linkedChatsSummary,
@@ -82,6 +83,7 @@ import * as Schema from "effect/Schema";
 import { useClientSettings } from "../../hooks/useSettings";
 import { WorkflowRunCrumb } from "../workflows/WorkflowRunCrumb";
 import { RemoteLinkSettingsDialog } from "./RemoteLinkSettingsDialog";
+import { ChatLookDialogFor } from "../sessionAura/ChatLookDialogFor";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -164,6 +166,7 @@ export const ChatHeader = memo(function ChatHeader({
   const serverConfigs = useServerConfigs();
   const [linkDialogFor, setLinkDialogFor] = useState<ThreadId | null>(null);
   const [settingsLinkId, setSettingsLinkId] = useState<CommandId | null>(null);
+  const [lookDialogFor, setLookDialogFor] = useState<ThreadId | null>(null);
   const scope = isServerThread ? scopeThreadRef(activeThreadEnvironmentId, activeThreadId) : null;
   const headerShell = useThreadShell(
     uiMode === "discord" || linkDialogFor === activeThreadId ? scope : null,
@@ -334,6 +337,7 @@ export const ChatHeader = memo(function ChatHeader({
     onOpenLinkedChat: openLinkedChat,
     onUnlinkChat: unlinkChat,
     onLinkSettings: (linkId) => setSettingsLinkId(linkId as CommandId),
+    onChangeLook: () => setLookDialogFor(activeThreadId),
   });
   // Declared after the rename callbacks: linkDirectionNote below takes it, and the React Compiler
   // would otherwise widen its range over those callbacks and skip compiling ChatHeader.
@@ -397,14 +401,33 @@ export const ChatHeader = memo(function ChatHeader({
         </TooltipPopup>
       </Tooltip>
     );
-  const linkDialog =
-    linkDialogFor === activeThreadId && headerThread ? (
-      <LinkChatDialog
+  const chatTools =
+    isServerThread && serverConfigs.get(activeThreadEnvironmentId)?.mcpServerSettings ? (
+      <ChatTools
         key={activeThreadId}
-        source={headerThread}
-        onClose={() => setLinkDialogFor(null)}
+        environmentId={activeThreadEnvironmentId}
+        threadId={activeThreadId}
       />
     ) : null;
+  // The header's menu dialogs (link a chat, change its look), placed once per layout.
+  const linkDialog = (
+    <>
+      {linkDialogFor === activeThreadId && headerThread ? (
+        <LinkChatDialog
+          key={activeThreadId}
+          source={headerThread}
+          onClose={() => setLinkDialogFor(null)}
+        />
+      ) : null}
+      {lookDialogFor === activeThreadId ? (
+        <ChatLookDialogFor
+          key={activeThreadId}
+          threadRef={activeThreadRef}
+          onClose={() => setLookDialogFor(null)}
+        />
+      ) : null}
+    </>
+  );
   const linkSettingsDialog = remoteSupported ? (
     <RemoteLinkSettingsDialog
       environmentId={activeThreadEnvironmentId}
@@ -864,6 +887,7 @@ export const ChatHeader = memo(function ChatHeader({
           threadId={activeThreadId}
         />
       ) : null}
+      {chatTools}
       <ComputerUseStatus environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />
       {isServerThread ? (
         <PinnedMessagesControl

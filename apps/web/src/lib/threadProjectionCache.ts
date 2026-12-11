@@ -42,16 +42,27 @@ function sameValue(left: unknown, right: unknown): boolean {
   );
 }
 
-/** Retain a few warm transcripts across route remounts without retaining every visited chat. */
+const DEFAULT_THREAD_PROJECTION_IDLE_TTL_MS = 5 * 60_000;
+
+export interface ThreadProjectionCacheOptions {
+  readonly idleTtlMs?: number;
+  readonly now?: () => number;
+}
+
+/** Retain a few warm transcripts across route remounts without retaining stale or every visited chat. */
 export function createThreadProjectionCache<Input extends object, Projection>(
   derive: (input: Input, previous: Projection | null) => Projection,
   limit = 8,
+  options?: ThreadProjectionCacheOptions,
 ) {
+  const idleTtlMs = options?.idleTtlMs ?? DEFAULT_THREAD_PROJECTION_IDLE_TTL_MS;
+  const now = options?.now ?? Date.now;
   const entries = new Map<
     string | null,
-    { input: Input; scope: unknown; projection: Projection }
+    { input: Input; scope: unknown; projection: Projection; accessedAt: number }
   >();
   return (key: string | null, input: Input, scope?: unknown): Projection => {
+    const accessedAt = now();
     const previous = entries.get(key);
     let projection: Projection;
     if (
@@ -67,8 +78,14 @@ export function createThreadProjectionCache<Input extends object, Projection>(
       projection = derive(input, previous && previous.scope === scope ? previous.projection : null);
     }
     entries.delete(key);
-    entries.set(key, { input, scope, projection });
-    if (entries.size > limit) entries.delete(entries.keys().next().value!);
+    entries.set(key, { input, scope, projection, accessedAt });
+    // Evict LRU entries past the idle TTL or capacity limit without dropping the active key.
+    for (const [entryKey, entry] of entries) {
+      if (entryKey === key) break;
+      const expired = idleTtlMs >= 0 && accessedAt - entry.accessedAt > idleTtlMs;
+      if (!expired && entries.size <= limit) break;
+      entries.delete(entryKey);
+    }
     return projection;
   };
 }

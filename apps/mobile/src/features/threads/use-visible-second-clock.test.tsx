@@ -40,6 +40,7 @@ vi.mock("react-native", () => ({
   },
 }));
 
+import { useCoarseNow } from "../../lib/useCoarseNow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
 
 const START_MS = Date.UTC(2026, 9, 3, 12, 0, 0);
@@ -142,6 +143,54 @@ describe("useVisibleSecondClock", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("reconciles the shared timer when AppState flips away and back between layout and subscribe", () => {
+    function BackgroundInLayout() {
+      useLayoutEffect(() => harness.setAppState("background"), []);
+      return null;
+    }
+    function ForegroundInLayout() {
+      useLayoutEffect(() => harness.setAppState("active"), []);
+      return null;
+    }
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    root = createRoot(document.createElement("div"));
+    act(() =>
+      root!.render(
+        <>
+          <BackgroundInLayout />
+          <Probe enabled />
+          <ForegroundInLayout />
+        </>,
+      ),
+    );
+    expect(vi.getTimerCount()).toBe(1);
+    const before = renders.length;
+    advance(5_000);
+    expect(renders.length - before).toBe(5);
+    expect(latest()).toBe(START_MS + 5_000);
+  });
+
+  it("stops the timer if AppState leaves active right after layout before passive effects", () => {
+    function BackgroundAfterProbeLayout() {
+      useLayoutEffect(() => harness.setAppState("background"), []);
+      return null;
+    }
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    root = createRoot(document.createElement("div"));
+    act(() =>
+      root!.render(
+        <>
+          <Probe enabled />
+          <BackgroundAfterProbeLayout />
+        </>,
+      ),
+    );
+    expect(vi.getTimerCount()).toBe(0);
+    const before = renders.length;
+    advance(5_000);
+    expect(renders.length - before).toBe(0);
+  });
+
   it("pauses on blur and shows wall-clock elapsed time the moment it refocuses", () => {
     mount(true);
     advance(5_000);
@@ -196,6 +245,30 @@ describe("useVisibleSecondClock", () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(harness.appStateListeners.size).toBe(0);
   });
+
+  it("shares one interval and one AppState subscription across many visible clocks", () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    root = createRoot(document.createElement("div"));
+    act(() =>
+      root!.render(
+        <>
+          {Array.from({ length: 15 }, (_, index) => (
+            <Probe key={index} enabled />
+          ))}
+        </>,
+      ),
+    );
+    expect(vi.getTimerCount()).toBe(1);
+    expect(harness.appStateListeners.size).toBe(1);
+    const before = renders.length;
+    advance(1_000);
+    expect(renders.length - before).toBe(15);
+    expect(latest()).toBe(START_MS + 1_000);
+    act(() => root!.unmount());
+    root = null;
+    expect(vi.getTimerCount()).toBe(0);
+    expect(harness.appStateListeners.size).toBe(0);
+  });
 });
 
 it("advances usage countdowns once a minute and catches up immediately after foregrounding", () => {
@@ -214,4 +287,36 @@ it("advances usage countdowns once a minute and catches up immediately after for
   expect(vi.getTimerCount()).toBe(0);
   act(() => harness.setAppState("active"));
   expect(latest()).toBe(START_MS + 660_000);
+});
+
+it("pauses useCoarseNow in the background and shares its interval across callers", () => {
+  const seen: number[] = [];
+  function CoarseProbe() {
+    const now = useCoarseNow(300_000);
+    useEffect(() => {
+      seen.push(now);
+    });
+    return null;
+  }
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  root = createRoot(document.createElement("div"));
+  act(() =>
+    root!.render(
+      <>
+        <CoarseProbe />
+        <CoarseProbe />
+        <CoarseProbe />
+      </>,
+    ),
+  );
+  expect(vi.getTimerCount()).toBe(1);
+  expect(harness.appStateListeners.size).toBe(1);
+  act(() => harness.setAppState("background"));
+  expect(vi.getTimerCount()).toBe(0);
+  const pausedCount = seen.length;
+  act(() => vi.advanceTimersByTime(600_000));
+  expect(seen.length).toBe(pausedCount);
+  act(() => harness.setAppState("active"));
+  expect(seen.at(-1)).toBe(START_MS + 600_000);
+  expect(vi.getTimerCount()).toBe(1);
 });

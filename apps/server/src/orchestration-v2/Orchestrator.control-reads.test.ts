@@ -1,3 +1,4 @@
+import { publishAppMonitors } from "../monitors/appMonitorCounts.ts";
 import * as Fiber from "effect/Fiber";
 import * as SubagentRankings from "../subagentRankings/SubagentRankings.ts";
 import { terminalRunRecord } from "../subagentRankings/recording.ts";
@@ -23,6 +24,7 @@ import {
   RuntimeRequestId,
   SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   ThreadId,
+  type ThreadToolOverrides,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -2760,5 +2762,198 @@ it.effect(
       );
       const deleted = yield* projections.getThreadProjection(threadId);
       assert.isNotNull(deleted.thread.deletedAt);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a change to a thread's tool overrides keeps its session until a safe turn start", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("thread:tool-overrides");
+    const sessionId = ProviderSessionId.make("session:tool-overrides");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-tool-overrides"),
+      threadId,
+      projectId: ProjectId.make("project:tool-overrides"),
+      title: "Tools",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* projections.apply({
+      id: EventId.make("session:tool-overrides"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: sessionId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    const request = (status: "pending" | "resolved") =>
+      projections.apply({
+        id: EventId.make(`request:tool-overrides:${status}`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("tool-overrides"),
+          nodeId: NodeId.make("node:tool-overrides"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "command",
+          status,
+          responseCapability: {
+            type: "live",
+            providerSessionId: sessionId,
+          },
+          createdAt: now,
+          resolvedAt: status === "resolved" ? now : null,
+        },
+      });
+    const setOverrides = (
+      commandId: CommandId,
+      toolOverrides: ThreadToolOverrides = { mcpServers: { github: true } },
+    ) =>
+      orchestrator.dispatch({
+        type: "thread.tool-overrides.set",
+        commandId,
+        threadId,
+        toolOverrides,
+      });
+
+    yield* request("pending");
+    const busy = CommandId.make("tool-overrides:busy");
+    assert.isTrue(Result.isFailure(yield* setOverrides(busy).pipe(Effect.result)));
+    assert.deepEqual(yield* outbox.listByCommandId(busy), []);
+
+    yield* request("resolved");
+    const changed = CommandId.make("tool-overrides:changed");
+    yield* Effect.addFinalizer(() => Effect.sync(() => publishAppMonitors([])));
+    publishAppMonitors([{ threadId, monitorId: "fixture-chat-switch", description: "fixture" }]);
+    yield* setOverrides(changed);
+    assert.deepEqual((yield* projections.getThreadProjection(threadId)).thread.toolOverrides, {
+      mcpServers: { github: true },
+    });
+    assert.deepEqual(
+      (yield* outbox.listByCommandId(changed)).map((effect) => effect.request),
+      [],
+    );
+    for (const group of ["skills", "mcpServers"]) {
+      const added = setOverrides(CommandId.make("denied-" + group), {
+        mcpServers: { github: true },
+        [group]: { newTool: true },
+      });
+      assert.isTrue(
+        Result.isFailure(
+          yield* added.pipe(
+            Effect.provideService(Orchestrator.CanEnableChatTools, false),
+            Effect.result,
+          ),
+        ),
+      );
+    }
+    const off = { mcpServers: { github: true, other: false }, skills: { review: false } };
+    yield* setOverrides(CommandId.make("retain-on-and-disable"), off).pipe(
+      Effect.provideService(Orchestrator.CanEnableChatTools, false),
+    );
+    assert.deepEqual((yield* projections.getThreadProjection(threadId)).thread.toolOverrides, off);
+    // The same switches again leave the session alone.
+    const unchanged = CommandId.make("tool-overrides:unchanged");
+    yield* setOverrides(unchanged, off);
+    assert.deepEqual(yield* outbox.listByCommandId(unchanged), []);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "independent appearance edits persist, stream, and clear without marking a chat active",
+  () =>
+    Effect.gen(function* () {
+      const orchestration = yield* Orchestrator.OrchestratorV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("appearance-controls");
+      const created = yield* orchestration.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-appearance"),
+        threadId,
+        projectId: ProjectId.make("appearance"),
+        title: "Appearance",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const first = yield* store.getThread(threadId);
+      const base = { type: "thread.metadata.update" as const, threadId };
+      const picture = { kind: "image", mimeType: "image/png", assetId: "picked" } as const;
+      const background = { effect: "rain", color: "#1245ab" } as const;
+      yield* Effect.all(
+        [
+          orchestration.dispatch({
+            ...base,
+            commandId: CommandId.make("pick-picture"),
+            appearancePatch: { picture },
+          }),
+          orchestration.dispatch({
+            ...base,
+            commandId: CommandId.make("pick-background"),
+            appearancePatch: { background },
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      const events = yield* sink
+        .stream({ afterSequence: created.sequence, eventType: "thread.metadata-updated" })
+        .pipe(Stream.take(2), Stream.runCollect);
+      assert.equal(events.length, 2);
+      const event = events.at(-1)?.event;
+      assert.deepEqual(event?.type === "thread.metadata-updated" && event.payload.appearance, {
+        picture,
+        background,
+      });
+      assert.deepEqual((yield* store.getThread(threadId)).appearance, { picture, background });
+      assert.deepEqual((yield* store.getThreadShell(threadId))?.appearance, {
+        picture,
+        background,
+      });
+      assert.deepEqual((yield* store.getThread(threadId)).updatedAt, first.updatedAt);
+      yield* orchestration.dispatch({
+        ...base,
+        commandId: CommandId.make("clear-picture"),
+        appearancePatch: { picture: null },
+      });
+      assert.deepEqual((yield* store.getThreadShell(threadId))?.appearance, { background });
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      assert.deepEqual(
+        (yield* outbox.listByCommandId(CommandId.make("clear-picture"))).map(
+          (effect) => effect.request,
+        ),
+        [{ type: "attachment.cleanup", attachmentIds: [picture.assetId] }],
+      );
+      yield* orchestration.dispatch({
+        ...base,
+        commandId: CommandId.make("clear-background"),
+        appearancePatch: { background: null },
+      });
+      assert.isUndefined((yield* store.getThread(threadId)).appearance);
     }).pipe(Effect.provide(layerTest)),
 );

@@ -7,6 +7,9 @@ import type { OutsideAgentSignIn } from "@t3tools/contracts";
 vi.mock("../../state/entities", () => ({ useServerConfigs: vi.fn() }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: vi.fn() }));
 vi.mock("../../state/server", () => ({ serverEnvironment: {} }));
+vi.mock("../../native/NativeSheetContent", () => ({
+  NativeSheetContent: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: vi.fn() }));
 vi.mock("../../components/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,

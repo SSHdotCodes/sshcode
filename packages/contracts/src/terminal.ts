@@ -10,6 +10,35 @@ import { ProviderInstanceId } from "./providerInstance.ts";
 export const DEFAULT_TERMINAL_ID = "term-1";
 export const DEFAULT_MAX_TERMINAL_BUFFER_BYTES = 512 * 1024;
 
+const terminalHistoryEncoder = new TextEncoder();
+const terminalHistoryDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** Preserve the same UTF-8 suffix in the viewer and on the server. */
+export function retainedTerminalHistory(buffer: string, maxBufferBytes: number): string {
+  if (maxBufferBytes <= 0) {
+    return "";
+  }
+
+  // Each UTF-16 unit consumes at least one UTF-8 byte. The extra unit
+  // keeps a split leading surrogate outside the retained byte window.
+  const suffix = buffer.length > maxBufferBytes + 1 ? buffer.slice(-(maxBufferBytes + 1)) : buffer;
+  const encoded = terminalHistoryEncoder.encode(suffix);
+  if (suffix.length === buffer.length && encoded.byteLength <= maxBufferBytes) {
+    return buffer;
+  }
+
+  let start = Math.max(0, encoded.byteLength - maxBufferBytes);
+  while (start < encoded.length) {
+    const byte = encoded[start];
+    if (byte === undefined || (byte & 0b1100_0000) !== 0b1000_0000) {
+      break;
+    }
+    start += 1;
+  }
+
+  return terminalHistoryDecoder.decode(encoded.subarray(start));
+}
+
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 const TerminalColsSchema = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)).check(
   Schema.isLessThanOrEqualTo(1000),
@@ -49,7 +78,12 @@ export const TerminalOpenInput = Schema.Struct({
 });
 export type TerminalOpenInput = typeof TerminalOpenInput.Type;
 
+const TerminalHistoryBudget = Schema.optionalKey(
+  Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+);
+
 export const TerminalAttachInput = Schema.Struct({
+  maxHistoryBytes: TerminalHistoryBudget,
   ...TerminalSessionInput.fields,
   cwd: Schema.optional(TrimmedNonEmptyStringSchema),
   worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyStringSchema)),
@@ -61,7 +95,10 @@ export const TerminalAttachInput = Schema.Struct({
 });
 export type TerminalAttachInput = typeof TerminalAttachInput.Type;
 
-export const TerminalObserveInput = TerminalSessionInput;
+export const TerminalObserveInput = Schema.Struct({
+  ...TerminalSessionInput.fields,
+  maxHistoryBytes: TerminalHistoryBudget,
+});
 export type TerminalObserveInput = Schema.Codec.Encoded<typeof TerminalObserveInput>;
 
 export const TerminalWriteInput = Schema.Struct({

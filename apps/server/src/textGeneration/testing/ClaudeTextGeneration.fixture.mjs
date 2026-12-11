@@ -25,6 +25,12 @@ if (!argv.includes("--disable-slash-commands")) {
 if (!argv.includes("--strict-mcp-config")) {
   fail("text generation must not load configured MCP servers", 9);
 }
+if (
+  argv.includes("--no-session-persistence") &&
+  process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS !== "1500"
+) {
+  fail("Overview must cap Claude's output", 13);
+}
 const settingsIndex = argv.indexOf("--settings");
 if (settingsIndex === -1 || JSON.parse(argv[settingsIndex + 1]).disableAllHooks !== true) {
   fail("text generation must disable hooks", 10);

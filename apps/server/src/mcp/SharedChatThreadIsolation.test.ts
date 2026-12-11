@@ -292,6 +292,7 @@ const makeHarness = Effect.fnUntraced(function* () {
       Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
         namedProjectsRoot: "/unused",
         folderForThread: () => Effect.succeedNone,
+        isScratchProject: () => Effect.succeed(false),
       }),
     ),
     Layer.provide(

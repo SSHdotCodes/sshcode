@@ -17,14 +17,19 @@ const discovery = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<AtomCommandResult<void, never>>>(),
   register: vi.fn(),
   listEnvironments: vi.fn<() => Promise<DiscoveredEnvironments>>(),
+  needsConfirming: new Set<string>(),
 }));
 
 vi.mock("~/state/relay", () => ({
   relayEnvironmentDiscovery: { refresh: discovery.refreshCommand },
 }));
 vi.mock("~/connection/catalog", () => ({
-  environmentCatalog: { register: discovery.registerCommand },
+  environmentCatalog: {
+    register: discovery.registerCommand,
+    relayAdditionNeedsConfirmingAtom: (id: string) => () => discovery.needsConfirming.has(id),
+  },
 }));
+vi.mock("@effect/atom-react", () => ({ useAtomValue: (atom: () => unknown) => atom() }));
 vi.mock("~/state/use-atom-command", () => ({
   useAtomCommand: (command: unknown) =>
     command === discovery.refreshCommand ? discovery.refresh : discovery.register,
@@ -68,6 +73,12 @@ vi.mock("../ui/button", () => ({
 }));
 vi.mock("../ui/toast", () => ({ toastManager: { add: vi.fn() } }));
 
+import {
+  RELAY_NEEDS_CONFIRMING,
+  RelayAdditionRefusedError,
+} from "@t3tools/client-runtime/connection";
+import * as Cause from "effect/Cause";
+import { toastManager } from "../ui/toast";
 import { CloudEnvironmentConnectRows } from "./CloudEnvironmentConnectList";
 
 const newMachineId = EnvironmentId.make("new-computer");
@@ -137,6 +148,8 @@ beforeEach(() => {
     error: Option.none(),
   };
   discovery.listEnvironments.mockReset().mockResolvedValue(new Map());
+  discovery.needsConfirming.clear();
+  vi.mocked(toastManager.add).mockClear();
   discovery.register.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   discovery.refresh.mockReset().mockImplementation(async () => {
     publish({ environments: new Map(), refreshing: true, offline: false, error: Option.none() });
@@ -434,4 +447,80 @@ describe("cloud onboarding discovery", () => {
     await advance(30_000);
     expect(discovery.listEnvironments).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("computers this browser cannot confirm yet (rule K)", () => {
+  const refused = (startingUp = false) =>
+    AsyncResult.failure(
+      Cause.fail(
+        new RelayAdditionRefusedError({
+          environmentId: newMachineId,
+          reason: startingUp ? "unavailable" : "needs-confirming",
+          surface: "browser",
+          ...(startingUp ? { startingUp: true as const } : {}),
+        }),
+      ),
+    );
+
+  it("says so on the row and explains on Add, without adding it", async () => {
+    // Bug covered: Add registered whatever T3 Connect listed, so the relay both named the
+    // computer and answered its first handshake.
+    discovery.needsConfirming.add(newMachineId);
+    discovery.listEnvironments.mockResolvedValue(linkedMachines);
+    await mount();
+    const rowText = renderer!.root.findAllByType("p").flatMap((paragraph) => paragraph.children);
+    expect(rowText).toContain("T3 Connect · Not added · Needs confirming");
+    await act(async () => renderer!.root.findByType("button").props.onClick());
+    expect(discovery.register).not.toHaveBeenCalled();
+    expect(toastManager.add).toHaveBeenCalledWith({
+      type: "info",
+      title: RELAY_NEEDS_CONFIRMING.browser,
+    });
+  });
+
+  it.each([
+    ["refused", false],
+    ["still starting up", true],
+  ])(
+    "the welcome wizard's own selection leaves a %s computer out, quietly, and tries again",
+    async (_case, startingUp) => {
+      discovery.listEnvironments.mockResolvedValue(linkedMachines);
+      discovery.register.mockResolvedValue(refused(startingUp));
+      const autoSelectedComputers = new Set<EnvironmentId>();
+      function Setup() {
+        const [selectedIds, setSelectedIds] = useState<ReadonlySet<EnvironmentId>>(new Set());
+        return (
+          <CloudEnvironmentConnectRows
+            primaryEnvironmentId={null}
+            savedEnvironments={[]}
+            showSavedEnvironments
+            selection={{
+              autoSelectedComputers,
+              selectedIds,
+              onChange: (id, checked) =>
+                setSelectedIds((current) => {
+                  const next = new Set(current);
+                  if (checked) next.add(id);
+                  else next.delete(id);
+                  return next;
+                }),
+            }}
+          />
+        );
+      }
+      await act(async () => {
+        renderer = create(<Setup />);
+      });
+      expect(discovery.register).toHaveBeenCalledTimes(1);
+      expect(renderer!.root.findByType("input").props.checked).toBe(false);
+      expect(toastManager.add).not.toHaveBeenCalled();
+      // The Mac introduced it meanwhile: the next list tries again and adds it.
+      discovery.register.mockResolvedValue(AsyncResult.success(true));
+      await act(async () => {
+        publish({ ...discovery.state!, environments: new Map(linkedMachines) });
+      });
+      expect(discovery.register).toHaveBeenCalledTimes(2);
+      expect(renderer!.root.findByType("input").props.checked).toBe(true);
+    },
+  );
 });

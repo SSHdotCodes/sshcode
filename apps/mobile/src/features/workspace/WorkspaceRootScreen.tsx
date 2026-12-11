@@ -2,7 +2,11 @@ import { useNavigation } from "@react-navigation/native";
 import { use, useCallback, useMemo } from "react";
 import { Platform, View, useWindowDimensions } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
-import { SafeAreaInsetsContext, useSafeAreaInsets } from "react-native-safe-area-context";
+import {
+  SafeAreaInsetsContext,
+  SafeAreaView,
+  useSafeAreaInsets,
+} from "react-native-safe-area-context";
 
 import { CompactBrandTitle } from "../../components/CompactBrandTitle";
 import { AndroidScreenHeader } from "../../components/AndroidScreenHeader";
@@ -13,6 +17,7 @@ import {
   useNativeLayoutMetrics,
 } from "../../native/native-layout-metrics";
 import { HomeRouteScreen } from "../home/HomeRouteScreen";
+import { useChatSearchHistory } from "../home/useChatSearchHistory";
 import { dispatchHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { WorkspaceConnectionTitle } from "../home/WorkspaceConnectionTitle";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -24,6 +29,7 @@ import {
 } from "./WorkspaceTabsContext";
 import { WorkspaceToolbar } from "./WorkspaceToolbar";
 import { WORKSPACE_DOCK, workspaceToolbarHeight } from "./workspace-tabs-state";
+import { workspaceTitleMaxWidth } from "./workspaceHeaderLayout";
 import { WorkspaceSidebarTabs } from "./WorkspaceSidebarTabs";
 import { useSidebarWorkspaceTabs, useSystemWorkspaceTabBar } from "./useSystemWorkspaceTabBar";
 
@@ -67,13 +73,41 @@ function WorkspaceRootContent() {
       (nativeMetrics !== null && nativeMetrics.verticalBarEdge !== "none"));
   const width = columnMetrics?.width ?? windowWidth;
   const insets = useSafeAreaInsets();
+  // Home does not horizontally inset its native column container so its sky can bleed
+  // under the Duo's 84 pt side strip; subtract that strip from the header's usable width.
+  const horizontalInset = columnMetrics
+    ? columnMetrics.safeArea.left + columnMetrics.safeArea.right
+    : insets.left + insets.right;
   const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
   const workspace = useWorkspaceTabs()!;
   const { state } = workspace;
+  // An iPhone wide enough for the chat list sidebar (the unfolded iPhone Duo) shows Home
+  // beside it. The sidebar carries the brand, settings and search; Home keeps compose.
+  const chromeInSidebar =
+    Platform.OS === "ios" &&
+    primaryColumn === null &&
+    layout.usesSplitView &&
+    state.selectedTab === "threads";
+  // The Recent searches button joins Settings and Search once a chat search is saved.
+  const showsRecentSearches =
+    useChatSearchHistory().queries.length > 0 && state.selectedTab === "threads";
+  // On folded Duo, V5StackHeader moves the bottom Compose button into the top-right header
+  // bar, so count it as an extra trailing button or the title overlaps and steals its taps.
+  const showsHeaderCompose =
+    Platform.OS === "ios" &&
+    !chromeInSidebar &&
+    nativeMetrics !== null &&
+    nativeMetrics.verticalBarEdge !== "none" &&
+    (primaryColumn === null || nativeMetrics.horizontalSizeClass === "compact");
+  const titleMaxWidth = workspaceTitleMaxWidth(
+    width,
+    (showsRecentSearches ? 1 : 0) + (showsHeaderCompose ? 1 : 0),
+    horizontalInset,
+  );
   const renderHeaderTitle = useCallback(
     () => (
       <WorkspaceRootTitle
-        maxWidth={Math.max(0, width - 160)}
+        maxWidth={titleMaxWidth}
         onOpenEnvironments={() =>
           navigation.navigate("SettingsSheet", {
             screen: "SettingsContent",
@@ -82,7 +116,7 @@ function WorkspaceRootContent() {
         }
       />
     ),
-    [width, navigation],
+    [titleMaxWidth, navigation],
   );
   const tab = state.tabs[state.selectedTab];
   const bottomClearance =
@@ -104,12 +138,22 @@ function WorkspaceRootContent() {
       >
         {Platform.OS === "ios" ? (
           <NativeStackScreenOptions
-            optionsVersion={[state.selectedTab, state.selectionRevision, width, sidebarNavigation]}
+            optionsVersion={[
+              state.selectedTab,
+              state.selectionRevision,
+              titleMaxWidth,
+              sidebarNavigation,
+              chromeInSidebar,
+            ]}
             options={{
-              title: TAB_TITLES[state.selectedTab],
+              title: chromeInSidebar ? "" : TAB_TITLES[state.selectedTab],
               headerShown: true,
+              // iOS 27 minimizes the bar while the list scrolls and restores it on a scroll
+              // up, changing the list's top inset each time; UIKit then snapped the list
+              // to the bar's edges and threw it to the top from Insights.
+              unstable_headerMinimization: "never",
               unstable_headerLeftItems: () => [],
-              headerTitle: renderHeaderTitle,
+              headerTitle: chromeInSidebar ? "" : renderHeaderTitle,
             }}
           />
         ) : (
@@ -142,13 +186,25 @@ function WorkspaceRootContent() {
             ]}
           />
         )}
-        {sidebarTabs ? <WorkspaceSidebarTabs /> : null}
+        {/* The home column runs under side strips; only the chat list pads itself. */}
+        {sidebarTabs ? (
+          <SafeAreaView edges={["left", "right"]}>
+            <WorkspaceSidebarTabs />
+          </SafeAreaView>
+        ) : null}
         {/* The pinned picker already clears the navigation bar; lists must not inset it again. */}
         <SafeAreaInsetsContext value={sidebarTabs ? { ...insets, top: 0 } : insets}>
-          {state.selectedTab === "threads" ? <HomeRouteScreen /> : <PullRequestsScreen />}
+          {state.selectedTab === "threads" ? (
+            <HomeRouteScreen />
+          ) : (
+            <SafeAreaView edges={["left", "right"]} style={{ flex: 1 }}>
+              <PullRequestsScreen />
+            </SafeAreaView>
+          )}
         </SafeAreaInsetsContext>
         <WorkspaceToolbar
           sidebar={sidebarNavigation}
+          chromeInSidebar={chromeInSidebar}
           onNewTask={() => navigation.navigate("NewTaskSheet", { screen: "NewTask" })}
         />
       </View>

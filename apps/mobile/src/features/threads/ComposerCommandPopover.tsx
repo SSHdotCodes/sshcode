@@ -167,7 +167,7 @@ function emptyText(triggerKind: ComposerTriggerKind | null, isLoading: boolean):
     case "path":
       return "No matching files or folders.";
     case "chat":
-      return "No chat matches that description.";
+      return "No matching chats";
     case "skill":
       return "No skills found.";
     case "slash-command":

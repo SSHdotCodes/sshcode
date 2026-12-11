@@ -861,4 +861,24 @@ describe("Devin's catalog, as it lists it live (Nov 2026)", () => {
         .sort(),
     ).toEqual(["Qwen3", "Qwen3 Max"]);
   });
+
+  it("caches makerUsesOf by chat array reference", () => {
+    const chats = [
+      {
+        source: { createdBy: "user" },
+        modelSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+        createdAt: "2026-11-01T12:00:00.000Z",
+      },
+      {
+        source: { createdBy: "agent" },
+        modelSelection: { instanceId: "codex", model: "gpt-6.2-sol" },
+        createdAt: "2026-11-01T12:00:00.000Z",
+      },
+    ];
+    const first = makerUsesOf(chats);
+    const second = makerUsesOf(chats);
+    expect(second).toBe(first);
+    expect(first).toHaveLength(1);
+    expect(makerUsesOf([...chats])).not.toBe(first);
+  });
 });

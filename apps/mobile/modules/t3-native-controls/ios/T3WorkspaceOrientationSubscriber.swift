@@ -281,12 +281,46 @@ private struct EarlyLaunchHint: Codable {
     let key: String
   }
 
+  /// `T3EarlySocket.hintFormat` when this build wrote the hint; older builds wrote none.
+  let format: String?
+  /// `direct` (LAN, tailnet) or `relay` (T3 Connect).
+  let route: String?
+  /// `hostname:port` of `url`.
+  let address: String?
   let url: String
   let protocols: [String]
   let environmentId: String
   let scheme: String
   let credential: Credential
   let bootstrapFrames: [String]?
+}
+
+/// Whether a saved hint may open its socket. A T3 Connect route connects encrypted, which only
+/// JavaScript can do, so a marked hint opens only as `direct` (LAN, tailnet). An unmarked hint
+/// holding a relay-minted token was written by an older build, possibly for T3 Connect: never
+/// opened. Unmarked LAN and tailnet hints (Keychain `credentials`) open as before.
+func earlyLaunchHintIsUsable(
+  format: String?,
+  route: String?,
+  address: String?,
+  credentialStore: String,
+  urlHost: String,
+  urlPort: Int
+) -> Bool {
+  func bare(_ host: String) -> String {
+    var host = host.lowercased()
+    if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
+    return host
+  }
+  let urlAddress = "\(bare(urlHost)):\(urlPort)"
+  func names(_ value: String?) -> Bool {
+    guard let value, let colon = value.lastIndex(of: ":") else { return false }
+    return "\(bare(String(value[..<colon]))):\(value[value.index(after: colon)...])" == urlAddress
+  }
+  guard format == T3EarlySocket.hintFormat else {
+    return format == nil && credentialStore == "credentials"
+  }
+  return route == "direct" && names(address)
 }
 
 /// The parts of the JS connection catalog (`t3code.connection-catalog.v1`) the early socket reads.
@@ -333,6 +367,8 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sen
   static let shared = T3EarlySocket()
 
   private static let hintKey = "t3.earlySocket.hint"
+  /// Matches `LAUNCH_HINT_FORMAT` in apps/mobile/src/native/nativeWebSocketLaunchHint.ts.
+  static let hintFormat = "sshcode-early-socket/2"
   private static let catalogKey = "t3code.connection-catalog.v1"
   private static let dpopKeyKey = "t3code.cloud.dpop-proof-key"
   private static let maxBootstrapFrames = 8
@@ -376,7 +412,8 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sen
       let data = json.data(using: .utf8),
       let hint = try? JSONDecoder().decode(EarlyLaunchHint.self, from: data),
       let url = URL(string: hint.url),
-      isSecureOrLoopback(url)
+      isSecureOrLoopback(url),
+      isUsable(hint)
     else { return }
     UserDefaults.standard.set(json, forKey: hintKey)
   }
@@ -396,6 +433,18 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sen
     return try? JSONDecoder().decode(EarlyLaunchHint.self, from: data)
   }
 
+  private static func isUsable(_ hint: EarlyLaunchHint) -> Bool {
+    guard let target = EarlySocketTarget(urlString: hint.url) else { return false }
+    return earlyLaunchHintIsUsable(
+      format: hint.format,
+      route: hint.route,
+      address: hint.address,
+      credentialStore: hint.credential.store,
+      urlHost: target.host,
+      urlPort: target.port
+    )
+  }
+
   // MARK: Launch
 
   /// Prevents a late foreground callback from dialing a duplicate socket once JS is active.
@@ -413,8 +462,18 @@ final class T3EarlySocket: NSObject, URLSessionWebSocketDelegate, @unchecked Sen
     }
     guard canStart else { return }
 
+    guard let hint = Self.readHint() else {
+      withLock { starting = false }
+      return
+    }
+    // A hint that is not usable is dropped and never dialed. Removing it only clears this app's
+    // own defaults, so a copy another defaults domain still supplies must not be read again.
+    guard Self.isUsable(hint) else {
+      UserDefaults.standard.removeObject(forKey: Self.hintKey)
+      withLock { starting = false }
+      return
+    }
     guard
-      let hint = Self.readHint(),
       let target = EarlySocketTarget(urlString: hint.url),
       let request = Self.request(for: hint)
     else {

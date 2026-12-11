@@ -87,6 +87,72 @@ export interface Caller {
 }
 
 /**
+ * Extracts a canonical thread id (and optional environment id) from SSHCode-formatted
+ * references agents copy from prompts: `thread_<id>`, `t3-context://v1/thread/...`,
+ * `t3-thread://v1/<id>`, or `http(s)://<host>/<environmentId>/<threadId>`.
+ */
+export function parseThreadReference(reference: string): {
+  readonly threadId: string;
+  readonly environmentId?: string;
+} {
+  const trimmed = reference.trim();
+  const contextMatch = /^t3-context:\/\/v1\/thread\/(.+)$/u.exec(trimmed);
+  if (contextMatch !== null) {
+    const raw = contextMatch[1]!.split(/[?#]/u)[0]!;
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // Keep raw if percent-encoding is malformed.
+    }
+    const stripped =
+      decoded.startsWith("thread_") && decoded.length > 7 ? decoded.slice(7) : decoded;
+    const candidate = stripped.trim();
+    return { threadId: candidate.length > 0 ? candidate : trimmed };
+  }
+  const threadUriMatch = /^t3-thread:\/\/v1\/(.+)$/u.exec(trimmed);
+  if (threadUriMatch !== null) {
+    const raw = threadUriMatch[1]!.split(/[?#]/u)[0]!;
+    let decoded = raw;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      // Keep raw if percent-encoding is malformed.
+    }
+    const candidate = decoded.trim();
+    return { threadId: candidate.length > 0 ? candidate : trimmed };
+  }
+  if (/^https?:\/\//iu.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const segments = url.pathname.split("/").filter(Boolean);
+      if (segments.length === 2) {
+        const envSeg = decodeURIComponent(segments[0]!).trim();
+        const threadSeg = decodeURIComponent(segments[1]!);
+        const stripped =
+          threadSeg.startsWith("thread_") && threadSeg.length > 7 ? threadSeg.slice(7) : threadSeg;
+        const candidate = stripped.trim();
+        if (envSeg.length > 0 && candidate.length > 0) {
+          return {
+            threadId: candidate,
+            environmentId: envSeg,
+          };
+        }
+      }
+    } catch {
+      // Malformed URL falls through unchanged.
+    }
+  }
+  if (trimmed.startsWith("thread_") && trimmed.length > 7) {
+    const candidate = trimmed.slice(7).trim();
+    if (candidate.length > 0) {
+      return { threadId: candidate };
+    }
+  }
+  return { threadId: trimmed };
+}
+
+/**
  * Resolve a caller-owned delegated task handle to the child's thread, or the short id Link
  * notes show for the caller's linked chat to that chat. Unknown input is unchanged.
  */
@@ -98,14 +164,33 @@ export const resolveTaskThreadReference = Effect.fn("mcp.resolveTaskThreadRefere
   const threadId = ThreadId.make(reference);
   const shell = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
   if (shell !== null && shell.deletedAt === null) return threadId;
+  const parsed = parseThreadReference(reference);
+  if (
+    parsed.environmentId === undefined &&
+    parsed.threadId !== reference &&
+    parsed.threadId.trim().length > 0
+  ) {
+    const normalizedId = ThreadId.make(parsed.threadId);
+    const normalizedShell = yield* threads
+      .getThreadShell(normalizedId)
+      .pipe(Effect.mapError(unavailable));
+    if (normalizedShell !== null && normalizedShell.deletedAt === null) return normalizedId;
+  }
   if (parentThreadId === undefined || parentThreadId === threadId) return threadId;
   const parent = yield* threads
     .getThreadRecords(parentThreadId, ["subagents"])
     .pipe(Effect.mapError(unavailable));
-  const task = resolveTaskReference(
-    parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
-    reference,
-  );
+  const task =
+    resolveTaskReference(
+      parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
+      reference,
+    ) ??
+    (parsed.threadId !== reference
+      ? resolveTaskReference(
+          parent.subagents.filter((candidate) => candidate.origin === "app_owned"),
+          parsed.threadId,
+        )
+      : undefined);
   if (task !== undefined) return task.childThreadId ?? threadId;
   const shortId = /^\[?([a-zA-Z0-9:_-]{1,12})\]?$/u.exec(reference)?.[1];
   // Only a linked caller has a short id to resolve; the hint is in memory.

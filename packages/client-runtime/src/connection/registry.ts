@@ -1,6 +1,7 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -38,11 +39,26 @@ import type {
 } from "./model.ts";
 import { ConnectionBlockedError } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { PlatformConnectionSource } from "../platform/source.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
-import { E2eClient, plaintextChoiceHostPort } from "../e2e/client.ts";
+import {
+  clearPlaintextChoice,
+  E2eClient,
+  plaintextChoiceHostPort,
+  rememberPlaintextChoice,
+} from "../e2e/client.ts";
 import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { ConnectionTimings } from "./timings.ts";
+import {
+  admitRelayAddition,
+  forgetIntroductions,
+  Introductions,
+  learnIntroductions,
+  refreshIntroductions,
+  type RelayAdditionRefusedError,
+  startingUpRefusal,
+} from "./introductions.ts";
 import {
   GitHubRoutingPermissions,
   gitHubRoutingConnectionKey,
@@ -96,6 +112,9 @@ export class PlatformEnvironmentRemovalError extends Schema.TaggedError<Platform
   }
 }
 
+/** How long a T3 Connect addition waits for the platform's computers before it is refused. */
+const PLATFORM_SETTLE_WAIT = Duration.seconds(10);
+
 export class EnvironmentRegistry extends Context.Service<
   EnvironmentRegistry,
   {
@@ -103,6 +122,15 @@ export class EnvironmentRegistry extends Context.Service<
       ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
     >;
     readonly networkStatus: SubscriptionRef.SubscriptionRef<NetworkStatus>;
+    /**
+     * True once the platform's computers were first reconciled, or its source ended, or there
+     * is none. Until then the local computer may be missing from `entries` (rule K).
+     */
+    readonly platformSettled: SubscriptionRef.SubscriptionRef<boolean>;
+    /**
+     * Starts saved environments, and follows the platform's computers when a
+     * `PlatformConnectionSource` is present.
+     */
     readonly start: Effect.Effect<void>;
     /**
      * Saves a user registration. Succeeds with `false` and changes nothing when
@@ -112,7 +140,7 @@ export class EnvironmentRegistry extends Context.Service<
     readonly register: (
       registration: ConnectionRegistration,
       onlyIfCurrent?: ConnectionCatalogEntry,
-    ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError>;
+    ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError | RelayAdditionRefusedError>;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
     readonly reconcilePlatform: (
       registrations: ReadonlyArray<PlatformConnectionRegistration>,
@@ -244,6 +272,19 @@ export const make = Effect.gen(function* () {
   const timings = yield* ConnectionTimings;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   const e2e = yield* Effect.serviceOption(E2eClient);
+  const platformSource = yield* Effect.serviceOption(PlatformConnectionSource);
+  /**
+   * True once the platform's computers were first reconciled, or its source ended without any.
+   * Until then the local computer may be missing from `entries`, so rule K's "nothing saved
+   * yet" cannot be decided.
+   */
+  const platformSettled = yield* SubscriptionRef.make(Option.isNone(platformSource));
+  const introductionServices = {
+    e2e,
+    service: yield* Effect.serviceOption(Introductions),
+  };
+  /** Relay additions decide rule K one at a time, so two cannot both count as the first. */
+  const relayAdmission = yield* Semaphore.make(1);
   const persistedTargets = yield* storage.list;
   const disabledEnvironmentIds = new Set(yield* storage.listDisabled);
   const loadRoute = Effect.fn("EnvironmentRegistry.loadRoute")(function* (
@@ -371,18 +412,23 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Drops the server key session mode remembered for an environment that is leaving this
-   * device, so adding it again starts from a first use. This is how a server whose identity
-   * was reset on purpose is accepted again: remove it, or sign out of T3 Connect, and return.
+   * Drops what session mode remembers for an environment, and with `forgetKey` its remembered
+   * server key, so adding it again starts from a first use. The key goes only when the computer
+   * itself leaves this device: that is how a server whose identity was reset on purpose is
+   * accepted again (remove it and add it back). A computer that stays saved keeps its key, so
+   * signing out of T3 Connect and back in can add its T3 Connect route again under rule K.
    */
-  const forgetSessionMode = (environmentId: EnvironmentId) =>
+  const forgetSessionMode = (
+    environmentId: EnvironmentId,
+    { forgetKey }: { readonly forgetKey: boolean },
+  ) =>
     Option.isNone(e2e)
       ? Effect.void
       : Effect.sync(() => e2e.value.sessionMode.forget(environmentId)).pipe(
           Effect.andThen(
             Effect.tryPromise(async () => {
-              await e2e.value.platform.trust.forgetServerKey(environmentId);
-              // The choice to connect without encryption was made against that key.
+              if (forgetKey) await e2e.value.platform.trust.forgetServerKey(environmentId);
+              // The choice to connect without encryption was made on the route that left.
               await e2e.value.platform.trust.clearPlaintextChoice(environmentId);
             }),
           ),
@@ -392,6 +438,8 @@ export const make = Effect.gen(function* () {
               error,
             }),
           ),
+          // An introduction kept for it takes effect again.
+          Effect.andThen(refreshIntroductions(introductionServices)),
         );
 
   const closeServiceScope = Effect.fn("EnvironmentRegistry.closeServiceScope")(function* (
@@ -417,6 +465,20 @@ export const make = Effect.gen(function* () {
           const supervisor = yield* EnvironmentSupervisor.make(entry, {
             initiallyDesired: entry.enabled && entry.unsupportedReason === undefined,
             learnRoutes: (input) => learnRoutes({ environmentId, ...input }),
+            learnIntroductions: (input) =>
+              SubscriptionRef.get(entries).pipe(
+                Effect.flatMap((current) =>
+                  learnIntroductions(
+                    introductionServices,
+                    {
+                      environmentId,
+                      label: current.get(environmentId)?.target.label ?? entry.target.label,
+                      labelOf: (id) => current.get(id)?.target.label,
+                    },
+                    input,
+                  ),
+                ),
+              ),
           }).pipe(
             Effect.provideService(Connectivity.Connectivity, connectivity),
             Effect.provideService(ConnectionDriver.ConnectionDriver, driver),
@@ -530,6 +592,13 @@ export const make = Effect.gen(function* () {
     if (yield* Ref.getAndSet(started, true)) {
       return;
     }
+    if (Option.isSome(platformSource)) {
+      yield* platformSource.value.registrations.pipe(
+        Stream.runForEach(reconcilePlatform),
+        Effect.ensuring(SubscriptionRef.set(platformSettled, true)),
+        Effect.forkIn(registryScope),
+      );
+    }
     yield* Effect.forEach(
       persistedRoutesByEnvironment.keys(),
       (environmentId) =>
@@ -607,11 +676,21 @@ export const make = Effect.gen(function* () {
   ) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
-    return yield* withLeaseLock(
+    // Every way a T3 Connect route gets saved, for a new or a saved computer, passes here:
+    // rule K (introductions.ts).
+    const relayAddition = registration._tag === "RelayConnectionRegistration";
+    const locked = withLeaseLock(
       environmentId,
       Effect.gen(function* () {
         if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
           return false;
+        }
+        if (relayAddition) {
+          yield* admitRelayAddition(
+            introductionServices.e2e,
+            yield* SubscriptionRef.get(entries),
+            environmentId,
+          );
         }
         // A new route joins the environment's saved routes. Registering one it
         // already has (the same id, or a pairing to the same address) replaces
@@ -668,6 +747,18 @@ export const make = Effect.gen(function* () {
         return true;
       }),
     );
+    if (!relayAddition) return yield* locked;
+    // A local computer the platform has not reconciled yet still counts as saved. The wait is
+    // bounded: callers run one at a time, so a lookup that never finishes must not hold them.
+    const settled = yield* SubscriptionRef.changes(platformSettled).pipe(
+      Stream.filter((done) => done),
+      Stream.runHead,
+      Effect.timeoutOption(PLATFORM_SETTLE_WAIT),
+    );
+    if (Option.isNone(settled)) {
+      return yield* startingUpRefusal(introductionServices.e2e, environmentId);
+    }
+    return yield* relayAdmission.withPermits(1)(locked);
   });
 
   /** Writes a new route list for a user-saved environment and restarts its connection. */
@@ -854,7 +945,9 @@ export const make = Effect.gen(function* () {
             return next;
           });
           yield* closeServiceScope(environmentId);
-          yield* forgetSessionMode(environmentId);
+          yield* forgetSessionMode(environmentId, { forgetKey: true });
+          // What it vouched for leaves with it, as for a user-saved computer.
+          yield* forgetIntroductions(introductionServices, environmentId);
           yield* SubscriptionRef.update(entries, (current) => {
             const next = new Map(current);
             next.delete(environmentId);
@@ -915,6 +1008,7 @@ export const make = Effect.gen(function* () {
       ],
       { concurrency: "unbounded", discard: true },
     );
+    yield* SubscriptionRef.set(platformSettled, true);
   });
 
   /** Forgets a user-saved environment. Callers hold its lease lock. */
@@ -938,7 +1032,9 @@ export const make = Effect.gen(function* () {
     yield* closeServiceScope(environmentId);
     // Frees its pseudo-origin label and fails requests still waiting for its session.
     if (Option.isSome(e2e)) e2e.value.sessions.forget(environmentId);
-    yield* forgetSessionMode(environmentId);
+    yield* forgetSessionMode(environmentId, { forgetKey: true });
+    // What it vouched for leaves with it.
+    yield* forgetIntroductions(introductionServices, environmentId);
     yield* SubscriptionRef.update(entries, (current) => {
       const next = new Map(current);
       next.delete(environmentId);
@@ -996,6 +1092,7 @@ export const make = Effect.gen(function* () {
     readonly environmentId: EnvironmentId;
     readonly activeRoute: ConnectionRoute;
     readonly reported: ReadonlyArray<ReportedEndpoint>;
+    readonly encrypted: boolean;
   }) {
     return yield* withLeaseLock(
       input.environmentId,
@@ -1010,6 +1107,7 @@ export const make = Effect.gen(function* () {
           activeRoute: input.activeRoute,
           reported: input.reported,
           allowInsecure: allowInsecureRoutes,
+          encrypted: input.encrypted,
         });
         if (routes === null) return Option.none<ConnectionCatalogEntry>();
         const next = entryWithRoutes(entry, routes);
@@ -1072,8 +1170,9 @@ export const make = Effect.gen(function* () {
         const remaining = routesAfterRemoving(routes, routeId);
         if (remaining.length === 0) return yield* removeLocked(environmentId);
         yield* replaceRoutesLocked(entry, remaining);
-        // Session mode belongs to the T3 Connect route; its remembered key leaves with it.
-        if (route.target._tag === "RelayConnectionTarget") yield* forgetSessionMode(environmentId);
+        // Session mode belongs to the T3 Connect route; the computer stays, so its key does too.
+        if (route.target._tag === "RelayConnectionTarget")
+          yield* forgetSessionMode(environmentId, { forgetKey: false });
         const profile = Option.getOrNull(route.profile);
         if (profile !== null && isSshConnectionProfile(profile)) {
           yield* disconnectSsh(environmentId, profile);
@@ -1136,24 +1235,17 @@ export const make = Effect.gen(function* () {
   const connectWithoutEncryption = Effect.fn("EnvironmentRegistry.connectWithoutEncryption")(
     function* (environmentId: EnvironmentId) {
       if (Option.isNone(e2e)) return;
-      const { sessionMode, platform } = e2e.value;
-      const address = sessionMode.address(environmentId);
+      const address = e2e.value.sessionMode.address(environmentId);
       const hostPort = address === undefined ? undefined : plaintextChoiceHostPort(address);
       // Nothing was reached, so nothing was offered.
       if (hostPort === undefined) return;
       const chosenAt = DateTime.formatIso(yield* DateTime.now);
-      yield* Effect.tryPromise(() =>
-        platform.trust.setPlaintextChoice(environmentId, { v: 1, hostPort, chosenAt }),
-      ).pipe(
+      // A store that cannot keep the choice must not put it out of reach: it holds this run.
+      yield* rememberPlaintextChoice(e2e.value, environmentId, { hostPort, chosenAt }).pipe(
         Effect.catch((error) =>
-          // A store that cannot keep the choice must not put it out of reach.
-          Effect.sync(() => sessionMode.choose(environmentId, hostPort)).pipe(
-            Effect.andThen(
-              Effect.logWarning(
-                "Could not store the choice to connect without encryption; it holds until this app closes.",
-                { environmentId, error },
-              ),
-            ),
+          Effect.logWarning(
+            "Could not store the choice to connect without encryption; it holds until this app closes.",
+            { environmentId, error },
           ),
         ),
       );
@@ -1165,9 +1257,7 @@ export const make = Effect.gen(function* () {
     "EnvironmentRegistry.stopConnectingWithoutEncryption",
   )(function* (environmentId: EnvironmentId) {
     if (Option.isNone(e2e)) return;
-    const { sessionMode, platform } = e2e.value;
-    sessionMode.choose(environmentId, undefined);
-    yield* Effect.tryPromise(() => platform.trust.clearPlaintextChoice(environmentId)).pipe(
+    yield* clearPlaintextChoice(e2e.value, environmentId).pipe(
       Effect.catch((error) =>
         Effect.logWarning("Could not clear the choice to connect without encryption.", {
           environmentId,
@@ -1321,6 +1411,7 @@ export const make = Effect.gen(function* () {
 
   return EnvironmentRegistry.of({
     entries,
+    platformSettled,
     networkStatus,
     start,
     register,

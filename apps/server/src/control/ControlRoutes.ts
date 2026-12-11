@@ -99,6 +99,14 @@ const deviceRoute = Effect.fnUntraced(
             },
       );
     }
+    // The public half of the key the encrypted socket answers with, for `t3 pair` links (`sk`).
+    // Its own route so status output never carries a key. 503 while the store is locked.
+    if (method === "GET" && url === "/e2e/server-key") {
+      const serverKey = yield* store.withIdentity((identity) =>
+        Buffer.from(identity.publicKey()).toString("base64url"),
+      );
+      return HttpServerResponse.jsonUnsafe({ serverKey });
+    }
     if (method === "POST" && url === "/e2e/enroll") {
       const contentLength = request.headers["content-length"];
       const body =
@@ -189,6 +197,7 @@ const deferredRoutes = [
   ["GET", /^\/e2e\/enroll\/[^/]+\/events$/],
   ["DELETE", /^\/e2e\/enroll\/[^/]+$/],
   ["GET", /^\/e2e\/devices$/],
+  ["GET", /^\/e2e\/server-key$/],
   ["DELETE", /^\/e2e\/devices\/[^/]+$/],
   ["POST", /^\/e2e\/require$/],
   ["POST", /^\/e2e\/reset$/],

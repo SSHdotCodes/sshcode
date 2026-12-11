@@ -53,6 +53,14 @@ import {
 import { PullRequestMergeMethod } from "./pullRequest.ts";
 
 // ── Client Settings (local-only) ───────────────────────────────
+import {
+  DisabledSkills,
+  DisabledSkillsProjectOverride,
+  McpServerConfig,
+  validMcpServerNames,
+  McpServerProjectOverrides,
+  McpServers,
+} from "./mcpServers.ts";
 
 export const TimestampFormat = Schema.Literals(["locale", "12-hour", "24-hour"]);
 export type TimestampFormat = typeof TimestampFormat.Type;
@@ -318,6 +326,13 @@ export const DiffColorScheme = Schema.Literals(["red-green", "blue-orange"]);
 export const ChatWidth = Schema.Literals(["comfortable", "wide", "full"]);
 export type ChatWidth = typeof ChatWidth.Type;
 
+/**
+ * Chat list rows: "classic" turns chat backgrounds off. "bold" and "quiet" both mean on (one calm
+ * look since 12-10; the two names stay so stored settings keep decoding).
+ */
+export const ChatRowLook = Schema.Literals(["bold", "quiet", "classic"]);
+export type ChatRowLook = typeof ChatRowLook.Type;
+
 /** Preferences shared by clients connected to the same environment. */
 export const ModelFavorite = Schema.Struct({
   // The historical field name is retained; default instance ids also decode old provider-kind favorites.
@@ -373,6 +388,11 @@ export const ClientSettingsSchema = Schema.Struct({
   ),
   // A collapsed desktop sidebar slides out while the pointer rests on the window's left edge.
   sidebarPeekEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  chatRowLook: ChatRowLook.pipe(Schema.withDecodingDefault(Effect.succeed("bold" as const))),
+  // Details hidden from sidebar chat rows (ids from @t3tools/client-runtime/chat-row-details).
+  hiddenChatRowDetails: Schema.Array(Schema.String).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   loadBalancingEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   loadBalancingWeights: LoadBalancingWeights.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   appearanceContrast: AppearanceContrast.pipe(
@@ -1159,6 +1179,8 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "sidebarAutoSettleKeepPullRequests",
   "continueThreadsAfterServerUpdate",
   "responseStreamingMode",
+  "mcpServers",
+  "disabledSkills",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1210,6 +1232,9 @@ export const ProjectSettingsOverrides = Schema.Struct({
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
+  // Sparse: merged per name over the environment's value, not a replacement.
+  mcpServers: Schema.optionalKey(McpServerProjectOverrides),
+  disabledSkills: ForwardCompatibleOptional(DisabledSkillsProjectOverride),
 } satisfies Record<ProjectScopedServerSettingKey | "providerInstances", unknown>);
 export type ProjectSettingsOverrides = typeof ProjectSettingsOverrides.Type;
 
@@ -1667,6 +1692,20 @@ export const ServerSettings = Schema.Struct({
    * clients, so its absence there means the server predates it.
    */
   remoteLinks: Schema.optionalKey(Schema.Boolean),
+  /** Read-only diagnostics for entries excluded from this environment's effective settings. */
+  mcpServerIssues: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        reason: Schema.String,
+        projectId: Schema.optionalKey(Schema.String),
+      }),
+    ),
+  ),
+  /** MCP servers T3 adds to supported provider sessions, keyed by server name. */
+  mcpServers: McpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Skill names hidden from every agent on this environment. */
+  disabledSkills: DisabledSkills.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 });
 export type ServerSettings = typeof ServerSettings.Type;
 
@@ -1907,10 +1946,8 @@ export const ServerSettingsPatch = Schema.Struct({
    * keys whose value type is itself nullable, and clients always hold the
    * current entry from the last settings snapshot.
    *
-   * `providerInstances` is the one exception: an entry that omits the key
-   * keeps the stored value instead of clearing it, so a client built before
-   * that field existed cannot wipe it by editing another key. Clearing every
-   * provider override for a project means sending `providerInstances: {}`.
+   * Omitting `providerInstances`, `mcpServers` or `disabledSkills` preserves the stored
+   * map so an older client can edit other fields. An explicit empty map clears it.
    */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(ProjectId, Schema.NullOr(ProjectSettingsOverrides)),
@@ -2019,6 +2056,13 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
   remoteLinks: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Each entry replaces one server; `null` removes it. Credential fields hold references.
+   */
+  mcpServers: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.NullOr(McpServerConfig)).check(validMcpServerNames),
+  ),
+  disabledSkills: Schema.optionalKey(DisabledSkills),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 
@@ -2039,12 +2083,21 @@ export function requiredScopesForServerSettingsPatch(
       key === "providers" ||
       key === "providerInstances" ||
       key === "usageLimitSources" ||
-      key === "sharedKeys"
+      key === "sharedKeys" ||
+      key === "mcpServers"
     ) {
       changesProviders = true;
     } else {
       changesSettings = true;
     }
+  }
+  // A project's own server is a command too. Switching an inherited one on or off is a setting.
+  if (
+    Object.values(patch.projectSettingsOverrides ?? {}).some((entry) =>
+      Object.values(entry?.mcpServers ?? {}).some((server) => server.transport !== undefined),
+    )
+  ) {
+    changesProviders = true;
   }
   return [
     ...(changesSettings || !changesProviders ? [AuthSettingsWriteScope] : []),
@@ -2085,6 +2138,8 @@ export const ClientSettingsPatch = Schema.Struct({
   chatBackdropEnabled: Schema.optionalKey(Schema.Boolean),
   websiteIconsEnabled: Schema.optionalKey(Schema.Boolean),
   sidebarPeekEnabled: Schema.optionalKey(Schema.Boolean),
+  hiddenChatRowDetails: Schema.optionalKey(Schema.Array(Schema.String)),
+  chatRowLook: Schema.optionalKey(ChatRowLook),
   loadBalancingEnabled: Schema.optionalKey(Schema.Boolean),
   loadBalancingWeights: Schema.optionalKey(LoadBalancingWeights),
   appearanceContrast: Schema.optionalKey(AppearanceContrast),

@@ -684,6 +684,23 @@ describe("browser group summaries", () => {
     expect(toolGroupSummaryKind(entries)).toBe("mixed");
   });
 
+  it("names the read when a group contains reads, edits, and commands", () => {
+    const read: WorkLogPresentationEntry = {
+      ...browserEntry,
+      label: "Read notes.txt",
+      toolData: { toolName: "Read", input: { file_path: "notes.txt" } },
+    };
+    const edit: WorkLogPresentationEntry = {
+      ...commandEntry,
+      itemType: "file_change",
+      changedFiles: ["notes.txt"],
+    };
+    expect(toolGroupAction(read)).toBe("read");
+    expect(summarizeGroupLabel([read, edit, commandEntry, commandEntry])).toBe(
+      "Read 1 file, changed 1 file, and ran 2 commands",
+    );
+  });
+
   it("preserves first-seen action ordering alongside non-browser tools", () => {
     expect(
       summarizeGroupLabel([

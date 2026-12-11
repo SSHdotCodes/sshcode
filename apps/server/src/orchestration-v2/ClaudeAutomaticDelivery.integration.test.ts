@@ -12,7 +12,9 @@ import {
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskUpsertInput,
+  SECRET_REQUEST_TURN_ITEM_ID_PREFIX,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -226,6 +228,18 @@ it.effect.each(["child completion", "scheduled message", "user steering"] as con
           assert.equal(before.turnItems.filter((item) => item.status === "running").length, 5);
           const parent = before.runs[0]!;
           if (parent.rootNodeId === null) return yield* Effect.die("parent has no root node");
+          const secretCardId = TurnItemId.make(`${SECRET_REQUEST_TURN_ITEM_ID_PREFIX}automatic`);
+          yield* orchestrator.dispatch({
+            type: "secret_request.record",
+            commandId: CommandId.make("ask-secret"),
+            threadId,
+            runId: parent.id,
+            nodeId: parent.rootNodeId,
+            turnItemId: secretCardId,
+            label: "Test API key",
+            reason: "Needed for this test",
+            secretStatus: "pending",
+          });
           const messageId = MessageId.make("automatic-notice");
           if (delivery === "child completion") {
             const taskId = NodeId.make("completed-child");
@@ -360,6 +374,12 @@ it.effect.each(["child completion", "scheduled message", "user steering"] as con
             });
           }
           yield* worker.drain();
+          const afterDelivery = yield* orchestrator.getThreadProjection(threadId);
+          const card = afterDelivery.turnItems.find((item) => item.id === secretCardId);
+          assert.equal(
+            card?.type === "secret_request" && card.secretStatus,
+            delivery === "user steering" ? "cancelled" : "pending",
+          );
           // A user steer and a child's completion join the running turn with Claude
           // Code's "next" priority, landing at the next tool boundary instead of
           // aborting the batch. A scheduled message still waits for its own run.

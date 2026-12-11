@@ -9,7 +9,11 @@ import {
   TurnItemId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -261,11 +265,49 @@ it.effect("starts over when the saved cursor belongs to another database", () =>
       events: [1, 2, 3, 4].map((index) => subagentItem(index, "Unchanged prompt")),
     });
     yield* writeCursor({ through: 999 });
+    const clock = yield* Clock.Clock;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const cursorPath = path.join(stateDir, EventLogCompaction.CURSOR_FILE);
+    const readSavedCursor = fs
+      .readFileString(cursorPath)
+      .pipe(Effect.map(EventLogCompaction.parseCursor));
+    const backlogDelay = Duration.minutes(2);
+    const startBacklog = yield* Deferred.make<void>();
+    const cursorSaved = yield* Deferred.make<void>();
     yield* Effect.scoped(
       Effect.gen(function* () {
-        yield* Layer.build(EventLogCompaction.layer);
-        yield* TestClock.adjust("3 minutes");
-        expect(yield* awaitCursor(4)).toEqual({ through: 4, retainedFrom: 0, agedThrough: 0 });
+        const context = yield* Layer.build(EventLogCompaction.layer).pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            // The latch stays open even if the worker starts after the test releases it.
+            sleep: (duration) =>
+              Duration.equals(duration, backlogDelay)
+                ? Deferred.await(startBacklog)
+                : clock.sleep(duration),
+          }),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            rename: (from, to) =>
+              fs.rename(from, to).pipe(
+                Effect.tap(() => {
+                  if (to !== cursorPath) return Effect.void;
+                  // Retention can also replace this file. Wait for compaction's progress.
+                  return readSavedCursor.pipe(
+                    Effect.flatMap(({ through }) =>
+                      through === 4 ? Deferred.succeed(cursorSaved, undefined) : Effect.void,
+                    ),
+                  );
+                }),
+              ),
+          }),
+        );
+        const cursor = Context.get(context, EventLogCompaction.EventLogCursor);
+        expect(yield* cursor.get).toEqual({ through: 0, retainedFrom: 0, agedThrough: 0 });
+        yield* Deferred.succeed(startBacklog, undefined);
+        yield* Deferred.await(cursorSaved);
+        expect((yield* readSavedCursor).through).toBe(4);
       }),
     );
     expect(yield* store.readAgentEvents().pipe(Stream.runCollect)).toEqual([stored[0], stored[3]]);

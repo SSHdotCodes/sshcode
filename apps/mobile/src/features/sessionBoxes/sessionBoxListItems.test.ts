@@ -26,7 +26,6 @@ function threadItem(
     item: { thread, snoozed: false, pinned },
     snoozeWakeLabelText: undefined,
     timeLabel: "",
-    showTrailingDivider: false,
     hasQueuedMessages: false,
     canMoveUp: false,
     canMoveDown: false,

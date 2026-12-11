@@ -372,7 +372,7 @@ export function FloatingWorkingControl(props: {
       {hasQueue ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Open ${props.queueHeld ? "held " : ""}queue, ${props.queuedCount} messages`}
+          accessibilityLabel={`Open ${props.queueHeld ? "held " : ""}queue, ${props.queuedCount} ${props.queuedCount === 1 ? "message" : "messages"}`}
           accessibilityHint="Opens queued message actions"
           onPress={props.onOpenQueue}
           onLayout={(event) => setQueueWidth(event.nativeEvent.layout.width)}

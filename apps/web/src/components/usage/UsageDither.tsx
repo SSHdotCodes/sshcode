@@ -238,6 +238,12 @@ export function UsageDither({
       themeObserver?.disconnect();
       if (state.frame !== 0) cancelAnimationFrame(state.frame);
       state.frame = 0;
+      canvas.width = 0;
+      canvas.height = 0;
+      if (cells !== null) {
+        cells.width = 0;
+        cells.height = 0;
+      }
     };
   }, []);
 
@@ -452,6 +458,12 @@ export function UsageDitherAreas({
       themeObserver?.disconnect();
       if (state.frame !== 0) cancelAnimationFrame(state.frame);
       state.frame = 0;
+      canvas.width = 0;
+      canvas.height = 0;
+      cells.width = 0;
+      cells.height = 0;
+      probe.width = 0;
+      probe.height = 0;
     };
   }, []);
 

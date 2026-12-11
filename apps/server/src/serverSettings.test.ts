@@ -752,11 +752,26 @@ it.layer(NodeServices.layer)("server settings", (it) => {
     }).pipe(Effect.provide(layerSettings));
   });
 
-  it.effect("identifies provider history query failures", () =>
+  it.effect("skips provider history when no legacy providers exist", () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DROP TABLE projection_thread_sessions`;
+
+      yield* serverSettings.getSettings;
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("identifies provider history query failures during legacy provider migration", () =>
     Effect.gen(function* () {
       const serverConfig = yield* ServerConfig.ServerConfig;
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+      const fileSystem = yield* FileSystem.FileSystem;
       const sql = yield* SqlClient.SqlClient;
+      yield* fileSystem.writeFileString(
+        serverConfig.settingsPath,
+        JSON.stringify({ providers: { codex: { enabled: true } } }),
+      );
       yield* sql`DROP TABLE projection_thread_sessions`;
 
       const error = yield* Effect.flip(serverSettings.getSettings);
@@ -2880,3 +2895,97 @@ it.effect("reloads the cloud provider overlay and emits additions, changes and r
     Effect.scoped,
   ),
 );
+
+it.effect("loads MCP snippets and persists reference names through a settings patch", () => {
+  const warnings: string[] = [];
+  const logger = Logger.make(({ message }) => warnings.push(JSON.stringify(message)));
+  return Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const fs = yield* FileSystem.FileSystem;
+    const { settingsPath, stateDir } = yield* ServerConfig.ServerConfig;
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+    yield* fs.writeFileString(
+      settingsPath,
+      JSON.stringify({
+        mcpServerIssues: [{ name: "spoofed", reason: "fixture-only" }],
+        projectSettingsOverrides: {
+          fixture: {
+            enableAgentBrowserAccess: false,
+            mcpServers: { docs: { enabled: false }, broken: { transport: { type: "future" } } },
+          },
+        },
+        mcpServers: {
+          invalid: { url: "https://fixture.invalid", headers: { Authorization: "fake-literal" } },
+          "t3-code-probe": { command: "fixture" },
+          docs: {
+            url: "https://fixture.invalid/mcp",
+            headers: { Authorization: "Bearer ${DOCS_TOKEN}" },
+            oauth: { clientId: "fixture", clientSecret: "{{OAUTH_KEY}}" },
+          },
+        },
+      }),
+    );
+    yield* service.start;
+    const saved = yield* service.updateSettings({
+      mcpServers: {
+        local: {
+          enabled: true,
+          transport: { type: "stdio", command: "fixture-mcp", args: [], env: [] },
+        },
+      },
+    });
+    assert.deepEqual(Object.keys(saved.mcpServers).sort(), ["docs", "local"]);
+    assert.deepEqual(saved.projectSettingsOverrides[ProjectId.make("fixture")]?.mcpServers, {
+      docs: { enabled: false },
+    });
+    assert.equal(
+      saved.projectSettingsOverrides[ProjectId.make("fixture")]?.enableAgentBrowserAccess,
+      false,
+    );
+    const logged = warnings.join("\n");
+    for (const name of ["broken", "t3-code-probe", "invalid"]) assert.include(logged, name);
+    assert.include(logged, "Invalid");
+    assert.notInclude(logged, "fake-literal");
+    const issues = saved.mcpServerIssues ?? [];
+    assert.deepEqual(issues.map(({ name, projectId }) => [name, projectId ?? null]).sort(), [
+      ["broken", "fixture"],
+      ["invalid", null],
+      ["t3-code-probe", null],
+    ]);
+    assert.isTrue(issues.every((issue) => !!issue.reason));
+    const client = ServerSettingsModule.redactServerSettingsForClient(yield* service.getSettings);
+    assert.deepEqual(client.mcpServerIssues, issues);
+    assert.isFalse(JSON.stringify(client).includes("fake-literal"));
+    const persisted = JSON.parse(yield* fs.readFileString(settingsPath));
+    assert.isUndefined(persisted.mcpServerIssues);
+    assert.equal(persisted.mcpServers.invalid.headers.Authorization === "fake-literal", true);
+    assert.deepEqual(persisted.projectSettingsOverrides.fixture.mcpServers.broken, {
+      transport: { type: "future" },
+    });
+    assert.deepEqual(persisted.mcpServers["t3-code-probe"], { command: "fixture" });
+    assert.equal(persisted.mcpServers.docs.transport.headers[0].value, "Bearer ${DOCS_TOKEN}");
+    assert.equal(persisted.mcpServers.docs.transport.oauth.clientSecret.value, "{{OAUTH_KEY}}");
+    const removed = yield* service.updateSettings({ mcpServers: { docs: null } });
+    assert.deepEqual(Object.keys(removed.mcpServers), ["local"]);
+    const repaired = yield* service.updateSettings({
+      mcpServers: { invalid: saved.mcpServers.local! },
+      projectSettingsOverrides: { [ProjectId.make("fixture")]: null },
+    });
+    assert.deepEqual(
+      repaired.mcpServerIssues?.map((i) => i.name),
+      ["t3-code-probe"],
+    );
+    const file = JSON.parse(yield* fs.readFileString(settingsPath));
+    assert.isUndefined(file.projectSettingsOverrides?.fixture);
+    assert.equal(file.mcpServers.invalid.transport.type, "stdio");
+    assert.isFalse(JSON.stringify(file).includes("fake-literal"));
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provideMerge(NodeServices.layer),
+        Layer.provideMerge(Logger.layer([logger])),
+      ),
+    ),
+    Effect.scoped,
+  );
+});

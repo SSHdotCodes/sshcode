@@ -1,4 +1,7 @@
-import { replaceVisibleTurnItem } from "./state/orchestrationV2Projection.ts";
+import {
+  replaceVisibleTurnItem,
+  visibleTurnItemsRevision,
+} from "./state/orchestrationV2Projection.ts";
 import {
   MessageId,
   ThreadId,
@@ -341,4 +344,68 @@ it("matches a full index through mixed presence and identity changes", () => {
     );
     rows = current as typeof rows;
   }
+});
+
+it("does not retain historical revision summaries or messages across alternating row updates", async () => {
+  const v8Module = "node:v8";
+  const vmModule = "node:vm";
+  const v8 = (await import(v8Module)) as { setFlagsFromString(flags: string): void };
+  const vm = (await import(vmModule)) as { runInNewContext(code: string): unknown };
+  v8.setFlagsFromString("--expose-gc");
+  const gc = vm.runInNewContext("gc") as () => void;
+
+  let rows = Array.from({ length: 64 }, (_, index) =>
+    row({
+      ...assistant,
+      id: TurnItemId.make(`gc-row-${index}`),
+      messageId: MessageId.make(`gc-msg-${index}`),
+      text: "Plain",
+    }),
+  );
+
+  // Isolate initial allocations in a child stack frame so the async frame holds no references.
+  const seed = () => {
+    const earlyMessages: Parameters<typeof threadHasMedia>[0]["messages"] = [];
+    const earlyTokenRef = new WeakRef(visibleTurnItemsRevision(rows).revision);
+    const earlyMessagesRef = new WeakRef(earlyMessages);
+    expect(threadHasMedia({ visibleTurnItems: rows, messages: earlyMessages })).toBe(false);
+    return { earlyTokenRef, earlyMessagesRef };
+  };
+  const { earlyTokenRef, earlyMessagesRef } = seed();
+
+  for (let step = 0; step < 8; step++) {
+    const index = step % 4;
+    const before = rows[index]!.item;
+    if (before.type !== "assistant_message") throw new Error("Expected assistant");
+    rows = replaceVisibleTurnItem(
+      rows,
+      index,
+      row({ ...before, text: `Plain ${step}` }),
+    ) as typeof rows;
+    expect(threadHasMedia({ visibleTurnItems: rows, messages: [] })).toBe(false);
+  }
+
+  // Run GC across separate macrotasks without calling deref() between collections.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await new Promise<void>((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.addEventListener(
+        "message",
+        () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        },
+        { once: true },
+      );
+      channel.port1.start();
+      channel.port2.postMessage(null);
+    });
+    gc();
+  }
+
+  // Keep the latest snapshot live while asserting historical entries were collected.
+  expect(rows).toHaveLength(64);
+  expect(earlyTokenRef.deref()).toBeUndefined();
+  expect(earlyMessagesRef.deref()).toBeUndefined();
 });

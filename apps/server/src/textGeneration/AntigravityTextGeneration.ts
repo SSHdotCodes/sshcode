@@ -11,7 +11,10 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { type AcpError, AcpRequestError } from "effect-acp/errors";
 
-import { applyAntigravityAcpModelSelection } from "../provider/acp/AntigravityAcpSupport.ts";
+import {
+  antigravityThinkingConfig,
+  applyAntigravityAcpModelSelection,
+} from "../provider/acp/AntigravityAcpSupport.ts";
 import {
   removeAntigravityCliSessionFiles,
   removeAntigravitySessionFiles,
@@ -143,8 +146,11 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
 
   // Ignores `cwd`: the helper runs in an empty temp directory, away from the project.
   const runAntigravityJson = Effect.fn("AntigravityTextGeneration.runJson")(
-    function* <S extends Schema.Top>(input: TextGenerationOperations.Request<S>) {
+    function* <S extends Schema.Top>(
+      input: TextGenerationOperations.Request<S, TextGenerationOperations.Operation>,
+    ) {
       const { operation } = input;
+      const briefing = operation === "generateOverviewBriefing";
       const scope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));
       const helper = Effect.gen(function* () {
@@ -246,7 +252,7 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               }
               const text = update.content.text;
               const exceeded = yield* Ref.modify(output, (current) =>
-                current.length + text.length > MAX_OUTPUT_CHARS
+                current.length + text.length > (briefing ? 1_600 : MAX_OUTPUT_CHARS)
                   ? [true, current]
                   : [false, current + text],
               );
@@ -277,6 +283,19 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                   cause,
                 }),
             });
+            if (briefing) {
+              const thinking = antigravityThinkingConfig(yield* runtime.getConfigOptions);
+              const choices = thinking?.options.flatMap((option) =>
+                "value" in option ? [option] : option.options,
+              );
+              const medium = choices?.find((choice) => choice.value.toLowerCase() === "medium");
+              if (
+                thinking !== undefined &&
+                medium !== undefined &&
+                thinking.currentValue !== medium.value
+              )
+                yield* runtime.setConfigOption(thinking.id, medium.value);
+            }
 
             const result = yield* runtime.prompt({
               prompt: [
@@ -285,6 +304,12 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                   text: [
                     "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.",
                     "Return only the requested JSON object.",
+                    ...(briefing
+                      ? [
+                          TextGenerationOperations.OVERVIEW_BRIEFING_INSTRUCTIONS,
+                          'Respond as {"output":"briefing text"}.',
+                        ]
+                      : []),
                     "",
                     input.prompt,
                   ].join("\n"),
@@ -300,6 +325,11 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
                 detail: "Antigravity text generation was cancelled.",
               });
             }
+            if (briefing && result.usage != null)
+              yield* Effect.logInfo("overview.summary.tokens", {
+                input: result.usage.inputTokens,
+                output: result.usage.outputTokens,
+              });
             return (yield* Ref.get(output)).trim();
           }).pipe(
             Effect.onInterrupt(() =>
@@ -362,8 +392,11 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
       ),
   );
 
-  return TextGenerationOperations.fromRunner(
-    "AntigravityTextGeneration",
-    TextGenerationOperations.withoutInvestigation("Antigravity", runAntigravityJson),
-  );
+  return {
+    ...TextGenerationOperations.fromRunner(
+      "AntigravityTextGeneration",
+      TextGenerationOperations.withoutInvestigation("Antigravity", runAntigravityJson),
+    ),
+    generateOverviewBriefing: TextGenerationOperations.overviewBriefing(runAntigravityJson),
+  };
 });

@@ -97,6 +97,8 @@ describe("VcsDriverRegistry", () => {
         const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
         const first = yield* registry.resolve({ cwd: repoDir, requestedKind: "git" });
         const second = yield* registry.resolve({ cwd: repoDir, requestedKind: "git" });
+        const third = yield* registry.resolve({ cwd: repoDir });
+        assert.equal(third.repository.rootPath, first.repository.rootPath);
 
         assert.equal(first.repository.rootPath, repoDir);
         assert.equal(second.repository.rootPath, repoDir);

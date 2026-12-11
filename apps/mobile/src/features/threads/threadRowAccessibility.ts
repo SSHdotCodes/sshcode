@@ -36,6 +36,7 @@ export function threadRowAccessibilityActions(
       }
       if (
         !parent &&
+        action.id !== "open-beside" &&
         action.id !== "linked-chats" &&
         !(canOperate && action.id && QUICK_ACTION_IDS.has(action.id))
       ) {
@@ -81,6 +82,7 @@ export function threadRowAccessibilityLabel(input: {
   readonly pinned: boolean;
   readonly settled: boolean;
   readonly snoozed: boolean;
+  readonly question?: string | null | undefined;
   readonly waitingLabel?: string | null | undefined;
   readonly wakeLabel?: string | undefined;
   readonly pullRequestLabel?: string | undefined;
@@ -93,6 +95,7 @@ export function threadRowAccessibilityLabel(input: {
       : input.status === "waiting" || input.status === "ready"
         ? (input.waitingLabel ?? SPOKEN_STATUS[input.status])
         : SPOKEN_STATUS[input.status],
+    input.status === "input" ? input.question : null,
     input.unread ? "Unread" : null,
     input.queued ? "Messages queued to send" : null,
     input.pinned ? "Pinned" : null,

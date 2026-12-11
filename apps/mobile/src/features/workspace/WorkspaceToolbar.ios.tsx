@@ -1,3 +1,4 @@
+import { useChatSearchHistory } from "../home/useChatSearchHistory";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { use, useCallback, useEffect, useRef } from "react";
@@ -16,6 +17,11 @@ import { useWorkspaceTabs } from "./WorkspaceTabsContext";
 export function WorkspaceToolbar(props: {
   readonly onNewTask: () => void;
   readonly sidebar?: boolean;
+  /**
+   * The chat list sidebar beside Home (an unfolded iPhone Duo) already has settings and
+   * search, so Home keeps only compose.
+   */
+  readonly chromeInSidebar?: boolean;
 }) {
   const workspace = useWorkspaceTabs()!;
   const navigation = useNavigation<NativeStackNavigationProp<ReactNavigation.RootParamList>>();
@@ -28,6 +34,8 @@ export function WorkspaceToolbar(props: {
   const searchRef = useRef<SearchBarCommands>(null);
   const tab = workspace.state.tabs[workspace.state.selectedTab];
   const selectedTab = workspace.state.selectedTab;
+  const history = useChatSearchHistory();
+  const isChatSearch = selectedTab === "threads";
   const hasSearch = tab.searchMode !== "resting" || tab.query !== "";
   const enterSearch = useCallback(() => {
     workspace.dispatch({
@@ -38,13 +46,14 @@ export function WorkspaceToolbar(props: {
     workspace.dispatch({ type: "search", tab: selectedTab });
     if (props.sidebar && !panes.primarySidebarVisible) togglePrimarySidebar();
   }, [workspace, selectedTab, props.sidebar, panes.primarySidebarVisible, togglePrimarySidebar]);
+  const chromeInSidebar = props.chromeInSidebar === true;
   const focusSearch = useCallback(() => {
-    if (!workspace.isTabActive(selectedTab)) return false;
+    if (chromeInSidebar || !workspace.isTabActive(selectedTab)) return false;
     // A mounted bar enters search from its own onFocus.
     if (!NATIVE_LIQUID_GLASS_SUPPORTED) enterSearch();
     searchRef.current?.focus();
     return true;
-  }, [workspace, selectedTab, enterSearch]);
+  }, [chromeInSidebar, workspace, selectedTab, enterSearch]);
   useHardwareKeyboardCommand("focusSearch", focusSearch);
   const restoreSearch = useCallback(() => {
     if (isTabActive(selectedTab) && tab.searchMode !== "resting")
@@ -77,12 +86,12 @@ export function WorkspaceToolbar(props: {
   return (
     <>
       <NativeStackScreenOptions
-        optionsVersion={[selectedTab, tab.searchMode]}
+        optionsVersion={[selectedTab, tab.searchMode, chromeInSidebar]}
         options={{
           // Liquid Glass keeps search mounted as UIKit's own header button, which
           // morphs into the field; swapping a stacked bar in and out cannot animate.
           headerSearchBarOptions:
-            NATIVE_LIQUID_GLASS_SUPPORTED || tab.searchMode !== "resting"
+            !chromeInSidebar && (NATIVE_LIQUID_GLASS_SUPPORTED || tab.searchMode !== "resting")
               ? {
                   ref: searchRef,
                   autoFocus: tab.searchMode === "active",
@@ -100,31 +109,69 @@ export function WorkspaceToolbar(props: {
                       ? enterSearch()
                       : workspace.dispatch({ type: "search", tab: selectedTab }),
                   onBlur: () => workspace.dispatch({ type: "expand", tab: selectedTab }),
-                  onSearchButtonPress: () => searchRef.current?.blur(),
-                  onChangeText: ({ nativeEvent }) =>
+                  onSearchButtonPress: () => {
+                    if (isChatSearch) history.remember(tab.query);
+                    searchRef.current?.blur();
+                  },
+                  onChangeText: ({ nativeEvent }) => {
                     workspace.dispatch({
                       type: "query",
                       query: nativeEvent.text,
                       tab: selectedTab,
-                    }),
-                  onCancelButtonPress: cancelSearch,
+                    });
+                  },
+                  onCancelButtonPress: () => {
+                    if (isChatSearch) history.remember(tab.query);
+                    cancelSearch();
+                  },
                 }
               : undefined,
         }}
       />
       {/* UIKit lays trailing items out from the edge inward. */}
       <NativeHeaderToolbar placement="right">
-        <NativeHeaderToolbar.Button
-          accessibilityLabel="Settings"
-          icon="gearshape"
-          onPress={() =>
-            navigation.navigate("SettingsSheet", {
-              screen: "SettingsContent",
-              params: { screen: "Settings" },
-            })
-          }
-        />
-        {NATIVE_LIQUID_GLASS_SUPPORTED ? null : (
+        {!chromeInSidebar && isChatSearch && history.queries.length > 0 ? (
+          <NativeHeaderToolbar.Menu
+            title="Recent searches"
+            accessibilityLabel="Recent searches"
+            icon="clock"
+          >
+            {history.queries.map((query) => (
+              <NativeHeaderToolbar.MenuAction
+                key={query}
+                onPress={() => {
+                  history.remember(query);
+                  enterSearch();
+                  dispatch({ type: "query", query, tab: selectedTab });
+                }}
+              >
+                {query}
+              </NativeHeaderToolbar.MenuAction>
+            ))}
+            <NativeHeaderToolbar.MenuAction
+              onPress={() => {
+                cancelSearch();
+                searchRef.current?.clearText();
+                history.clear();
+              }}
+            >
+              Clear search history
+            </NativeHeaderToolbar.MenuAction>
+          </NativeHeaderToolbar.Menu>
+        ) : null}
+        {chromeInSidebar ? null : (
+          <NativeHeaderToolbar.Button
+            accessibilityLabel="Settings"
+            icon="gearshape"
+            onPress={() =>
+              navigation.navigate("SettingsSheet", {
+                screen: "SettingsContent",
+                params: { screen: "Settings" },
+              })
+            }
+          />
+        )}
+        {NATIVE_LIQUID_GLASS_SUPPORTED || chromeInSidebar ? null : (
           <NativeHeaderToolbar.Button
             accessibilityLabel={
               selectedTab === "pullRequests" ? "Search pull requests" : "Search chats"

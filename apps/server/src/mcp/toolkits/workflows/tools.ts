@@ -16,22 +16,22 @@ export const WorkflowBox = Schema.Struct({
   label: Text(80),
   /** "instanceId/model" or a model slug from orchestrator_capabilities. */
   model: Text(200),
-  count: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 }))),
-  upTo: Schema.optional(Schema.Boolean),
-  parent: Schema.optional(Text(40)),
-  after: Schema.optional(Text(40)),
-  brief: Schema.optional(Text(4_000)),
-  worktree: Schema.optional(Schema.Boolean),
+  count: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 }))),
+  upTo: Schema.optionalKey(Schema.Boolean),
+  parent: Schema.optionalKey(Text(40)),
+  after: Schema.optionalKey(Text(40)),
+  brief: Schema.optionalKey(Text(4_000)),
+  worktree: Schema.optionalKey(Schema.Boolean),
 });
 
 export const WorkflowToolInput = Schema.Struct({
   action: Schema.Literals(["list", "save", "start", "status"]),
-  id: Schema.optional(Text(64)),
-  name: Schema.optional(Text(120)),
-  boxes: Schema.optional(Schema.Array(WorkflowBox).check(Schema.isMaxLength(64))),
-  notes: Schema.optional(Schema.Array(Text(4_000)).check(Schema.isMaxLength(16))),
-  task: Schema.optional(Text(20_000)),
-  clientRequestId: Schema.optional(Text(100)),
+  id: Schema.optionalKey(Text(64)),
+  name: Schema.optionalKey(Text(120)),
+  boxes: Schema.optionalKey(Schema.Array(WorkflowBox).check(Schema.isMaxLength(64))),
+  notes: Schema.optionalKey(Schema.Array(Text(4_000)).check(Schema.isMaxLength(16))),
+  task: Schema.optionalKey(Text(20_000)),
+  clientRequestId: Schema.optionalKey(Text(100)),
 });
 
 export const WorkflowToolkit = Toolkit.make(

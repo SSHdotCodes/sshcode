@@ -16,7 +16,7 @@ import { httpRequestProvenance } from "../requestProvenance.ts";
 import { wrapNodeWebSocket } from "./LinkDialerTransport.ts";
 import { LinkHost, type LinkHostAuthorizedDevice, type LinkHostShape } from "./LinkHost.ts";
 import { LINK_INVITE_HTML, LINK_INVITE_SCRIPT } from "./linkInvitePage.ts";
-import { LinkRuntime, type LinkRuntimeService } from "./LinkRuntime.ts";
+import { LinkRuntime, peerShareEndReason, type LinkRuntimeService } from "./LinkRuntime.ts";
 import { LINK_SOCKET_REPLACED_CLOSE_CODE } from "./LinkSocketSession.ts";
 import { RemoteLinksSwitch } from "./RemoteLinksSwitch.ts";
 
@@ -309,6 +309,13 @@ const serveLinkSocket = (
     let sawFrame = false;
     let approved = device.approved;
 
+    const revokePeerShare = (endedReason: Parameters<typeof peerShareEndReason>[0]) => {
+      const reason = peerShareEndReason(endedReason);
+      return reason === undefined
+        ? Effect.void
+        : linkHost.unlinkFromPeer(device.shareId, device.sessionId, reason).pipe(Effect.ignore);
+    };
+
     // Register teardown immediately after upgrade so interruption can never leak `ws` or `raw`.
     yield* Effect.addFinalizer(() =>
       Effect.gen(function* () {
@@ -325,16 +332,8 @@ const serveLinkSocket = (
           yield* linkHost.recordContact(device.shareId, device.sessionId).pipe(Effect.ignore);
         }
         const link = yield* runtime.getLink(device.shareId).pipe(Effect.option);
-        const reason = Option.isSome(link) ? link.value?.endedReason : undefined;
-        if (Option.isSome(link) && link.value?.state === "ended" && reason?.startsWith("remote-")) {
-          yield* linkHost
-            .unlinkFromPeer(
-              device.shareId,
-              device.sessionId,
-              reason === "remote-encryption-required" ? "encryption" : "unlinked",
-            )
-            .pipe(Effect.ignore);
-        }
+        if (Option.isSome(link) && link.value?.state === "ended")
+          yield* revokePeerShare(link.value.endedReason);
       }),
     );
 
@@ -376,12 +375,7 @@ const serveLinkSocket = (
       socket,
       initialState: approved ? "active" : "pending",
       ...(approved ? {} : { matchCode: device.matchCode }),
-      onEnded: (reason) =>
-        reason === "version-mismatch"
-          ? linkHost
-              .unlinkFromPeer(device.shareId, device.sessionId, "unlinked")
-              .pipe(Effect.ignore)
-          : Effect.void,
+      onEnded: revokePeerShare,
     });
 
     if (!approved) {

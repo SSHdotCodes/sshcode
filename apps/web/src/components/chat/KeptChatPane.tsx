@@ -44,7 +44,12 @@ export function KeptChatPane(props: { hidden: boolean; children: ReactNode }) {
   );
 }
 
-/** The registry a kept pane gives its view; exported for tests. */
+/**
+ * The registry a kept pane gives its view; exported for tests. A subscription its view
+ * released while hidden stays held and hears nothing more. One still open keeps hearing
+ * every change, hidden or not: commands from this view await their results through it,
+ * and a muted one would never settle and would block that chat's later commands.
+ */
 export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
   let hidden = false;
   const held = new Set<() => void>();
@@ -52,16 +57,22 @@ export function createPaneRegistry(base: AtomRegistry.AtomRegistry) {
     if (hidden) held.add(release);
     else release();
   };
-  const subscribe: AtomRegistry.AtomRegistry["subscribe"] = (atom, f, options) =>
-    hold(
+  const subscribe: AtomRegistry.AtomRegistry["subscribe"] = (atom, f, options) => {
+    let open = true;
+    const release = hold(
       base.subscribe(
         atom,
         (value) => {
-          if (!hidden) f(value);
+          if (open) f(value);
         },
         options,
       ),
     );
+    return () => {
+      open = false;
+      release();
+    };
+  };
   const mount: AtomRegistry.AtomRegistry["mount"] = (atom) => hold(base.mount(atom));
   const registry = new Proxy(base, {
     get(target, key) {

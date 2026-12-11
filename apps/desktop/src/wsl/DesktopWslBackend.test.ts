@@ -3,6 +3,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
 import * as NetService from "@t3tools/shared/Net";
 
@@ -142,6 +143,7 @@ describe("DesktopWslBackend", () => {
         Effect.sync(() => {
           registeredWsl = undefined;
         }),
+      topologyChanges: Stream.empty,
     } satisfies DesktopBackendPool.DesktopBackendPool["Service"]);
 
     return Effect.gen(function* () {

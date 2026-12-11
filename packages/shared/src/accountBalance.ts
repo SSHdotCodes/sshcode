@@ -26,7 +26,7 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { knownPlan, planAllowance } from "./subscriptionPlans.ts";
-import { type LimitPresentations, isUsageWindowLimited } from "./usageLimits.ts";
+import { type LimitPresentations, isUsageWindowLimited, olderReadingAt } from "./usageLimits.ts";
 
 const HOUR = 3_600_000;
 const WEEK_MINUTES = 7 * 24 * 60;
@@ -143,13 +143,17 @@ export interface AccountSelection {
   readonly options?: ReadonlyArray<ProviderOptionSelection> | undefined;
 }
 
-/** The limits that count against `model` on this account: its own and the ones for every model. */
+/**
+ * The limits that count against `model` on this account: its own and the ones for every model.
+ * A reading retained after a failed check still counts,
+ * as it does on the rings: weekly limits barely move in an hour, and "none" would read as room.
+ */
 export function usageWindowsForModel(
   provider: ServerProvider,
   model: string,
 ): ReadonlyArray<ServerProviderUsageWindow> {
   const limits = provider.usageLimits;
-  if (!limits || limits.unavailable) return [];
+  if (!limits || (limits.unavailable && olderReadingAt(limits) === null)) return [];
   const slug = normalize(model);
   const name = normalize(modelsBySlug(provider.models).get(model)?.name ?? "");
   return limits.windows.filter((window) => {
@@ -172,13 +176,16 @@ export function usageWindowsForModel(
 /**
  * Models covered by a rejected usage window. Without an explicit window, only
  * infer a scope when the failed model's own window is full and global ones have room.
- * Unknown windows and account-wide limits remain account-wide.
+ * Unknown windows and account-wide limits remain account-wide, except that a refusal
+ * the provider pinned on the model (`modelScoped`) takes that model's own rows on the
+ * panel, however full they read: the panel can lag the refusal by a reading.
  */
 export function usageLimitModelIds(
   provider: ServerProvider,
   model: string | undefined,
   now: number,
   windowIds?: ReadonlyArray<string>,
+  modelScoped = false,
 ): ReadonlyArray<string> | undefined {
   if (!provider.usageLimits || provider.usageLimits.unavailable) return undefined;
   const windows = provider.usageLimits.windows.filter((window) => !window.informational);
@@ -191,14 +198,17 @@ export function usageLimitModelIds(
   let rejected: ReadonlyArray<ServerProviderUsageWindow>;
   if (windowIds !== undefined && windowIds.length > 0) {
     rejected = windows.filter((window) => windowIds.includes(window.id));
-    if (windowIds.some((id) => !rejected.some((window) => window.id === id))) return undefined;
+    if (windowIds.some((id) => !rejected.some((window) => window.id === id))) {
+      if (!modelScoped || model === undefined) return undefined;
+      rejected = usageWindowsForModel(provider, model).filter(isScoped);
+    }
   } else {
     const global = windows.filter((window) => !isScoped(window));
     if (model === undefined || global.some(limited)) return undefined;
     rejected = usageWindowsForModel(provider, model).filter(limited);
   }
   if (rejected.length === 0 || rejected.some((window) => !isScoped(window))) return undefined;
-  const models = new Set<string>();
+  const models = new Set<string>(modelScoped && model !== undefined ? [model] : []);
   for (const window of rejected) {
     const covered =
       window.modelIds ??

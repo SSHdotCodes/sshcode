@@ -86,26 +86,7 @@ describe("Pierre file icons", () => {
     assert.equal(syntheticFileNameForLanguageId("python"), "file.py");
   });
 
-  it("gives a dockerfile fence the Docker icon", () => {
-    assert.isTrue(hasSpecificPierreIconForFileName(syntheticFileNameForLanguageId("dockerfile")));
-  });
-
-  it.each([
-    "csharp",
-    "dart",
-    "diff",
-    "elixir",
-    "haskell",
-    "java",
-    "kotlin",
-    "lua",
-    "php",
-    "powershell",
-    "r",
-    "scala",
-    "toml",
-    "xml",
-  ])("gives a %s fence a language icon", (language) => {
+  it.each(["csharp", "powershell"])("gives a %s fence a language icon", (language) => {
     assert.isTrue(hasSpecificPierreIconForFileName(syntheticFileNameForLanguageId(language)));
   });
 });

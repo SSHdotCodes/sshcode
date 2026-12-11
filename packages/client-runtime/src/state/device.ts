@@ -21,7 +21,7 @@ export function createDeviceEnvironmentAtoms<R, E>(
     /** Server-pushed device hosts, devices, and open sessions for one environment. */
     state: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:device:state",
-      idleTtlMs: options?.streamIdleTtlMs ?? 5 * 60_000,
+      idleTtlMs: options?.streamIdleTtlMs ?? 30_000,
       tag: WS_METHODS.subscribeDeviceState,
     }),
     configure: createEnvironmentRpcCommand(runtime, {

@@ -49,6 +49,14 @@ export const InsightsViewportContext = createContext<InsightsViewport | null>(nu
 /** How far above the bottom edge a card must rise before it arrives. */
 const ARRIVAL_INSET = 56;
 
+let cachedWindowHeight = Dimensions.get("window").height;
+Dimensions.addEventListener(
+  "change",
+  (change: { readonly window: { readonly height: number } }) => {
+    cachedWindowHeight = change.window.height;
+  },
+);
+
 /**
  * Turns true, once, when the view behind `ref` has risen into the window. Without a
  * viewport (a screen that is not the home list) it is in view from the start.
@@ -59,10 +67,13 @@ export function useArrived(ref: RefObject<ViewInstance | null>, enabled = true):
   // Where the view sits when the list is at offset 0: window y plus the offset measured at.
   const anchor = useRef<number | null>(null);
   const done = useRef(arrived);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
   const check = useCallback(() => {
     if (done.current || anchor.current === null || viewport === null) return;
-    if (anchor.current - viewport.offset() < Dimensions.get("window").height - ARRIVAL_INSET) {
+    if (anchor.current - viewport.offset() < cachedWindowHeight - ARRIVAL_INSET) {
       done.current = true;
+      unsubscribeRef.current?.();
+      unsubscribeRef.current = null;
       setArrived(true);
     }
   }, [viewport]);
@@ -78,9 +89,11 @@ export function useArrived(ref: RefObject<ViewInstance | null>, enabled = true):
     if (!enabled || viewport === null || done.current) return;
     const frame = requestAnimationFrame(measure);
     const unsubscribe = viewport.subscribe((remeasure) => (remeasure ? measure() : check()));
+    unsubscribeRef.current = unsubscribe;
     return () => {
       cancelAnimationFrame(frame);
       unsubscribe();
+      unsubscribeRef.current = null;
     };
   }, [check, enabled, measure, viewport]);
   return arrived;

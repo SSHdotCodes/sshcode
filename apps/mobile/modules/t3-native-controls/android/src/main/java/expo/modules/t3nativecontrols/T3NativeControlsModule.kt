@@ -1,8 +1,10 @@
 package expo.modules.t3nativecontrols
 
+import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.PowerManager
 import android.text.format.DateFormat
 import androidx.core.content.FileProvider
 import expo.modules.kotlin.Promise
@@ -21,6 +23,12 @@ class T3NativeControlsModule : Module() {
     Function("is24HourFormat") {
       val context = appContext.reactContext ?: error("The app is not active.")
       DateFormat.is24HourFormat(context)
+    }
+
+    // The chat list's working glow rests while Battery Saver is on.
+    Function("isLowPowerModeEnabled") {
+      val context = appContext.reactContext ?: return@Function false
+      (context.getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isPowerSaveMode == true
     }
 
     // Bedside screen: charging or full counts. Reads the sticky battery broadcast.

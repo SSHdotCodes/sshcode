@@ -22,7 +22,11 @@ export function acpApprovalModes(descriptor: ProviderOptionDescriptor) {
     return null;
   }
   const find = (...names: string[]) => descriptor.options.find((choice) => matches(choice, names));
-  const bypass = find("bypasspermissions", "yolo", "fullaccess", "unrestricted", "alwaysallow");
+  // Hermes's edit policy tops out at Don't Ask (every edit but sensitive paths, which SSHCode's
+  // Full access then approves). Elsewhere "don't ask" can mean deny (Claude Code's dontAsk).
+  const bypass =
+    find("bypasspermissions", "yolo", "fullaccess", "unrestricted", "alwaysallow") ??
+    (descriptor.id === "edit_approval_policy" ? find("dontask") : undefined);
   const automatic = find("auto", "smart", "autopilot", "approvesafe");
   const autoEdits = find("autoedit", "acceptedit", "acceptedits", "autoacceptedits");
   // Devin's Code and Ask are both work modes. Only Code participates in its

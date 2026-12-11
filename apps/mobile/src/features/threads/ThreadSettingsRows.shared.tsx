@@ -52,7 +52,6 @@ export function ThreadSettingsRowDivider() {
 export function ModelRowContent(
   props: ModelRowProps &
     RowSelectionProps & {
-      readonly labelNumberOfLines: number;
       readonly selectedClassName?: string;
     },
 ) {
@@ -85,22 +84,12 @@ export function ModelRowContent(
         {props.leadingSelection}
         {props.icon}
         <View className="min-w-0 flex-1">
-          <Text
-            className="text-base font-t3-medium text-foreground"
-            numberOfLines={props.labelNumberOfLines}
-          >
-            {props.option.label}
-          </Text>
+          <Text className="text-base font-t3-medium text-foreground">{props.option.label}</Text>
           {props.option.subtitle ? (
-            <Text
-              className="text-xs text-foreground-muted"
-              numberOfLines={props.labelNumberOfLines}
-            >
-              {props.option.subtitle}
-            </Text>
+            <Text className="text-xs text-foreground-muted">{props.option.subtitle}</Text>
           ) : null}
           {creditFailure ? (
-            <Text className="mt-1 text-xs text-warning-foreground" numberOfLines={3}>
+            <Text className="mt-1 text-xs text-warning-foreground">
               <Text className="font-t3-bold">Out of credit</Text>
               {"\n"}
               {formatOutOfCredit(creditFailure)}
@@ -196,11 +185,7 @@ export function ChoiceRowContent(props: ChoiceRowProps & RowSelectionProps) {
         ) : null}
       </View>
       {props.trailingText ? (
-        <Text
-          className="max-w-[44%] shrink text-right text-sm text-foreground-muted"
-          numberOfLines={1}
-          ellipsizeMode="middle"
-        >
+        <Text className="max-w-[44%] shrink text-right text-sm text-foreground-muted">
           {props.trailingText}
         </Text>
       ) : null}

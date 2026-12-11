@@ -62,6 +62,12 @@ export function e2eConnectionError(
         new ConnectionBlockedError({ reason: "configuration", detail });
       switch (outcome.reason) {
         case "protocol-incompatible":
+          // Session mode: on a first connection whoever answered may be the carrier, so the
+          // words are ours and the environment stays on, its other routes still racing.
+          if (options.login)
+            return blocked(
+              `${label} and this device run SSHCode versions that can't work together. Update SSHCode on both, then try again.`,
+            );
           return new ConnectionBlockedError({
             reason: "unsupported",
             detail: outcome.message ?? `Update T3 Code on ${label} to connect.`,
@@ -71,11 +77,13 @@ export function e2eConnectionError(
         case "enrollment-expired":
           return blocked(`The code expired. Show a new code on ${label} and try again.`);
         case "identity-changed":
-          return blocked(
-            options.login
-              ? `${label} answered with a different identity. If it was reset on purpose, sign out of T3 Connect on this device and sign in again.`
+          return new ConnectionBlockedError({
+            reason: "configuration",
+            identityChanged: true,
+            detail: options.login
+              ? `${label} answered with a different identity. If it was reset on purpose, remove this computer from this device, then add it again.`
               : `${label} answered with a different identity. If it was reset on purpose, forget this Mac and scan its code again.`,
-          );
+          });
         case "session-invalid":
           // The login was refused, as a 401 on the plain socket: renewing it is the way on.
           return new ConnectionTransientError({
@@ -93,6 +101,14 @@ export function e2eConnectionError(
         case "client-metadata-invalid":
           return blocked(`This device's connection details are too large to send to ${label}.`);
         case "device-unknown":
+          // Session mode: a server with the encrypted socket from before it took logins there,
+          // or a carrier saying so. Not "unsupported": that disables the environment and stops
+          // its other routes, and the carrier could send it; this keeps the user's choice in reach.
+          return options.login
+            ? blocked(
+                `${label} doesn't take this device's sign-in on its encrypted connection. It needs an SSHCode update.`,
+              )
+            : blocked(`${label} doesn't know this device. Scan the Mac's code to add it.`);
         case "device-removed":
           return blocked(`${label} doesn't know this device. Scan the Mac's code to add it.`);
         case "web-origin-not-allowed":

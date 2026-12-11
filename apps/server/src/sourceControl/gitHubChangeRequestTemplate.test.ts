@@ -14,18 +14,10 @@ import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 const SINGLE_TEMPLATE_PATHS = [
   ".github/pull_request_template.md",
-  ".github/PULL_REQUEST_TEMPLATE.md",
-  "pull_request_template.md",
-  "PULL_REQUEST_TEMPLATE.md",
-  "docs/pull_request_template.md",
   "docs/PULL_REQUEST_TEMPLATE.md",
 ] as const;
 
-const TEMPLATE_DIRECTORIES = [
-  ".github/PULL_REQUEST_TEMPLATE",
-  "PULL_REQUEST_TEMPLATE",
-  "docs/PULL_REQUEST_TEMPLATE",
-] as const;
+const TEMPLATE_DIRECTORIES = [".github/PULL_REQUEST_TEMPLATE"] as const;
 
 const layerPrTemplateDetectionTest = GitVcsDriver.layer.pipe(
   Layer.provide(

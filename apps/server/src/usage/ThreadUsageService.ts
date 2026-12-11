@@ -192,17 +192,26 @@ const make = Effect.gen(function* () {
         ),
       ),
   });
+  let seenUsageVersion = -1;
   return ThreadUsageService.of({
     read: (input) =>
-      encode(input).pipe(
-        Effect.flatMap((key) => Cache.get(cache, key)),
-        Effect.mapError(
-          (cause) =>
-            new UsageReadError({
-              reason: "scanFailed",
-              detail: "Could not read chat usage.",
-              cause,
-            }),
+      Effect.gen(function* () {
+        const version = usage.threadUsageCacheVersion ? yield* usage.threadUsageCacheVersion : 0;
+        if (seenUsageVersion !== -1 && version !== seenUsageVersion) {
+          yield* Cache.invalidateAll(cache);
+        }
+        seenUsageVersion = version;
+        const key = yield* encode(input);
+        return yield* Cache.get(cache, key);
+      }).pipe(
+        Effect.mapError((cause) =>
+          isUsageReadError(cause)
+            ? cause
+            : new UsageReadError({
+                reason: "scanFailed",
+                detail: "Could not read chat usage.",
+                cause,
+              }),
         ),
       ),
   });

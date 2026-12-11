@@ -62,7 +62,7 @@ vi.mock("@t3tools/client-runtime/state/preview", () => ({
   }),
 }));
 
-import { useThreadServerBrowserTabs } from "./preview";
+import { previewEnvironment, useThreadServerBrowserTabs } from "./preview";
 
 let root: Root | null = null;
 
@@ -112,12 +112,35 @@ describe("useThreadServerBrowserTabs", () => {
       sessions: [],
     });
     const registry = AtomRegistry.make();
+    const cachedListAtom = previewEnvironment.list({
+      environmentId: EnvironmentId.make("env-1"),
+      input: { threadId: ThreadId.make("thread-warm") },
+    });
+    const unmountCached = registry.mount(cachedListAtom);
+    expect(harness.listReads).toBe(1);
     renderWithRegistry(registry, <Probe threadId={ThreadId.make("thread-warm")} />);
     await act(async () => {
       await Promise.resolve();
     });
     expect(harness.listReads).toBe(1);
     expect(harness.listRefreshes).toBe(1);
+    unmountCached();
+    registry.dispose();
+  });
+
+  it("does not trigger a duplicate refresh when a cold listAtom settles synchronously on mount", async () => {
+    harness.cachedListResult = AsyncResult.success({
+      serverEpoch: "epoch-1",
+      revision: 1,
+      sessions: [],
+    });
+    const registry = AtomRegistry.make();
+    renderWithRegistry(registry, <Probe threadId={ThreadId.make("thread-sync-cold")} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(harness.listReads).toBe(1);
+    expect(harness.listRefreshes).toBe(0);
     registry.dispose();
   });
 });

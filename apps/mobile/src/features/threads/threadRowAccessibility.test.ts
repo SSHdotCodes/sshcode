@@ -143,6 +143,16 @@ describe("spoken thread state", () => {
     expect(threadRowAccessibilityLabel({ ...ready, status })).toBe(`Fix the toolbar, ${spoken}`);
   });
 
+  it("reads the actual question only while input is pending", () => {
+    const question = "Which design?";
+    expect(threadRowAccessibilityLabel({ ...ready, question, status: "input" })).toContain(
+      question,
+    );
+    expect(threadRowAccessibilityLabel({ ...ready, question, status: "offline" })).not.toContain(
+      question,
+    );
+  });
+
   it("speaks the waiting detail and gives connection state priority", () => {
     const waitingLabel = "Waiting on 3 monitors";
     expect(threadRowAccessibilityLabel({ ...ready, waitingLabel })).toBe(

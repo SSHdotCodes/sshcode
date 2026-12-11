@@ -20,6 +20,7 @@ import {
   OrchestrationV2ThreadDetailSnapshot,
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadShell,
   OrchestrationV2GetThreadProjectionError,
   OrchestrationV2GetShellSnapshotError,
   ProviderDriverKind,
@@ -86,6 +87,10 @@ const decodeHistoryPage = Schema.decodeUnknownEffect(
 const decodeShellSnapshot = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ShellSnapshot)),
 );
+
+const threadShellJson = Schema.toCodecJson(OrchestrationV2ThreadShell);
+const encodeThreadShell = Schema.encodeEffect(threadShellJson);
+const decodeThreadShell = Schema.decodeUnknownEffect(threadShellJson);
 
 const layerPersistence = EventSink.layer.pipe(
   Layer.provideMerge(EventStore.layerFromOrchestrationEventStore),
@@ -328,7 +333,13 @@ it.live(
             // Shell items carry the shell read when their batch is projected, and unchanged
             // shells are skipped, so a turn split across batches may never yield an item at
             // the last sequence. Wait for the final shell instead.
-            const finalShell = yield* projection.getThreadShell(THREAD_ID);
+            const finalProjection = yield* projection.getThreadShell(THREAD_ID);
+            if (finalProjection === null) return yield* Effect.die("Expected a final thread shell");
+            // Compare the entire shell in its RPC representation. The JSON codec can
+            // serialize an explicitly undefined nullable field as null.
+            const finalShell = yield* encodeThreadShell(finalProjection).pipe(
+              Effect.flatMap(decodeThreadShell),
+            );
             const shellTerminal = (item: StreamItem) =>
               item.kind === "thread.updated" && NodeUtil.isDeepStrictEqual(item.thread, finalShell);
             for (const queue of [tq, ttq]) yield* collectUntil(queue, threadTerminal);

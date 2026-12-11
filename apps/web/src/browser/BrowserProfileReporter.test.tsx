@@ -4,6 +4,8 @@ import { reactHookHarness as hooks } from "../test/reactHookHarness";
 
 const state = vi.hoisted(() => ({
   connected: true,
+  profiles: [{ id: "profile", name: "Profile" }],
+  defaultProfileId: "profile",
   effects: [] as Array<() => void | undefined>,
   hydrated: true,
   report: vi.fn(),
@@ -35,8 +37,8 @@ vi.mock("react/compiler-runtime", async () => {
 vi.mock("../hooks/useSettings", () => ({
   useClientSettings: (select: (settings: unknown) => unknown) =>
     select({
-      browserProfiles: [{ id: "profile", name: "Profile" }],
-      browserDefaultProfileId: "profile",
+      browserProfiles: state.profiles,
+      browserDefaultProfileId: state.defaultProfileId,
     }),
   useClientSettingsHydrated: () => state.hydrated,
 }));
@@ -85,6 +87,8 @@ describe("BrowserProfileReporter", () => {
   beforeEach(() => {
     hooks.reset();
     state.connected = true;
+    state.profiles = [{ id: "profile", name: "Profile" }];
+    state.defaultProfileId = "profile";
     state.effects.length = 0;
     state.hydrated = true;
     state.report.mockReset();
@@ -112,5 +116,27 @@ describe("BrowserProfileReporter", () => {
     state.hydrated = false;
     renderReporter();
     expect(state.report).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates identical reports across unrelated re-renders, but resends on profile edit or reconnect", () => {
+    renderReporter();
+    expect(state.report).toHaveBeenCalledTimes(1);
+
+    // Unrelated serverConfig / presentationById re-renders while connected do not re-send.
+    renderReporter();
+    renderReporter();
+    expect(state.report).toHaveBeenCalledTimes(1);
+
+    // Editing profiles resends immediately.
+    state.profiles = [{ id: "profile", name: "Renamed" }];
+    renderReporter();
+    expect(state.report).toHaveBeenCalledTimes(2);
+
+    // Disconnecting and reconnecting clears the dedupe entry and resends.
+    state.connected = false;
+    renderReporter();
+    state.connected = true;
+    renderReporter();
+    expect(state.report).toHaveBeenCalledTimes(3);
   });
 });

@@ -380,35 +380,124 @@ export type HeldThreadTimeline<T extends readonly unknown[]> = {
 
 const MAX_REMEMBERED_THREAD_TIMELINES = 16;
 const MAX_REMEMBERED_TIMELINE_ENTRIES = 25_000;
+const MAX_REMEMBERED_TIMELINE_CHARS = 4_000_000;
+const REMEMBERED_TIMELINE_IDLE_TTL_MS = 5 * 60_000;
 const MIN_REMEMBERED_THREAD_TIMELINES = 2;
 
-let rememberedThreadTimelines = new Map<string, HeldThreadTimeline<readonly unknown[]>>();
+interface RememberedThreadTimelineRecord {
+  readonly held: HeldThreadTimeline<readonly unknown[]>;
+  readonly charWeight: number;
+  readonly rememberedAt: number;
+}
+
+const entryCharWeightCache = new WeakMap<object, number>();
+
+function estimateValueChars(value: unknown, depth: number): number {
+  if (typeof value === "string") {
+    return value.length;
+  }
+  if (value === null || typeof value !== "object" || depth >= 4) {
+    return 0;
+  }
+  if (depth === 0) {
+    const cached = entryCharWeightCache.get(value);
+    if (cached !== undefined) {
+      return cached;
+    }
+  }
+  let total = 0;
+  if (Array.isArray(value)) {
+    const limit = Math.min(value.length, 256);
+    for (let index = 0; index < limit; index += 1) {
+      total += estimateValueChars(value[index], depth + 1);
+    }
+  } else {
+    let seen = 0;
+    for (const fieldValue of Object.values(value)) {
+      total += estimateValueChars(fieldValue, depth + 1);
+      seen += 1;
+      if (seen >= 32) break;
+    }
+  }
+  if (depth === 0) {
+    entryCharWeightCache.set(value, total);
+  }
+  return total;
+}
+
+function estimateTimelineChars(entries: readonly unknown[]): number {
+  let total = 0;
+  for (let index = 0; index < entries.length; index += 1) {
+    total += estimateValueChars(entries[index], 0);
+  }
+  return total;
+}
+
+let rememberedThreadTimelines = new Map<string, RememberedThreadTimelineRecord>();
 let rememberedThreadTimelineOrder: string[] = [];
 let lastReadyThreadKey: string | null = null;
+
+function pruneExpiredRememberedTimelines(nowMs: number, keepKey: string | null): void {
+  if (rememberedThreadTimelineOrder.length <= 1) {
+    return;
+  }
+  const retainedOrder: string[] = [];
+  for (const key of rememberedThreadTimelineOrder) {
+    const record = rememberedThreadTimelines.get(key);
+    if (record === undefined) {
+      continue;
+    }
+    if (
+      key !== keepKey &&
+      key !== lastReadyThreadKey &&
+      nowMs - record.rememberedAt > REMEMBERED_TIMELINE_IDLE_TTL_MS
+    ) {
+      rememberedThreadTimelines.delete(key);
+      continue;
+    }
+    retainedOrder.push(key);
+  }
+  rememberedThreadTimelineOrder = retainedOrder;
+}
 
 function rememberThreadTimelineEntries(held: HeldThreadTimeline<readonly unknown[]>): void {
   if (held.threadKey === null) {
     return;
   }
-  rememberedThreadTimelines.set(held.threadKey, held);
+  const nowMs = Date.now();
+  const charWeight = estimateTimelineChars(held.entries);
+  rememberedThreadTimelines.set(held.threadKey, {
+    held,
+    charWeight,
+    rememberedAt: nowMs,
+  });
   rememberedThreadTimelineOrder = [
     ...rememberedThreadTimelineOrder.filter((key) => key !== held.threadKey),
     held.threadKey,
   ];
-  let retainedEntries = rememberedThreadTimelineOrder.reduce(
-    (count, key) => count + (rememberedThreadTimelines.get(key)?.entries.length ?? 0),
-    0,
-  );
+  pruneExpiredRememberedTimelines(nowMs, held.threadKey);
+  let retainedEntries = 0;
+  let retainedChars = 0;
+  for (const key of rememberedThreadTimelineOrder) {
+    const record = rememberedThreadTimelines.get(key);
+    if (record !== undefined) {
+      retainedEntries += record.held.entries.length;
+      retainedChars += record.charWeight;
+    }
+  }
   // Keep the active and immediately previous timelines for a smooth handoff,
   // even when either alone exceeds the budget.
   while (
     rememberedThreadTimelineOrder.length > MAX_REMEMBERED_THREAD_TIMELINES ||
-    (retainedEntries > MAX_REMEMBERED_TIMELINE_ENTRIES &&
+    ((retainedEntries > MAX_REMEMBERED_TIMELINE_ENTRIES ||
+      retainedChars > MAX_REMEMBERED_TIMELINE_CHARS) &&
       rememberedThreadTimelineOrder.length > MIN_REMEMBERED_THREAD_TIMELINES)
   ) {
     const evicted = rememberedThreadTimelineOrder.shift();
     if (evicted !== undefined) {
-      retainedEntries -= rememberedThreadTimelines.get(evicted)?.entries.length ?? 0;
+      const record = rememberedThreadTimelines.get(evicted);
+      retainedEntries -= record?.held.entries.length ?? 0;
+      retainedChars -= record?.charWeight ?? 0;
       rememberedThreadTimelines.delete(evicted);
     }
   }
@@ -430,7 +519,8 @@ export function peekRememberedThreadTimeline<T extends readonly unknown[]>(
   if (threadKey === null) {
     return null;
   }
-  return (rememberedThreadTimelines.get(threadKey)?.entries as T | undefined) ?? null;
+  pruneExpiredRememberedTimelines(Date.now(), threadKey);
+  return (rememberedThreadTimelines.get(threadKey)?.held.entries as T | undefined) ?? null;
 }
 
 export function peekHeldThreadTimeline<
@@ -439,7 +529,7 @@ export function peekHeldThreadTimeline<
   if (lastReadyThreadKey === null) {
     return null;
   }
-  const held = rememberedThreadTimelines.get(lastReadyThreadKey);
+  const held = rememberedThreadTimelines.get(lastReadyThreadKey)?.held;
   if (held === undefined || held.entries.length === 0) {
     return null;
   }

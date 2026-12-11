@@ -964,4 +964,98 @@ describe("useThreadSettingsCatalogItems", () => {
     expect(pinnedMaker?.instanceId).toBe("claudeAgent_work");
     expect(pinnedSearch[0]?.instanceId).toBe("claudeAgent_work");
   });
+
+  it("keeps collapsed non-primary maker model counts accurate and expands rows on override or search", () => {
+    const deepseek = {
+      instanceId: ProviderInstanceId.make("opencode"),
+      driver: ProviderDriverKind.make("opencode"),
+      displayName: "OpenCode",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready" as const,
+      auth: { status: "authenticated" as const },
+      checkedAt: "2026-11-17T08:00:00.000Z",
+      models: [
+        {
+          slug: "openrouter/deepseek/deepseek-v4",
+          name: "DeepSeek V4",
+          isCustom: false,
+          capabilities: null,
+        },
+        {
+          slug: "openrouter/deepseek/deepseek-v4-lite",
+          name: "DeepSeek V4 Lite",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_SERVER_SETTINGS.providerInstances,
+        [deepseek.instanceId]: { driver: deepseek.driver, config: { enabled: true } },
+      },
+    };
+    const options = buildModelOptions(
+      { settings, providers: [deepseek] } as unknown as ServerConfig,
+      null,
+      undefined,
+      null,
+    );
+    const catalog = buildModelOptionMakerCatalog(options, {
+      providers: [deepseek],
+      providerInstances: settings.providerInstances,
+    });
+    const renderSession = (overrides: {
+      providerExpansionOverrides?: ReadonlySet<string>;
+      searchQuery?: string;
+    }) => {
+      act(() => {
+        root.render(
+          <Probe
+            session={{
+              providers: [deepseek],
+              accountSession: { now: NOW, instanceId: null, balance: true },
+              makerGroups: catalog.groups,
+              providerGroups: groupByProvider(options),
+              displayedOption: null,
+              routeMemory: {},
+              favoriteKeys: new Set(),
+              isApplied: () => false,
+              isDisplayed: () => false,
+              manageHidden: false,
+              providerExpansionOverrides: overrides.providerExpansionOverrides ?? new Set(),
+              providerFilter: null,
+              searchQuery: overrides.searchQuery ?? "",
+              showLegacy: false,
+            }}
+          />,
+        );
+      });
+      return latestItems;
+    };
+
+    const collapsedItems = renderSession({});
+    expect(collapsedItems).toHaveLength(1);
+    expect(collapsedItems[0]).toMatchObject({
+      kind: "provider",
+      provider: { key: "maker:deepseek", collapsed: true, modelCount: 2, models: [] },
+    });
+
+    const expandedItems = renderSession({
+      providerExpansionOverrides: new Set(["maker:deepseek"]),
+    });
+    expect(expandedItems.filter((item) => item.kind === "model")).toHaveLength(2);
+    expect(expandedItems[0]).toMatchObject({
+      kind: "provider",
+      provider: { key: "maker:deepseek", collapsed: false, modelCount: 2 },
+    });
+
+    const searchedItems = renderSession({ searchQuery: "deepseek" });
+    expect(searchedItems.filter((item) => item.kind === "model")).toHaveLength(2);
+  });
 });

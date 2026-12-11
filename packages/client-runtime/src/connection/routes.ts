@@ -3,6 +3,7 @@ import {
   isPrivateNetworkHost,
   isSharedAddressSpaceHost,
   isTailnetHost,
+  normalizeHostname,
 } from "@t3tools/shared/hostClassification";
 import type { DesktopSshEnvironmentTarget } from "@t3tools/contracts";
 import * as Option from "effect/Option";
@@ -134,10 +135,7 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
       const hostname = routeHostname(route);
       if (hostname === null) return "public";
       if (isLocalLoopbackHost(hostname)) return "loopback";
-      const profile = Option.getOrNull(route.profile);
-      const tailscale =
-        profile?._tag === "BearerConnectionProfile" && profile.network === "tailscale";
-      if (tailscale || isTailnetHost(hostname)) return "tailnet";
+      if (isTailnetHost(hostname)) return "tailnet";
       if (isSharedAddressSpaceHost(hostname)) return "vpn";
       return isPrivateNetworkHost(hostname) ? "lan" : "public";
     }
@@ -226,8 +224,13 @@ export function connectionRouteLabel(route: ConnectionRoute): string {
       return "LAN";
     case "tailnet":
       return "Tailscale";
-    case "vpn":
-      return "VPN";
+    case "vpn": {
+      // A shared address the server found on its Tailscale interface. Only the label says so.
+      const profile = Option.getOrNull(route.profile);
+      return profile?._tag === "BearerConnectionProfile" && profile.network === "tailscale"
+        ? "Tailscale"
+        : "VPN";
+    }
     case "ssh": {
       const profile = Option.getOrNull(route.profile);
       return profile?._tag === "SshConnectionProfile"
@@ -270,10 +273,11 @@ export function hasRelayRoute(
  * relay. A learned route the server still reports keeps its place, so the
  * user's order holds; one it no longer reports is dropped, so a changed LAN
  * address replaces the old one. Routes the user saved are never removed or
- * moved, and an address already saved is not learned twice. Any direct route
- * the server reports is marked as Tailscale while the server finds it on its
- * Tailscale interface, so a route paired by its numeric Tailscale address keeps
- * that label.
+ * moved, and an address already saved is not learned twice. Only addresses a
+ * server advertises are learned (`isAdvertisedDirectHost`), and a route's kind
+ * comes from its address, never from the kind the config claims. A `.ts.net`
+ * name is learned only on a session the LAN cannot change (`secure`); other
+ * sessions leave learned `.ts.net` routes as they are.
  */
 export function mergeLearnedRoutes(input: {
   readonly entry: ConnectionCatalogEntry;
@@ -281,9 +285,16 @@ export function mergeLearnedRoutes(input: {
   readonly reported: ReadonlyArray<ReportedEndpoint>;
   /** Plain HTTP routes are unusable from an HTTPS page (mixed content). */
   readonly allowInsecure: boolean;
+  /** Whether the session is end-to-end encrypted. */
+  readonly encrypted?: boolean;
 }): ReadonlyArray<ConnectionRoute> | null {
   const { entry } = input;
   const active = input.activeRoute.target;
+  // A config another host on the LAN could not have changed: encrypted, or over HTTPS or
+  // loopback. Only such a config may name a `.ts.net` host, which Tailscale Funnel can make
+  // reachable from the internet with a valid certificate.
+  const activeUrl = routeHttpBaseUrl(input.activeRoute);
+  const secure = input.encrypted === true || (activeUrl !== null && addressKeepsItsHost(activeUrl));
   const saved = connectionRoutes(entry);
   // The primary and SSH routes have no credential a learned route could reuse.
   if (active._tag !== "RelayConnectionTarget" && active._tag !== "BearerConnectionTarget") {
@@ -315,10 +326,19 @@ export function mergeLearnedRoutes(input: {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     if (url.protocol === "http:" && !input.allowInsecure) continue;
-    // A loopback address names whichever device opens it, never the server.
-    if (isLocalLoopbackHost(url.hostname)) continue;
+    if (url.username !== "" || url.password !== "") continue;
+    // Loopback names whichever device opens it, and a public host is never advertised. The host
+    // as written is checked too: URL parsing reads `012.0.0.1` as 10.0.0.1.
+    const writtenHost = /^[a-z][a-z\d+.-]*:\/\/([^/?#:]*)/iu.exec(endpoint.httpBaseUrl)?.[1];
+    if (writtenHost === undefined || !isAdvertisedDirectHost(writtenHost)) continue;
+    if (!isAdvertisedDirectHost(url.hostname)) continue;
+    if (!secure && isTailscaleName(url.hostname)) continue;
+    // Off the tailnet, a hostile network can answer the name's DNS and speak plain HTTP.
+    if (isTailscaleName(url.hostname) && url.protocol !== "https:") continue;
     reported.set(url.origin, url);
-    if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
+    if (endpoint.kind === "tailnet" && isSharedAddressSpaceHost(url.hostname)) {
+      tailscaleOrigins.add(url.origin);
+    }
   }
   const normalized = (url: string) => url.replace(/\/+$/, "");
   const known = new Set(
@@ -336,9 +356,19 @@ export function mergeLearnedRoutes(input: {
           : withNetwork(route, tailscaleOrigins.has(normalized(url))),
       ];
     }
+    // A session that may not name a `.ts.net` host cannot withdraw one either.
+    const hostname = routeHostname(route);
+    if (!secure && hostname !== null && isTailscaleName(hostname)) return [route];
     if (url === null || !reported.has(normalized(url)) || known.has(normalized(url))) return [];
     known.add(normalized(url));
-    return [withNetwork(route, tailscaleOrigins.has(normalized(url)))];
+    // Only a trusted session's config gets here, so it now vouches for the address.
+    return [
+      withNetwork(
+        route,
+        tailscaleOrigins.has(normalized(url)),
+        secure ? "secure-session" : "trusted-session",
+      ),
+    ];
   });
   let next: ReadonlyArray<ConnectionRoute> = kept;
   for (const url of reported.values()) {
@@ -363,6 +393,7 @@ export function mergeLearnedRoutes(input: {
           httpBaseUrl,
           wsBaseUrl: `${url.protocol === "https:" ? "wss:" : "ws:"}//${url.host}/`,
           learned: true,
+          learnedOn: secure ? "secure-session" : "trusted-session",
           ...(authorization === undefined ? {} : { authorization }),
           ...(tailscaleOrigins.has(url.origin) ? { network: "tailscale" as const } : {}),
         }),
@@ -374,23 +405,74 @@ export function mergeLearnedRoutes(input: {
     routes
       .map(
         (route) =>
-          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ""} ${connectionRouteKind(route)}`,
+          `${connectionRouteId(route.target)} ${routeHttpBaseUrl(route) ?? ""} ${connectionRouteKind(route)} ${networkOf(route) ?? ""} ${learnedOnOf(route) ?? ""}`,
       )
       .join("\n");
   return signature(saved) === signature(next) ? null : next;
 }
 
-/** A direct address the server reports, as `ServerDirectEndpoint`. */
+/**
+ * Whether a reported address is one a server ever advertises (`DirectEndpoints.ts` on the
+ * server): a numeric private IPv4 address in canonical form other than loopback, link-local,
+ * 0.0.0.0/8 and 198.18.0.0/15, or a Tailscale MagicDNS name with valid labels. A plain-HTTP LAN
+ * session carries its config in the clear, so anything else in it, such as a public host, is not
+ * learned.
+ */
+function isAdvertisedDirectHost(hostname: string): boolean {
+  // One trailing dot is an absolute name; more are malformed.
+  if (hostname.endsWith("..")) return false;
+  const host = normalizeHostname(hostname);
+  if (isTailscaleName(host)) {
+    return /^(?:[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?\.)+ts\.net$/u.test(host);
+  }
+  // Four decimal octets without leading zeros, which some parsers read as octal.
+  return (
+    /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/u.test(host) &&
+    !host.startsWith("0.") &&
+    !host.startsWith("127.") &&
+    !host.startsWith("169.254.") &&
+    !/^198\.1[89]\./u.test(host) &&
+    isPrivateNetworkHost(host)
+  );
+}
+
+/**
+ * A Tailscale MagicDNS name. For route learning and session trust it is not a private-network
+ * host: Tailscale Funnel can serve it to the internet. (`isPrivateNetworkHost` still counts it as
+ * private for its other callers.)
+ */
+function isTailscaleName(hostname: string): boolean {
+  return normalizeHostname(hostname).endsWith(".ts.net");
+}
+
+/**
+ * A direct address the server reports, as `ServerDirectEndpoint`. Its `kind` only labels a
+ * 100.64.0.0/10 address "Tailscale".
+ */
 export interface ReportedEndpoint {
   readonly httpBaseUrl: string;
   readonly kind?: string;
 }
 
-/** The direct route with its Tailscale mark set or cleared; the same route when unchanged. */
-function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRoute {
+/**
+ * The direct route with its Tailscale mark set or cleared, and a learned route marked with the
+ * session `reportedOn` reported it on, never weakening a "secure-session" mark; the same route
+ * when unchanged.
+ */
+function withNetwork(
+  route: ConnectionRoute,
+  tailscale: boolean,
+  reportedOn?: "trusted-session" | "secure-session",
+): ConnectionRoute {
   const profile = Option.getOrNull(route.profile);
   if (profile?._tag !== "BearerConnectionProfile") return route;
-  if ((profile.network === "tailscale") === tailscale) return route;
+  const learnedOn =
+    reportedOn === undefined || profile.learned !== true || profile.learnedOn === "secure-session"
+      ? profile.learnedOn
+      : reportedOn;
+  if ((profile.network === "tailscale") === tailscale && learnedOn === profile.learnedOn) {
+    return route;
+  }
   return {
     target: route.target,
     profile: Option.some(
@@ -401,11 +483,52 @@ function withNetwork(route: ConnectionRoute, tailscale: boolean): ConnectionRout
         httpBaseUrl: profile.httpBaseUrl,
         wsBaseUrl: profile.wsBaseUrl,
         ...(profile.learned === undefined ? {} : { learned: profile.learned }),
+        ...(learnedOn === undefined ? {} : { learnedOn }),
         ...(profile.authorization === undefined ? {} : { authorization: profile.authorization }),
         ...(tailscale ? { network: "tailscale" as const } : {}),
       }),
     ),
   };
+}
+
+/**
+ * Whether a config that arrived on this session is the server's own word: the session is
+ * encrypted, or it runs over a direct route the user paired or typed, or one learned on such
+ * a session. T3 Connect without encryption is the relay's to change, and so is a learned route
+ * with no recorded origin (an older build learned routes from any config). A learned route, or
+ * one that uses the T3 Connect credential, on a public host is trusted only when encrypted: an
+ * older build could learn such an address from a config a LAN host changed. A `.ts.net` name
+ * counts as public here, except a learned one recorded as learned on a secure session. Only a
+ * trusted session teaches routes or introductions.
+ */
+export function sessionTrusted(
+  prepared: { readonly e2e?: boolean; readonly target: ConnectionTarget },
+  route: ConnectionRoute | undefined,
+): boolean {
+  if (prepared.e2e === true) return true;
+  if (prepared.target._tag === "RelayConnectionTarget") return false;
+  if (route === undefined) {
+    return !(
+      prepared.target._tag === "BearerConnectionTarget" &&
+      prepared.target.connectionId.startsWith("learned:")
+    );
+  }
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag !== "BearerConnectionProfile") return true;
+  if (profile.learned === true && profile.learnedOn === undefined) return false;
+  if (profile.learned === true || profile.authorization === "t3-connect") {
+    const hostname = routeHostname(route);
+    if (hostname === null) return false;
+    if (isTailscaleName(hostname)) {
+      return (
+        profile.learned === true &&
+        profile.learnedOn === "secure-session" &&
+        routeKeepsItsHost(route)
+      );
+    }
+    return isPrivateNetworkHost(hostname);
+  }
+  return true;
 }
 
 /**
@@ -430,6 +553,16 @@ export function credentialConnectionId(connectionId: string): string {
   return connectionId.startsWith("learned:") && at !== -1
     ? connectionId.slice(at + 1)
     : connectionId;
+}
+
+function networkOf(route: ConnectionRoute) {
+  const profile = Option.getOrNull(route.profile);
+  return profile?._tag === "BearerConnectionProfile" ? profile.network : undefined;
+}
+
+function learnedOnOf(route: ConnectionRoute) {
+  const profile = Option.getOrNull(route.profile);
+  return profile?._tag === "BearerConnectionProfile" ? profile.learnedOn : undefined;
 }
 
 export function isLearned(route: ConnectionRoute): boolean {

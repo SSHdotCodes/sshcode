@@ -16,8 +16,11 @@ import {
   currentOverviewThread,
   makeOverviewThreadId,
   overviewEntries,
-  overviewIsWorking,
+  overviewBriefingPrompt,
+  overviewConversation,
   overviewAskModel,
+  overviewModelCandidates,
+  overviewRetryMessageId,
   overviewFailure,
   overviewMessageText,
   OVERVIEW_MODEL_SELECTION,
@@ -92,10 +95,96 @@ describe("Overview", () => {
     ]);
   });
 
-  it("is working while any run is active", () => {
-    const run = (status: OrchestrationV2Run["status"]) => ({ status }) as OrchestrationV2Run;
-    expect(overviewIsWorking({ runs: [run("completed"), run("running")] })).toBe(true);
-    expect(overviewIsWorking({ runs: [run("completed"), run("failed")] })).toBe(false);
+  it("keeps briefing prompts and replies out of the normal conversation", () => {
+    const prompt = overviewBriefingPrompt("6:40 PM");
+    const conversation = overviewConversation({
+      messages: [
+        message("q1", "user", "What's going on?", "run-1"),
+        message("a1", "assistant", "One chat is working.", "run-1"),
+        message("brief", "user", prompt, "run-2"),
+        message("aside", "assistant", "I'll look.", "run-2"),
+        message("answer", "assistant", "Build finished.", "run-2"),
+        message("q2", "user", "Any errors?", "run-3"),
+      ],
+    });
+    expect(conversation.entries.map(({ id }) => id)).toEqual(["q1", "a1", "q2"]);
+    expect(conversation.latestBriefingPromptId).toBe("brief");
+    expect(conversation.briefing).toMatchObject({ id: "answer", text: "Build finished." });
+  });
+
+  it("keeps a failed briefing in its slot and ignores old continuations", () => {
+    const messages = [
+      message("question", "user", "What's working?", "run-1"),
+      message("answer", "assistant", "One chat.", "run-1"),
+      message("brief", "user", overviewBriefingPrompt("6:40 PM"), "run-2"),
+      message("partial", "assistant", "Let me check.", "run-2"),
+      {
+        ...message("wake", "user", "Background task completed.", "run-3"),
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+      },
+      {
+        ...message("notice", "user", "Scheduled work finished.", "run-4"),
+        createdBy: "system" as const,
+        creationSource: "server" as const,
+      },
+    ];
+    const run = (
+      ordinal: number,
+      userMessageId: string,
+      status: OrchestrationV2Run["status"],
+      queueHeld = false,
+    ) =>
+      ({
+        id: RunId.make(`run-${ordinal}`),
+        userMessageId: MessageId.make(userMessageId),
+        status,
+        queueHeld,
+      }) as OrchestrationV2Run;
+    const runs = [
+      run(1, "question", "completed"),
+      run(2, "brief", "failed"),
+      run(3, "wake", "queued", true),
+      run(4, "notice", "queued"),
+    ];
+    expect(overviewConversation({ messages, runs })).toMatchObject({
+      entries: [{ id: "question" }, { id: "answer" }],
+      working: false,
+      briefingWorking: false,
+      briefingFailed: true,
+      questionFailed: false,
+    });
+    const question = message("next", "user", "Can you check again?", "run-5");
+    expect(
+      overviewConversation({
+        messages: [...messages, question],
+        runs: [...runs, run(5, "next", "running")],
+      }),
+    ).toMatchObject({ working: true, briefingWorking: false, questionFailed: false });
+    expect(
+      overviewConversation({
+        messages: [...messages, question],
+        runs: [...runs, run(5, "next", "failed")],
+      }),
+    ).toMatchObject({ working: false, briefingWorking: false, questionFailed: true });
+  });
+
+  it("shows one question when Neon answers after a failed Claude attempt", () => {
+    const question = message("question", "user", "What's working?", "claude");
+    const retry = {
+      ...question,
+      id: overviewRetryMessageId(question.id),
+      runId: RunId.make("neon"),
+    };
+    const conversation = overviewConversation({
+      messages: [
+        question,
+        message("partial", "assistant", "Let me check.", "claude"),
+        retry,
+        message("answer", "assistant", "One chat.", "neon"),
+      ],
+    });
+    expect(conversation.entries.map(({ id }) => id)).toEqual(["question", "answer"]);
   });
 });
 
@@ -130,6 +219,7 @@ describe("overviewAskModel", () => {
     ({
       instanceId,
       driver: "claudeAgent",
+      models: [],
       enabled: true,
       installed: true,
       status: "ready",
@@ -137,7 +227,7 @@ describe("overviewAskModel", () => {
       ...overrides,
     }) as unknown as ServerProvider;
 
-  it("runs on Claude, then another signed-in Claude account, never another provider", () => {
+  it("uses Haiku for questions and summaries, with Neon as a fallback", () => {
     expect(overviewAskModel(null, NOW)).toBeNull();
     expect(overviewAskModel([claude("claudeAgent")], NOW)).toEqual({
       selection: OVERVIEW_MODEL_SELECTION,
@@ -147,12 +237,57 @@ describe("overviewAskModel", () => {
       selection: { ...OVERVIEW_MODEL_SELECTION, instanceId: "claude_work" },
     });
     const codex = claude("codex", { driver: "codex" });
-    expect(overviewAskModel([signedOut, codex], NOW)).toEqual({
-      unavailable: "Asking needs Claude signed in on this machine.",
+    const neon = claude("antigravity", { driver: "antigravity" });
+    expect(overviewModelCandidates([claude("claudeAgent"), neon], NOW, "briefing")).toEqual([
+      {
+        instanceId: "claudeAgent",
+        model: "claude-haiku-5-5",
+        options: [{ id: "effort", value: "medium" }],
+      },
+      {
+        instanceId: "antigravity",
+        model: "gemini-4-neon",
+        options: [{ id: "effort", value: "medium" }],
+      },
+    ]);
+    expect(overviewAskModel([signedOut, neon], NOW)).toMatchObject({
+      selection: { instanceId: "antigravity", model: "gemini-4-neon" },
     });
+    expect(overviewAskModel([signedOut, codex], NOW)).toEqual({
+      selection: { instanceId: "codex", model: "gpt-6-luna" },
+    });
+    expect(overviewModelCandidates([codex], NOW, "briefing")).toEqual([]);
     expect(overviewAskModel([claude("claudeAgent", { enabled: false })], NOW)).toMatchObject({
       unavailable: expect.any(String),
     });
+  });
+
+  it("balances Overview only when the environment opts in", () => {
+    const account = (id: string, usedPercent: number) =>
+      claude(id, {
+        models: [{ slug: OVERVIEW_MODEL_SELECTION.model, name: "Haiku", capabilities: null }],
+        continuation: { groupKey: "claude:home:/synthetic/.claude" },
+        usageLimits: {
+          checkedAt: "2026-11-28T12:00:00Z",
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent,
+              resetsAt: "2026-12-02T12:00:00Z",
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      });
+    const providers = [account("claudeAgent", 97), account("claudeAgent_work", 10)];
+    for (const purpose of ["question", "briefing"] as const) {
+      expect(overviewModelCandidates(providers, NOW, purpose)[0]?.instanceId).toBe("claudeAgent");
+      expect(overviewModelCandidates(providers, NOW, purpose, true)[0]?.instanceId).toBe(
+        "claudeAgent_work",
+      );
+    }
   });
 
   it("skips an account out of quota and says when asking comes back", () => {

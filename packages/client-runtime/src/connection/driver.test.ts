@@ -813,6 +813,74 @@ describe("connectOverRoutes", () => {
       }).pipe(Effect.scoped),
   );
 
+  const identityRefusal = () =>
+    new ConnectionBlockedError({
+      reason: "configuration",
+      identityChanged: true,
+      detail: "Desk answered with a different identity.",
+    });
+  const unreachable = () =>
+    new ConnectionTransientError({ reason: "endpoint-unavailable", detail: "LAN unreachable" });
+
+  it.effect.each([
+    { arrival: "transient first", lanCheck: "answered" as RouteCheck },
+    { arrival: "identity first", lanCheck: "silent" as RouteCheck },
+  ])("reports an identity refusal over a transient failure, $arrival", ({ lanCheck }) =>
+    Effect.gen(function* () {
+      const attempted: string[] = [];
+      const refusal = identityRefusal();
+      const result = yield* connectOverRoutes(
+        entry,
+        (route) => Effect.succeed<RouteCheck>(routeId(route) === "lan" ? lanCheck : "answered"),
+        (route) => {
+          attempted.push(routeId(route));
+          return routeId(route) === "lan" ? Effect.fail(unreachable()) : Effect.fail(refusal);
+        },
+      ).pipe(Effect.result);
+      expect(attempted).toEqual(lanCheck === "silent" ? ["tailnet", "lan"] : ["lan", "tailnet"]);
+      expect(result._tag === "Failure" && result.failure).toBe(refusal);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    {
+      arrival: "transient first",
+      lanFailsAfter: 150,
+      tailnetFailsAfter: 200,
+      order: ["lan", "tailnet"],
+    },
+    {
+      arrival: "identity first",
+      lanFailsAfter: 400,
+      tailnetFailsAfter: 50,
+      order: ["tailnet", "lan"],
+    },
+  ])(
+    "reports an identity refusal over a transient failure with hedging, $arrival",
+    ({ lanFailsAfter, tailnetFailsAfter, order }) =>
+      Effect.gen(function* () {
+        const failed: string[] = [];
+        const refusal = identityRefusal();
+        const fiber = yield* connectOverRoutes(
+          entry,
+          () => Effect.succeed<RouteCheck>("answered"),
+          (route) =>
+            routeId(route) === "lan"
+              ? Effect.sleep(lanFailsAfter).pipe(Effect.andThen(Effect.fail(unreachable())))
+              : Effect.sleep(tailnetFailsAfter).pipe(Effect.andThen(Effect.fail(refusal))),
+          (route) =>
+            Effect.sync(() => {
+              failed.push(routeId(route));
+            }),
+          100,
+        ).pipe(Effect.result, Effect.forkChild);
+        for (let step = 0; step < 20; step++) yield* TestClock.adjust(50);
+        const result = yield* Fiber.join(fiber);
+        expect(failed).toEqual(order);
+        expect(result._tag === "Failure" && result.failure).toBe(refusal);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("short-circuits unsupported instead of trying another address of the same server", () =>
     Effect.gen(function* () {
       const attempted: string[] = [];

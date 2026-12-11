@@ -18,6 +18,8 @@ import {
 } from "@t3tools/shared/modelPicks";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PixelRatio, ScrollView, useWindowDimensions, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { usableHorizontalWidth } from "../../lib/reserved-regions";
 import Animated, {
   FadeIn,
   FadeInDown,
@@ -86,9 +88,17 @@ function mosaicGlowLayers(width: number, color: string, gap: number): DitherLaye
   return canvas.layers();
 }
 
+/** Minimum interval between count-up state commits (~30 fps keeps text smooth without 120 Hz storms). */
+const COUNT_FRAME_MS = 32;
+
 /** Eases a figure to its target from zero; jumps there when the system asks for less motion. */
-export function useCountUp(target: number, animate: boolean): number {
+export function useCountUp(
+  target: number,
+  animate: boolean,
+  options?: { readonly step?: number },
+): number {
   const still = useReducedMotion() || !animate;
+  const step = options?.step;
   const [value, setValue] = useState(still ? target : 0);
   const valueRef = useRef(value);
   useEffect(() => {
@@ -101,13 +111,24 @@ export function useCountUp(target: number, animate: boolean): number {
       return;
     }
     const start = Date.now();
-    let frame = requestAnimationFrame(function step() {
-      const progress = Math.min(1, (Date.now() - start) / COUNT_MS);
-      setValue(from + (target - from) * (1 - (1 - progress) ** 4));
-      if (progress < 1) frame = requestAnimationFrame(step);
+    let lastCommitAt = start;
+    let lastCommitted = from;
+    let frame = requestAnimationFrame(function stepFrame() {
+      const now = Date.now();
+      const progress = Math.min(1, (now - start) / COUNT_MS);
+      if (progress >= 1 || now - lastCommitAt >= COUNT_FRAME_MS) {
+        const raw = progress >= 1 ? target : from + (target - from) * (1 - (1 - progress) ** 4);
+        const next = step !== undefined && progress < 1 ? Math.round(raw / step) * step : raw;
+        if (next !== lastCommitted) {
+          lastCommitted = next;
+          lastCommitAt = now;
+          setValue(next);
+        }
+      }
+      if (progress < 1) frame = requestAnimationFrame(stepFrame);
     });
     return () => cancelAnimationFrame(frame);
-  }, [still, target]);
+  }, [step, still, target]);
   return value;
 }
 
@@ -315,8 +336,9 @@ export function UsageBestModels(props: {
   const [now] = useState(() => Date.now());
   const { picks, table } = useModelPicks(props.selectedEnvironmentIds, now);
   const { width: screenWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   // Wide enough to read, narrow enough that the next card peeks in.
-  const cardWidth = Math.min(300, Math.round(screenWidth * 0.74));
+  const cardWidth = Math.min(300, Math.round(usableHorizontalWidth(screenWidth, insets) * 0.74));
 
   if (picks === null || picks.candidates.length === 0) return null;
 

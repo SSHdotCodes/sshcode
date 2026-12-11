@@ -1,3 +1,4 @@
+import { overviewThreadWaitFields } from "../overview/overviewThreadWait.ts";
 import { threadLinkShell, withLinkStateOf } from "./ThreadLinks.ts";
 import { makeMessageDispatchHistory, javascriptTrimWhitespace } from "./MessageDispatchHistory.ts";
 import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
@@ -107,7 +108,6 @@ import {
 } from "@t3tools/shared/orchestrationV2Timeline";
 import {
   derivePendingBackgroundWork,
-  deriveBlockedOnThreadWait,
   longRunningWorkForShell,
   type PendingBackgroundChildRun,
   type PendingBackgroundWorkSubagent,
@@ -612,6 +612,48 @@ export interface UsageProjectionBinding {
   readonly parentThreadId: ThreadId | null;
 }
 
+export interface InheritedBackgroundTurnItemRoute {
+  readonly id: TurnItemId;
+  readonly runId: RunId;
+}
+
+interface InheritedBackgroundRouteInput {
+  readonly threadId: ThreadId;
+  readonly currentProviderThreadId: ProviderThreadId;
+  readonly currentRunOrdinal: number;
+}
+
+/** Match the durable provider thread and only live items from failed or interrupted runs. */
+export function selectInheritedBackgroundTurnItems(
+  input: InheritedBackgroundRouteInput & {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+  },
+): ReadonlyArray<InheritedBackgroundTurnItemRoute> {
+  const eligibleRuns = new Set(
+    input.runs
+      .filter(
+        (run) =>
+          run.threadId === input.threadId &&
+          run.ordinal < input.currentRunOrdinal &&
+          (run.status === "interrupted" || run.status === "failed" || run.status === "cancelled"),
+      )
+      .map((run) => run.id),
+  );
+  return input.turnItems.flatMap((item) =>
+    item.threadId === input.threadId &&
+    item.providerThreadId === input.currentProviderThreadId &&
+    item.runId !== null &&
+    eligibleRuns.has(item.runId) &&
+    (item.type === "command_execution" ||
+      item.type === "dynamic_tool" ||
+      item.type === "subagent") &&
+    isOrchestrationV2WorkActive(item.status)
+      ? [{ id: item.id, runId: item.runId }]
+      : [],
+  );
+}
+
 export interface ProjectionStoreV2Shape {
   readonly getUsageSubagentRuns: (threadIds: readonly ThreadId[]) => Effect.Effect<
     {
@@ -864,6 +906,9 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadProjection, ProjectionStoreV2Error>;
+  readonly getInheritedBackgroundTurnItems: (
+    input: InheritedBackgroundRouteInput,
+  ) => Effect.Effect<ReadonlyArray<InheritedBackgroundTurnItemRoute>, ProjectionStoreV2Error>;
   readonly getRuntimeRecoveryProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionRuntimeRecoveryState, ProjectionStoreV2Error>;
@@ -1295,6 +1340,7 @@ export function applyToProjection(
       return { ...base, thread: withLinkStateOf(event.payload, undefined) };
     // Visited tracking is read state, not activity: skip the updatedAt bump so
     // viewing a thread does not surface it as recently active.
+    case "thread.tool-overrides-updated":
     case "thread.visited":
     case "thread.marked-unread":
       return {
@@ -2234,6 +2280,36 @@ function shellCurrentStep(
     : { itemType: latest.type, detail: shellStepDetail(latest), startedAt: latest.startedAt };
 }
 
+function antigravityCommandWaitFields(input: {
+  readonly runId: RunId | null;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+}): Pick<OrchestrationV2ThreadShell, "antigravityCommandQuietSince"> {
+  if (input.runId === null || input.providerThreadId === null) return {};
+  let oldestProgressMs = Infinity;
+  for (const item of input.turnItems) {
+    if (
+      item.type === "command_execution" &&
+      item.status === "running" &&
+      item.runId === input.runId &&
+      item.providerThreadId === input.providerThreadId &&
+      item.parentItemId === null &&
+      item.nativeItemRef?.driver === "antigravity" &&
+      item.wakesAgent === true
+    ) {
+      oldestProgressMs = Math.min(oldestProgressMs, DateTime.toEpochMillis(item.updatedAt));
+    }
+  }
+  if (!Number.isFinite(oldestProgressMs)) return {};
+  // Streaming output needs at most one shell update per minute. Round up so the
+  // warning never starts early.
+  return {
+    antigravityCommandQuietSince: DateTime.formatIso(
+      DateTime.makeUnsafe(Math.ceil(oldestProgressMs / 60_000) * 60_000),
+    ),
+  };
+}
+
 /** What a finished run's final reply asks of the user. */
 function shellReplyAttention(
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
@@ -2428,6 +2504,8 @@ export function threadShellFromProjection(
     id: projection.thread.id,
     projectId: projection.thread.projectId,
     title: projection.thread.title,
+    appearance: projection.thread.appearance,
+    detectedPicture: projection.thread.detectedPicture,
     providerInstanceId: projection.thread.providerInstanceId,
     modelSelection: projection.thread.modelSelection,
     runtimeMode: projection.thread.runtimeMode,
@@ -2528,12 +2606,12 @@ export function threadShellFromProjection(
     hasActionableProposedPlan: projection.plans.some(
       (plan) => plan.kind === "proposed_plan" && plan.status === "active",
     ),
-    ...(deriveBlockedOnThreadWait({
-      activeRun,
+    ...overviewThreadWaitFields({ activeRun, turnItems: backgroundInput.turnItems }),
+    ...antigravityCommandWaitFields({
+      runId: activeRun?.status === "running" ? activeRun.id : null,
+      providerThreadId: projection.thread.activeProviderThreadId,
       turnItems: backgroundInput.turnItems,
-    })
-      ? { blockedOnThreadWait: true as const }
-      : {}),
+    }),
     pendingBackgroundTasks: [
       ...withFinishedSiblings(pendingBackgroundTasks, projection.subagents),
       ...(activeRun == null ? appMonitorTasks(projection.thread.id) : []),
@@ -2562,6 +2640,9 @@ export function threadShellFromProjection(
 
     autoSettleDisabledAt: projection.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: projection.thread.pinOrderKey ?? null,
+    ...(projection.thread.toolOverrides === undefined
+      ? {}
+      : { toolOverrides: projection.thread.toolOverrides }),
     lastVisitedAt: projection.thread.lastVisitedAt,
     titleRegeneration: projection.thread.titleRegeneration ?? null,
     limitRecovery: projection.thread.limitRecovery ?? null,
@@ -2628,13 +2709,16 @@ function isActivityRunForShell(
   return isInterruptibleRunForShell(run) || run.status === "waiting";
 }
 
-/** Per-run step and reply attention for session boxes, read alongside shell rows. */
+type ShellBoxReply = {
+  readonly attention: OrchestrationV2ThreadShell["replyAttention"];
+  readonly preview: string | null;
+};
+
+/** Per-run step and reply details for session boxes, read alongside shell rows. */
 type ShellBoxData = {
   readonly createdChatPreviewByThreadId: ReadonlyMap<ThreadId, string>;
   readonly stepByRunId: ReadonlyMap<RunId, OrchestrationV2ThreadShellStep>;
-  readonly attentionByRunId: ReadonlyMap<RunId, OrchestrationV2ThreadShell["replyAttention"]>;
-  /** How each finished run's final reply opens, as one plain line. */
-  readonly replyPreviewByRunId: ReadonlyMap<RunId, string>;
+  readonly repliesByRunId: ReadonlyMap<RunId, ShellBoxReply>;
   /** The user's latest typed request per thread, cut to its opening. */
   readonly requestByThreadId: ReadonlyMap<ThreadId, ShellRequest>;
 };
@@ -2657,8 +2741,10 @@ type ShellThreadState = {
   readonly latestUserAuthoredMessageAt: DateTime.Utc | null;
   readonly hasActionableProposedPlan: boolean;
   readonly blockedOnThreadWait?: boolean;
+  readonly overviewWaitTargets?: OrchestrationV2ThreadShell["overviewWaitTargets"];
   readonly pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"];
   readonly backgroundWaitStartedAt?: string;
+  readonly antigravityCommandQuietSince?: OrchestrationV2ThreadShell["antigravityCommandQuietSince"];
   readonly longRunningWork: OrchestrationV2ThreadShell["longRunningWork"];
   readonly providerInstanceHistory: OrchestrationV2ThreadShell["providerInstanceHistory"];
   readonly goal: OrchestrationV2ThreadShell["goal"];
@@ -2784,6 +2870,8 @@ function shellFromState(input: {
     id: input.state.thread.id,
     projectId: input.state.thread.projectId,
     title: input.state.thread.title,
+    appearance: input.state.thread.appearance,
+    detectedPicture: input.state.thread.detectedPicture,
     providerInstanceId: input.state.thread.providerInstanceId,
     modelSelection: input.state.thread.modelSelection,
     runtimeMode: input.state.thread.runtimeMode,
@@ -2849,13 +2937,13 @@ function shellFromState(input: {
     replyAttention:
       input.state.latestRunStatus !== "completed" || latestRunId === null
         ? null
-        : (input.boxes?.attentionByRunId.get(latestRunId) ?? null),
+        : (input.boxes?.repliesByRunId.get(latestRunId)?.attention ?? null),
     replyPreview:
       activeRunId !== null
-        ? (input.boxes?.replyPreviewByRunId.get(activeRunId) ?? null)
+        ? (input.boxes?.repliesByRunId.get(activeRunId)?.preview ?? null)
         : input.state.latestRunStatus !== "completed" || latestRunId === null
           ? null
-          : (input.boxes?.replyPreviewByRunId.get(latestRunId) ?? null),
+          : (input.boxes?.repliesByRunId.get(latestRunId)?.preview ?? null),
     ...shellBoxNaming(
       input.state.thread.id,
       input.state.thread.title,
@@ -2872,6 +2960,9 @@ function shellFromState(input: {
     latestUserAuthoredMessageAt: input.state.latestUserAuthoredMessageAt,
     hasActionableProposedPlan: input.state.hasActionableProposedPlan,
     ...(input.state.blockedOnThreadWait === true ? { blockedOnThreadWait: true as const } : {}),
+    ...(input.state.overviewWaitTargets === undefined
+      ? {}
+      : { overviewWaitTargets: input.state.overviewWaitTargets }),
     pendingBackgroundTasks: [
       ...(input.state.pendingBackgroundTasks ?? []),
       ...(input.state.activeRunId === null ? appMonitorTasks(input.state.thread.id) : []),
@@ -2879,6 +2970,9 @@ function shellFromState(input: {
     ...(input.state.backgroundWaitStartedAt
       ? { backgroundWaitStartedAt: input.state.backgroundWaitStartedAt }
       : {}),
+    ...(input.state.antigravityCommandQuietSince === undefined
+      ? {}
+      : { antigravityCommandQuietSince: input.state.antigravityCommandQuietSince }),
     longRunningWork: withAppMonitors(input.state.longRunningWork, input.state.thread.id),
     nextScheduledRunAt: input.stores.shellSchedules?.nextRunAt(input.state.thread.id) ?? null,
     providerInstanceHistory: input.state.providerInstanceHistory,
@@ -2897,6 +2991,9 @@ function shellFromState(input: {
 
     autoSettleDisabledAt: input.state.thread.autoSettleDisabledAt ?? null,
     pinOrderKey: input.state.thread.pinOrderKey ?? null,
+    ...(input.state.thread.toolOverrides === undefined
+      ? {}
+      : { toolOverrides: input.state.thread.toolOverrides }),
     lastVisitedAt: input.state.thread.lastVisitedAt,
     titleRegeneration: input.state.thread.titleRegeneration ?? null,
     limitRecovery: input.state.thread.limitRecovery ?? null,
@@ -3112,6 +3209,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           case "thread.unpinned":
           case "thread.pin-reordered":
           case "thread.active-reordered":
+          case "thread.tool-overrides-updated":
           case "thread.visited":
           case "thread.marked-unread":
           case "thread.metadata-updated":
@@ -4005,6 +4103,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           event.type !== "thread.pinned" &&
           event.type !== "thread.unpinned" &&
           event.type !== "thread.pin-reordered" &&
+          event.type !== "thread.tool-overrides-updated" &&
           event.type !== "thread.visited" &&
           event.type !== "thread.marked-unread" &&
           event.type !== "thread.metadata-updated" &&
@@ -6432,6 +6531,42 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? cause
             : new ProjectionStoreReadError({ threadId, cause }),
         ),
+      );
+
+    const getInheritedBackgroundTurnItems: ProjectionStoreV2Shape["getInheritedBackgroundTurnItems"] =
+      Effect.fn("ProjectionStore.getInheritedBackgroundTurnItems")(
+        function* (input) {
+          const sqlRead = Effect.gen(function* () {
+            yield* requireThread(input.threadId);
+            const rows = yield* sql<{ readonly turn_item_id: string; readonly run_id: string }>`
+              SELECT item.turn_item_id, item.run_id
+              FROM orchestration_v2_projection_turn_items item
+                INDEXED BY orchestration_v2_projection_turn_items_recovery_idx
+              CROSS JOIN orchestration_v2_projection_runs run
+                ON run.thread_id = item.thread_id AND run.run_id = item.run_id
+              WHERE item.thread_id = ${input.threadId}
+                AND item.provider_thread_id = ${input.currentProviderThreadId}
+                AND item.type IN ('command_execution', 'dynamic_tool', 'subagent')
+                AND item.status IN ('pending', 'running', 'waiting')
+                AND run.ordinal < ${input.currentRunOrdinal}
+                AND run.status IN ('interrupted', 'failed', 'cancelled')
+              ORDER BY item.ordinal ASC, item.turn_item_id ASC
+            `;
+            return rows.map(({ turn_item_id, run_id }) => ({
+              id: TurnItemId.make(turn_item_id),
+              runId: RunId.make(run_id),
+            }));
+          });
+          return yield* sql.withTransaction(sqlRead).pipe(NodeSqliteClient.readOnly);
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.mapError((cause) =>
+              isProjectionStoreThreadNotFoundError(cause)
+                ? cause
+                : new ProjectionStoreReadError({ threadId: input.threadId, cause }),
+            ),
+          ),
       );
 
     const getThread: ProjectionStoreV2Shape["getThread"] = (threadId) =>
@@ -9381,17 +9516,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           )
       `;
 
-    // Final replies of finished runs, by run id. A full shell asked for ~2,500 of them on every
-    // client connect, 2-7 s each time on a cold 22 GB database. Bounded: ~1 KB per entry.
+    // Keep the display result for completed runs so a Home refresh skips both the
+    // indexed reply lookup and rerunning the attention classifier for each row.
     const COMPLETED_REPLY_CACHE_MAX = 4_000;
-    const completedReplyCache = new Map<
-      RunId,
-      { readonly reply_tail: string | null; readonly reply_head: string | null }
-    >();
-    const rememberCompletedReply = (
-      runId: RunId,
-      reply: { readonly reply_tail: string | null; readonly reply_head: string | null },
-    ) => {
+    const completedReplyCache = new Map<RunId, ShellBoxReply>();
+    const rememberCompletedReply = (runId: RunId, reply: ShellBoxReply) => {
       completedReplyCache.set(runId, reply);
       if (completedReplyCache.size > COMPLETED_REPLY_CACHE_MAX) {
         const oldest = completedReplyCache.keys().next();
@@ -9429,15 +9558,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ? [state.latestRunId]
           : [],
       );
-      const cachedReplyRows = completedRunIds.flatMap((runId) => {
+      const repliesByRunId = new Map<RunId, ShellBoxReply>();
+      const replyRunIds = [...stepRunIds];
+      for (const runId of completedRunIds) {
         const cached = completedReplyCache.get(runId);
-        return cached === undefined ? [] : [{ run_id: runId as string, ...cached }];
-      });
-      // A finished run's final reply, and what a working run's agent last said.
-      const replyRunIds = [
-        ...completedRunIds.filter((runId) => !completedReplyCache.has(runId)),
-        ...stepRunIds,
-      ];
+        if (cached === undefined) replyRunIds.push(runId);
+        else repliesByRunId.set(runId, cached);
+      }
       const requestKeyByThreadId = new Map<ThreadId, string>();
       const cachedRequestByThreadId = new Map<ThreadId, ShellRequest>();
       const uncachedRequestThreadIds: ThreadId[] = [];
@@ -9486,11 +9613,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly started_at: string | null;
           readonly detail: string | null;
         }>;
-        readonly replyRows: ReadonlyArray<{
-          readonly run_id: string;
-          readonly reply_tail: string | null;
-          readonly reply_head: string | null;
-        }>;
         readonly requestRows: ReadonlyArray<{
           readonly thread_id: string;
           readonly message_id: string;
@@ -9524,25 +9646,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             startedAt: row.started_at === null ? null : DateTime.makeUnsafe(row.started_at),
           });
         }
-        const attentionByRunId = new Map<RunId, OrchestrationV2ThreadShell["replyAttention"]>();
-        // Only a finished reply asks something of the user; a working run's words are not read.
-        for (const row of input.replyRows) {
-          if (workingRunIds.has(row.run_id)) continue;
-          attentionByRunId.set(
-            RunId.make(row.run_id),
-            row.reply_tail === null ? null : sessionBoxAttention(row.reply_tail),
-          );
-        }
-        const replyPreviewByRunId = new Map<RunId, string>();
-        for (const row of input.replyRows) {
-          const preview = row.reply_head === null ? null : messagePreviewLine(row.reply_head);
-          if (preview !== null) replyPreviewByRunId.set(RunId.make(row.run_id), preview);
-        }
         return {
           createdChatPreviewByThreadId,
           stepByRunId,
-          attentionByRunId,
-          replyPreviewByRunId,
+          repliesByRunId,
           requestByThreadId,
         } satisfies ShellBoxData;
       };
@@ -9557,7 +9664,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return Effect.succeed<ShellBoxData | undefined>(
           buildBoxData({
             stepRows: [],
-            replyRows: cachedReplyRows,
             requestRows: [],
             previews: [],
           }),
@@ -9579,6 +9685,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 readonly started_at: string | null;
                 readonly detail: string | null;
               }>`
+                WITH latest_step_ordinals AS MATERIALIZED (
+                  SELECT
+                    r.run_id,
+                    (
+                      SELECT latest.ordinal
+                      FROM orchestration_v2_projection_turn_items latest
+                        INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
+                      WHERE latest.run_id = r.run_id
+                        AND latest.type IN ${sql.in([...SHELL_STEP_ITEM_TYPES])}
+                        AND ${visibleStep}
+                      ORDER BY latest.ordinal DESC, latest.rowid DESC
+                      LIMIT 1
+                    ) AS max_ordinal
+                  FROM orchestration_v2_projection_runs r
+                  WHERE r.run_id IN ${sql.in(stepRunIds)}
+                ),
+                latest_steps AS MATERIALIZED (
+                  SELECT (
+                    SELECT latest.rowid
+                    FROM orchestration_v2_projection_turn_items latest
+                      INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
+                    WHERE latest.run_id = lo.run_id
+                      AND latest.ordinal = lo.max_ordinal
+                      AND latest.type IN ${sql.in([...SHELL_STEP_ITEM_TYPES])}
+                      AND ${visibleStep}
+                    ORDER BY latest.rowid ASC
+                    LIMIT 1
+                  ) AS item_rowid
+                  FROM latest_step_ordinals lo
+                  WHERE lo.max_ordinal IS NOT NULL
+                )
                 SELECT
                     i.run_id,
                     i.type,
@@ -9592,20 +9729,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       WHEN 'dynamic_tool' THEN json_extract(i.payload_json, '$.toolName')
                       ELSE NULL
                     END AS detail
-                FROM orchestration_v2_projection_runs r
-                JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id = (
-                  SELECT latest.turn_item_id
-                  FROM orchestration_v2_projection_turn_items latest
-                  WHERE latest.run_id = r.run_id
-                    AND latest.type IN ${sql.in([...SHELL_STEP_ITEM_TYPES])}
-                    AND ${visibleStep}
-                  ORDER BY latest.ordinal DESC, latest.rowid ASC
-                  LIMIT 1
-                )
-                WHERE r.run_id IN ${sql.in(stepRunIds)}
+                FROM latest_steps
+                CROSS JOIN orchestration_v2_projection_turn_items i ON i.rowid = latest_steps.item_rowid
               `;
         // Each reply uses an indexed run probe. Bound how many cold runs one
         // statement walks when a client first loads a large list.
+        // Seek the max ordinal in reverse index order (no temp B-tree), then
+        // resolve the earliest rowid for that ordinal to keep tie-break order.
         const readReplyRows = (yield* Effect.forEach(
           EffectArray.chunksOf(replyRunIds, 64),
           (runIds) => sql<{
@@ -9613,18 +9743,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             readonly reply_tail: string | null;
             readonly reply_head: string | null;
           }>`
-                WITH latest_replies AS MATERIALIZED (
+                WITH latest_ordinals AS MATERIALIZED (
+                  SELECT
+                    r.run_id,
+                    (
+                      SELECT latest.ordinal
+                      FROM orchestration_v2_projection_turn_items latest
+                        INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
+                      WHERE latest.run_id = r.run_id AND latest.type = 'assistant_message'
+                      AND ${visibleStep}
+                      ORDER BY latest.ordinal DESC, latest.rowid DESC
+                      LIMIT 1
+                    ) AS max_ordinal
+                  FROM orchestration_v2_projection_runs r
+                  WHERE r.run_id IN ${sql.in(runIds)}
+                ),
+                latest_replies AS MATERIALIZED (
                   SELECT (
                     SELECT latest.rowid
                     FROM orchestration_v2_projection_turn_items latest
                       INDEXED BY orchestration_v2_projection_turn_items_run_ordinal_idx
-                    WHERE latest.run_id = r.run_id AND latest.type = 'assistant_message'
-                    AND ${visibleStep}
-                    ORDER BY latest.ordinal DESC, latest.rowid ASC
+                    WHERE latest.run_id = lo.run_id
+                      AND latest.ordinal = lo.max_ordinal
+                      AND latest.type = 'assistant_message'
+                      AND ${visibleStep}
+                    ORDER BY latest.rowid ASC
                     LIMIT 1
                   ) AS item_rowid
-                  FROM orchestration_v2_projection_runs r
-                  WHERE r.run_id IN ${sql.in(runIds)}
+                  FROM latest_ordinals lo
+                  WHERE lo.max_ordinal IS NOT NULL
                   ORDER BY item_rowid
                 )
                 SELECT
@@ -9636,15 +9783,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               `,
         )).flat();
         const readReplyByRunId = new Map(readReplyRows.map((row) => [row.run_id, row] as const));
-        for (const runId of completedRunIds) {
-          if (completedReplyCache.has(runId)) continue;
+        for (const runId of replyRunIds) {
+          const working = workingRunIds.has(runId);
           const row = readReplyByRunId.get(runId);
-          rememberCompletedReply(runId, {
-            reply_tail: row?.reply_tail ?? null,
-            reply_head: row?.reply_head ?? null,
-          });
+          // Classify completed replies only. Active runs still show their latest preview.
+          const cached = working ? undefined : completedReplyCache.get(runId);
+          const reply = cached ?? {
+            attention:
+              working || row?.reply_tail == null ? null : sessionBoxAttention(row.reply_tail),
+            preview: row?.reply_head == null ? null : messagePreviewLine(row.reply_head),
+          };
+          repliesByRunId.set(runId, reply);
+          if (!working && cached === undefined) rememberCompletedReply(runId, reply);
         }
-        const replyRows = [...readReplyRows, ...cachedReplyRows];
         const requestRows =
           uncachedRequestThreadIds.length === 0
             ? []
@@ -9713,7 +9864,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             rememberCreatedChatPreview(threadId, key, readPreviewByThreadId.get(threadId) ?? null);
           }
         }
-        return buildBoxData({ stepRows, replyRows, requestRows, previews });
+        return buildBoxData({ stepRows, requestRows, previews });
       });
 
       const run =
@@ -10177,6 +10328,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 : DateTime.makeUnsafe(row.blocking_run_completed_at);
           }
         }
+        const activeRunningRunId =
+          row.active_run_id !== null && row.active_run_status === "running"
+            ? RunId.make(row.active_run_id)
+            : null;
+        const pendingTurnItems = pendingTurnItemsByThreadId.get(thread.id) ?? [];
         const pendingBackgroundTasks = [
           ...derivePendingBackgroundWork({
             latestRun:
@@ -10192,7 +10348,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? [{ id: RunId.make(row.active_run_id), ordinal: 0, status: "running" }]
                 : [],
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
-            turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+            turnItems: pendingTurnItems,
             activeProviderThreadId: thread.activeProviderThreadId,
             hasActiveRun: row.active_run_id !== null,
             pullRequests: thread.pullRequests,
@@ -10208,15 +10364,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunStartedAt,
           latestRunCompletedAt,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
-          ...(deriveBlockedOnThreadWait({
+          ...overviewThreadWaitFields({
             activeRun:
-              row.active_run_id === null || row.active_run_status !== "running"
-                ? null
-                : { id: RunId.make(row.active_run_id), status: "running" },
-            turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
-          })
-            ? { blockedOnThreadWait: true as const }
-            : {}),
+              activeRunningRunId === null ? null : { id: activeRunningRunId, status: "running" },
+            turnItems: pendingTurnItems,
+          }),
+          ...antigravityCommandWaitFields({
+            runId: activeRunningRunId,
+            providerThreadId: thread.activeProviderThreadId,
+            turnItems: pendingTurnItems,
+          }),
           activityRunStartedAt:
             row.activity_run_started_at === null
               ? null
@@ -10252,7 +10409,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ? [{ id: RunId.make(row.active_run_id), ordinal: 0, status: "running" }]
                 : [],
             providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
-            turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+            turnItems: pendingTurnItems,
             activeProviderThreadId: thread.activeProviderThreadId,
             pullRequests: thread.pullRequests,
             childRuns,
@@ -10402,6 +10559,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             targetStates.map((state) => ({
               ...state.thread,
               status: state.latestRunStatus,
+              overviewWaitTargets: state.overviewWaitTargets,
               activityRunStatus: state.activityRunStatus,
               pendingRuntimeRequest: state.pendingRuntimeRequest,
               pendingBackgroundTasks: state.pendingBackgroundTasks,
@@ -11148,6 +11306,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnStartContext,
       getTurnStartHistory,
       getRuntimeRecoveryProjection,
+      getInheritedBackgroundTurnItems,
       getRunAttemptState,
       getRunningTurnContext,
       getThreadProviderContext,
@@ -12460,6 +12619,14 @@ export const layerMemory: Layer.Layer<ProjectionStoreV2> = Layer.effect(
             ),
           ),
       getRuntimeRecoveryProjection: (threadId) => service.getThreadProjection(threadId),
+      getInheritedBackgroundTurnItems: (input) =>
+        service
+          .getThreadProjection(input.threadId)
+          .pipe(
+            Effect.map(({ runs, turnItems }) =>
+              selectInheritedBackgroundTurnItems({ ...input, runs, turnItems }),
+            ),
+          ),
       getRunAttemptState: (threadId, runId) =>
         Effect.gen(function* () {
           const projection = (yield* Ref.get(replayState)).projections.get(threadId);

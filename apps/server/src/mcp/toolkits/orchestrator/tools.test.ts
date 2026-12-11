@@ -154,6 +154,20 @@ describe("orchestrator MCP tool guidance", () => {
     assert.include(OrchestratorToolkit.tools.task_cancel.description ?? "", "later child turns");
   });
 
+  it("advertises auto as required for cross-computer sends in both catalogs", () => {
+    const tool = OrchestratorToolkit.tools.t3_thread_send;
+    const definition = {
+      name: tool.name,
+      description: Tool.getDescription(tool),
+      inputSchema: advertisedJsonSchema(tool),
+    };
+    const compact = withCompactAgentCatalog(definition);
+    const compactMode = (compact.inputSchema as { properties: { mode: { description?: string } } })
+      .properties.mode;
+    assert.include(definition.description ?? "", "Use auto across computers");
+    assert.include(compactMode.description ?? "", "Use auto across computers");
+  });
+
   it("documents wait timeout as a parent budget, not a child failure", () => {
     const schema = Tool.getJsonSchema(DelegateTaskTool) as {
       readonly properties?: Readonly<

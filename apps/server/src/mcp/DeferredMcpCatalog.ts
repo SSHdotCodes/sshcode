@@ -87,6 +87,8 @@ const purposes: Readonly<Record<string, string>> = {
   scheduled_task_runs: "List schedule outcomes",
   search_x: "Search X posts",
   show_card: "Show a native card",
+  t3_mcp_servers_read: "List MCP servers",
+  t3_mcp_server_update: "Configure an MCP server",
   t3_link_files: "Read a linked chat's folder",
   t3_pending_request_list: "List unanswered cards",
   t3_pending_request_read: "Read a question's options",

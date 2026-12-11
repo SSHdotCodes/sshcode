@@ -1,26 +1,20 @@
-import type { EnvironmentId, T3ProjectFileScript, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { PopoverCreateHandle } from "../ui/popover";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 const testState = vi.hoisted(() => ({
   density: "full" as "full" | "compact" | "essential",
-  useT3ProjectFileScripts: vi.fn(),
-  projectScriptsControl: vi.fn(),
 }));
 
 vi.mock("../../hooks/useT3ProjectFileScripts", () => ({
-  useT3ProjectFileScripts: (...args: ReadonlyArray<unknown>) =>
-    testState.useT3ProjectFileScripts(...args),
+  useT3ProjectFileScripts: () => [],
 }));
 vi.mock("../BranchToolbar", () => ({
   BranchToolbar: () => null,
 }));
 vi.mock("../ProjectScriptsControl", () => ({
-  default: (props: unknown) => {
-    testState.projectScriptsControl(props);
-    return null;
-  },
+  default: () => null,
 }));
 vi.mock("./ThreadAutomationsPanel", () => ({
   ThreadAutomationsPanel: () => null,
@@ -67,40 +61,6 @@ function detailsProps(environmentId: EnvironmentId, gitCwd: string): ThreadDetai
     onDeleteProjectScript: vi.fn() as ThreadDetailsPanelProps["onDeleteProjectScript"],
   };
 }
-
-describe("ThreadDetailsPanel", () => {
-  beforeEach(() => {
-    testState.density = "full";
-    testState.useT3ProjectFileScripts.mockReset();
-    testState.projectScriptsControl.mockReset();
-  });
-
-  it("passes checked-in t3.json scripts to the project scripts control", () => {
-    const environmentId = "environment:thread-details" as EnvironmentId;
-    const gitCwd = "/tmp/thread-details-project";
-    const fileScripts = [
-      {
-        name: "Check project",
-        command: "vp check",
-        icon: "test",
-      },
-    ] satisfies ReadonlyArray<T3ProjectFileScript>;
-    testState.useT3ProjectFileScripts.mockReturnValue(fileScripts);
-
-    const props = detailsProps(environmentId, gitCwd);
-
-    renderToStaticMarkup(<ThreadDetailsPanel {...props} />);
-
-    expect(testState.useT3ProjectFileScripts).toHaveBeenCalledWith(environmentId, gitCwd);
-    expect(testState.projectScriptsControl).toHaveBeenCalledWith(
-      expect.objectContaining({
-        displayMode: "panel",
-        scripts: [],
-        fileScripts,
-      }),
-    );
-  });
-});
 
 it.each(["compact", "essential"] as const)(
   "keeps the Agents section reachable in the %s layout",

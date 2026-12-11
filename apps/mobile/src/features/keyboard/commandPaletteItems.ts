@@ -34,7 +34,17 @@ export function filterCommandPaletteItems(
       if (!normalized)
         return item.kind === "project"
           ? []
-          : [{ item, rank: 0, index, about: false, matchStrength: 0, activityAt: null }];
+          : [
+              {
+                item,
+                rank: 0,
+                index,
+                about: false,
+                literal: false,
+                matchStrength: 0,
+                activityAt: null,
+              },
+            ];
       const title = item.title.toLocaleLowerCase();
       const haystack = [title, ...item.searchTerms].join(" ").toLocaleLowerCase();
       const match = item.kind === "thread" ? matches.get(item.key) : undefined;
@@ -56,6 +66,8 @@ export function filterCommandPaletteItems(
           rank,
           index,
           about,
+          literal:
+            item.kind === "thread" && (match?.literal === true || matchesContext(item.title)),
           matchStrength: match?.matchStrength ?? (about ? 1 + titleStrength(item.title) : 0),
           activityAt: item.activityAt ?? match?.activityAt ?? null,
         },

@@ -232,6 +232,7 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
     ...(event.providerInstanceId === undefined
       ? {}
       : { providerInstanceId: event.providerInstanceId }),
+    ...(event.cleanup === undefined ? {} : { cleanup: event.cleanup }),
     ...(event.rawEventId === undefined ? {} : { rawEventId: event.rawEventId }),
   };
 }
@@ -255,6 +256,7 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
     ...(values.providerInstanceId === undefined
       ? {}
       : { providerInstanceId: values.providerInstanceId }),
+    ...(values.cleanup === undefined ? {} : { cleanup: values.cleanup }),
     ...(values.rawEventId === undefined ? {} : { rawEventId: values.rawEventId }),
   });
   return yield* decodeV2StoredEvent({

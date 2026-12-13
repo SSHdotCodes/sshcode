@@ -24,6 +24,8 @@ const INFO_TIMEOUT = "5 seconds";
 export interface OpenCode2Connection extends OpenCode2Client.OpenCode2Api {
   readonly url: string;
   readonly version: string;
+  /** Lifetime of a server spawned here. External servers have bounded retries. */
+  readonly processExit?: Effect.Effect<void>;
   readonly external: boolean;
 }
 
@@ -203,7 +205,7 @@ export const make = Effect.fn("OpenCode2Server.make")(function* (input: {
         // The owner verifies every server it starts before lending it out.
         const connection = verified.get(server.url);
         return connection !== undefined
-          ? use(connection)
+          ? use({ ...connection, processExit: server.exitCode.pipe(Effect.asVoid) })
           : Effect.die(new Error("OpenCode 2 server was lent before verification."));
       }),
     retire: owner.retire,

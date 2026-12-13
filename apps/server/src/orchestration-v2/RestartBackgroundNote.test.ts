@@ -93,6 +93,23 @@ it("delivers a resumed queued run's note even after a higher-ordinal run", () =>
   );
 });
 
+it("preserves the reason on a provider exit note deferred to the next prompt", () => {
+  const work = [{ kind: "shell" as const, label: "dev server", providerExited: true as const }];
+  assert.include(restartCancelledBackgroundWorkNote(work), "provider exited");
+  assert.include(restartCancelledBackgroundWorkNote(work, true), "account changed");
+});
+
+it("keeps restart guidance when a note includes earlier provider loss", () => {
+  const note = restartCancelledBackgroundWorkNote([
+    { kind: "shell", label: "build", providerExited: true },
+    { kind: "monitor", label: "CI" },
+  ]);
+  assert.include(note, "restarted");
+  assert.notInclude(note, "The provider exited.");
+  assert.include(note, "- shell: build");
+  assert.include(note, "- monitor: CI");
+});
+
 it("bounds the note so it cannot crowd out the turn's context", () => {
   const work = Array.from({ length: 25 }, (_, index) => ({
     kind: "shell" as const,
@@ -112,6 +129,18 @@ it("bounds the note so it cannot crowd out the turn's context", () => {
   assert.isAtMost(command?.label.length ?? 0, 160);
 });
 
+it("trims lost work without splitting the last character", () => {
+  const prefix = "a".repeat(158);
+  const work = cancelledRosterTaskWork({
+    kind: "command",
+    taskId: "task-1",
+    description: `${prefix}😀 done`,
+  });
+  assert.equal(work.label, `${prefix}…`);
+  const fits = cancelledRosterTaskWork({ kind: "background_task", taskId: `${prefix}😀` });
+  assert.equal(fits.label, `${prefix}😀`);
+});
+
 it("bounds roster task labels including a long task id", () => {
   const work = cancelledRosterTaskWork({
     kind: "command",
@@ -122,6 +151,47 @@ it("bounds roster task labels including a long task id", () => {
   assert.lengthOf(work.label, 160);
   const idOnly = cancelledRosterTaskWork({ kind: "background_task", taskId: "t".repeat(400) });
   assert.lengthOf(idOnly.label, 160);
+});
+
+it("names a lost subagent by the id the agent resumes it with", () => {
+  const ownShell = cancelledRosterTaskWork({
+    kind: "command",
+    taskId: "shell-1",
+    description: "sleep 150",
+    parentTaskId: "agent-1",
+  });
+  // The agent waits on the subagent, which waits on its shell.
+  assert.deepEqual(ownShell, {
+    kind: "subagent",
+    label: "sleep 150 (subagent agent-1)",
+    id: "agent-1",
+  });
+  assert.isTrue(isAwaitedWork(ownShell));
+  const long = cancelledRosterTaskWork({
+    kind: "command",
+    taskId: "shell-1",
+    description: "d".repeat(400),
+    parentTaskId: "agent-1",
+  }).label;
+  assert.lengthOf(long, 160);
+  assert.isTrue(long.endsWith("(subagent agent-1)"));
+  const longId = cancelledRosterTaskWork({
+    kind: "command",
+    taskId: "shell-1",
+    parentTaskId: "a".repeat(400),
+  }).label;
+  assert.lengthOf(longId, 160);
+  assert.isFalse(isAwaitedWork(cancelledRosterTaskWork({ kind: "command", taskId: "shell-2" })));
+  assert.equal(
+    cancelledTurnItemWork({
+      id: "item-1",
+      type: "subagent",
+      origin: "provider_native",
+      title: "Review",
+      nativeItemRef: { driver: "claudeAgent", nativeId: "agent-1", strength: "strong" },
+    } as never)?.label,
+    "Review (id agent-1)",
+  );
 });
 
 it("keeps separate cancelled tasks that share a kind and label", () => {
@@ -164,6 +234,26 @@ it("does not repeat the note when a steer restarts the run on a new attempt", ()
   assert.deepEqual(pending([firstAttempt, RunAttemptId.make("attempt:2b")], true), []);
   // A first attempt that never reached the provider did not deliver it.
   assert.deepEqual(pending([firstAttempt, RunAttemptId.make("attempt:2b")], false), lost);
+});
+
+it("delivers lost work alongside an original message replayed before provider startup", () => {
+  const cut = run(1, claudeThread, {
+    status: "cancelled",
+    startedAt: null,
+    restartCancelledBackgroundWork: lost,
+  });
+  const retry = run(2, claudeThread, { restartContinuationOfRunId: cut.id });
+  const after = run(3, claudeThread);
+  const pending = (current: typeof retry) =>
+    pendingRestartCancelledBackgroundWork({
+      runs: [cut, retry, after],
+      providerTurns: current.id === retry.id ? [] : [turnFor(retry)],
+      compactionMessageIds: new Set(),
+      run: current,
+      attempts: [],
+    });
+  assert.deepEqual(pending(retry), lost);
+  assert.deepEqual(pending(after), []);
 });
 
 it("counts a prompted mid-turn or chained continuation as delivering the note", () => {

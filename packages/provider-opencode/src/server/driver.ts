@@ -366,18 +366,22 @@ export const OpenCodeDriver: ProviderDriver<
       // A 2.x server lists skills and commands per directory, so one server
       // answers every workspace. Its event stream says when a directory it had
       // not served yet finished scanning.
+      const scannedDirectories = new WeakMap<OpenCode2Client.OpenCode2Api["client"], Set<string>>();
       const listOpenCode2Workspace = (cwd: string) =>
         openCode2Server.withConnection(({ client, events }) =>
           Effect.gen(function* () {
-            const location = { directory: cwd };
+            const directory = pathService.resolve(cwd);
+            const location = { directory };
+            const seen = scannedDirectories.get(client) ?? new Set<string>();
+            scannedDirectories.set(client, seen);
             const scanned = yield* Deferred.make<void>();
             const pending = new Set(["command.updated", "skill.updated"]);
-            const stream = yield* events.pipe(Effect.option);
+            const stream = seen.has(directory) ? Option.none() : yield* events.pipe(Effect.option);
             if (stream._tag === "Some") {
               yield* stream.value.pipe(
                 Stream.runForEach((event) =>
                   "location" in event &&
-                  event.location?.directory === cwd &&
+                  event.location?.directory === directory &&
                   pending.delete(event.type) &&
                   pending.size === 0
                     ? Deferred.succeed(scanned, undefined)
@@ -387,7 +391,7 @@ export const OpenCodeDriver: ProviderDriver<
                 Effect.forkScoped,
               );
             }
-            return yield* loadOpenCode2Workspace(
+            const workspace = yield* loadOpenCode2Workspace(
               Effect.all(
                 {
                   skills: client.skill.list({ location }).pipe(Effect.map((list) => list.data)),
@@ -396,7 +400,10 @@ export const OpenCodeDriver: ProviderDriver<
                 { concurrency: "unbounded" },
               ),
               Deferred.await(scanned),
+              stream._tag === "None",
             );
+            if (stream._tag === "Some") seen.add(directory);
+            return workspace;
           }).pipe(Effect.scoped),
         );
       const serverOwner = yield* OpenCodeServerOwner.make({
@@ -498,9 +505,14 @@ export const OpenCodeDriver: ProviderDriver<
         Effect.all(
           {
             skills: openCodeRuntime.loadOpenCodeSkills(client),
-            commands: OpenCodeRuntime.loadOpenCodeCommands(client).pipe(
-              Effect.timeout("10 seconds"),
-              Effect.orElseSucceed(() => []),
+            commandInventory: OpenCodeRuntime.loadOpenCodeCommands(client).pipe(
+              Effect.timeoutOption("10 seconds"),
+              Effect.map((result) => ({
+                commands: Option.getOrElse(result, () => []),
+                slashCommandsPending: Option.isNone(result),
+              })),
+              // A timeout should allow a fresh scan. Other SDK failures follow provider health.
+              Effect.orElseSucceed(() => ({ commands: [], slashCommandsPending: undefined })),
             ),
           },
           { concurrency: "unbounded" },
@@ -690,10 +702,13 @@ export const OpenCodeDriver: ProviderDriver<
                   snapshot.getSnapshot,
                   loadWorkspaceForCwd(cwd).pipe(Effect.timeout("20 seconds")),
                 ]).pipe(
-                  Effect.map(([machineSnapshot, { skills, commands }]) => ({
+                  Effect.map(([machineSnapshot, { skills, commandInventory }]) => ({
                     ...machineSnapshot,
                     skills: openCodeSkillsToServerProviderSkills(skills),
-                    slashCommands: openCodeCommandsToServerProviderSlashCommands(commands),
+                    slashCommands: openCodeCommandsToServerProviderSlashCommands(
+                      commandInventory.commands,
+                    ),
+                    slashCommandsPending: commandInventory.slashCommandsPending,
                   })),
                   Effect.mapError(
                     (cause) =>

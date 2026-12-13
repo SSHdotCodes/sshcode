@@ -13,6 +13,7 @@ import { it as effectIt } from "@effect/vitest";
 import {
   CheckpointScopeId,
   ContextTransferId,
+  GitCommandError,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -42,6 +43,9 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
@@ -204,6 +208,7 @@ function makeLocalCommandHarness(input: {
   readonly text: string;
   readonly overview?: boolean;
   readonly chatControls?: ChatControls.ChatControls["Service"];
+  readonly worktreesDir?: string;
   readonly worktreePath?: string;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly previousNativeSession?: boolean;
@@ -466,6 +471,7 @@ function makeLocalCommandHarness(input: {
       ),
     ensureThread: () => Effect.succeed(providerThread),
   };
+  let preparing = false;
   const release = vi.fn(() => Effect.void);
   const ensureFreshThread = vi.fn((_input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput) =>
     Effect.succeed({
@@ -578,7 +584,9 @@ function makeLocalCommandHarness(input: {
     ({ thread }: Parameters<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>[0]) =>
       Effect.succeed({ cwd: thread.worktreePath ?? "/tmp/native-account-command" } as never),
   );
-  const createWorktree = vi.fn(() => Effect.succeed({} as never));
+  const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
+    Effect.succeed({} as never),
+  );
   const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>(
     (_threadId, _fields, filter) =>
       filter?.turnItemRunIds !== undefined && "historyReadFailureAfterFallback" in input
@@ -601,6 +609,20 @@ function makeLocalCommandHarness(input: {
     }),
   );
   const layer = ProviderTurnStart.layer.pipe(
+    Layer.provide(
+      input.worktreesDir === undefined
+        ? Layer.empty
+        : layerThreadWorktreeRestore.pipe(
+            Layer.provide(
+              Layer.merge(
+                ServerSettings.layerTest(),
+                Layer.mock(ServerConfig.ServerConfig)({
+                  worktreesDir: input.worktreesDir,
+                } as ServerConfig.ServerConfig["Service"]),
+              ),
+            ),
+          ),
+    ),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
@@ -636,7 +658,21 @@ function makeLocalCommandHarness(input: {
               }),
             ),
         }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ open, release }),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          open,
+          release,
+          holdForTurnStart: (_input, start) =>
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                preparing = true;
+              }),
+              () => start,
+              () =>
+                Effect.sync(() => {
+                  preparing = false;
+                }),
+            ),
+        }),
         Layer.mock(ProviderAuthService.ProviderAuthService)({ tryHandlePromptCommand }),
         Layer.mock(RunExecutionService.RunExecutionServiceV2)({ startRootRun }),
         Layer.mock(RuntimePolicy.RuntimePolicyV2)({
@@ -652,6 +688,7 @@ function makeLocalCommandHarness(input: {
     setProjection: (next: OrchestrationV2ThreadProjection) => {
       projection = next;
     },
+    preparing: () => preparing,
     resolveRuntimePolicy,
     createWorktree,
     open,
@@ -681,7 +718,13 @@ function makeLocalCommandHarness(input: {
 effectIt.effect("starts an Overview question without the native session or its full history", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({ text: "Why did the build fail?", overview: true });
+    harness.startRootRun.mockImplementation(() =>
+      Effect.sync(() => {
+        expect(harness.preparing()).toBe(true);
+      }),
+    );
     yield* harness.start;
+    expect(harness.preparing()).toBe(false);
     expect(harness.release).toHaveBeenCalledTimes(1);
     expect(harness.open.mock.calls[0]?.[0]).not.toHaveProperty("initialNativeThreadId");
     expect(
@@ -695,6 +738,68 @@ effectIt.effect("starts an Overview question without the native session or its f
     });
     expect(invocation).not.toHaveProperty("recoveryHistory");
   }),
+);
+
+effectIt.effect(
+  "retries a failed worktree restore and stops before opening a provider session",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        worktreePath: "/tmp/removed-provider-turn-worktree",
+        fileSystem: FileSystem.makeNoop({ exists: () => Effect.succeed(false) }),
+      });
+      harness.createWorktree.mockImplementation(() =>
+        Effect.fail(
+          new GitCommandError({
+            operation: "GitVcsDriver.createWorktree",
+            command: "git",
+            cwd: "/tmp/native-account-project",
+            detail: "simulated checkout failure",
+            exitCode: 128,
+          }),
+        ),
+      );
+      yield* harness.startWithRetry.pipe(Effect.flip);
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("starting");
+      expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
+      yield* harness.start;
+      expect(harness.createWorktree).toHaveBeenCalledTimes(2);
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+      expect(harness.projection().turnItems).toMatchObject([
+        {
+          type: "error",
+          failure: { message: expect.stringContaining("feature/restore") },
+        },
+      ]);
+    }),
+);
+
+effectIt.effect("recreates an empty managed checkout before a direct provider start", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-empty-" });
+    const worktreePath = path.join(worktreesDir, "project", "feature");
+    yield* fileSystem.makeDirectory(worktreePath, { recursive: true });
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      worktreePath,
+      worktreesDir,
+      fileSystem,
+      failReadsAfterRunning: true,
+    });
+    yield* harness.start;
+    expect(harness.createWorktree).toHaveBeenCalledWith({
+      cwd: "/tmp/native-account-project",
+      refName: "feature/restore",
+      path: worktreePath,
+    });
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect.each(["cleanup-first", "startup-first"])(

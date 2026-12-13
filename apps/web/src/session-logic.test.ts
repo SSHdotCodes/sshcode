@@ -387,6 +387,7 @@ describe("V2 session presentation", () => {
     });
     const userItem = {
       ...base("item-user", 0),
+      updatedAt: DateTime.makeUnsafe("2026-06-20T00:00:00.313Z"),
       type: "user_message" as const,
       messageId: MessageId.make("message-user"),
       inputIntent: "turn_start" as const,
@@ -402,6 +403,7 @@ describe("V2 session presentation", () => {
     } satisfies OrchestrationV2TurnItem;
     const commandItem = {
       ...base("item-command", 2),
+      startedAt: null,
       type: "command_execution" as const,
       input: "sleep 1",
       output: "done",
@@ -485,6 +487,8 @@ describe("V2 session presentation", () => {
     expect(userEntry?.kind).toBe("message");
     if (userEntry?.kind === "message") {
       expect(userEntry.projectedItem).toBe(visibleTurnItems[0]);
+      expect(userEntry.message.createdAt).toBe("2026-06-20T00:00:00.000Z");
+      expect(userEntry.message.updatedAt).toBe("2026-06-20T00:00:00.313Z");
       expect(userEntry.message.inputIntent).toBe("turn_start");
       expect(userEntry.message.createdBy).toBe("user");
       expect(userEntry.message.creationSource).toBe("web");
@@ -492,6 +496,7 @@ describe("V2 session presentation", () => {
     expect(commandEntry?.kind).toBe("work");
     if (commandEntry?.kind === "work") {
       expect(commandEntry.entry.projectedItem).toBe(visibleTurnItems[2]);
+      expect(commandEntry.entry.createdAt).toBe("2026-06-20T00:00:00.000Z");
       expect(commandEntry.entry.structuredPayload).toBe(commandItem);
       expect(commandEntry.entry.command).toBe(commandItem.input);
       expect(commandEntry.entry.detail).toBeUndefined();

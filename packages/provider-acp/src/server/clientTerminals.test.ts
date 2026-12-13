@@ -157,6 +157,46 @@ describe("AcpClientTerminals", () => {
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 
+  it.live("does not inherit a launching thread's bridge settings in a Devin terminal", () =>
+    Effect.gen(function* () {
+      const terminals = yield* makeAcpClientTerminals({
+        defaultCwd: process.cwd(),
+        environment: yield* HostProcess.Environment,
+        environmentForSession: (sessionId) =>
+          sessionId === "child"
+            ? { T3CODE_THREAD_ID: "child", T3_ACP_MCP_NODE: "current" }
+            : undefined,
+      });
+      yield* Effect.addFinalizer(() => terminals.disposeAll);
+      for (const [sessionId, expected] of [
+        ["child", "child|current||request"],
+        ["unknown", "|||request"],
+      ] as const) {
+        const created = yield* terminals.create({
+          sessionId,
+          command: process.execPath,
+          args: [
+            "-e",
+            "const env = process.env; process.stdout.write([env.T3CODE_THREAD_ID, env.T3_ACP_MCP_NODE, env.t3_Acp_Mcp_Endpoint, ...Object.keys(env).filter(k => k.toUpperCase() === 'T3_TEST_SHELL').map(k => env[k])].join('|'))",
+          ],
+          env: [{ name: "T3_TEST_SHELL", value: "request" }],
+        });
+        yield* terminals.waitForExit({ sessionId, ...created });
+        expect((yield* terminals.output({ sessionId, ...created })).output).toBe(expected);
+      }
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        T3CODE_THREAD_ID: "launcher",
+        T3_ACP_MCP_NODE: "launcher",
+        t3_Acp_Mcp_Endpoint: "unrelated",
+        t3_Test_Shell: "inherited",
+      }),
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(NodeServices.layer),
+      Effect.scoped,
+    ),
+  );
+
   it.live("runs Devin shell source with arguments, pipes, and session fallback variables", () =>
     Effect.gen(function* () {
       const terminals = yield* makeAcpClientTerminals({

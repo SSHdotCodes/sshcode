@@ -16,7 +16,7 @@ import { loadMarksEnabled, markLoad } from "../loadMarks.ts";
 
 // Raw DEFLATE expands at most about 1032x. Feed up to 8 KiB when far from the limit,
 // shrinking back to 1 KiB near maxOutputBytes so worst-case overshoot stays roughly 1 MiB.
-const MAX_DEFLATE_EXPANSION_RATIO = 1032;
+export const MAX_DEFLATE_EXPANSION_RATIO = 1032;
 const MIN_INFLATE_INPUT_SLICE = 1024;
 const MAX_INFLATE_INPUT_SLICE = 8192;
 

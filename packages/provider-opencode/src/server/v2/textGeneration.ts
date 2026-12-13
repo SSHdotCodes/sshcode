@@ -11,6 +11,9 @@ import { TextGenerationError } from "@t3tools/contracts";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
@@ -32,14 +35,59 @@ const GENERATION_TIMEOUT = "3 minutes";
  */
 const GENERATION_PERMISSIONS = [{ action: "*", resource: "*", effect: "ask" }] as const;
 
+const LIMIT_TYPES = new Set([
+  "provider.rate-limit",
+  "provider.go-limit",
+  "provider.chatgpt-limit",
+  "provider.chatgpt-workspace-limit",
+  "provider.budget-limit",
+  "provider.model-budget-limit",
+]);
+
+const failedExecutionDetail = (error: {
+  readonly type: string;
+  readonly status?: number | undefined;
+}) => {
+  if (error.type === "provider.free-limit") {
+    return "OpenCode's free usage limit was reached. Connect a provider in OpenCode or switch models.";
+  }
+  if (
+    error.type === "provider.auth" ||
+    error.type === "provider.go-access" ||
+    error.status === 401 ||
+    error.status === 403
+  ) {
+    return "The model provider rejected the credentials. Check the provider's sign-in or API key in OpenCode.";
+  }
+  if (error.status === 402)
+    return "The provider needs an available balance. Check billing in OpenCode.";
+  if (LIMIT_TYPES.has(error.type) || error.type === "provider.quota" || error.status === 429) {
+    return "The model provider's usage or rate limit was reached. Try again later.";
+  }
+  if (error.type === "provider.no-route") {
+    return "The selected model is not available. Choose another model.";
+  }
+  if (error.type === "aborted") return "OpenCode stopped the generation.";
+  if (error.status !== undefined) {
+    return `The model provider failed the request (HTTP ${error.status}).`;
+  }
+  return "OpenCode could not generate the text.";
+};
+
 /** How a generation ended. A failure's cause is the provider's own error, kept out of `detail`. */
 type Outcome =
   | { readonly _tag: "text"; readonly text: string }
-  | { readonly _tag: "failed"; readonly detail: string; readonly cause?: unknown };
+  | {
+      readonly _tag: "failed";
+      readonly detail: string;
+      readonly cause?: unknown;
+      readonly retry?: boolean;
+    };
 
-const runOnServer = (
+const attempt = (
   connection: OpenCode2Server.OpenCode2Connection,
   input: TextGenerationOperations.Request<Schema.Top>,
+  waitForDiscovery: boolean,
 ) =>
   Effect.gen(function* () {
     const { resolveAttachmentPath } = yield* ProviderHost.ProviderHost;
@@ -52,6 +100,8 @@ const runOnServer = (
       });
     }
     const variant = getModelSelectionStringOptionValue(input.modelSelection, "variant");
+    const catalogChanged = yield* Deferred.make<void>();
+    let stepStarted = false;
     const outcome = yield* Deferred.make<Outcome>();
     let sessionId: string | undefined;
     const texts = new Map<string, string>();
@@ -59,6 +109,13 @@ const runOnServer = (
     const events = yield* connection.events;
     yield* events.pipe(
       Stream.runForEach((event) => {
+        if (event.type === "model.updated") {
+          const directory = event.location?.directory;
+          if (directory === undefined || directory === input.cwd) {
+            return Deferred.succeed(catalogChanged, undefined);
+          }
+          return Effect.void;
+        }
         // An execution end a newer server sent in a shape this build cannot
         // read still ends the generation, as it ends a turn in the adapter.
         if (event.type === "unreadable.execution.ended") {
@@ -83,6 +140,9 @@ const runOnServer = (
           return Effect.void;
         }
         switch (event.type) {
+          case "session.step.started":
+            stepStarted = true;
+            return Effect.void;
           case "session.text.ended":
             texts.set(`${event.data.assistantMessageID}:${event.data.ordinal}`, event.data.text);
             return Effect.void;
@@ -100,12 +160,21 @@ const runOnServer = (
               _tag: "text",
               text: [...texts.values()].join("\n").trim(),
             });
-          case "session.execution.failed":
+          case "session.execution.failed": {
+            const { error } = event.data;
+            const missingModel =
+              error.type === "provider.no-route" &&
+              error.status === undefined &&
+              error.message === `Model unavailable: ${parsed.providerID}/${parsed.modelID}`;
             return Deferred.succeed(outcome, {
               _tag: "failed",
-              detail: "OpenCode could not generate the text.",
-              cause: event.data.error,
+              detail: missingModel
+                ? "OpenCode model unavailable. Retry or choose another."
+                : failedExecutionDetail(error),
+              cause: error,
+              retry: waitForDiscovery && missingModel && !stepStarted && texts.size === 0,
             });
+          }
           case "session.execution.interrupted":
             return Deferred.succeed(outcome, {
               _tag: "failed",
@@ -142,29 +211,46 @@ const runOnServer = (
         .remove({ sessionID: session.id })
         .pipe(Effect.timeout("5 seconds"), Effect.ignore({ log: true })),
     );
+    yield* Effect.addFinalizer((exit) =>
+      Exit.hasInterrupts(exit)
+        ? client.session
+            .interrupt({ sessionID: Session.ID.make(session.id) })
+            .pipe(Effect.timeout("5 seconds"), Effect.ignore)
+        : Effect.void,
+    );
     const images = (input.attachments ?? []).flatMap((attachment) => {
       if (attachment.type !== "image") return [];
       const path = resolveAttachmentPath(attachment);
       return path === null ? [] : [{ uri: `file://${path}`, name: attachment.name }];
     });
+    // Discovery can finish before the rejection reaches us. Bound the wait
+    // from the prompt and never replay on a timer alone.
+    const discovery = waitForDiscovery
+      ? yield* Deferred.await(catalogChanged).pipe(
+          Effect.timeoutOption("3 seconds"),
+          Effect.forkScoped,
+        )
+      : undefined;
     yield* client.session.prompt({
       sessionID: session.id,
       text: input.prompt,
       ...(images.length === 0 ? {} : { files: images }),
     });
-    const result = yield* Deferred.await(outcome).pipe(
-      Effect.timeoutOrElse({
-        duration: GENERATION_TIMEOUT,
-        orElse: () =>
-          client.session.interrupt({ sessionID: Session.ID.make(session.id) }).pipe(
-            Effect.ignore,
-            Effect.as<Outcome>({
-              _tag: "failed",
-              detail: "OpenCode did not finish generating in time.",
-            }),
-          ),
-      }),
-    );
+    const result = yield* Deferred.await(outcome);
+    if (result._tag === "failed" && result.retry && discovery) {
+      return { ...result, retry: Option.isSome(yield* Fiber.join(discovery)) };
+    }
+    return result;
+  }).pipe(Effect.scoped);
+
+const runOnServer = (
+  connection: OpenCode2Server.OpenCode2Connection,
+  input: TextGenerationOperations.Request<Schema.Top>,
+) =>
+  Effect.gen(function* () {
+    const first = yield* attempt(connection, input, !connection.external);
+    const result =
+      first._tag === "failed" && first.retry ? yield* attempt(connection, input, false) : first;
     if (result._tag === "failed") {
       return yield* new TextGenerationError({
         operation: input.operation,
@@ -179,7 +265,18 @@ const runOnServer = (
       });
     }
     return result.text;
-  }).pipe(Effect.scoped);
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: GENERATION_TIMEOUT,
+      orElse: () =>
+        Effect.fail(
+          new TextGenerationError({
+            operation: input.operation,
+            detail: "OpenCode did not finish generating in time.",
+          }),
+        ),
+    }),
+  );
 
 /** Text generation for an instance whose server is OpenCode 2. */
 export const make = Effect.fn("OpenCode2TextGeneration.make")(function* () {

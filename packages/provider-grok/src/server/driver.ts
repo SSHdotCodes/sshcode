@@ -260,6 +260,8 @@ export const GrokDriver: ProviderDriver<
         haveSettingsChanged: haveProviderSnapshotSettingsChanged,
         initialSnapshot: (settings) =>
           buildInitialGrokProviderSnapshot(settings.provider).pipe(Effect.map(stampSnapshot)),
+        // A healthy check launches four processes. Settings, login changes and manual refresh still probe.
+        refreshOnInterval: (current) => current.status !== "ready",
         checkProvider,
         signInFiles: [path.join(processEnv.GROK_HOME, "auth.json")],
         enrichSnapshot: ({ settings, snapshot: currentSnapshot, publishSnapshot }) =>

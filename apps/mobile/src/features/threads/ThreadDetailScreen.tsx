@@ -603,6 +603,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     const frame = requestAnimationFrame(() => composerEditorRef.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [editingRunId]);
+  const screenRef = useRef<ViewInstance>(null);
+  const [composerMenuOpen, setComposerMenuOpen] = useState(false);
   const composerOverlayRef = useRef<ViewInstance>(null);
   const listRef = useRef<LegendListRef>(null);
   const feedTouchStartRef = useRef<{ pageX: number; pageY: number } | null>(null);
@@ -1604,7 +1606,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   }, []);
 
   const content = (
-    <View className="flex-1">
+    <View ref={screenRef} collapsable={false} className="flex-1">
       {!usesNativeWorkspaceColumns ? <NativeLayoutObserver onChange={setScreenMetrics} /> : null}
       {showContent ? (
         <View
@@ -1843,6 +1845,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       : null
                   }
                   showScrollToEnd={showScrollToEndButton}
+                  composerMenuOpen={composerMenuOpen}
                   onScrollToEnd={handleScrollToEnd}
                   agents={discord ? null : agentsSegment}
                   onOpenAgents={openAgentsSheet}
@@ -2067,6 +2070,8 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   ) : (
                     <>
                       <ThreadComposer
+                        screenRef={screenRef}
+                        onMenuOpenChange={setComposerMenuOpen}
                         sharedSkills={sharedSkills}
                         hidden={composerSlotHidden}
                         planTipBlocked={

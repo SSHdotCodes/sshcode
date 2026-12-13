@@ -117,13 +117,20 @@ export function delegatedTaskProgressForTask(
   const subagents = child.subagents.filter((task) =>
     task.runId != null ? ids.has(task.runId) : original,
   );
-  const providerThreads = child.providerThreads.filter((thread) => {
-    // Rosters describe the provider thread's latest executed turn, not a later
-    // queued follow-up. Older tasks must not wait on unrelated later rosters.
-    const owner =
-      latestExecutedRun(child.runs.filter((run) => run.providerThreadId === thread.id)) ??
-      latestExecutedRun(child.runs);
-    return owner === null || ids.has(owner.id);
+  const providerThreads = child.providerThreads.map((thread) => {
+    const tasks = thread.pendingBackgroundTasks ?? [];
+    if (tasks.length === 0) return thread;
+    // Older rosters and jobs reported outside a run keep the latest-turn fallback.
+    const fallback = tasks.some((task) => task.runId === undefined)
+      ? (latestExecutedRun(child.runs.filter((run) => run.providerThreadId === thread.id)) ??
+        latestExecutedRun(child.runs))
+      : null;
+    return {
+      pendingBackgroundTasks: tasks.filter((task) => {
+        const owner = task.runId ?? fallback?.id;
+        return owner === undefined || ids.has(owner);
+      }),
+    };
   });
   return {
     ...delegatedTaskProgress({

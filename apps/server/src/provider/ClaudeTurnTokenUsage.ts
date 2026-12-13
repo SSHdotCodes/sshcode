@@ -7,6 +7,21 @@ function finiteNonNegativeInteger(value: unknown): number | undefined {
     : undefined;
 }
 
+/** Runtime windows are useful for gateway models outside the bundled catalog. */
+export function claudeReportedContextWindow(
+  modelUsage: SDKResultMessage["modelUsage"],
+  apiModelId: string,
+): number | undefined {
+  const read = (id: string) => {
+    const window = finiteNonNegativeInteger(modelUsage?.[id]?.contextWindow);
+    return window !== undefined && window > 0 ? window : undefined;
+  };
+  // Claude can omit the selection's [1m] suffix in the API model id.
+  const exact = read(apiModelId);
+  const base = apiModelId.replace(/\[1m\]$/i, "");
+  return exact ?? (base === apiModelId ? undefined : read(base));
+}
+
 const BILLED_USAGE_FIELDS = [
   "input_tokens",
   "cache_read_input_tokens",

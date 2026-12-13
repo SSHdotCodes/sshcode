@@ -235,7 +235,9 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
   it.effect("lists a model added to models.json at the next file check", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "pi-models-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "pi-models-" });
+      const dir = `${root}/agent `;
+      yield* fs.makeDirectory(dir);
       const file = `${dir}/models.json`;
       yield* fs.writeFileString(file, "{}");
       const models: Array<unknown> = [{ provider: "test", id: "model" }];

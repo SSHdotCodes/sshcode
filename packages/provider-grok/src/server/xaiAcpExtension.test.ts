@@ -1014,6 +1014,40 @@ describe("XAiAcpExtension", () => {
     ).toBeNull();
   });
 
+  it("keeps the normal tool frame for a command result from a mixed-ID poll", () => {
+    const toolCall: AcpToolCallState = {
+      toolCallId: "call-mixed-poll",
+      title: "get_command_or_subagent_output",
+      status: "completed",
+      data: {
+        rawInput: {
+          variant: "TaskOutput",
+          task_ids: [
+            "019f44a6-4820-7402-925d-bc862ee711dd",
+            "call-7c835a60-7bf5-4284-a5c7-cf42a4212ece-29",
+          ],
+        },
+        rawOutput: {
+          type: "TaskOutput",
+          Result: {
+            task_id: "call-7c835a60-7bf5-4284-a5c7-cf42a4212ece-29",
+            status: "completed",
+            exit_code: 0,
+            output: "done",
+          },
+        },
+      },
+    };
+    expect(extractXAiAcpSubagentUpdate(toolCall)).toBeUndefined();
+    expect(extractXAiBackgroundTaskCompletion(toolCall)).toEqual([
+      {
+        taskId: "call-7c835a60-7bf5-4284-a5c7-cf42a4212ece-29",
+        status: "completed",
+        appendOutput: "done",
+      },
+    ]);
+  });
+
   it("tombstones Grok 1.0.62 KillTask results", () => {
     const killed = "call-3644bf87-3339-4141-b5b9-719847725432-22";
     const kill = (outcome: string) =>
@@ -1031,6 +1065,20 @@ describe("XAiAcpExtension", () => {
         },
       });
     expect(kill("killed")).toEqual([{ taskId: killed, status: "completed", appendOutput: "" }]);
+    expect(kill("already_exited")).toEqual([
+      { taskId: killed, status: "completed", appendOutput: "" },
+    ]);
+    expect(
+      extractXAiKilledBackgroundTasks({
+        toolCallId: "call-failed-kill",
+        title: "kill",
+        status: "completed",
+        data: {
+          rawInput: { variant: "KillTask", task_id: killed },
+          rawOutput: { type: "KillTask", outcome: "failed" },
+        },
+      }),
+    ).toEqual([]);
     expect(kill("not_found")).toEqual([]);
     // A batch kill ends only the tasks it reports killed.
     expect(

@@ -11,7 +11,8 @@ import {
 import { effortDisplay, type EffortDisplay } from "@t3tools/client-runtime/composer-model-display";
 import {
   applyClaudePromptEffortPrefix,
-  buildProviderOptionSelectionsFromDescriptors,
+  applyProviderOptionSelection,
+  reasoningPickerOptions,
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
@@ -114,26 +115,6 @@ function DefaultBadge() {
     <Badge variant="outline" size="sm" className="min-w-0">
       Default
     </Badge>
-  );
-}
-
-function replaceDescriptorCurrentValue(
-  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
-  descriptorId: string,
-  currentValue: string | boolean | undefined,
-): ReadonlyArray<ProviderOptionDescriptor> {
-  return descriptors.map((descriptor) =>
-    descriptor.id !== descriptorId
-      ? descriptor
-      : descriptor.type === "boolean"
-        ? {
-            ...descriptor,
-            ...(typeof currentValue === "boolean" ? { currentValue } : {}),
-          }
-        : {
-            ...descriptor,
-            ...(typeof currentValue === "string" ? { currentValue } : {}),
-          },
   );
 }
 
@@ -384,17 +365,15 @@ export function useTraitsSelection({
     ultrathinkPromptControlled,
     ultrathinkInBodyText,
   } = visibility;
-  const updateDescriptor = (id: string, value: string | boolean) =>
-    updateModelOptions(
-      buildProviderOptionSelectionsFromDescriptors(
-        replaceDescriptorCurrentValue(allDescriptors, id, value),
-      ),
-    );
+  const updateDescriptor = (id: string, value: string | boolean) => {
+    const next = applyProviderOptionSelection(allDescriptors, { id, value }, modelOptions);
+    if (next) updateModelOptions(next);
+  };
   const handleSelectChange = (
     descriptor: Extract<ProviderOptionDescriptor, { type: "select" }>,
     value: string,
   ) => {
-    if (!value) return;
+    if (!value && !isReasoningSelectDescriptor(descriptor)) return;
     if (acpMode && approvalModes && descriptor.id === approvalModes.descriptor.id) {
       if (planModeEnabled && value === approvalModes.plan?.id) {
         acpMode.onInteractionModeChange("plan");
@@ -420,9 +399,12 @@ export function useTraitsSelection({
   const selectValue = (descriptor: Extract<ProviderOptionDescriptor, { type: "select" }>) =>
     ultrathinkPromptControlled && descriptor.id === primarySelectDescriptor?.id
       ? "ultrathink"
-      : descriptor.id === approvalModes?.descriptor.id
-        ? (descriptor.currentValue ?? "")
-        : (getDescriptorStringValue(descriptor, modelSelection, reportedModelSelection) ?? "");
+      : isReasoningSelectDescriptor(descriptor) &&
+          !modelOptions?.some((option) => option.id === descriptor.id)
+        ? ""
+        : descriptor.id === approvalModes?.descriptor.id
+          ? (descriptor.currentValue ?? "")
+          : (getDescriptorStringValue(descriptor, modelSelection, reportedModelSelection) ?? "");
   return { ...visibility, modelSelection, updateDescriptor, handleSelectChange, selectValue };
 }
 
@@ -536,6 +518,7 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
     <>
       {selectDescriptors.map((descriptor, index) => {
         const selectedValue = selectValue(descriptor);
+        const { options } = descriptor;
 
         return (
           <div key={descriptor.id}>
@@ -554,7 +537,10 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
                 value={selectedValue}
                 onValueChange={(value) => handleSelectChange(descriptor, value)}
               >
-                {descriptor.options.map((option) => (
+                {(isReasoningSelectDescriptor(descriptor)
+                  ? reasoningPickerOptions(descriptor.options)
+                  : options
+                ).map((option) => (
                   <MenuRadioItem
                     key={option.id}
                     value={option.id}

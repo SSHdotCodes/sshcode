@@ -161,6 +161,16 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
 
   // --- Chat list / sidebar / shell reads ---
   {
+    name: "team board scans only threads with interruptible runs",
+    capture: ({ store }) =>
+      store.getShellSnapshot({ location: "active", interruptibleRunsOnly: true }),
+    selectStatement: (q) => q.includes("candidate_threads(thread_id)"),
+    requiredPlans: [
+      /SEARCH r USING (?:COVERING )?INDEX orchestration_v2_projection_runs_recovery_idx/,
+      /SEARCH t USING (?:COVERING )?INDEX sqlite_autoindex_orchestration_v2_projection_threads_1/,
+    ],
+  },
+  {
     name: "chat list: getShellSnapshot active preselect",
     capture: ({ store }) =>
       store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
@@ -421,6 +431,12 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     ],
   },
   {
+    name: "recovery: look up completion deliveries via the partial run index",
+    capture: ({ store }) => store.getRecoveryThreadIds("delegated-completions"),
+    selectStatement: (q) => q.includes("delegatedCompletion.delivery"),
+    requiredPlans: [/orchestration_v2_projection_runs_delivery_idx/],
+  },
+  {
     name: "recovery: getRuntimeRecoveryProjection uses live_idx and recovery_idx",
     capture: ({ store, busyThreadId }) => store.getRuntimeRecoveryProjection(busyThreadId),
     selectStatement: (q) =>
@@ -443,11 +459,14 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
     requiredPlans: [
       /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
       /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
-      /SEARCH failed USING COVERING INDEX orchestration_v2_projection_runs_thread_status_idx/,
+      /SEARCH r USING INDEX sqlite_autoindex_orchestration_v2_projection_runs_1 \(run_id=\?\)/,
+      /SEARCH item USING INDEX sqlite_autoindex_orchestration_v2_projection_turn_items_1 .*SEARCH latest /s,
     ],
   },
   {
-    name: "recovery: getSignedOutStops uses runs_thread_status_idx and failed_error_idx",
+    name: "recovery: getSignedOutStops reads only failed runs with errors",
+    allowedCandidateScan:
+      "SCAN orchestration_v2_projection_turn_items USING COVERING INDEX orchestration_v2_projection_turn_items_failed_error_idx",
     capture: ({ store, now }) =>
       store.getSignedOutStops({
         since: DateTime.subtract(now, { hours: 1 }),
@@ -455,7 +474,8 @@ const HOT_READ_PLAN_GUARDS: ReadonlyArray<QueryPlanGuard> = [
       }),
     selectStatement: (q) => q.includes("AS run_payload_json"),
     requiredPlans: [
-      /SEARCH r USING (?:COVERING )?INDEX orchestration_v2_projection_runs_thread_status_idx \(thread_id=\? AND status=\?\)/,
+      /SEARCH r USING INDEX sqlite_autoindex_orchestration_v2_projection_runs_1 \(run_id=\?\)/,
+      /SEARCH t USING INDEX sqlite_autoindex_orchestration_v2_projection_threads_1 \(thread_id=\?\)/,
       /SEARCH error USING (?:COVERING )?INDEX orchestration_v2_projection_turn_items_failed_error_idx/,
     ],
   },
@@ -618,16 +638,10 @@ const allowedScans = [
     reason: "A settlement sweep checks every eligible chat for inactivity.",
   },
   {
-    scenario: /^recovery\.limits$/,
+    scenario: /^recovery\.(?:limits|sign-in)$/,
     scan: "orchestration_v2_projection_turn_items_failed_error_idx",
-    statement: /SELECT DISTINCT thread_id FROM orchestration_v2_projection_turn_items/,
-    reason: "Only threads in the partial failed-error index can have a recoverable root error.",
-  },
-  {
-    scenario: /^recovery\.sign-in$/,
-    scan: "sqlite_autoindex_orchestration_v2_projection_threads_1",
-    statement: /(?:AS failure_payload_json|r\.run_id, r\.completed_at)/,
-    reason: "Recovery enumerates eligible chats and seeks only each latest run and root error.",
+    statement: /SELECT DISTINCT thread_id, run_id FROM orchestration_v2_projection_turn_items/,
+    reason: "Only runs in the partial failed-error index can have a recoverable error.",
   },
   {
     scenario: /^recovery\.retry$/,
@@ -643,9 +657,9 @@ const allowedScans = [
   },
   {
     scenario: /^recovery\.boot\.delegated-completions$/,
-    scan: "orchestration_v2_projection_runs_thread_ordinal_idx",
+    scan: "orchestration_v2_projection_runs_delivery_idx",
     statement: /delegatedCompletion\.delivery/,
-    reason: "Open completion deliveries can be attached to runs of any status.",
+    reason: "Only the partial index of runs with a delivery may be scanned here.",
   },
   {
     scenario: /^recovery\.boot\.(?:runtime|delegated-completions)$/,

@@ -24,7 +24,7 @@ import {
   needsYouOpensFromRow,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
-  needsYouResumeRunId,
+  needsYouContinuation,
   withoutResolved,
   type NeedsYouEnvironment,
 } from "./needsYou.ts";
@@ -379,7 +379,7 @@ describe("needs you rows", () => {
       rows.map((row) => [row.kind, row.title, row.text, row.actions.map((a) => a.label)]),
     ).toEqual([
       ["question", "Chat a", "Ship it?", ["Open"]],
-      ["restart-stopped", "Chat a", "Stopped by a restart", ["Continue", "Open"]],
+      ["restart-stopped", "Chat a", "Restarted too often in a row", ["Continue", "Open"]],
       ["sign-in", "Claude", "Needs you to sign in", ["Sign in"]],
       ["scheduled-task", "Nightly report", "Provider instance is disabled", ["Run now", "Open"]],
       ["monitor-died", "Chat a", "Stopped: CI watch", ["Open"]],
@@ -490,7 +490,7 @@ describe("needs you rows", () => {
   });
 });
 
-describe("needsYouResumeRunId", () => {
+describe("needsYouContinuation", () => {
   const runId = RunId.make("run-1");
   const row = (
     kind: "restart-stopped" | "failed",
@@ -502,7 +502,7 @@ describe("needsYouResumeRunId", () => {
           shell("a", {
             ...failed(10),
             latestRun: { ...failed(10).latestRun, status },
-            runtime: { ...failed(10).runtime, status: status === "failed" ? "failed" : status },
+            runtime: { ...failed(10, status === "failed" ? "usage_limit" : null).runtime, status },
           }),
         ],
         items:
@@ -513,11 +513,16 @@ describe("needsYouResumeRunId", () => {
       now,
     ).find((candidate) => candidate.kind === kind)!;
 
-  it("resumes only what the server resumes, like the chat's Resume", () => {
-    expect(needsYouResumeRunId(row("restart-stopped", "interrupted"))).toBe(runId);
-    // A cancelled cut run is not resumable: Continue sends a plain message.
-    expect(needsYouResumeRunId(row("restart-stopped", "cancelled"))).toBeNull();
-    expect(needsYouResumeRunId(row("failed", "failed"))).toBe(runId);
+  it("continues the clock even when a restart cancelled the run and Resume is unavailable", () => {
+    expect(needsYouContinuation(row("restart-stopped", "cancelled"))).toEqual({
+      continueWorkOfRunId: runId,
+    });
+    expect(needsYouContinuation(row("restart-stopped", "interrupted"))).toEqual({
+      manualContinuationOfRunId: runId,
+    });
+    expect(needsYouContinuation(row("failed", "failed"))).toEqual({
+      manualContinuationOfRunId: runId,
+    });
   });
 });
 

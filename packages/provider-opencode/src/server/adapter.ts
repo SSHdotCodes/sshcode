@@ -228,6 +228,7 @@ type OpenCodeStepUsage = Pick<
 >;
 
 interface OpenCodeTurnTokenUsageAccumulator {
+  lastStep: OpenCodeStepUsage | null;
   readonly partIds: Set<string>;
   readonly promptMessageIds: Set<string>;
   readonly assistantOwnershipByMessageId: Map<string, "owned" | "other" | "unknown">;
@@ -244,6 +245,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
 
 function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumulator {
   return {
+    lastStep: null,
     partIds: new Set(),
     promptMessageIds: new Set(),
     assistantOwnershipByMessageId: new Map(),
@@ -269,9 +271,33 @@ function accumulateOpenCodeStepUsage(
   accumulator.cacheCreationTokens += part.tokens.cache.write;
   accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
   accumulator.reasoningTokens += part.tokens.reasoning;
+  accumulator.lastStep = part;
+}
+
+// The last step's prompt plus output is the context the next request starts from.
+function openCodeContextUsage(
+  lastStep: OpenCodeStepUsage | null,
+  contextWindow: number | undefined,
+  completedAt: DateTime.Utc,
+): Pick<OrchestrationV2ProviderTurn, "tokenUsage"> {
+  if (lastStep === null) return {};
+  const { tokens } = lastStep;
+  const inputTokens = tokens.input + tokens.cache.read + tokens.cache.write;
+  return {
+    tokenUsage: {
+      usedTokens: inputTokens + tokens.output,
+      maxTokens: contextWindow ?? null,
+      inputTokens,
+      cachedInputTokens: tokens.cache.read,
+      outputTokens: tokens.output,
+      reasoningOutputTokens: tokens.reasoning,
+      updatedAt: DateTime.formatIso(completedAt),
+    },
+  };
 }
 
 interface ActiveOpenCodeTurn {
+  contextOverflow: OrchestrationV2ProviderFailure | null;
   readonly usage: OpenCodeTurnTokenUsageAccumulator;
   readonly isRoot: boolean;
   readonly threadId: ThreadId;
@@ -403,8 +429,12 @@ interface OpenCodeThreadState {
   readonly messageRoles: Map<string, "user" | "assistant">;
   readonly userMessageIds: Array<string>;
   parentSubagent: OpenCodeSubagentContext | null;
-  nextChildTurnOrdinal: number;
+  // null: a child resumed after a restart, whose next ordinal is recovered from OpenCode.
+  nextChildTurnOrdinal: number | null;
   nextAdmissionGeneration: number;
+  permission: PermissionRuleset;
+  /** Parent rules last written to this child. Empty for roots. */
+  inheritedPermission: PermissionRuleset;
 }
 
 interface OpenCodeRequestOwner {
@@ -760,24 +790,58 @@ function permissionRuleEquals(
   );
 }
 
-/**
- * OpenCode task sessions inherit only the parent's deny/external-directory
- * rules and then add agent-specific restrictions such as disabling nested
- * tasks. Install the complete parent policy while retaining only rules that
- * were added specifically for the selected child agent.
- */
+// The slash cannot occur in an OpenCode tool name. An ask rule neither grants
+// permission nor propagates to grandchildren as a deny would.
+const OPENCODE_CHILD_RULES_MARKER = {
+  permission: "t3code/child-rules",
+  pattern: "*",
+  action: "ask",
+} as const;
+
+// Unmarked children from older builds can still have the parent's entire policy.
+// Recognize its standard deny prefix before removing it, so an agent's individual
+// denies survive a restart even if they happen to match a restricted tool.
+const legacyParentDenies = (rules: PermissionRuleset): PermissionRuleset => {
+  const names = ["*", ...OPENCODE_RESTRICTED_PERMISSIONS];
+  if (
+    !names.every((permission, index) => {
+      const rule = rules[index];
+      return rule?.permission === permission && rule.pattern === "*" && rule.action === "deny";
+    })
+  )
+    return [];
+  return [
+    ...rules.slice(0, names.length),
+    { permission: "read", pattern: "*.env", action: "deny" },
+    { permission: "read", pattern: "*.env.*", action: "deny" },
+  ];
+};
+
 export function openCodeChildPermissionRules(
   parentRules: PermissionRuleset,
   nativeChildRules: PermissionRuleset,
+  previousParentRules: PermissionRuleset = [],
 ): PermissionRuleset {
-  const inheritedRules = parentRules.filter(
-    (rule) => rule.permission === "external_directory" || rule.action === "deny",
+  const marker = nativeChildRules.findLastIndex((rule) =>
+    permissionRuleEquals(rule, OPENCODE_CHILD_RULES_MARKER),
   );
-  const childSpecificRules = nativeChildRules.filter(
-    (childRule) =>
-      !inheritedRules.some((inheritedRule) => permissionRuleEquals(childRule, inheritedRule)),
-  );
-  return [...parentRules, ...childSpecificRules];
+  // Only unmarked children mix inherited rules with their own. OpenCode uses
+  // the last matching rule, so a child's allows could loosen the parent policy.
+  const inheritedRules =
+    marker !== -1
+      ? []
+      : previousParentRules.length > 0
+        ? [...previousParentRules]
+        : parentRules.filter((rule) => rule.action === "deny");
+  const childSpecificRules = nativeChildRules.slice(marker + 1).filter((rule) => {
+    if (rule.action !== "deny") return false;
+    // Consume only the inherited copy. An agent may independently forbid the same tool.
+    const index = inheritedRules.findIndex((inherited) => permissionRuleEquals(rule, inherited));
+    if (index === -1) return true;
+    inheritedRules.splice(index, 1);
+    return false;
+  });
+  return [...parentRules, OPENCODE_CHILD_RULES_MARKER, ...childSpecificRules];
 }
 
 /**
@@ -810,7 +874,12 @@ function toolStatus(part: ToolPart): {
     case "completed":
       return { node: "completed", item: "completed" };
     case "error":
-      return { node: "failed", item: "failed" };
+      // Stop marks in-flight tools this way; OpenCode's own UI shows them as cancelled.
+      return part.state.metadata?.["interrupted"] === true ||
+        part.state.error === "Tool execution aborted" ||
+        (part.tool === "task" && part.state.error === "Task cancelled")
+        ? { node: "interrupted", item: "interrupted" }
+        : { node: "failed", item: "failed" };
   }
 }
 
@@ -1054,6 +1123,25 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             : connection.serverPassword !== undefined
               ? { serverPassword: connection.serverPassword }
               : {}),
+        });
+
+        // The native catalog can be several MB. Retain only the selected model's
+        // limits and retry a failed read on a later turn.
+        const contextWindows = new Map<string, number | undefined>();
+        const rememberContextWindow = Effect.fnUntraced(function* (slug: string) {
+          if (contextWindows.has(slug)) return;
+          const model = OpenCodeRuntime.parseOpenCodeModelSlug(slug);
+          if (!model) return;
+          const response = yield* OpenCodeRuntime.runOpenCodeSdk("provider.list", (signal) =>
+            client.provider.list(undefined, { signal }),
+          ).pipe(
+            Effect.timeout("2 seconds"),
+            Effect.orElseSucceed(() => undefined),
+          );
+          const entry = response?.data?.all.find((provider) => provider.id === model.providerID)
+            ?.models[model.modelID];
+          if (entry !== undefined)
+            contextWindows.set(slug, entry.limit?.input ?? entry.limit?.context);
         });
 
         const mcpSession = yield* mcpSessions.read(input.threadId);
@@ -1301,6 +1389,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ...(completedAt === null
               ? {}
               : {
+                  ...openCodeContextUsage(
+                    turn.usage.lastStep,
+                    contextWindows.get(turn.modelSelection.model.trim()),
+                    completedAt,
+                  ),
                   turnTokenUsage:
                     turn.usage.partIds.size === 0
                       ? {
@@ -1453,6 +1546,24 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           });
         });
 
+        // A child turn's ordinal never exceeds its user message's position in the session, and that
+        // position survives restarts, so it stays above every ordinal allocated before.
+        const storedUserMessagePosition = Effect.fnUntraced(function* (
+          childSessionId: string,
+          messageId: string,
+        ) {
+          const response = yield* sdkCall(
+            "session.messages",
+            { sessionID: childSessionId },
+            (signal) => client.session.messages({ sessionID: childSessionId }, { signal }),
+          );
+          const userMessageIds = unwrapData("session.messages", response).flatMap((entry) =>
+            entry.info.role === "user" ? [entry.info.id] : [],
+          );
+          const index = userMessageIds.indexOf(messageId);
+          return (index === -1 ? userMessageIds.length : index) + 1;
+        });
+
         const emitSubagent = Effect.fnUntraced(function* (
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
@@ -1554,9 +1665,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             );
             const nativeChildSession = unwrapData("session.get", childSessionResponse);
             const parentRules = yield* parentPermissionRules(state, turn.runtimePolicy);
+            const knownChild = threads.get(childSessionId);
+            const resumedChild = knownChild?.parentSubagent == null ? undefined : knownChild;
+            const resumingUnknownChild =
+              resumedChild === undefined && recordString(input, "task_id") === childSessionId;
+            const childRules = nativeChildSession.permission ?? [];
             const childPermission = openCodeChildPermissionRules(
               parentRules,
-              nativeChildSession.permission ?? [],
+              childRules,
+              resumedChild?.inheritedPermission ??
+                (resumingUnknownChild ? legacyParentDenies(childRules) : []),
             );
             yield* sdkCall(
               "session.update",
@@ -1567,6 +1685,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   permission: childPermission,
                 }),
             );
+            // A Task call with task_id resumes the child, whose earlier turns already hold ordinals.
+            const nextChildTurnOrdinal =
+              resumedChild === undefined
+                ? resumingUnknownChild
+                  ? null
+                  : 1
+                : resumedChild.nextChildTurnOrdinal;
             threads.set(childSessionId, {
               nativeSessionId: childSessionId,
               providerThread: childProviderThread,
@@ -1574,11 +1699,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               activeTurn: null,
               providerTurns: new Map(),
               runtimeRequests: new Map(),
-              messageRoles: new Map(),
-              userMessageIds: [],
+              messageRoles: resumedChild?.messageRoles ?? new Map(),
+              userMessageIds: resumedChild?.userMessageIds ?? [],
               parentSubagent: context,
-              nextChildTurnOrdinal: 1,
+              nextChildTurnOrdinal,
               nextAdmissionGeneration: 1,
+              permission: childPermission,
+              inheritedPermission: parentRules,
             });
             yield* emitProviderEvent({
               type: "app_thread.created",
@@ -2256,6 +2383,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             status = "failed";
             terminal = { failure: nativeStreamFailure, threadDisposition: "broken" };
           }
+          let lastError = sessionEntity.lastError;
+          if (status === "completed" && turn.contextOverflow !== null) {
+            status = "failed";
+            terminal = { failure: turn.contextOverflow };
+            lastError = turn.contextOverflow.message;
+          }
           turn.finalized = true;
           const completedAt = yield* DateTime.now;
           for (const part of turn.parts.values()) {
@@ -2270,6 +2403,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             ) {
               yield* resolveRuntimeRequest(pending.nativeRequestId, "cancelled");
             }
+          }
+          if (status === "completed" && turn.usage.lastStep !== null) {
+            yield* rememberContextWindow(turn.modelSelection.model.trim());
           }
           yield* emitProviderTurn(state, turn, status, completedAt);
           const threadDisposition = terminal?.threadDisposition ?? "reusable";
@@ -2310,7 +2446,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           );
           yield* updateProviderSession(
             anotherTurnIsActive ? "running" : status === "failed" ? "error" : "ready",
-            status === "failed" ? sessionEntity.lastError : null,
+            status === "failed" ? lastError : null,
           );
           yield* emitProviderEvent(
             status === "failed"
@@ -2432,6 +2568,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           message: Extract<OpenCodeMessage, { role: "user" }>,
         ) {
           if (state.appThread === null || state.parentSubagent === null) return null;
+          const ordinal =
+            state.nextChildTurnOrdinal ??
+            (yield* storedUserMessagePosition(state.nativeSessionId, message.id));
+          state.nextChildTurnOrdinal = ordinal + 1;
           const now = yield* DateTime.now;
           const startedAt = dateTimeFromEpoch(message.time.created, now);
           const rootNodeId = idAllocator.derive.nodeFromProviderItem({
@@ -2448,7 +2588,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             nodeId: rootNodeId,
             runAttemptId: null,
             nativeTurnRef: providerRef(message.id, "weak"),
-            ordinal: state.nextChildTurnOrdinal++,
+            ordinal,
             status: "running",
             startedAt,
             completedAt: null,
@@ -2479,6 +2619,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             admissionMessageId: null,
             interrupted: false,
             finalized: false,
+            contextOverflow: null,
             planId: null,
             admissionGeneration: 0,
             admissionReconciliationGeneration: null,
@@ -2782,6 +2923,8 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             case "session.compacted": {
               const state = threads.get(event.properties.sessionID);
               if (state?.activeTurn !== undefined && state.activeTurn !== null) {
+                state.activeTurn.usage.lastStep = null;
+                state.activeTurn.contextOverflow = null;
                 yield* emitCompactionItem(state, state.activeTurn);
               }
               return;
@@ -2899,6 +3042,21 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               return;
             }
             case "session.error": {
+              // OpenCode can compact and continue after overflow. Don't mark a child
+              // failed in the session ledger while its active turn can still recover.
+              const overflowTurn =
+                event.properties.error?.name === "ContextOverflowError" &&
+                event.properties.sessionID !== undefined
+                  ? threads.get(event.properties.sessionID)?.activeTurn
+                  : undefined;
+              if (overflowTurn) {
+                overflowTurn.contextOverflow = makeProviderFailure({
+                  message: openCodeErrorMessage(event),
+                  code: "ContextOverflowError",
+                  class: "provider_error",
+                });
+                return;
+              }
               if (event.properties.sessionID !== undefined) {
                 sessionErrorOutcomes.set(
                   event.properties.sessionID,
@@ -3062,10 +3220,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
         ): OpenCodeThreadState => {
           const existing = threads.get(nativeSession.id);
           if (existing !== undefined) {
+            if (nativeSession.permission !== undefined)
+              existing.permission = nativeSession.permission;
             existing.providerThread = providerThread;
             if (appThread !== null) existing.appThread = appThread;
             return existing;
           }
+          const parentSubagent = subagentsByChildSessionId.get(nativeSession.id) ?? null;
           const state: OpenCodeThreadState = {
             nativeSessionId: nativeSession.id,
             providerThread,
@@ -3075,13 +3236,46 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             runtimeRequests: new Map(),
             messageRoles: new Map(),
             userMessageIds: [],
-            parentSubagent: subagentsByChildSessionId.get(nativeSession.id) ?? null,
+            parentSubagent,
+            inheritedPermission: parentSubagent?.parentState.permission ?? [],
             nextChildTurnOrdinal: 1,
             nextAdmissionGeneration: 1,
+            permission: nativeSession.permission ?? [],
           };
           threads.set(nativeSession.id, state);
           return state;
         };
+
+        const applyPermissionRules = Effect.fnUntraced(function* (
+          state: OpenCodeThreadState,
+          policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
+        ) {
+          const parentRules = yield* parentPermissionRules(state, policy);
+          // OpenCode copies the parent policy only at creation. A previous attempt
+          // can have updated the root and failed partway through its children.
+          for (const target of threads.values()) {
+            let ancestor = target;
+            while (ancestor !== state && ancestor.parentSubagent !== null)
+              ancestor = ancestor.parentSubagent.parentState;
+            if (ancestor !== state) continue;
+            const previous = target.permission;
+            const permission =
+              target.parentSubagent === null
+                ? parentRules
+                : openCodeChildPermissionRules(parentRules, previous, target.inheritedPermission);
+            if (
+              permission.length !== previous.length ||
+              !permission.every((rule, index) => permissionRuleEquals(rule, previous[index]!))
+            ) {
+              const sessionID = target.nativeSessionId;
+              yield* sdkCall("session.update", { sessionID, permission }, (signal) =>
+                client.session.update({ sessionID, permission }, { signal }),
+              );
+              target.permission = permission;
+            }
+            if (target.parentSubagent !== null) target.inheritedPermission = parentRules;
+          }
+        });
 
         const resolvePromptParts = (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) => {
           const text = providerMessageTextWithAttachmentPaths({
@@ -3225,7 +3419,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             .map((part) => part.text)
             .join("\n")
             .trim();
-          const match = text?.match(/^\/([^\s/]+)(?:\s+([\s\S]*))?$/);
+          const match = text?.match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
           const command = match
             ? (yield* OpenCodeRuntime.loadOpenCodeCommands(client, abortController.signal).pipe(
                 Effect.timeout("10 seconds"),
@@ -3263,7 +3457,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             sendIfCurrent((signal) => client.session.command(commandPayload, { signal })),
           ).pipe(
             Effect.asVoid,
+            // An admitted command may outlive its HTTP request. Its events own the turn.
             Effect.tapError((cause) =>
+              Deferred.isDoneUnsafe(receipt) ||
               abortController.signal.aborted ||
               turn.finalized ||
               turn.admissionGeneration !== generation
@@ -3305,6 +3501,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           providerSessionId: input.providerSessionId,
           providerSession: sessionEntity,
           events: Stream.fromEffectRepeat(Queue.take(events)),
+          getModelContextWindow: (selection, directory) =>
+            selection.instanceId === options.instanceId && (directory == null || directory === cwd)
+              ? contextWindows.get(selection.model.trim())
+              : undefined,
           hasPendingBackgroundWork: Effect.sync(() => busySessionIds.size > 0),
           ensureThread: (threadInput) =>
             Effect.gen(function* () {
@@ -3313,19 +3513,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               if (threadInput.existingProviderThread?.nativeThreadRef != null) {
                 return yield* runtimeSession.resumeThread({
                   providerThread: threadInput.existingProviderThread,
+                  runtimePolicy: threadInput.runtimePolicy,
                 });
               }
               // No title: OpenCode generates one from the first prompt only when
               // session.create leaves it unset (SessionPrompt.ensureTitle).
               const disabledSkills = (yield* mcpSessions.read(threadInput.threadId))?.tools
                 ?.disabledSkills;
-              const response = yield* sdkCall(
-                "session.create",
-                { permission: openCodePermissionRules(threadInput.runtimePolicy, disabledSkills) },
-                () =>
-                  client.session.create({
-                    permission: openCodePermissionRules(threadInput.runtimePolicy, disabledSkills),
-                  }),
+              const permission = openCodePermissionRules(threadInput.runtimePolicy, disabledSkills);
+              const response = yield* sdkCall("session.create", { permission }, (signal) =>
+                client.session.create({ permission }, { signal }),
               );
               const nativeSession = unwrapData("session.create", response);
               const createdAt = yield* DateTime.now;
@@ -3352,7 +3549,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       status: created.status,
                       updatedAt: created.updatedAt,
                     };
-              registerThread(nativeSession, providerThread, null);
+              registerThread(nativeSession, providerThread, null).permission = permission;
               return providerThread;
             }).pipe(
               Effect.mapError(
@@ -3398,7 +3595,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 status: "idle" as const,
                 updatedAt: dateTimeFromEpoch(nativeSession.time.updated, resumedAt),
               };
-              registerThread(nativeSession, providerThread, null);
+              const state = registerThread(nativeSession, providerThread, null);
+              if (threadInput.runtimePolicy !== undefined) {
+                yield* applyPermissionRules(state, threadInput.runtimePolicy);
+              }
               return providerThread;
             }).pipe(
               Effect.mapError(
@@ -3441,6 +3641,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   `OpenCode model '${turnInput.modelSelection.model}' must use provider/model format`,
                 );
               }
+              yield* applyPermissionRules(state, turnInput.runtimePolicy);
               const isCompaction =
                 turnInput.message.text.trim() === "/compact" &&
                 turnInput.message.attachments.length === 0;
@@ -3503,6 +3704,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionMessageId,
                 interrupted: false,
                 finalized: false,
+                contextOverflow: null,
                 planId: null,
                 admissionGeneration: state.nextAdmissionGeneration++,
                 admissionReconciliationGeneration: null,
@@ -3540,7 +3742,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     ),
                 ).pipe(
                   Effect.tap(() =>
-                    turn.interrupted || turn.finalized || nativeStreamFailure !== null
+                    turn.interrupted ||
+                    turn.finalized ||
+                    turn.contextOverflow !== null ||
+                    nativeStreamFailure !== null
                       ? Effect.void
                       : emitCompactionItem(state, turn),
                   ),

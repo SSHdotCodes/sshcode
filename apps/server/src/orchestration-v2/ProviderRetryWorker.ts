@@ -14,7 +14,7 @@ const RETRY_PROMPT =
 /** Retries a failed run, re-sending the mid-turn messages it may not have read. */
 export function providerRetryCommand(
   run: OrchestrationV2Run,
-  unread: Parameters<typeof withUnreadMessages>[1] = [],
+  unread: Effect.Success<ReturnType<typeof unreadMidTurnMessages>> = [],
 ) {
   const identity = `provider-retry:${run.id}:${run.automaticProviderRetry?.attempt}`;
   const { text, attachments, context } = withUnreadMessages(RETRY_PROMPT, unread);
@@ -23,6 +23,7 @@ export function providerRetryCommand(
     commandId: CommandId.make(identity),
     messageId: MessageId.make(identity),
     threadId: run.threadId,
+    ...(unread.length > 0 ? { midTurnReplay: { prompt: RETRY_PROMPT, messages: unread } } : {}),
     providerRetryContinuationOfRunId: run.id,
     text,
     ...(context === undefined ? {} : { context }),

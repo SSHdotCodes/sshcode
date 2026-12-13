@@ -62,6 +62,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         models: [],
         setup,
         runtimePaths,
+        slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
       }),
     ),
   );
@@ -156,11 +157,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
           })),
           setup,
           runtimePaths,
-          ...(draft.slashCommands
-            ? {
-                slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
-              }
-            : {}),
+          slashCommands: draft.slashCommands.filter((command) => command.name !== "feedback"),
         }),
       ),
       Effect.catch((cause) =>
@@ -265,6 +262,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         (cause) =>
           new TextGenerationError({
             operation,
+            ...(cause._tag === "TextGenerationError" && cause.reason
+              ? { reason: cause.reason }
+              : {}),
             detail: "detail" in cause ? cause.detail : "Codex text generation failed.",
           }),
       ),

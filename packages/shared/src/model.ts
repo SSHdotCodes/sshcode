@@ -380,6 +380,61 @@ export function buildProviderOptionSelectionsFromDescriptors(
   return nextSelections.length > 0 ? nextSelections : undefined;
 }
 
+/** The empty picker value removes the override. It is never a provider option. */
+export function reasoningPickerOptions(
+  options: Extract<ProviderOptionDescriptor, { type: "select" }>["options"],
+): typeof options {
+  return [
+    ...options.filter((choice) => choice.label.toLowerCase() !== "default"),
+    { id: "", label: "Default" },
+  ];
+}
+
+/**
+ * Applies one option change (by descriptor id) and returns the full selection
+ * list to store on the model selection, or null when the change doesn't match
+ * an advertised descriptor / choice.
+ */
+export function applyProviderOptionSelection(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
+  change: ProviderOptionSelection,
+  selections?: ReadonlyArray<ProviderOptionSelection> | null,
+): ReadonlyArray<ProviderOptionSelection> | null {
+  const descriptor = descriptors.find((candidate) => candidate.id === change.id);
+  if (!descriptor) {
+    return null;
+  }
+  if (isReasoningSelectDescriptor(descriptor) && change.value === "") {
+    return (selections ?? []).filter((option) => option.id !== change.id);
+  }
+  if (
+    (descriptor.type === "boolean" && typeof change.value !== "boolean") ||
+    (descriptor.type === "select" &&
+      (typeof change.value !== "string" ||
+        !descriptor.options.some((option) => option.id === change.value)))
+  ) {
+    return null;
+  }
+
+  const nextDescriptors = descriptors
+    .filter(
+      (candidate) =>
+        candidate.id === change.id ||
+        !isReasoningSelectDescriptor(candidate) ||
+        selections?.some((option) => option.id === candidate.id),
+    )
+    .map((candidate) =>
+      candidate.id === descriptor.id
+        ? {
+            ...candidate,
+            currentValue: change.value,
+          }
+        : candidate,
+    ) as ReadonlyArray<ProviderOptionDescriptor>;
+
+  return buildProviderOptionSelectionsFromDescriptors(nextDescriptors) ?? [];
+}
+
 export function buildExplicitProviderOptionSelectionsFromDescriptors(
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,

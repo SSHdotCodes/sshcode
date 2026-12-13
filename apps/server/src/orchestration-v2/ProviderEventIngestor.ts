@@ -1,4 +1,7 @@
 import {
+  isOrchestrationV2WorkActive,
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
   NodeId,
   CommandId,
   OrchestrationV2DomainEvent,
@@ -21,6 +24,7 @@ import {
   RunId,
   type RuntimeRequestId,
   ThreadId,
+  isLiveTurnQuestion,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -451,16 +455,19 @@ export const layer: Layer.Layer<
      * rewrite the whole thread row under the thread's lock, so this read and
      * write take it too.
      */
-    const syncSubagentThreadModel = Effect.fn("ProviderEventIngestor.syncSubagentThreadModel")(
+    const syncNativeSubagentThread = Effect.fn("ProviderEventIngestor.syncNativeSubagentThread")(
       function* (input: ProviderEventIngestInput, subagent: OrchestrationV2Subagent) {
-        const { childThreadId, model } = subagent;
-        if (
-          subagent.origin !== "provider_native" ||
-          childThreadId === null ||
-          (model === null && subagent.modelSelection === undefined)
-        ) {
-          return [];
-        }
+        const { childThreadId, model, startedAt } = subagent;
+        if (subagent.origin !== "provider_native" || childThreadId === null) return [];
+        const live = startedAt !== null && isOrchestrationV2WorkActive(subagent.status);
+        if (!live && model === null && subagent.modelSelection === undefined) return [];
+        // A manual settlement made after the task started still wins.
+        const resumed = (thread: OrchestrationV2AppThread) =>
+          live &&
+          isProviderNativeSubagentThread(thread) &&
+          thread.settledOverride === "settled" &&
+          thread.settledAt !== null &&
+          DateTime.isLessThanOrEqualTo(thread.settledAt, startedAt);
         const reportedSelection = ({ modelSelection }: { modelSelection: ModelSelection }) =>
           subagent.modelSelection ??
           (model === null || model === modelSelection.model
@@ -470,7 +477,10 @@ export const layer: Layer.Layer<
         const staleThread = projections.getThread(childThreadId).pipe(
           retryProviderStorageRead,
           Effect.map((thread) =>
-            modelSelectionsEqual(thread.modelSelection, reportedSelection(thread)) ? null : thread,
+            !resumed(thread) &&
+            modelSelectionsEqual(thread.modelSelection, reportedSelection(thread))
+              ? null
+              : thread,
           ),
           Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
         );
@@ -482,17 +492,33 @@ export const layer: Layer.Layer<
             const thread = yield* staleThread;
             if (thread === null) return [];
             const now = yield* DateTime.now;
-            const event = yield* makeDomainEvent(input, {
-              type: "thread.model-selection-updated",
-              threadId: thread.id,
-              payload: {
-                ...thread,
-                modelSelection: reportedSelection(thread),
-                updatedAt: now,
-              },
-              occurredAt: now,
-            });
-            return yield* eventSink.write({ events: [event] }).pipe(retryLockTimeout);
+            const payload = {
+              ...thread,
+              modelSelection: reportedSelection(thread),
+              updatedAt: now,
+            };
+            const events: OrchestrationV2DomainEvent[] = [];
+            if (!modelSelectionsEqual(thread.modelSelection, payload.modelSelection)) {
+              events.push(
+                yield* makeDomainEvent(input, {
+                  type: "thread.model-selection-updated",
+                  threadId: thread.id,
+                  payload,
+                  occurredAt: now,
+                }),
+              );
+            }
+            if (resumed(thread)) {
+              events.push(
+                yield* makeDomainEvent(input, {
+                  type: "thread.unsettled",
+                  threadId: thread.id,
+                  payload: { ...payload, settledOverride: null, settledAt: null, unsettledAt: now },
+                  occurredAt: now,
+                }),
+              );
+            }
+            return yield* eventSink.write({ events }).pipe(retryLockTimeout);
           }),
         );
       },
@@ -618,8 +644,9 @@ export const layer: Layer.Layer<
             );
             if (
               existing !== null &&
-              existing.title === offered.title &&
-              modelSelectionsEqual(existing.modelSelection, offered.modelSelection)
+              (input.event.createOnly === true ||
+                (existing.title === offered.title &&
+                  modelSelectionsEqual(existing.modelSelection, offered.modelSelection)))
             )
               return [];
             const now = yield* DateTime.now;
@@ -761,6 +788,52 @@ export const layer: Layer.Layer<
               }),
             ];
           }
+          case "steer.updated": {
+            const item = yield* projections.getTurnItem({
+              threadId: input.event.threadId,
+              itemId: idAllocator.derive.userTurnItem({ messageId: input.event.messageId }),
+            });
+            // Even after a carrier was admitted, a later native read prevents another
+            // restart from carrying the original prompt through a silent continuation.
+            // Only a matched Claude prompt UUID or Codex client id can exclude a
+            // message from replay. Pi and older Codex infer the row in FIFO order.
+            const confirmsRead =
+              (input.event.driver === "claudeAgent" || input.event.driver === "codex") &&
+              item?.type === "user_message" &&
+              input.event.status === "completed" &&
+              !input.event.unconfirmed &&
+              item.steerDeliveryRunId !== input.event.runId;
+            if (
+              (item?.type !== "user_message" && item?.type !== "notification") ||
+              item.runId !== input.event.runId ||
+              (item.type === "user_message" &&
+                item.inputIntent !== "steer" &&
+                item.inputIntent !== "promoted_queued_to_steer") ||
+              (!confirmsRead &&
+                ((item.type === "user_message" && item.steerDeliveryRunId !== undefined) ||
+                  item.status === input.event.status)) ||
+              (item.status !== "pending" && item.status !== "completed")
+            ) {
+              return [];
+            }
+            const occurredAt = yield* DateTime.now;
+            return [
+              yield* makeDomainEvent(input, {
+                type: "turn-item.updated",
+                threadId: item.threadId,
+                payload: {
+                  ...item,
+                  ...(confirmsRead ? { steerDeliveryRunId: input.event.runId } : {}),
+                  status: input.event.status,
+                  completedAt: input.event.status === "pending" ? null : occurredAt,
+                  updatedAt: occurredAt,
+                },
+                runId: item.runId,
+                nodeId: item.nodeId,
+                occurredAt,
+              }),
+            ];
+          }
           case "runtime_request.updated":
             return [
               yield* makeDomainEvent(input, {
@@ -796,8 +869,9 @@ export const layer: Layer.Layer<
               }),
             ];
           }
+          case "background_work.lost":
           case "command_output.delta":
-            // Live output is routed to the command output hub before ingestion.
+            // The session manager handles these before ingestion.
             return [];
           case "turn.terminal":
             const dismissed = yield* dismissNativeUserInputs(
@@ -863,10 +937,20 @@ export const layer: Layer.Layer<
             eventCount: events.length,
             cause,
           });
+        const update = events[0];
+        const placement =
+          input.event.type === "steer.updated" &&
+          input.event.status === "completed" &&
+          input.event.atPromptStart &&
+          update?.type === "turn-item.updated" &&
+          update.payload.type === "user_message"
+            ? { moveTurnItemToEnd: update.payload.id }
+            : {};
         if (input.writeIfProviderThreadOwner !== undefined) {
           const ownerResult = yield* eventSink
             .writeIfProviderThreadOwner({
               guardPendingUserInputCancellations: true,
+              ...placement,
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               ...input.writeIfProviderThreadOwner,
               events,
@@ -881,6 +965,7 @@ export const layer: Layer.Layer<
                 ? {}
                 : { unlessMovedRunId: input.unlessMovedRunId }),
               guardPendingUserInputCancellations: true,
+              ...placement,
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events,
             })
@@ -889,6 +974,7 @@ export const layer: Layer.Layer<
         const result = yield* eventSink
           .writeIfRunCurrent({
             guardPendingUserInputCancellations: true,
+            ...placement,
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             threadId: input.threadId,
             ...input.writeIfRunCurrent,
@@ -906,7 +992,9 @@ export const layer: Layer.Layer<
             if (
               child.worktreePath === null ||
               child.branch === null ||
-              !isTemporaryWorktreeBranch(child.branch)
+              // Configured prefixes can also be empty, nested or flattened by a collision.
+              (!isTemporaryWorktreeBranch(child.branch) &&
+                !/(?:^|[-/])[a-f0-9]{8}$/.test(child.branch))
             )
               return storedEvents;
             // Git renames before scanning committed threads. If that scan missed this
@@ -937,7 +1025,7 @@ export const layer: Layer.Layer<
         Effect.flatMap((storedEvents) =>
           storedEvents.length === 0 || input.event.type !== "subagent.updated"
             ? Effect.succeed(storedEvents)
-            : syncSubagentThreadModel(input, input.event.subagent).pipe(
+            : syncNativeSubagentThread(input, input.event.subagent).pipe(
                 Effect.map((synced) => [...storedEvents, ...synced]),
                 Effect.mapError(
                   (cause) =>
@@ -991,15 +1079,21 @@ export const layer: Layer.Layer<
           }),
         ),
         (effect) =>
-          input.event.type === "app_thread.created"
-            ? threadCommands.withLock(input.event.appThread.id, effect)
-            : input.event.type === "provider_thread.updated" &&
-                input.event.reportedRuntimeMode !== undefined
-              ? threadCommands.withLock(
-                  input.event.providerThread.appThreadId ?? input.threadId,
-                  effect,
-                )
-              : effect,
+          input.event.type === "steer.updated"
+            ? threadCommands.withLock(input.event.threadId, effect)
+            : input.event.type === "app_thread.created"
+              ? threadCommands.withLock(input.event.appThread.id, effect)
+              : input.event.type === "provider_thread.updated" &&
+                  input.event.reportedRuntimeMode !== undefined
+                ? threadCommands.withLock(
+                    input.event.providerThread.appThreadId ?? input.threadId,
+                    effect,
+                  )
+                : input.event.type === "runtime_request.updated" &&
+                    isLiveTurnQuestion(input.event.runtimeRequest)
+                  ? // A steer checks for the new question under the same lock.
+                    threadCommands.withLock(input.event.threadId ?? input.threadId, effect)
+                  : effect,
       );
 
     return ProviderEventIngestorV2.of({

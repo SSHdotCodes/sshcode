@@ -4942,15 +4942,25 @@ describe("streaming v2 row projection", () => {
     return { ...source, timelineInput, timeline, input };
   }
 
-  it.each([false, true])(
-    "updates a live tool group without changing other rows (expanded %s)",
-    (expanded) => {
+  it.each([
+    ["dynamic_tool", false],
+    ["dynamic_tool", true],
+    ["command_execution", false],
+    ["command_execution", true],
+  ] as const)(
+    "updates a live %s group without changing other rows (expanded %s)",
+    (kind, expanded) => {
       const source = fixture();
       const tool = source.visibleTurnItems.find((row) => row.item.type === "dynamic_tool")!;
       if (tool.item.type !== "dynamic_tool") throw new Error("Expected tool");
+      const { toolName: _name, input: _input, output: _output, ...base } = tool.item;
+      const item =
+        kind === "dynamic_tool"
+          ? tool.item
+          : { ...base, type: kind, input: "pnpm test", output: "Starting" };
       const live = {
         ...tool,
-        item: { ...tool.item, status: "running" as const, completedAt: null },
+        item: { ...item, status: "running" as const, completedAt: null },
       };
       const history = source.input.timelineEntries.slice(0, 3);
       const toRows = (
@@ -4971,7 +4981,17 @@ describe("streaming v2 row projection", () => {
         return projection;
       };
       const first = toRows(live);
-      const second = toRows({ ...live, item: { ...live.item, output: "New output" } }, first);
+      const second = toRows(
+        {
+          ...live,
+          item: {
+            ...live.item,
+            output: "New output",
+            updatedAt: DateTime.makeUnsafe(source.time(8)),
+          },
+        },
+        first,
+      );
       expect(second.rows.find((row) => row.kind === "work-live")?.expanded).toBe(expanded);
       expect(second.rows.some((row) => row.kind === "work" && row.isExpandedToolGroup)).toBe(
         expanded,
@@ -4986,7 +5006,12 @@ describe("streaming v2 row projection", () => {
         { ...live, item: { ...live.item, output: "Error: failed", status: "failed" as const } },
         second,
       );
-      toRows({ ...live, item: { ...live.item, input: { path: "/repo/other.png" } } }, second);
+      if (live.item.type === "command_execution") {
+        toRows({ ...live, item: { ...live.item, input: "pnpm run build" } }, second);
+        toRows({ ...live, item: { ...live.item, outputIndicatesFailure: true } }, second);
+      } else {
+        toRows({ ...live, item: { ...live.item, input: { path: "/repo/other.png" } } }, second);
+      }
       toRows(
         { ...live, item: { ...live.item, startedAt: DateTime.makeUnsafe(source.time(9)) } },
         second,

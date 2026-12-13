@@ -2,6 +2,7 @@ import type {
   ChatAttachment,
   OrchestrationV2ConversationMessage,
   OrchestrationMessageContext,
+  OrchestrationV2TurnItem,
   OrchestrationV2Run,
   RunId,
   ThreadId,
@@ -20,10 +21,44 @@ type Run = Pick<
 >;
 
 /**
+ * A pending steer belongs to a recorded restart/retry until it dispatches or declines.
+ * Older adapters only wrote "completed" at dispatch, so keep their last-output heuristic.
+ */
+export function steerRecovery(
+  item: Extract<OrchestrationV2TurnItem, { type: "user_message" }>,
+  options: {
+    readonly continuation?: boolean;
+    readonly lastOutput?: number;
+    readonly continuationChain?: ReadonlySet<RunId>;
+    readonly stopped?: boolean;
+  } = {},
+) {
+  if (item.inputIntent !== "steer" && item.inputIntent !== "promoted_queued_to_steer")
+    return "none";
+  if (item.steerDeliveryRunId !== undefined) {
+    // A continuation interrupted before its first output may never have delivered its own
+    // prompt. Only the same chain can carry it on. A native read is final.
+    return options.continuation &&
+      item.steerDeliveryRunId !== item.runId &&
+      (options.continuationChain?.has(item.steerDeliveryRunId) ?? true)
+      ? "replay"
+      : "none";
+  }
+  if (options.stopped || (item.createdBy === "system" && item.messageId.startsWith("team-board:")))
+    return "cancel";
+  if (item.status === "pending") return options.continuation ? "replay" : "queue";
+  if (item.status === "completed" && !options.continuation) return "worker";
+  return options.continuation &&
+    (item.status === "completed" || item.status === "cancelled") &&
+    item.ordinal > (options.lastOutput ?? -Infinity)
+    ? "replay"
+    : "none";
+}
+
+/**
  * Mid-turn messages (steers and question-card answers) that a cut or failed
- * run may never have shown the model. Providers hold a steer until their next
- * step and none confirms it reached the model, so a steer after the run's last
- * assistant output counts as unread. A continuation with no output may not have
+ * run may never have shown the model. An explicit pending receipt outranks
+ * the last-output heuristic. A continuation with no output may not have
  * delivered its own prompt, which re-sent its source's unread messages, so the
  * walk follows it back.
  */
@@ -50,11 +85,11 @@ export const unreadMidTurnMessages = Effect.fn("MidTurnMessageReplay.unreadMidTu
       );
       unreadIds.unshift(
         ...items
-          .filter((item) => item.ordinal > lastOutput)
           .sort((left, right) => left.ordinal - right.ordinal)
           .flatMap((item) =>
             item.type === "user_message" &&
-            (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
+            steerRecovery(item, { continuation: true, lastOutput, continuationChain: visited }) ===
+              "replay"
               ? [item.messageId]
               : [],
           ),

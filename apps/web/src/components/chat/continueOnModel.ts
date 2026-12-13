@@ -16,6 +16,7 @@ import {
   continueOnProviders,
   usedModels,
 } from "@t3tools/shared/continueOnModel";
+import { defaultModelOptions } from "@t3tools/shared/harnessDefaults";
 import { createModelSelection } from "@t3tools/shared/model";
 
 import { getComposerProviderState } from "./composerProviderState";
@@ -178,12 +179,14 @@ export function resolveContinueOnModelDispatch(input: {
   const targetProvider = input.providers.find(
     (provider) => provider.instanceId === candidate.instanceId,
   );
+  const model = targetProvider?.models.find((entry) => entry.slug === candidate.model);
   const modelOptions = targetProvider
     ? getComposerProviderState({
         provider: targetProvider.driver,
         model: candidate.model,
         models: targetProvider.models,
-        modelOptions: baseOptions,
+        modelOptions:
+          baseOptions ?? (model && !candidate.otherPlan ? defaultModelOptions(model) : undefined),
         planModeEnabled: input.planModeEnabled,
       }).modelOptionsForDispatch
     : baseOptions;

@@ -706,6 +706,21 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
 const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvider["models"] =>
   appendCustomCodexModels([], codexSettings.customModels);
 
+const CODEX_SLASH_COMMANDS: ServerProvider["slashCommands"] = [
+  COMPACT_SLASH_COMMAND,
+  CODEX_SIDE_SLASH_COMMAND,
+  {
+    name: "goal",
+    description: "Set a goal Codex keeps working toward until it is done",
+    input: { hint: "Objective, or pause, resume, clear" },
+  },
+  {
+    name: "feedback",
+    description: "Send this thread and Codex logs to OpenAI",
+    input: { hint: "Describe the issue (optional)" },
+  },
+];
+
 const makePendingCodexProvider = (
   codexSettings: CodexSettings,
 ): Effect.Effect<ServerProviderDraft> =>
@@ -736,6 +751,7 @@ const makePendingCodexProvider = (
       checkedAt,
       models,
       skills: [],
+      slashCommands: CODEX_SLASH_COMMANDS,
       probe: {
         installed: false,
         version: null,
@@ -848,6 +864,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       checkedAt,
       models: emptyModels,
       skills: [],
+      slashCommands: CODEX_SLASH_COMMANDS,
       probe: {
         installed,
         version: null,
@@ -870,6 +887,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       checkedAt,
       models: emptyModels,
       skills: [],
+      slashCommands: CODEX_SLASH_COMMANDS,
       probe: {
         installed: true,
         version: null,
@@ -907,20 +925,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     checkedAt,
     models: snapshot.models ?? emptyModels,
     skills: snapshot.skills,
-    slashCommands: [
-      COMPACT_SLASH_COMMAND,
-      CODEX_SIDE_SLASH_COMMAND,
-      {
-        name: "goal",
-        description: "Set a goal Codex keeps working toward until it is done",
-        input: { hint: "Objective, or pause, resume, clear" },
-      },
-      {
-        name: "feedback",
-        description: "Send this thread and Codex logs to OpenAI",
-        input: { hint: "Describe the issue (optional)" },
-      },
-    ],
+    slashCommands: CODEX_SLASH_COMMANDS,
     probe: {
       installed: true,
       version: snapshot.version ?? null,

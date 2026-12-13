@@ -3,7 +3,10 @@ import { ProviderDriverKind } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  bankedResetMomentText,
+  bankedResetTip,
   borrowedPoolForecast,
+  describeBankedResetTip,
   describeLimitForecast,
   headlineWindows,
   limitForecast,
@@ -324,5 +327,132 @@ describe("forecast", () => {
     expect(describeLimitForecast(forecast, friday, clock).text).toBe(
       `On pace to make it to the ${new Date(2026, 10, 10).toLocaleDateString(undefined, { month: "short", day: "numeric" })} reset.`,
     );
+  });
+});
+
+describe("bankedResetTip", () => {
+  const at = (day: number, hour: number, minute = 0) =>
+    new Date(2026, 11, day, hour, minute).getTime();
+  // Sunday Dec 13, 9 AM; the week opened Friday Dec 11 at 11 PM and resets Friday Dec 18 at 11 PM.
+  const now = at(13, 9);
+  const resetsAt = at(18, 23);
+  const clock = (ms: number) => {
+    const date = new Date(ms);
+    return `${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
+  };
+  const weekly = (usedPercent: number, extra: { recentPercentPerHour?: number } = {}) => ({
+    id: "weekly",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent,
+    windowDurationMins: 7 * 24 * 60,
+    resetsAt: new Date(resetsAt).toISOString(),
+    ...extra,
+  });
+  const banked = (nextExpiresAt?: number) => ({
+    availableCount: 1,
+    ...(nextExpiresAt === undefined
+      ? {}
+      : { nextExpiresAt: new Date(nextExpiresAt).toISOString() }),
+  });
+
+  it("says nothing without a banked reset", () => {
+    expect(bankedResetTip({ windows: [weekly(64)] }, now)).toBeNull();
+    expect(
+      bankedResetTip({ windows: [weekly(64)], resetCredits: { availableCount: 0 } }, now),
+    ).toBeNull();
+  });
+
+  it("never recommends a reset after its reported expiry, even with a stale balance", () => {
+    for (const expiry of [now - 1, now]) {
+      for (const availableCount of [1, 2]) {
+        const resetCredits = { ...banked(expiry), availableCount };
+        expect(bankedResetTip({ windows: [weekly(100)], resetCredits }, now)).toBeNull();
+        expect(bankedResetTip({ windows: [weekly(64)], resetCredits }, now)).toBeNull();
+      }
+    }
+  });
+
+  it("points at the run-out when the week empties days before its reset", () => {
+    // 64% in 34 hours: empty about 19 hours from now, five days before the reset.
+    const tip = bankedResetTip({ windows: [weekly(64)], resetCredits: banked() }, now);
+    expect(tip).toMatchObject({ kind: "atRunOut", resetsAt, pace: "average" });
+    expect(describeBankedResetTip(tip!, "Max 1", now, clock)).toBe(
+      "At this pace Max 1 runs out tomorrow around 4:07, 5 days before Friday's reset. Use the banked reset then to keep work running.",
+    );
+    expect(bankedResetMomentText(tip)).toBe(
+      "Use your banked reset when it runs out to keep work running.",
+    );
+  });
+
+  it("says now once the limit is spent with days to go", () => {
+    const tip = bankedResetTip({ windows: [weekly(100)], resetCredits: banked() }, now);
+    expect(tip).toEqual({ kind: "now", out: true, resetsAt });
+    expect(describeBankedResetTip(tip!, "Max 1", now, clock)).toBe(
+      "Max 1 is out until Friday's reset. Use the banked reset now to keep work running.",
+    );
+    expect(bankedResetMomentText(tip)).toBe("Use your banked reset now to keep work running.");
+  });
+
+  it("keeps the reset when the limit's own reset is close", () => {
+    const late = at(18, 15);
+    const tip = bankedResetTip({ windows: [weekly(100)], resetCredits: banked() }, late);
+    expect(tip).toEqual({ kind: "notNeeded", resetsAt, out: true });
+    expect(bankedResetMomentText(tip)).toBeNull();
+    expect(describeBankedResetTip(tip!, "Max 1", late, clock)).toBe(
+      "Max 1 is out, but the 23:00 reset is close. Keep the banked reset.",
+    );
+  });
+
+  it("says nearly out while capacity remains close to the reset", () => {
+    const late = at(18, 15);
+    const tip = bankedResetTip({ windows: [weekly(99.5)], resetCredits: banked() }, late);
+    expect(tip?.kind).toBe("notNeeded");
+    expect(bankedResetMomentText(tip)).toBeNull();
+    expect(describeBankedResetTip(tip!, "Max 1", late, clock)).toBe(
+      "Max 1 is nearly out, but the 23:00 reset is close. Keep the banked reset.",
+    );
+  });
+
+  it("does not turn a projected run-out into a confirmed outage as time passes", () => {
+    const late = at(18, 15);
+    const tip = bankedResetTip({ windows: [weekly(98)], resetCredits: banked() }, late);
+    expect(tip?.kind).toBe("notNeeded");
+    expect(describeBankedResetTip(tip!, "Max 1", at(18, 20), clock)).not.toContain("is out");
+  });
+
+  it("says it is not needed when the week lasts", () => {
+    const tip = bankedResetTip({ windows: [weekly(3)], resetCredits: banked(at(26, 1)) }, now);
+    expect(tip).toEqual({ kind: "notNeeded", resetsAt });
+    expect(describeBankedResetTip(tip!, "Max 2", now, clock)).toBe(
+      "No need for the banked reset yet: at this pace Max 2 lasts to Friday's reset.",
+    );
+  });
+
+  it("warns when the credit expires before the week resets", () => {
+    const expires = at(15, 18);
+    const tip = bankedResetTip({ windows: [weekly(3)], resetCredits: banked(expires) }, now);
+    expect(tip).toEqual({ kind: "beforeExpiry", expiresAt: expires, resetsAt });
+    expect(describeBankedResetTip(tip!, "Max 2", now, clock)).toBe(
+      "The banked reset expires Tuesday evening, before Friday's reset. Use it before then, best once Max 2 is nearly out.",
+    );
+    // Running out after the credit is gone does not make the run-out the moment to use it.
+    expect(
+      bankedResetTip({ windows: [weekly(30)], resetCredits: banked(at(13, 12)) }, now),
+    ).toMatchObject({ kind: "beforeExpiry" });
+  });
+
+  it("ignores a session limit that refills within hours", () => {
+    const session = {
+      id: "five_hour",
+      kind: "session" as const,
+      label: "Session",
+      usedPercent: 100,
+      windowDurationMins: 300,
+      resetsAt: new Date(at(13, 11)).toISOString(),
+    };
+    const tip = bankedResetTip({ windows: [session, weekly(5)], resetCredits: banked() }, now);
+    expect(tip?.kind).toBe("notNeeded");
+    expect(bankedResetMomentText(tip)).toBeNull();
   });
 });

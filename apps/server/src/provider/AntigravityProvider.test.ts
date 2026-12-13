@@ -498,7 +498,38 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     ),
   );
 
-  it.effect("replaces live model choices and accepts an empty catalog", () =>
+  it.effect("keeps the saved catalog until a cold resume advertises its models", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const previous = yield* makeHarness();
+        yield* previous.initialize;
+        yield* previous.provider.onSessionStarted(started);
+        const saved = yield* previous.provider.snapshot.getSnapshot;
+        const h = yield* makeHarness();
+        yield* h.initialize;
+        yield* h.provider.onSessionStarted(
+          { ...started, sessionSetupResult: { sessionId: "offline" } },
+          "/workspace",
+          {
+            resumed: true,
+          },
+        );
+        const resumed = mergeProviderSnapshot(saved, yield* h.provider.snapshot.getSnapshot);
+        expect(resumed.models).toEqual(saved.models);
+        yield* h.provider.onConfigOptionsUpdated([]);
+        const live = mergeProviderSnapshot(resumed, yield* h.provider.snapshot.getSnapshot);
+        expect(live.models).toEqual(saved.models);
+        const remaining = modelOptions.filter(
+          (option) => option.value === modelConfig.currentValue,
+        );
+        yield* h.provider.onConfigOptionsUpdated([{ ...modelConfig, options: remaining }]);
+        const updated = mergeProviderSnapshot(resumed, yield* h.provider.snapshot.getSnapshot);
+        expect(updated.models.map((model) => model.slug)).toEqual([modelConfig.currentValue]);
+      }),
+    ),
+  );
+
+  it.effect("keeps models across incomplete live updates until a catalog probe clears them", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const harness = yield* makeHarness();
@@ -525,7 +556,21 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
           workspaceSnapshots: before.workspaceSnapshots,
           slashCommands: expectedCommands,
         });
+        const catalog = (yield* harness.provider.snapshot.getSnapshot).models;
         yield* harness.provider.onConfigOptionsUpdated([]);
+        yield* harness.provider.onSessionStarted(
+          {
+            ...started,
+            sessionSetupResult: {
+              sessionId: "offline",
+              configOptions: [{ ...modelConfig, options: [] }],
+            },
+          },
+          "/workspace",
+          { resumed: true },
+        );
+        expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual(catalog);
+        yield* harness.provider.onConfigOptionsUpdated([], { fromCatalogProbe: true });
         expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual([]);
       }),
     ),
@@ -1103,6 +1148,38 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
         yield* harness.provider.onSignedOut;
         yield* Ref.set(harness.probe, Effect.succeed(initializeResult));
         expect((yield* harness.provider.snapshot.refresh).usageLimits).toMatchObject(expected);
+      }),
+    ),
+  );
+
+  it.effect("an explicit quota read publishes the new usage and respects sign-out", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const reads = yield* Ref.make(0);
+        const usage = (remainingFraction: number) => ({
+          read: {
+            _tag: "Buckets" as const,
+            buckets: [{ id: "gemini-weekly", window: "weekly" as const, remainingFraction }],
+          },
+          checkedAt: "2026-11-28T22:00:00.000Z",
+        });
+        const harness = yield* makeHarness({
+          usageLimits: {
+            probe: Effect.succeed(usage(0.75)),
+            fresh: Ref.update(reads, (count) => count + 1).pipe(Effect.as(usage(0.25))),
+            clear: Effect.void,
+          },
+        });
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(started);
+        yield* harness.provider.snapshot.refreshUsage!;
+        expect(
+          (yield* harness.provider.snapshot.getSnapshot).usageLimits?.windows[0]?.usedPercent,
+        ).toBe(75);
+        yield* harness.provider.onSignedOut;
+        yield* harness.provider.snapshot.refreshUsage!;
+        expect(yield* Ref.get(reads)).toBe(1);
+        expect((yield* harness.provider.snapshot.getSnapshot).usageLimits?.windows).toEqual([]);
       }),
     ),
   );

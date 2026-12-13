@@ -227,6 +227,26 @@ describe("lazy thread media", () => {
     expect(streamed[0]).toBe(first[0]);
   });
 
+  it("keeps a command ahead of a duplicate media row until the command is replaced", () => {
+    const command = row({
+      ...base("tool"),
+      type: "command_execution",
+      input: "git status",
+      output: "clean",
+      exitCode: 0,
+    });
+    const projection = { visibleTurnItems: [command, row(tool)], messages: [] };
+    const options = { workspaceRoot: "/repo" };
+    expect(threadHasMedia(projection, options)).toBe(false);
+    expect(threadMediaIndex(projection, options)).toEqual([]);
+    const replaced = {
+      ...projection,
+      visibleTurnItems: replaceVisibleTurnItem(projection.visibleTurnItems, 0, row(tool)),
+    };
+    expect(threadHasMedia(replaced, options)).toBe(true);
+    expect(threadMediaIndex(replaced, options)).toEqual(index([tool]));
+  });
+
   it("answers for a closed gallery with 10,000 projected media rows", () => {
     const projection = {
       visibleTurnItems: Array.from({ length: 10_000 }, (_, index) =>
@@ -289,6 +309,30 @@ describe("incremental media presence", () => {
       }
     },
   );
+
+  it("rechecks a formerly duplicate message when it gets its own identity", () => {
+    const messages: Parameters<typeof threadHasMedia>[0]["messages"] = [];
+    const duplicate = { ...assistant, id: TurnItemId.make("duplicate") };
+    const rows = [
+      row({ ...assistant, text: "No media" }),
+      row(duplicate),
+      row({
+        ...assistant,
+        id: TurnItemId.make("last"),
+        messageId: MessageId.make("last"),
+        text: "",
+      }),
+    ];
+    expect(threadHasMedia({ visibleTurnItems: rows, messages })).toBe(false);
+    const changed = replaceVisibleTurnItem(
+      rows,
+      1,
+      row({ ...duplicate, messageId: MessageId.make("distinct") }),
+    );
+    expect(threadHasMedia({ visibleTurnItems: changed, messages })).toBe(true);
+    const restored = replaceVisibleTurnItem(changed, 1, row(duplicate));
+    expect(threadHasMedia({ visibleTurnItems: restored, messages })).toBe(false);
+  });
 
   it("invalidates presence when canonical messages change with the same projected rows", () => {
     const visibleTurnItems = [row({ ...assistant, text: "No image" })];

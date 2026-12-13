@@ -854,6 +854,77 @@ describe("AcpRegistrySupport", () => {
     );
   });
 
+  it.effect(
+    "removes the install lock when an update is interrupted right after creating it",
+    () => {
+      let agent = makeAgent({
+        binary: {
+          "linux-x86_64": {
+            archive: archiveUrl,
+            cmd: "./example-agent",
+            sha256: "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf",
+          },
+        },
+      });
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-acp-registry-lock-" });
+        const lockCreated = yield* Deferred.make<void>();
+        const finishWrite = yield* Deferred.make<void>();
+        const updateLock = path.join("1.2.4", "linux-x86_64.lock");
+        const resolver = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: `${cacheDir}/tools`,
+          registryUrl,
+          validateUpdate: () => Effect.void,
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            writeFileString: (file, data, options) => {
+              const write = fs.writeFileString(file, data, options);
+              return options?.flag === "wx" && file.endsWith(updateLock)
+                ? write.pipe(
+                    Effect.andThen(Deferred.succeed(lockCreated, undefined)),
+                    Effect.andThen(Deferred.await(finishWrite)),
+                  )
+                : write;
+            },
+          }),
+        );
+        yield* resolver.prepare({ agentId: agent.id });
+        agent = { ...agent, version: "1.2.4" };
+        const maintenance = yield* resolver.maintenance(settings({ enabled: true }));
+        const first = yield* maintenance.update!.run!.pipe(Effect.forkChild);
+        yield* Deferred.await(lockCreated).pipe(Effect.raceFirst(Fiber.join(first)));
+        expect(yield* Deferred.isDone(lockCreated)).toBe(true);
+        const interruptor = yield* Effect.fiberId;
+        first.interruptUnsafe(interruptor);
+        yield* Deferred.succeed(finishWrite, undefined);
+        expect(Exit.hasInterrupts(yield* Fiber.await(first))).toBe(true);
+        expect(yield* fs.exists(path.join(cacheDir, "tools", "example-agent", updateLock))).toBe(
+          false,
+        );
+        yield* maintenance.update!.run!;
+        expect(
+          (yield* resolver.resolve(settings({ enabled: true }), cacheDir)).agent?.version,
+        ).toBe("1.2.4");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(request.url === registryUrl ? makeRegistry(agent) : "#!/bin/sh\n"),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+
   it.effect("installs and reuses a registry binary in the managed cache", () => {
     const binaryBytes = new TextEncoder().encode("#!/bin/sh\necho example\n");
     const agent = makeAgent({

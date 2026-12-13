@@ -1,10 +1,12 @@
 import { PlayIcon, RotateCwIcon, TriangleAlertIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useEnvironmentObjectUrl } from "../../assets/useEnvironmentObjectUrl";
 import { cn } from "../../lib/utils";
 import { prepareVideoFirstFrame } from "../../lib/videoFirstFrame";
 import { Button } from "../ui/button";
+import { useMediaSource } from "./useMediaSource";
+import { releaseDetachedMedia } from "./releaseDetachedMedia";
 import { OpenMediaLink } from "./OpenMediaLink";
 import { MediaActions, type MediaActionSource } from "./MediaActions";
 
@@ -53,29 +55,13 @@ export function MediaVideoPlayer({
   actionsSource,
 }: MediaVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [playbackSource, setPlaybackSource] = useState<{
-    src: string;
-    revision: string | null;
-  } | null>(null);
+  const playback = useMediaSource(latestSrc, revision, { failed: sourceFailed });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [preloadedSrc, setPreloadedSrc] = useState<string | null>(null);
-  const playbackUrl = playbackSource?.src ?? latestSrc;
-  const { url: src, error: loadError } = useEnvironmentObjectUrl(playbackUrl);
-  const sourceRevision = playbackSource === null ? revision : playbackSource.revision;
+  const { url: src, error: loadError } = useEnvironmentObjectUrl(playback.src);
   const failed = loadError !== null || (src !== null ? failedSrc === src : sourceFailed);
-
-  // Re-signing must not reset the playhead. Changed files refresh once playback pauses.
-  const refreshPausedRevision = useCallback(() => {
-    const video = videoRef.current;
-    if (video === null || video.paused || video.ended) {
-      setPlaybackSource((current) =>
-        current !== null && current.revision !== revision ? null : current,
-      );
-    }
-  }, [revision]);
-  useEffect(refreshPausedRevision, [refreshPausedRevision]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -118,6 +104,7 @@ export function MediaVideoPlayer({
       document.removeEventListener("fullscreenchange", pauseWhenHidden);
       video.removeEventListener("webkitendfullscreen", pauseWhenHidden);
       video.pause();
+      releaseDetachedMedia(video);
     };
   }, [src, failed, loadAttempt]);
 
@@ -126,7 +113,7 @@ export function MediaVideoPlayer({
     setRetrying(true);
     try {
       await onRetry?.();
-      setPlaybackSource(null);
+      playback.reset();
       setFailedSrc(null);
       setLoadAttempt((current) => current + 1);
     } catch {
@@ -192,16 +179,16 @@ export function MediaVideoPlayer({
             videoClassName,
           )}
           style={style}
-          onLoadedMetadata={(event) => prepareVideoFirstFrame(event.currentTarget)}
-          onPlay={() => {
-            if (playbackUrl !== null)
-              setPlaybackSource({ src: playbackUrl, revision: sourceRevision });
+          onLoadedMetadata={(event) => {
+            prepareVideoFirstFrame(event.currentTarget);
+            playback.loaded();
           }}
-          onPause={refreshPausedRevision}
-          onEnded={refreshPausedRevision}
+          onPlay={playback.play}
+          onPause={playback.pause}
+          onEnded={playback.pause}
           onError={() => {
-            if (latestSrc !== null && playbackUrl !== latestSrc) setPlaybackSource(null);
-            else setFailedSrc(src);
+            playback.reset();
+            if (latestSrc === null || playback.src === latestSrc) setFailedSrc(src);
           }}
         />
       ) : (

@@ -14,6 +14,7 @@ import {
   NonNegativeInt,
   ProjectId,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderReplayTranscript,
   ProviderThreadId,
   RunAttemptId,
@@ -32,6 +33,7 @@ import {
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
+  OrchestrationV2Run,
   OrchestrationV2RpcSchemas,
   OrchestrationV2ShellSnapshot,
   OrchestrationV2SubscribeThreadInput,
@@ -52,6 +54,22 @@ import { ScheduledTaskUpsertInput } from "./scheduledTask.ts";
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
 const encodeOrchestrationCommand = Schema.encodeSync(OrchestrationV2Command);
 const decodeOrchestrationCommand = Schema.decodeSync(OrchestrationV2Command);
+
+const decodeQueueHold = Schema.decodeUnknownSync(OrchestrationV2Run.fields.queueHoldReason);
+const encodeQueueHold = Schema.encodeSync(OrchestrationV2Run.fields.queueHoldReason);
+
+it("older clients read a background hold as held until the server releases it", () => {
+  const reason = {
+    kind: "background_work",
+    providerSessionId: ProviderSessionId.make("busy"),
+  } as const;
+  const encoded = encodeQueueHold(reason);
+  expect(encoded).toMatchObject({ kind: "manual" });
+  expect(decodeQueueHold(reason)).toEqual(reason);
+  expect(decodeQueueHold(encoded)).toEqual(reason);
+  expect(decodeQueueHold({ kind: "manual" })).toEqual({ kind: "manual" });
+  expect(decodeQueueHold(undefined)).toBeUndefined();
+});
 
 it("round-trips a per-chat account-tip dismissal in a metadata update", () => {
   const input = {

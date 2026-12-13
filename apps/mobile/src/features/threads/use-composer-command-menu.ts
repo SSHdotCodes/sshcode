@@ -16,12 +16,13 @@ import {
 import { useWithoutBotThreads } from "../bots/state";
 import { useThreadPickerShells, useThreadShells } from "../../state/entities";
 import { formatModelLink } from "@t3tools/shared/modelLinks";
-import {
-  createModelPickerCatalog,
-  type ModelPickerCatalogInput,
-} from "@t3tools/client-runtime/model-picker-catalog";
+import { modelOptionRoute, readModelRouteMemory } from "./modelMakerCatalog";
 import { DEBUG_COMMAND } from "@t3tools/shared/debugCommand";
-import { rankComposerModelMentions } from "@t3tools/client-runtime/composerModelMentions";
+import {
+  detectComposerModelPlanTrigger,
+  rankComposerModelRoutes,
+  type ComposerModelCatalogInput,
+} from "@t3tools/client-runtime/composerModelMentions";
 import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
 import type { ModelOption } from "../../lib/modelOptions";
 import type {
@@ -62,6 +63,7 @@ import {
 import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
 import {
   detectComposerTrigger,
+  isTriggerAtPromptStart,
   replaceTextRange,
   serializeComposerFileLink,
   type ComposerTrigger,
@@ -74,6 +76,7 @@ import {
 import {
   dedupeProviderSkillsByName,
   getProviderSkillsForSlashMenu,
+  dedupeSlashMenuItems,
   getProviderSlashCommandsForSlashMenu,
   isProviderSkillUserInvocable,
   hasCompleteProviderWorkspaceSnapshot,
@@ -381,7 +384,7 @@ export function buildComposerModelItems(
   modelOptions: ReadonlyArray<ModelOption>,
   query: string,
   providers: ReadonlyArray<ServerProvider>,
-  catalogInput?: Omit<ModelPickerCatalogInput, "providers" | "search" | "selected">,
+  catalogInput?: ComposerModelCatalogInput,
 ): ComposerCommandItem[] {
   if (!query.trim()) return [];
   // The picker retains saved selections even when their provider is no longer usable.
@@ -411,46 +414,17 @@ export function buildComposerModelItems(
         }),
       ),
   );
-  const catalog = createModelPickerCatalog(
-    candidates.map((option) => ({
-      instanceId: option.selection.instanceId,
-      slug: option.selection.model,
-      driver: option.providerDriver,
-      instanceName: option.providerLabel,
-      name: option.label,
-      family: option.family,
-      subProvider: option.subtitle,
-      isLegacy: option.isLegacy,
-      option,
-    })),
-    { ...catalogInput, providers },
-  );
-  const favorites = new Map(
-    (catalogInput?.favorites ?? []).map((ref, index) => {
-      const resolved = catalog.resolveFavorite(ref) ?? ref;
-      return [JSON.stringify([resolved.instanceId, resolved.slug]), index];
-    }),
-  );
-  const ordered = [...catalog.sources].sort(
-    (a, b) =>
-      (favorites.get(JSON.stringify([a.instanceId, a.slug])) ?? Infinity) -
-      (favorites.get(JSON.stringify([b.instanceId, b.slug])) ?? Infinity),
-  );
-  return rankComposerModelMentions(
-    ordered.map((source) => source.option),
+  return rankComposerModelRoutes(
+    candidates.map(modelOptionRoute),
     query,
-    (option) => ({
-      name: option.label,
-      ...(option.subtitle ? { subProvider: option.subtitle } : {}),
-      driverKind: option.providerDriver,
-      providerDisplayName: option.providerLabel,
-    }),
-  ).map((option) => ({
+    { ...catalogInput, providers, now: Date.now() },
+    readModelRouteMemory,
+  ).map(({ source: { option }, description }) => ({
     id: `model:${option.key}`,
     type: "model",
     option,
     label: option.label,
-    description: option.providerLabel,
+    description,
   }));
 }
 
@@ -546,7 +520,7 @@ export function useComposerCommandMenu({
   modelProviders,
   modelCatalogInput,
 }: {
-  readonly modelCatalogInput?: Omit<ModelPickerCatalogInput, "providers" | "search" | "selected">;
+  readonly modelCatalogInput?: ComposerModelCatalogInput;
   readonly modelOptions?: ReadonlyArray<ModelOption>;
   readonly modelProviders?: ReadonlyArray<ServerProvider>;
   readonly draftMessage: string;
@@ -632,7 +606,10 @@ export function useComposerCommandMenu({
     if (!enabled || selection.start !== selection.end) {
       return null;
     }
-    return detectComposerTrigger(draftMessage, selection.end);
+    return (
+      detectComposerTrigger(draftMessage, selection.end) ??
+      detectComposerModelPlanTrigger(draftMessage, selection.end)
+    );
   }, [draftMessage, enabled, selection]);
   const needsWorkspaceCommands = trigger?.kind === "slash-command" || trigger?.kind === "skill";
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
@@ -743,16 +720,17 @@ export function useComposerCommandMenu({
     workspaceRefreshRetry,
   ]);
 
+  const pathTrigger = trigger?.kind === "path" && !trigger.query.includes(" ") ? trigger : null;
   // Workflows load only while an `@` query is typed, so idle composers stay off the stream.
-  const workflowQuery = onPickWorkflow && trigger?.kind === "path" ? trigger.query.trim() : "";
+  const workflowQuery = onPickWorkflow && pathTrigger ? pathTrigger.query.trim() : "";
   const mentionWorkflows =
     useEnvironmentQuery(
       workflowQuery && environmentId ? workflowsState({ environmentId, input: {} }) : null,
     ).data?.workflows ?? EMPTY_WORKFLOWS;
   const pathSearch = useComposerPathSearch({
     environmentId,
-    cwd: trigger?.kind === "path" ? projectCwd : null,
-    query: trigger?.kind === "path" ? trigger.query : null,
+    cwd: pathTrigger ? projectCwd : null,
+    query: pathTrigger?.query ?? null,
   });
   const pullRequestSearch = useComposerPullRequestSearch({
     environmentId,
@@ -773,12 +751,12 @@ export function useComposerCommandMenu({
   // Bot home chats stay out of chat pickers, as they stay out of every chat list.
   // Subscribe to all thread shells only while `@` mention search is active so
   // idle typing stays off the 1,000+ thread shell stream.
-  const needsShellMentions = trigger?.kind === "path" || trigger?.kind === "chat";
+  const needsShellMentions = pathTrigger !== null || trigger?.kind === "chat";
   const liveThreadShells = useThreadShells(threadShells === undefined && needsShellMentions);
   const chatShells = useWithoutBotThreads(
     threadShells ?? (needsShellMentions ? liveThreadShells : EMPTY_THREAD_SHELLS),
   );
-  const threadPickerShells = useWithoutBotThreads(useThreadPickerShells(trigger?.kind === "path"));
+  const threadPickerShells = useWithoutBotThreads(useThreadPickerShells(pathTrigger !== null));
   const mentionShells = threadPickerShells.length > 0 ? threadPickerShells : chatShells;
 
   const items = useMemo<ComposerCommandItem[]>(() => {
@@ -811,7 +789,7 @@ export function useComposerCommandMenu({
       const visibleSkills = getProviderSkillsForSlashMenu(skills, true);
       const commandItems = buildComposerSlashCommandItems({
         query: q,
-        atMessageStart: trigger.rangeStart === 0,
+        atMessageStart: isTriggerAtPromptStart(draftMessage, trigger),
         hasThread,
         hasCompactableConversation,
         offersUsageLimits,
@@ -823,6 +801,7 @@ export function useComposerCommandMenu({
               slashCommands: getProviderSlashCommandsForSlashMenu(
                 resolveProviderSlashCommandsForCwd(selectedProviderStatus, projectCwd),
                 visibleSkills,
+                selectedProviderStatus.driver,
               ),
             }
           : null,
@@ -840,7 +819,8 @@ export function useComposerCommandMenu({
           description: skill.shortDescription ?? skill.description ?? "",
         }));
 
-      return rankSlashMenuItems([...commandItems, ...skillItems], q, recentCommands);
+      const items = rankSlashMenuItems([...commandItems, ...skillItems], q, recentCommands);
+      return dedupeSlashMenuItems(items, selectedProviderStatus?.driver);
     }
 
     if (trigger.kind === "skill") {
@@ -948,6 +928,11 @@ export function useComposerCommandMenu({
     }
 
     if (trigger.kind === "path") {
+      const modelItems =
+        modelOptions && modelProviders
+          ? buildComposerModelItems(modelOptions, trigger.query, modelProviders, modelCatalogInput)
+          : [];
+      if (!pathTrigger) return modelItems;
       const threadItems = environmentId
         ? matchComposerThreadItems({
             shells: mentionShells,
@@ -966,10 +951,7 @@ export function useComposerCommandMenu({
           )
         : pathSearch.entries;
       return [
-        ...(modelOptions && modelProviders
-          ? buildComposerModelItems(modelOptions, trigger.query, modelProviders, modelCatalogInput)
-          : []),
-
+        ...modelItems,
         ...buildComposerWorkflowItems(mentionWorkflows, workflowQuery),
         ...threadItems,
         ...orderedPathEntries.map((entry) => {
@@ -988,6 +970,7 @@ export function useComposerCommandMenu({
 
     return [];
   }, [
+    draftMessage,
     chatMentionSearch.matches,
     mentionShells,
     currentThreadId,
@@ -1000,6 +983,7 @@ export function useComposerCommandMenu({
     modelOptions,
     modelProviders,
     modelCatalogInput,
+    pathTrigger,
     pathSearch.entries,
     pullRequestSearch.entries,
     pullRequestRepository,
@@ -1201,7 +1185,7 @@ export function useComposerCommandMenu({
   return {
     selection,
     onSelectionChange,
-    trigger,
+    trigger: trigger?.kind === "path" && !pathTrigger && !items.length ? null : trigger,
     items,
     skills,
     isLoading:

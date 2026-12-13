@@ -2,10 +2,14 @@ import {
   CommandId,
   isOverviewThreadId,
   type OrchestrationV2ThreadProjection,
+  type MessageId,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -69,23 +73,43 @@ export const layer = Layer.effectDiscard(
     const inFlight = new Map<string, { offeredAgain: boolean }>();
 
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
-      function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
-        if (isOverviewThreadId(request.threadId)) {
+      function* (
+        request: ProviderContinuationRequests.ProviderContinuationRequest,
+        offer: { messageId: MessageId | undefined; attempts: number },
+      ) {
+        if (request.textIsCurrent?.() === false || isOverviewThreadId(request.threadId)) {
           yield* (
             request.clearIfCurrent?.() ?? request.dispatchIfCurrent?.(Effect.void) ?? Effect.void
           );
           return;
         }
+        const textWake =
+          request.delivery === "message_text" && request.delegatedCompletion === undefined;
+        // Reserve the id before reads so a prolonged projection outage still has
+        // one identity in the abandonment log. Plain reads request no history.
+        if (textWake)
+          offer.messageId ??= yield* ids.allocate.message({
+            threadId: request.threadId,
+            ordinal: 1,
+          });
+        const checkMessage = textWake && offer.attempts > 1 ? offer.messageId : undefined;
         const projection = yield* threads.getThreadRecords(
           request.threadId,
           ["messages", "runs", "providerTurns"],
           {
             messageIds:
-              request.delegatedCompletion === undefined
-                ? []
-                : [request.delegatedCompletion.messageId],
+              request.delegatedCompletion !== undefined
+                ? [request.delegatedCompletion.messageId]
+                : checkMessage === undefined
+                  ? []
+                  : [checkMessage],
           },
         );
+        if (
+          checkMessage !== undefined &&
+          projection.messages.some((message) => message.id === checkMessage)
+        )
+          return;
         if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
           yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
             threadId: request.threadId,
@@ -182,15 +206,16 @@ export const layer = Layer.effectDiscard(
             );
           return;
         }
-        // The ordinal is display metadata only: allocate.message appends a
-        // random UUID, so a stale projection read here cannot collide ids.
-        const messageId =
-          request.messageId ??
-          (yield* ids.allocate.message({
-            threadId: request.threadId,
-            ordinal: projection.messages.length + 1,
-          }));
-        const commandId = CommandId.make(`provider-continuation:${messageId}`);
+        // A failed projection read inside dispatch can persist a rejected command.
+        // Keep the message ID for the commit check, but give each attempt a fresh command.
+        offer.messageId ??= yield* ids.allocate.message({
+          threadId: request.threadId,
+          ordinal: projection.messages.length + 1,
+        });
+        const messageId = offer.messageId;
+        const commandId = CommandId.make(
+          `provider-continuation:${messageId}${offer.attempts > 1 ? `:retry:${offer.attempts}` : ""}`,
+        );
         const dispatch = threads.dispatch({
           type: "message.dispatch",
           commandId,
@@ -211,9 +236,7 @@ export const layer = Layer.effectDiscard(
           // marker or the turn settles immediately having prompted nothing.
           creationSource: request.delivery === "message_text" ? "server" : "provider",
         });
-        // The adapter's buffered wake has nowhere else to go once the
-        // instance is off: drop it rather than warn, since nothing here
-        // retries it either way. This catch sits outside dispatchIfCurrent so
+        // A disabled instance ends delivery. This catch sits outside dispatchIfCurrent so
         // an adapter that clears its own sticky offer flag on dispatch
         // failure (inside dispatchIfCurrent) observes the raw failure first.
         // Not every adapter self-clears that way, so the explicit callback is
@@ -256,7 +279,10 @@ export const layer = Layer.effectDiscard(
             completion === undefined ? undefined : delegatedCompletionKey(request, completion);
           // Siblings can all offer the same persisted delivery before its message commits.
           // Keep one worker for that delivery, including while it backs off after a failure.
-          const delivery = { offeredAgain: false };
+          const delivery = { offeredAgain: false, messageId: request.messageId, attempts: 0 };
+          const textWake = request.delivery === "message_text" && completion === undefined;
+          let lastErrorClass = "timeout";
+          let nextWarning = 0;
           if (key !== undefined) {
             const existing = inFlight.get(key);
             if (existing !== undefined) {
@@ -265,37 +291,93 @@ export const layer = Layer.effectDiscard(
             }
             inFlight.set(key, delivery);
           }
+          const dispatch = dispatchContinuation(request, delivery);
           const attempt = threadLocks
-            .withLock(request.threadId, dispatchContinuation(request))
+            .withLock(
+              request.threadId,
+              request.textIsCurrent === undefined
+                ? dispatch
+                : Effect.provideService(
+                    dispatch,
+                    ProviderContinuationRequests.TextWakeIsCurrent,
+                    request.textIsCurrent,
+                  ),
+            )
             .pipe(
-              Effect.as(true),
-              Effect.catchCause((cause) =>
-                Effect.logWarning("orchestration-v2.provider-continuation.dispatch-failed", {
-                  threadId: request.threadId,
-                  providerThreadId: request.providerThreadId,
-                  cause,
-                }).pipe(Effect.as(false)),
-              ),
+              Effect.as("done" as const),
+              Effect.catchCause((cause) => {
+                const tag = Option.getOrUndefined(Cause.findErrorOption(cause))?._tag;
+                // Never consume a provider buffer twice. A self-contained text offer
+                // can retry failed reads and writes, including a transient read
+                // whose old command receipt now records rejection.
+                const retry =
+                  key !== undefined ||
+                  (textWake &&
+                    (tag === "OrchestratorProjectionError" ||
+                      tag === "OrchestratorDispatchError" ||
+                      tag === "IdAllocatorV2AllocationError"));
+                return Effect.gen(function* () {
+                  lastErrorClass = tag ?? "defect";
+                  const now = yield* Clock.currentTimeMillis;
+                  if (!textWake || now >= nextWarning) {
+                    nextWarning = now + 60_000;
+                    yield* Effect.logWarning(
+                      "orchestration-v2.provider-continuation.dispatch-failed",
+                      {
+                        threadId: request.threadId,
+                        providerThreadId: request.providerThreadId,
+                        cause,
+                      },
+                    );
+                  }
+                  return retry ? ("retry" as const) : ("drop" as const);
+                });
+              }),
             );
-          yield* Effect.gen(function* () {
+          const deliver = Effect.gen(function* () {
             let retryDelay = 100;
             while (true) {
               delivery.offeredAgain = false;
-              if (yield* attempt) {
+              delivery.attempts++;
+              const result = yield* attempt;
+              if (result === "done") {
                 // A new offer may have become valid after the in-flight read.
                 if (delivery.offeredAgain) continue;
                 return;
               }
-              if (key === undefined) {
-                // A plain wake has no retry, so release its source's offer latch.
+              if (result === "drop") {
                 if (request.clearIfCurrent !== undefined) yield* request.clearIfCurrent();
                 return;
               }
-              // Recheck the persisted delivery on the next attempt, without holding the lock.
+              // Recheck the projection and current-offer guard outside the backoff.
               yield* Effect.sleep(retryDelay);
               retryDelay = Math.min(retryDelay * 2, 5_000);
             }
-          }).pipe(
+          });
+          // Only self-contained text offers need this deadline. Delegated results
+          // are already persisted and their worker must keep rechecking them.
+          const bounded = !textWake
+            ? deliver
+            : deliver.pipe(
+                Effect.timeoutOption("10 minutes"),
+                Effect.flatMap((done) =>
+                  Option.isSome(done)
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        yield* Effect.logWarning(
+                          "orchestration-v2.provider-continuation.abandoned",
+                          {
+                            threadId: request.threadId,
+                            messageId: delivery.messageId ?? null,
+                            attempts: delivery.attempts,
+                            lastErrorClass,
+                          },
+                        );
+                        if (request.clearIfCurrent) yield* request.clearIfCurrent();
+                      }),
+                ),
+              );
+          yield* bounded.pipe(
             Effect.ensuring(
               Effect.sync(() => {
                 if (key !== undefined) inFlight.delete(key);

@@ -10,6 +10,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useAssetUrlRefresh } from "~/assets/assetUrls";
 import { useEnvironmentObjectUrl } from "~/assets/useEnvironmentObjectUrl";
 import ChatMarkdown from "~/components/ChatMarkdown";
+import { cancelDetachedImage } from "../media/cancelDetachedImage";
+import { mediaDownloadRef } from "../media/releaseDetachedMedia";
 import { MorphIcon } from "~/components/MorphIcon";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { toastManager } from "~/components/ui/toast";
@@ -256,6 +258,7 @@ export function AttachmentFilePreview(props: {
   ) : kind === "video" ? (
     <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
       <video
+        ref={mediaDownloadRef}
         controls
         playsInline
         src={media.url ?? undefined}
@@ -268,6 +271,7 @@ export function AttachmentFilePreview(props: {
     // oxlint-disable-next-line t3code/require-centered-scroll-gutter -- The image is capped at max-h-full max-w-full, so this never scrolls.
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
       <img
+        ref={cancelDetachedImage}
         src={media.url ?? undefined}
         alt={props.name}
         className="max-h-full max-w-full object-contain"

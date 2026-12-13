@@ -1547,6 +1547,7 @@ describe("MuseAdapterV2", () => {
           (event) => event.runtimeRequest.status === "pending",
         );
         assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+        assert.deepEqual(yield* harness.runtime.backgroundJobs!, [{ startedAtMs: 0 }]);
         const stop = yield* harness.runtime
           .interruptTurn({
             providerThread: harness.providerThread,
@@ -1561,6 +1562,7 @@ describe("MuseAdapterV2", () => {
         yield* Fiber.join(stop);
         assert.isAbove(fake.closeCount(), 0);
         assert.isFalse(yield* harness.runtime.hasPendingBackgroundWork!);
+        assert.isEmpty(yield* harness.runtime.backgroundJobs!);
         const cancelled = yield* harness.takeEvent(
           "runtime_request.updated",
           (event) =>

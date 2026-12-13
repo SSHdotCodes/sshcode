@@ -211,6 +211,8 @@ const handlers = {
         summaryOffset,
       );
       const rated =
+        feedback.saved > 0 &&
+        !feedback.skipped.some((entry) => entry.taskId === taskId) &&
         Array.isArray(grades) &&
         grades.some(
           (grade: unknown) =>
@@ -219,7 +221,7 @@ const handlers = {
             "taskId" in grade &&
             grade.taskId === taskId,
         );
-      // Grading a task means its result was read, even if the grade itself was skipped.
+      // A skipped grade is not evidence that the caller read the report.
       const {
         summary: _readSummary,
         latestTerminalSummary: _readTerminalSummary,
@@ -642,8 +644,10 @@ const mergeHandlers = {
       );
       const orchestrator = yield* OrchestratorMcpService.OrchestratorMcpService;
       const merge = yield* MergeTaskMcpService.MergeTaskMcpService;
-      // taskStatus uses the same task ownership resolution as task_cancel.
-      const task = yield* orchestrator.taskStatus(scope, input.taskId);
+      // Merge validation returns no child report, even on success.
+      const task = yield* orchestrator.taskStatus(scope, input.taskId, undefined, {
+        acknowledge: false,
+      });
       return yield* merge.merge(scope, input, task);
     }),
   ),

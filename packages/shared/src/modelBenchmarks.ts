@@ -301,6 +301,39 @@ export const MODEL_BENCHMARKS: ModelBenchmarkTable = {
       },
     },
     {
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      aaSlug: "gpt-6-3-astra",
+      scores: {},
+      outputTokensPerTask: 44633,
+      efforts: {
+        persistent: {
+          aaSlug: "gpt-6-3-astra-persistent",
+          outputTokensPerTask: 83469,
+        },
+        max: {
+          aaSlug: "gpt-6-3-astra",
+          outputTokensPerTask: 44633,
+        },
+        xhigh: {
+          aaSlug: "gpt-6-3-astra-xhigh",
+          outputTokensPerTask: 20164,
+        },
+        high: {
+          aaSlug: "gpt-6-3-astra-high",
+          outputTokensPerTask: 13992,
+        },
+        medium: {
+          aaSlug: "gpt-6-3-astra-medium",
+          outputTokensPerTask: 7939,
+        },
+        low: {
+          aaSlug: "gpt-6-3-astra-low",
+          outputTokensPerTask: 3128,
+        },
+      },
+    },
+    {
       id: "gpt-6.2-sol",
       label: "GPT-6.2 Sol",
       aaSlug: "gpt-6-2-sol",

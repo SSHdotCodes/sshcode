@@ -29,7 +29,8 @@ const models = [
           id: "reasoningEffort",
           label: "Reasoning",
           type: "select" as const,
-          currentValue: "medium",
+          nativeValue: "medium",
+          currentValue: "high",
           options: [
             { id: "low", label: "Low" },
             { id: "medium", label: "Medium" },
@@ -66,6 +67,9 @@ function render(options: ReadonlyArray<ProviderOptionSelection>, isNew = false) 
 function pickTop() {
   const slider = host.querySelector<HTMLInputElement>("input[type=range]")!;
   act(() => slider.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true })));
+}
+function resetButton() {
+  return [...host.querySelectorAll("button")].find((button) => button.textContent === "Reset");
 }
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -112,6 +116,7 @@ it("puts Ultracode on the slider as its last stop", () => {
 
 it("keeps new chat effort local and remembers its sticky default", () => {
   render([], true);
+  expect(host.textContent).toContain("Medium · Default");
   pickTop();
   expect(updateModel).not.toHaveBeenCalled();
   const draft = useComposerDraftStore.getState().getComposerDraft(draftId);
@@ -148,9 +153,7 @@ it("flips Fast mode with one click on its bolt when speed is the only option lef
   expect(bolt()?.getAttribute("aria-pressed")).toBe("false");
   expect(bolt()?.getAttribute("aria-haspopup")).toBeNull();
   act(() => bolt()!.click());
-  expect(updateModel).toHaveBeenLastCalledWith(
-    expect.arrayContaining([{ id: "fastMode", value: true }]),
-  );
+  expect(updateModel).toHaveBeenLastCalledWith([{ id: "fastMode", value: true }]);
 
   renderPicker(true);
   expect(bolt()?.getAttribute("aria-pressed")).toBe("true");
@@ -215,17 +218,34 @@ it("keeps the OpenRouter trigger and reasoning choices in sync as a default or s
   expect(show()).toBeUndefined();
   expect(slider()).toBeNull();
   expect(checked()).toBeUndefined();
+  expect(resetButton()).toBeUndefined();
   const rows = [...host.querySelectorAll<HTMLButtonElement>("[role=radio]")];
   expect(rows.map((row) => row.textContent)).toEqual(["Low", "High", "None"]);
   act(() => rows[0]!.click());
   expect(updateModel).toHaveBeenLastCalledWith([{ id: "variant", value: "low" }]);
 
   expect(show("high")).toBe("High");
-  expect(slider()?.value).toBe("1");
   expect(slider()?.getAttribute("aria-valuetext")).toBe("High");
-  expect(checked()).toBeUndefined();
+  expect(host.textContent).toContain("High · Default");
+  expect(resetButton()).toBeUndefined();
 
   expect(show("high", "none")).toBe("None");
   expect(slider()).toBeNull();
   expect(checked()).toBe("None");
+  act(() => resetButton()!.click());
+  expect(updateModel).toHaveBeenLastCalledWith([]);
+});
+
+it("resets even an explicit match to the provider default and keeps the selected speed", () => {
+  render([
+    { id: "reasoningEffort", value: "medium" },
+    { id: "fastMode", value: true },
+  ]);
+  expect(host.textContent).not.toContain("Default");
+  act(() => resetButton()!.click());
+  expect(updateModel).toHaveBeenCalledWith([{ id: "fastMode", value: true }]);
+  render([{ id: "fastMode", value: true }]);
+  expect(host.textContent).toContain("Medium · Default");
+  expect(host.querySelector("input[type=range]")?.getAttribute("aria-valuetext")).toBe("Medium");
+  expect(resetButton()).toBeUndefined();
 });

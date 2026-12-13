@@ -1,6 +1,8 @@
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -152,6 +154,7 @@ export class ProcessRunner extends Context.Service<
 >()("t3/processRunner") {}
 
 const DEFAULT_TIMEOUT = "60 seconds";
+const DEFAULT_FORCE_KILL_AFTER = "1 second";
 const DEFAULT_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 export { isWindowsCommandNotFound } from "@t3tools/provider-core/server/snapshotProbe";
@@ -239,9 +242,28 @@ function finalizeRunProcess<R>(
   const timeout = Duration.fromInputUnsafe(input.timeout ?? DEFAULT_TIMEOUT);
   const timeoutBehavior = input.timeoutBehavior ?? "error";
 
-  return effect.pipe(
-    Effect.scoped,
-    Effect.timeoutOption(timeout),
+  const timed = Effect.uninterruptibleMask((restore) =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const exit = yield* restore(
+        effect.pipe(Scope.provide(scope), Effect.timeoutOption(timeout)),
+      ).pipe(Effect.exit);
+      if (Exit.isSuccess(exit) && Option.isNone(exit.value)) {
+        // An uninterruptible OS wait can survive SIGKILL. Allow the requested
+        // grace, the spawner's one-second exit wait and a second of slack.
+        const grace = Duration.fromInputUnsafe(input.forceKillAfter ?? DEFAULT_FORCE_KILL_AFTER);
+        const release = yield* Scope.close(scope, exit).pipe(Effect.forkDetach);
+        yield* Fiber.await(release).pipe(
+          Effect.timeoutOption(Duration.sum(grace, Duration.seconds(2))),
+        );
+      } else {
+        yield* Scope.close(scope, exit);
+      }
+      return yield* exit;
+    }),
+  );
+
+  return timed.pipe(
     Effect.flatMap((result) => {
       if (Option.isSome(result)) {
         return Effect.succeed(result.value);
@@ -300,7 +322,8 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
             }
           : {}),
         shell: spawnCommand.shell,
-        ...(input.forceKillAfter !== undefined ? { forceKillAfter: input.forceKillAfter } : {}),
+        // Some helpers ignore SIGTERM. Honor a caller's longer cleanup window.
+        forceKillAfter: input.forceKillAfter ?? DEFAULT_FORCE_KILL_AFTER,
       }),
     )
     .pipe(

@@ -69,6 +69,8 @@ describe("orchestrator MCP tool guidance", () => {
     for (const [tool, guidance] of [
       [tools.ask_user, "'(Recommended)'"],
       [tools.ask_user, "10 minutes"],
+      [tools.ask_user, "any question on the card is important"],
+      [tools.ask_user, "over 70 min old at restart"],
       [tools.ask_user, "spending beyond approval"],
       [tools.ask_user, "hard to undo"],
       [tools.monitor_start, "durable:true"],

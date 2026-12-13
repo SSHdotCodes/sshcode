@@ -1,3 +1,4 @@
+import type { ProviderReplayGate } from "@t3tools/provider-testing/replayGate";
 import { AgentQualityObserver } from "../testkit/AgentQualityRecorder.ts";
 /**
  * Pi RPC replay: swaps the `ChildProcessSpawner` that `PiAdapterV2` uses to
@@ -221,6 +222,8 @@ interface PiReplayProcess {
  * turn-starting record fails immediately.
  */
 class PiReplayController {
+  private readonly replayGate: ProviderReplayGate | undefined;
+  private readonly releasedGates = new Set<number>();
   private cursor = 0;
   private failure: unknown = null;
   private readonly consumed = new Set<number>();
@@ -231,7 +234,12 @@ class PiReplayController {
 
   private readonly observe: ((frame: unknown) => void) | undefined;
 
-  constructor(transcript: PiRpcReplayTranscript, observe?: (frame: unknown) => void) {
+  constructor(
+    transcript: PiRpcReplayTranscript,
+    observe?: (frame: unknown) => void,
+    replayGate?: ProviderReplayGate,
+  ) {
+    this.replayGate = replayGate;
     this.transcript = transcript;
     this.observe = observe;
   }
@@ -363,6 +371,19 @@ class PiReplayController {
       if (entry?.type !== "emit_inbound") return emitted;
       const process = this.processes[entryProcess(entry) - 1];
       if (process === undefined) return emitted;
+      const label = entryLabel(entry);
+      if (this.replayGate !== undefined && !this.releasedGates.has(this.cursor)) {
+        const gateIndex = this.cursor;
+        const released = this.replayGate.beforeEmit(label);
+        // Only gated labels are marked reached; the rest emit now.
+        if (label !== undefined && this.replayGate.hasReached(label)) {
+          void released.then(() => {
+            this.releasedGates.add(gateIndex);
+            this.advance();
+          });
+          return emitted;
+        }
+      }
       this.cursor += 1;
       emitted = true;
       // Output a process wrote after the adapter released it was never observed.
@@ -477,7 +498,7 @@ export const PiOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<
           }),
       ),
     ),
-  makeProviderAdapterRegistryLayer: (transcript) =>
+  makeProviderAdapterRegistryLayer: (transcript, options) =>
     layer({
       scenario: transcript.scenario,
       binaryPath: "pi",
@@ -485,7 +506,11 @@ export const PiOrchestratorReplayHarness: OrchestratorV2ProviderReplayHarness<
       spawner: Layer.effect(
         ChildProcessSpawner.ChildProcessSpawner,
         Effect.gen(function* () {
-          const controller = new PiReplayController(transcript, yield* AgentQualityObserver);
+          const controller = new PiReplayController(
+            transcript,
+            yield* AgentQualityObserver,
+            options?.replayGate,
+          );
           yield* Effect.addFinalizer(() => Effect.sync(() => controller.assertComplete()));
           return makePiReplaySpawner(controller);
         }),

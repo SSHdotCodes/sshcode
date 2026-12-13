@@ -25,7 +25,10 @@ import {
 import { newSessionAccountKeys } from "@t3tools/shared/accountBalance";
 import { collectStorage, describeStorage } from "@t3tools/shared/storageUsage";
 import {
+  bankedResetTip,
   borrowedPoolForecast,
+  currentResetCredits,
+  describeBankedResetTip,
   describeLimitForecast,
   headlineWindows,
   poolForecast,
@@ -79,7 +82,6 @@ function ProviderLimitsCard({
   /** Of the user's accounts of this provider, the one new chats start on. */
   readonly startsNewChats: boolean;
 }) {
-  const environmentLabels = useEnvironmentDisplayLabels();
   const navigation = useNavigation();
   const windows = limits?.windows ?? [];
   const accounts = [...pool.accounts, ...pool.unread];
@@ -87,10 +89,6 @@ function ProviderLimitsCard({
   const accountName = (account: LimitPool["accounts"][number]) =>
     account.displayName ??
     `Account ${accounts.findIndex((candidate) => candidate.key === account.key) + 1}`;
-  const whereSignedIn = (account: LimitPool["accounts"][number]) =>
-    account.environments
-      .map((environment) => environmentLabels.get(environment.environmentId) ?? environment.label)
-      .join(", ") || account.sourceLabel;
   // Use the same recent-or-average forecast as the web and thread details. A Google plan's
   // headline follows Gemini's limits, not the pool it shares out to Claude and GPT.
   // With one account, its per-window rows would only repeat the bars above them, so the
@@ -182,6 +180,40 @@ function ProviderLimitsCard({
           ) : null}
         </View>
       ) : null}
+      {pool.accounts.map((account) => {
+        // An older reading stopped counting when it was read; its pace says nothing now.
+        const tip = account.asOf === undefined ? bankedResetTip(account.limits, now) : null;
+        if (!tip) return null;
+        const spent = tip.kind === "now" && tip.out;
+        const window = windows.find((candidate) =>
+          candidate.members.some((member) => member.account.key === account.key),
+        );
+        const member = window?.members.find((candidate) => candidate.account.key === account.key);
+        const text = describeBankedResetTip(
+          tip,
+          account.displayName ?? pool.label ?? providerLabel(pool.driver),
+          now,
+        );
+        // Spent with days to go: the line opens the account, where the reset is redeemed.
+        return spent && window && member ? (
+          <Pressable
+            key={`banked:${account.key}`}
+            accessibilityRole="button"
+            accessibilityHint="Show account details"
+            onPress={() => openAccount(window, member)}
+            className="min-h-11 flex-row items-center gap-2 active:opacity-60"
+          >
+            <SymbolView name="ticket" size={13} tintColorClassName="accent-icon" />
+            <Text className="min-w-0 flex-1 text-sm text-foreground">{text}</Text>
+            <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-muted" />
+          </Pressable>
+        ) : (
+          <View key={`banked:${account.key}`} className="flex-row items-start gap-2">
+            <SymbolView name="ticket" size={13} tintColorClassName="accent-icon-muted" />
+            <Text className="min-w-0 flex-1 text-xs text-foreground-muted">{text}</Text>
+          </View>
+        );
+      })}
       {windows.map((window) => {
         const details = pool.driver === "cursor" ? cursorUsageWindowDetails(window.id) : undefined;
         const label = details?.label ?? window.label;
@@ -233,7 +265,7 @@ function ProviderLimitsCard({
                   <Text className="text-xs text-foreground-muted">
                     {[
                       member.account.plan,
-                      whereSignedIn(member.account),
+                      member.account.sourceLabel,
                       formatResetsIn(member.window, now),
                       member.account.asOf === undefined
                         ? null
@@ -294,7 +326,7 @@ function ProviderLimitsCard({
             className="min-w-0 flex-1 text-right text-sm text-foreground-muted"
             numberOfLines={1}
           >
-            {whereSignedIn(soleMember.account)}
+            {soleMember.account.sourceLabel}
           </Text>
           <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-muted" />
         </Pressable>
@@ -315,7 +347,7 @@ function ProviderLimitsCard({
               {notice}
             </Text>
           );
-        const detail = [account.plan, whereSignedIn(account)].filter(Boolean).join(" · ");
+        const detail = [account.plan, account.sourceLabel].filter(Boolean).join(" · ");
         return (
           <View
             key={account.key}
@@ -551,6 +583,7 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
       : new Map([...presentations].filter(([id]) => selectedIds.has(id)));
   const accounts = collectLimitAccounts(selected);
   const account = accounts.find((candidate) => candidate.key === accountKey);
+  const credits = currentResetCredits(account?.limits.resetCredits, now);
   const pool = collectLimitPools(accounts, now)
     .find((candidate) => candidate.accounts.some((member) => member.key === accountKey))
     ?.windows.find((candidate) => candidate.id === windowId && candidate.kind === windowKind);
@@ -636,14 +669,14 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                 <Text className="text-sm text-foreground-muted">{account.sourceLabel}</Text>
               )}
             </View>
-            {account.redeem && account.limits.resetCredits ? (
+            {account.redeem && credits ? (
               <View className="gap-3 rounded-[24px] border-continuous bg-grouped-card p-4">
                 <Text className="text-sm font-t3-medium text-foreground">Reset credits</Text>
                 <ResetCredits
                   key={account.key}
                   environmentId={account.redeem.environmentId}
                   input={account.redeem.input}
-                  credits={account.limits.resetCredits}
+                  credits={credits}
                   now={now}
                 />
               </View>

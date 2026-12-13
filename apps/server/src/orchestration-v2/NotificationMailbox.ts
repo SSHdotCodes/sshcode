@@ -369,13 +369,18 @@ export function isAutomaticWakeMessage(
 export function isAgentSentMessage(
   message: Pick<
     OrchestrationV2ConversationMessage,
-    "createdBy" | "creationSource" | "senderThreadId"
+    | "id"
+    | "createdBy"
+    | "creationSource"
+    | "senderThreadId"
   >,
 ): boolean {
   return (
     message.createdBy === "agent" &&
     message.creationSource === "mcp" &&
-    message.senderThreadId !== undefined
+    (message.senderThreadId !== undefined ||
+      // A batch from different siblings has no single sender.
+      message.id.startsWith("message:held-subagent-updates:"))
   );
 }
 

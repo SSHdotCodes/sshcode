@@ -21,7 +21,22 @@ import * as Schema from "effect/Schema";
 import { homeMachineSummaries } from "../lib/thread-summaries";
 import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 
+const encodeCanonical = Schema.encodeSync(Schema.fromJsonString(StoredOrchestrationShellSnapshot));
+
 describe("first screen shell cache", () => {
+  it.effect("hydrates empty pull request lists in one pass from the full cache", () =>
+    Effect.gen(function* () {
+      const raw = encodeCanonical({
+        schemaVersion: ORCHESTRATION_CACHE_SCHEMA_VERSION,
+        environmentId: EnvironmentId.make("empty-links"),
+        snapshot: { ...v2ShellSnapshot, threads: [{ ...v2ThreadShell, pullRequests: [] }] },
+      });
+      const stored = yield* decodeStoredShellSnapshot(raw);
+      expect(stored.snapshot.threads[0]?.pullRequests).toEqual([]);
+      expect(stored.snapshot.loadPullRequests).toBeUndefined();
+    }),
+  );
+
   it("excludes Models helpers from phone rows, unread and needs-you counts", () => {
     const helper = {
       ...v2ThreadShell,
@@ -176,9 +191,6 @@ describe("first screen shell cache", () => {
     "matches canonical schema decoding for fast-hydrated, fallback, and invalid shells",
     () =>
       Effect.gen(function* () {
-        const encodeCanonical = Schema.encodeSync(
-          Schema.fromJsonString(StoredOrchestrationShellSnapshot),
-        );
         const decodeCanonical = Schema.decodeUnknownEffect(
           Schema.fromJsonString(StoredOrchestrationShellSnapshot),
         );

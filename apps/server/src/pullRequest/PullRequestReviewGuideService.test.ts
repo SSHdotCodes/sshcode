@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Tracer from "effect/Tracer";
@@ -164,6 +165,7 @@ const makeLayer = (input: {
   /** Completed when a run stores its guide, which is the last thing a run does but forget it. */
   readonly stored: Deferred.Deferred<void>;
   /** The server's beta switch; on unless a test is about it being off. */
+  readonly worktreesDirectory?: string;
   readonly enabled?: boolean;
   /** The head the host reports now, for a test that pushes between runs. */
   readonly currentHead?: Ref.Ref<string>;
@@ -218,7 +220,14 @@ const makeLayer = (input: {
         generateReviewGuide: input.generate,
       } as unknown as TextGeneration.TextGeneration["Service"]),
     ),
-    Layer.provide(ServerSettings.layerTest({ reviewGuidesEnabled: input.enabled ?? true })),
+    Layer.provide(
+      ServerSettings.layerTest({
+        reviewGuidesEnabled: input.enabled ?? true,
+        ...(input.worktreesDirectory === undefined
+          ? {}
+          : { worktreesDirectory: input.worktreesDirectory }),
+      }),
+    ),
     Layer.provide(ServerConfig.layerTest(input.root, { prefix: "t3-review-guide-config-" })),
   );
 
@@ -678,6 +687,58 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
         assert.notInclude(worktrees, observed.input.cwd);
       }),
     ),
+  );
+
+  it.effect("checks the head out under the configured worktree location", () =>
+    Effect.gen(function* () {
+      const repositories = yield* makeRepositories;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // Not created yet: the run makes it, as a thread worktree would.
+      const worktreesDirectory = path.join(repositories.root, "external-drive", "worktrees");
+      const checkout = yield* Deferred.make<string>();
+      const stored = yield* Deferred.make<void>();
+      const context = yield* Layer.build(
+        makeLayer({
+          ...repositories,
+          stored,
+          worktreesDirectory,
+          generate: (input) => Deferred.succeed(checkout, input.cwd).pipe(Effect.as({ stops: [] })),
+        }),
+      );
+      const service = Context.get(
+        context,
+        PullRequestReviewGuideService.PullRequestReviewGuideService,
+      );
+      yield* service.generate(reference);
+      const cwd = yield* Deferred.await(checkout);
+      yield* Deferred.await(stored);
+      assert.isTrue(
+        cwd.startsWith(path.join(worktreesDirectory, "review-guide-")),
+        `checkout ${cwd} is outside ${worktreesDirectory}`,
+      );
+      assert.deepStrictEqual(yield* fs.readDirectory(worktreesDirectory), []);
+    }),
+  );
+
+  it.effect("rejects an invalid worktree location before starting a review guide", () =>
+    Effect.gen(function* () {
+      const repositories = yield* makeRepositories;
+      const context = yield* Layer.build(
+        makeLayer({
+          ...repositories,
+          stored: yield* Deferred.make<void>(),
+          worktreesDirectory: "relative-folder",
+          generate: () => Effect.die("the model should never start"),
+        }),
+      );
+      const service = Context.get(
+        context,
+        PullRequestReviewGuideService.PullRequestReviewGuideService,
+      );
+      const failure = yield* Effect.flip(service.generate(reference));
+      assert.include(failure.message, "Settings");
+    }),
   );
 
   it.effect("refuses to write a guide while the server has review guides off", () =>

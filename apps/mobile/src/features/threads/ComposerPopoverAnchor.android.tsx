@@ -54,7 +54,7 @@ export function ComposerPopoverAnchor(props: { readonly children: ReactNode }) {
   useEffect(() => () => setHostContent?.(null), [setHostContent]);
 
   if (host === null) {
-    return <View className="absolute inset-x-0 bottom-full z-10 mb-2">{props.children}</View>;
+    return <View className="mb-2">{props.children}</View>;
   }
 
   // Covers the composer, so its onLayout fires whenever the composer resizes.

@@ -222,7 +222,7 @@ const make = Effect.gen(function* () {
       .filter((entry) => entry.length >= 3)
       .map((entry) => entry.slice(3));
 
-  const validateTaskWorktreeClean = (input: MergeRepositoryInput) =>
+  const validateTaskWorktree = (input: MergeRepositoryInput, taskCommit: string) =>
     Effect.gen(function* () {
       const status = yield* runGit(input.taskWorktreePath, [
         "status",
@@ -237,7 +237,21 @@ const make = Effect.gen(function* () {
           `The task's worktree could not be read. Nothing changed.`,
         );
       }
-      if (status.stdout.length === 0) return;
+      if (status.stdout.length === 0) {
+        const head = yield* gitStdout(input.taskWorktreePath, ["rev-parse", "--verify", "HEAD"]);
+        if (head === taskCommit) return;
+        const included = yield* runGit(input.repositoryCwd, [
+          "merge-base",
+          "--is-ancestor",
+          head,
+          taskCommit,
+        ]);
+        if (included.code === 0) return;
+        return yield* failure(
+          "invalid_request",
+          `The task branch ${input.taskBranch} lacks worktree HEAD ${head}. Keep the commit with git -C ${quotePosix(input.taskWorktreePath)} branch keep-${head.slice(0, 12)} ${head}, then integrate it into the task branch before retrying.`,
+        );
+      }
       const files = displayPaths(parseStatusPathsZ(status.stdout));
       return yield* failure(
         "invalid_request",
@@ -323,12 +337,12 @@ const make = Effect.gen(function* () {
 
   const validateMerge = (input: MergeRepositoryInput) =>
     Effect.gen(function* () {
-      yield* validateTaskWorktreeClean(input);
       const taskCommit = yield* resolveRef(
         input.repositoryCwd,
         `refs/heads/${input.taskBranch}`,
         `Branch ${input.taskBranch} does not exist.`,
       );
+      yield* validateTaskWorktree(input, taskCommit);
       const baseCommit = yield* resolveRef(
         input.repositoryCwd,
         `refs/heads/${input.baseBranch}`,
@@ -456,6 +470,7 @@ const make = Effect.gen(function* () {
           return textResult("The base moved. Nothing changed.");
         }
 
+        yield* validateTaskWorktree(input, taskCommit);
         const mergeRef = `refs/t3/merge-task/${refFragment(input.taskId)}`;
         const written = yield* runGit(input.repositoryCwd, ["update-ref", mergeRef, mergeCommit], {
           projectRoot: input.projectRoot,
@@ -541,9 +556,10 @@ const make = Effect.gen(function* () {
           );
         }
         yield* assertTaskCurrentlyFinished(task.childThreadId);
-        const run =
-          child.runs.find((candidate) => candidate.id === task.childRunId) ?? child.runs[0];
-        const preparation = run?.workspacePreparation;
+        // Follow-ups reuse the checkout created by the child's original run.
+        const preparation =
+          child.runs.find((candidate) => candidate.id === task.childRunId)?.workspacePreparation ??
+          child.runs[0]?.workspacePreparation;
         if (preparation?.type !== "worktree") {
           return yield* failure("invalid_request", "The task was not started from a base branch.");
         }
@@ -569,6 +585,9 @@ const make = Effect.gen(function* () {
             repositoryCwd,
             projectRoot: project.workspaceRoot,
             baseBranch: preparation.baseBranch,
+            ...(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(preparation.baseRef)
+              ? { baseCommit: preparation.baseRef }
+              : {}),
             message: input.message,
             childThreadId: task.childThreadId,
             projectId: child.thread.projectId,

@@ -92,6 +92,9 @@ export function QueuedRunsControl({
   const activeRun = workflow?.activeRun ?? null;
   const canReorder = workflow?.canReorder === true;
   const isHeld = workflow?.isHeld === true;
+  const waitingOnBackground =
+    isHeld &&
+    queued.every(({ run }) => !run.queueHeld || run.queueHoldReason?.kind === "background_work");
   const queueLabel = isHeld ? "Queue held" : "Queued";
   const deliveryAction = workflow?.canSendNow
     ? "sendNow"
@@ -304,6 +307,11 @@ export function QueuedRunsControl({
         </ComposerBanner.Row>
         {isHeld ? (
           <ComposerBanner.Row>
+            {waitingOnBackground && (
+              <ComposerBanner.Content className="text-2xs text-muted-foreground/80">
+                Starts when the earlier background work finishes.
+              </ComposerBanner.Content>
+            )}
             <ComposerBanner.Actions className="ml-auto">
               <Button
                 size="xs"

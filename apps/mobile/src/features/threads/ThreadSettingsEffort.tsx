@@ -1,3 +1,4 @@
+import { reasoningPickerOptions } from "@t3tools/shared/model";
 import {
   effortChoiceLabel,
   effortChoices,
@@ -75,7 +76,7 @@ export function ThreadSettingsEffort(props: {
   const activeIndex = dragIndex ?? restingIndex;
   const { fontScale } = useWindowDimensions();
   const showSlider = selectedIndex >= 0 && fontScale < 1.5;
-  const rows = showSlider ? otherChoices : [...levels, ...otherChoices];
+  const rows = reasoningPickerOptions(showSlider ? otherChoices : [...levels, ...otherChoices]);
   const active = showSlider ? levels[activeIndex] : undefined;
   const currentChoice = active ?? options.find((option) => option.id === value);
   const currentLabel = currentChoice ? effortChoiceLabel(currentChoice) : null;
@@ -436,7 +437,7 @@ export function ThreadSettingsEffort(props: {
         <ChoiceRow
           key={choice.id}
           label={effortChoiceLabel(choice)}
-          selected={choice.id === value}
+          selected={choice.id === (value ?? "")}
           isLast={index === rows.length - 1}
           onPress={() => select(choice.id)}
         />

@@ -59,26 +59,36 @@ export const sidebarStatusAccessoryTop = (bottomInset: number) =>
 const ITEM_GAP = 16;
 const CAPSULE_PADDING = 16;
 const RING_SIZE = 24;
+// The folded iPhone Duo keeps the Chats/Pulls switch in a side strip, and a vertical bar
+// has no accessory slot. The rings stand in their own capsule just above that switch.
+const STRIP_RING_SIZE = 28;
+const STRIP_MAX_RINGS = 4;
+const STRIP_CAPSULE_WIDTH = 46;
+/** Centre line of UIKit's strip capsules, measured in from the screen edge. */
+const STRIP_CENTER_FROM_EDGE = 48;
+/** Top of UIKit's tab switch above the screen's bottom edge, plus the gap above it. */
+const STRIP_CAPSULE_BOTTOM = 148;
 
-function LimitRing(props: { readonly limits: ProviderLimits }) {
+function LimitRing(props: { readonly limits: ProviderLimits; readonly size?: number }) {
   const { tightest, driver, pool } = props.limits;
+  const size = props.size ?? RING_SIZE;
   // Only older readings behind it (their probes read nothing lately): drawn quieter.
   const older =
     pool.accounts.length > 0 &&
     pool.accounts.every((account) => account.asOf !== undefined && !account.limits.refreshing);
-  const stroke = 2.5;
-  const radius = (RING_SIZE - stroke) / 2;
+  const stroke = size > RING_SIZE ? 3 : 2.5;
+  const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
   const used = Math.min(
     isUsageWindowAlmostOut(tightest) ? 99 : 100,
     Math.max(0, tightest.usedPercent),
   );
   return (
-    <View style={{ width: RING_SIZE, height: RING_SIZE, opacity: older ? 0.45 : 1 }}>
-      <Svg width={RING_SIZE} height={RING_SIZE} style={StyleSheet.absoluteFill}>
+    <View style={{ width: size, height: size, opacity: older ? 0.45 : 1 }}>
+      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
         <Circle
-          cx={RING_SIZE / 2}
-          cy={RING_SIZE / 2}
+          cx={size / 2}
+          cy={size / 2}
           r={radius}
           stroke="rgba(127,127,127,0.28)"
           strokeWidth={stroke}
@@ -86,8 +96,8 @@ function LimitRing(props: { readonly limits: ProviderLimits }) {
         />
         {used > 0 ? (
           <Circle
-            cx={RING_SIZE / 2}
-            cy={RING_SIZE / 2}
+            cx={size / 2}
+            cy={size / 2}
             r={radius}
             stroke={LIMIT_TONE_COLOR[limitTone(used)]}
             strokeWidth={stroke}
@@ -96,12 +106,16 @@ function LimitRing(props: { readonly limits: ProviderLimits }) {
               used < 100 ? `${(used / 100) * circumference} ${circumference}` : undefined
             }
             fill="none"
-            transform={`rotate(-90 ${RING_SIZE / 2} ${RING_SIZE / 2})`}
+            transform={`rotate(-90 ${size / 2} ${size / 2})`}
           />
         ) : null}
       </Svg>
       <View style={StyleSheet.absoluteFill} className="items-center justify-center">
-        <ProviderIcon provider={driver} iconUrl={limitPoolIconUrl(pool)} size={11} />
+        <ProviderIcon
+          provider={driver}
+          iconUrl={limitPoolIconUrl(pool)}
+          size={size > RING_SIZE ? 13 : 11}
+        />
       </View>
     </View>
   );
@@ -167,12 +181,15 @@ export function useWorkspaceStatusAccessoryVisible() {
 /**
  * UIKit owns this row's size and position; older iOS uses a row above the tabs. The wide
  * layout has no tab bar, so its sidebar shows the row at its foot and passes handlers: the
- * sidebar renders inside a navigation tree without the Settings sheet.
+ * sidebar renders inside a navigation tree without the Settings sheet. A side strip (the
+ * folded iPhone Duo) gets the rings alone, stacked above its tab switch.
  */
 export function WorkspaceStatusAccessory(props: {
   readonly hidden: boolean;
   readonly native?: boolean;
-  readonly placement?: "sidebar";
+  readonly placement?: "sidebar" | "strip";
+  /** The screen edge holding the side strip, for `placement="strip"`. */
+  readonly stripEdge?: "left" | "right";
   readonly onOpenUsage?: () => void;
   readonly onOpenStatusSettings?: () => void;
 }) {
@@ -360,6 +377,46 @@ export function WorkspaceStatusAccessory(props: {
       params: { screen: "SettingsStatusAccessory", initial: false },
     });
   };
+
+  if (props.placement === "strip") {
+    if (!items.includes("limits") || rings.length === 0) return null;
+    const shown = visibleRings.shown.slice(0, STRIP_MAX_RINGS);
+    const more = visibleRings.shown.length + visibleRings.more - shown.length;
+    return (
+      <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+        <GlassSurface
+          chrome="none"
+          style={{
+            position: "absolute",
+            [props.stripEdge === "left" ? "left" : "right"]:
+              STRIP_CENTER_FROM_EDGE - STRIP_CAPSULE_WIDTH / 2,
+            bottom: STRIP_CAPSULE_BOTTOM,
+            width: STRIP_CAPSULE_WIDTH,
+            borderRadius: STRIP_CAPSULE_WIDTH / 2,
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={rendered.find((item) => item.key === "limits")?.label}
+            accessibilityHint="Opens usage. Long press to choose what shows here."
+            onPress={openUsage}
+            onLongPress={openSettings}
+            style={{ alignItems: "center", gap: 8, paddingVertical: 9 }}
+            className="active:opacity-80"
+          >
+            {shown.map((ring) => (
+              <LimitRing key={ring.key} limits={ring.limits} size={STRIP_RING_SIZE} />
+            ))}
+            {more > 0 ? (
+              <Text className="text-[11px] font-t3-medium tabular-nums text-foreground-muted">
+                +{more}
+              </Text>
+            ) : null}
+          </Pressable>
+        </GlassSurface>
+      </View>
+    );
+  }
 
   const content = (
     <Pressable

@@ -44,6 +44,7 @@ import {
   useEffect,
   useEffectEvent,
   useImperativeHandle,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -51,6 +52,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { EditorContent, type Editor } from "@tiptap/react";
+import { saveComposerHistory, restoreComposerHistory } from "../composerUndoHistory";
 import { useKeptEditor } from "../hooks/useKeptEditor";
 
 import {
@@ -154,6 +156,7 @@ export interface ComposerPromptEditorHandle {
 }
 
 export interface ComposerPromptEditorProps {
+  historyKey?: string | undefined;
   /** The guest entry ships these styles in its CSP-approved stylesheet. */
   disableInjectedStyles?: boolean;
   value: string;
@@ -931,11 +934,10 @@ function installSteadyIdleCaret(editor: TiptapEditor) {
 export function ComposerPromptEditorTiptap(props: ComposerPromptEditorProps) {
   // Extensions are creation-time, so changing text mode remounts the editor.
   // Every mode initializes from the controlled value, preserving the draft.
+  const mode = props.literalText ? "literal" : props.richTextEnabled ? "rich" : "plain";
+  const historyKey = props.historyKey ? `${mode}:${props.historyKey}` : undefined;
   return (
-    <ComposerPromptEditorTiptapInner
-      key={props.literalText ? "literal" : props.richTextEnabled ? "rich" : "plain"}
-      {...props}
-    />
+    <ComposerPromptEditorTiptapInner key={historyKey ?? mode} {...props} historyKey={historyKey} />
   );
 }
 
@@ -1665,6 +1667,13 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     },
   });
 
+  const { historyKey } = props;
+  // Activity hides leave the editor mounted. Only eviction needs a snapshot.
+  useInsertionEffect(() => {
+    if (!historyKey) return;
+    return () => saveComposerHistory(historyKey, editor.state);
+  }, [editor, historyKey]);
+
   useEffect(() => {
     editor?.setEditable(!disabled);
   }, [disabled, editor]);
@@ -1775,16 +1784,17 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     isApplyingControlledUpdateRef.current = true;
     const pendingCitation =
       citationRequestRef.current?.value === value ? citationRequestRef.current : null;
-    if (initialSelection && value.length > 0) {
-      // Hydrate initial drafts here instead of passing content to useEditor, which would rebuild doc JSON on every render.
-      editor.view.updateState(
-        EditorState.create({
-          doc: editor.schema.nodeFromJSON(
-            buildDocJson(value, skillLabelFor, { styling: richText, literalText, modelExists }),
-          ),
-          plugins: editor.state.plugins,
-        }),
-      );
+    if (initialSelection) {
+      const initial = value.length
+        ? EditorState.create({
+            doc: editor.schema.nodeFromJSON(
+              buildDocJson(value, skillLabelFor, { styling: richText, literalText, modelExists }),
+            ),
+            plugins: editor.state.plugins,
+          })
+        : editor.state;
+      const restored = historyKey ? restoreComposerHistory(historyKey, initial) : initial;
+      if (restored !== editor.state) editor.view.updateState(restored);
     } else if (previousSnapshot.value !== value) {
       saveCitationDraft(editor, previousSnapshot.value);
       editor.commands.setContent(
@@ -1826,6 +1836,7 @@ function ComposerPromptEditorTiptapInner(props: ComposerPromptEditorProps) {
     cursor,
     editor,
     expandEditorCursor,
+    historyKey,
     literalText,
     richText,
     skillLabelFor,

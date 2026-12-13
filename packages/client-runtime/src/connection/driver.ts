@@ -217,7 +217,9 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   let transient: ConnectionAttemptError | undefined;
   let blocked: ConnectionAttemptError | undefined;
   let identityRefused: ConnectionAttemptError | undefined;
-  let active = 0;
+  // A LAN address and a tailnet address can both stop answering on a network change.
+  // Leave room for a third route after both have stopped making progress.
+  const maxActive = hedgeAfterMs === undefined ? 1 : 3;
   let mayStart = true;
   let mayStartSilent = false;
   let silentHedgeScheduled = false;
@@ -230,22 +232,24 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       ready.set(event.index, event.check);
     }
   };
-  const scheduleSilentHedge = Effect.fnUntraced(function* () {
-    if (silentHedgeScheduled || hedgeAfterMs === undefined || routes.length <= 1) return;
-    silentHedgeScheduled = true;
-    const hedgeNanos = BigInt(hedgeAfterMs) * 1_000_000n;
-    const earliestAt = clock.monotonicTimeNanosUnsafe() + hedgeNanos;
+  const scheduleHedge = Effect.fnUntraced(function* (
+    delayMs: number,
+    event: Extract<RouteEvent, { stage: "hedge" | "silent-hedge" }>,
+  ) {
+    const delay = BigInt(delayMs) * 1_000_000n;
+    const earliestAt = clock.monotonicTimeNanosUnsafe() + delay;
     workers.push(
       yield* Effect.gen(function* () {
         for (;;) {
+          if (event.stage === "hedge" && !activeRoutes.has(event.index)) return;
           let targetAt = earliestAt;
-          for (const activeRoute of activeRoutes.values()) {
-            const candidate = activeRoute.lastReceived() + hedgeNanos;
+          for (const route of activeRoutes.values()) {
+            const candidate = route.lastReceived() + delay;
             if (candidate > targetAt) targetAt = candidate;
           }
           const remaining = targetAt - clock.monotonicTimeNanosUnsafe();
           if (remaining <= 0n) {
-            yield* Queue.offer(completed, { stage: "silent-hedge" });
+            yield* Queue.offer(completed, event);
             return;
           }
           yield* Effect.sleep(Duration.nanos(remaining));
@@ -255,7 +259,6 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   });
   const start = Effect.fnUntraced(function* (index: number) {
     const check = ready.get(index) ?? "unchecked";
-    active++;
     let receivedAt = clock.monotonicTimeNanosUnsafe();
     const progress = {
       received: () => {
@@ -283,20 +286,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
         Effect.forkChild({ startImmediately: true }),
       ),
     );
-    if (hedgeAfterMs !== undefined && routes.length > 1) {
-      workers.push(
-        yield* Effect.gen(function* () {
-          for (;;) {
-            const remaining =
-              receivedAt + BigInt(hedgeAfterMs) * 1_000_000n - clock.monotonicTimeNanosUnsafe();
-            if (remaining <= 0n) {
-              yield* Queue.offer(completed, { stage: "hedge", index });
-              return;
-            }
-            yield* Effect.sleep(Duration.nanos(remaining));
-          }
-        }).pipe(Effect.forkChild),
-      );
+    if (hedgeAfterMs !== undefined && (remainingChecks > 0 || ready.size > 0)) {
+      yield* scheduleHedge(hedgeAfterMs, { stage: "hedge", index });
     }
   });
   return yield* Effect.gen(function* () {
@@ -304,15 +295,20 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
       const eligible = [...ready.keys()].sort((a, b) => a - b);
       const preferredReady =
         eligible.find((index) => ready.get(index) !== "silent") ??
-        (remainingChecks === 0 && (active === 0 || mayStartSilent) ? eligible[0] : undefined);
+        (remainingChecks === 0 && (activeRoutes.size === 0 || mayStartSilent)
+          ? eligible[0]
+          : undefined);
       if (
         remainingChecks === 0 &&
-        active > 0 &&
+        activeRoutes.size > 0 &&
         !mayStartSilent &&
+        !silentHedgeScheduled &&
+        hedgeAfterMs !== undefined &&
         eligible.length > 0 &&
         eligible.every((index) => ready.get(index) === "silent")
       ) {
-        yield* scheduleSilentHedge();
+        silentHedgeScheduled = true;
+        yield* scheduleHedge(hedgeAfterMs, { stage: "silent-hedge" });
       }
       const lastGoodReady =
         lastGoodIndex !== -1 && ready.has(lastGoodIndex) && ready.get(lastGoodIndex) !== "silent"
@@ -326,7 +322,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
           (preferredReady < lastGoodReady && ready.get(preferredReady) !== "answered"))
           ? lastGoodReady
           : preferredReady;
-      if (mayStart && active < (hedgeAfterMs === undefined ? 1 : 2) && next !== undefined) {
+      if (mayStart && activeRoutes.size < maxActive && next !== undefined) {
         const awaitingPreferred =
           next !== lastGoodReady &&
           preferenceGrace !== "finished" &&
@@ -344,7 +340,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
           );
         }
       }
-      if (remainingChecks === 0 && ready.size === 0 && active === 0) {
+      if (remainingChecks === 0 && ready.size === 0 && activeRoutes.size === 0) {
         return yield* (
           identityRefused ??
             transient ??
@@ -361,7 +357,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
         continue;
       }
       if (event.stage === "silent-hedge") {
-        if (active > 0) {
+        silentHedgeScheduled = false;
+        if (activeRoutes.size > 0) {
           mayStartSilent = true;
           mayStart = true;
         }
@@ -378,7 +375,7 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
         if (
           event.check === "answered" &&
           hedgeAfterMs !== undefined &&
-          active < 2 &&
+          activeRoutes.size < 2 &&
           [...activeRoutes.entries()].some(
             ([activeIndex, activeRoute]) =>
               activeRoute.check === "unchecked" && event.index < activeIndex,
@@ -388,7 +385,6 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
         }
         continue;
       }
-      active--;
       activeRoutes.delete(event.index);
       if (Exit.isSuccess(event.result)) {
         winningIndex = event.index;
@@ -407,7 +403,8 @@ export const connectOverRoutes = Effect.fn("ConnectionDriver.connectOverRoutes")
   }).pipe(
     Effect.ensuring(
       Effect.gen(function* () {
-        yield* Effect.forEach(workers, Fiber.interrupt, { discard: true });
+        // Interrupt all losing checks and dials before waiting for their finalizers.
+        yield* Fiber.interruptAll(workers);
         for (const [index, scope] of routeScopes) {
           if (index !== winningIndex) yield* Scope.close(scope, Exit.succeed(undefined));
         }

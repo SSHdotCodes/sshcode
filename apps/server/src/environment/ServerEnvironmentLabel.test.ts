@@ -61,6 +61,25 @@ afterEach(() => {
   runMock.mockReset();
 });
 
+describe("withoutOwnerName", () => {
+  it("drops the owner's name from default computer names", () => {
+    expect(ServerEnvironmentLabel.withoutOwnerName("Alex's MacBook Pro")).toBe("MacBook Pro");
+    expect(ServerEnvironmentLabel.withoutOwnerName("Mary Ann’s iMac")).toBe("iMac");
+    expect(ServerEnvironmentLabel.withoutOwnerName("Alexs-MacBook-Air.local")).toBe(
+      "MacBook-Air.local",
+    );
+    expect(ServerEnvironmentLabel.withoutOwnerName("Juliuss-Mac-mini")).toBe("Mac-mini");
+  });
+
+  it("keeps names without an owner", () => {
+    expect(ServerEnvironmentLabel.withoutOwnerName("MacBook Pro")).toBe("MacBook Pro");
+    expect(ServerEnvironmentLabel.withoutOwnerName("Build Agent 01")).toBe("Build Agent 01");
+    expect(ServerEnvironmentLabel.withoutOwnerName("JULIUS-LAPTOP")).toBe("JULIUS-LAPTOP");
+    expect(ServerEnvironmentLabel.withoutOwnerName("macbook-pro")).toBe("macbook-pro");
+    expect(ServerEnvironmentLabel.withoutOwnerName("Studio's")).toBe("Studio's");
+  });
+});
+
 describe("resolveServerEnvironmentLabel", () => {
   it.effect("uses hostname fallback regardless of launch mode", () =>
     Effect.gen(function* () {
@@ -91,7 +110,7 @@ describe("resolveServerEnvironmentLabel", () => {
         cwdBaseName: "t3code",
       }).pipe(Effect.provide(withHostPlatform(layerTest, "darwin", "macbook-pro")));
 
-      expect(result).toBe("Julius's MacBook Pro");
+      expect(result).toBe("MacBook Pro");
       expect(runMock).toHaveBeenCalledWith(
         expect.objectContaining({
           command: "scutil",

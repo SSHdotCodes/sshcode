@@ -33,6 +33,7 @@ import {
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as Worker from "../orchestration-v2/EffectWorker.ts";
+import * as Projections from "../orchestration-v2/ProjectionStore.ts";
 import * as Receipts from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Threads from "../orchestration-v2/ThreadManagementService.ts";
 import * as Launch from "../orchestration-v2/ThreadLaunchService.ts";
@@ -206,7 +207,15 @@ it.live.each([
         Layer.mock(Secrets.SecretRequests)({}),
       );
       const launch = Launch.layer.pipe(
-        Layer.provide(Layer.mergeAll(external, threads, receipts, IdAllocator.layer)),
+        Layer.provide(
+          Layer.mergeAll(
+            external,
+            threads,
+            receipts,
+            Projections.layer.pipe(Layer.provide(database)),
+            IdAllocator.layer,
+          ),
+        ),
       );
       const workflows = Workflows.layer.pipe(
         Layer.provideMerge(Layer.mergeAll(external, threads, launch, registry)),

@@ -1,3 +1,4 @@
+import { makeStoredServerConfigEncoder } from "@t3tools/client-runtime/platform";
 import {
   ForwardCompatibleArray,
   ServerConfig,
@@ -26,9 +27,7 @@ export const StoredServerConfig = Schema.Struct({
   environmentId: Schema.String,
   config: ServerConfig,
 });
-export const encodeStoredServerConfig = Schema.encodeEffect(
-  Schema.fromJsonString(StoredServerConfig),
-);
+export const encodeStoredServerConfig = makeStoredServerConfigEncoder(StoredServerConfig);
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeCanonical = Schema.decodeUnknownEffect(StoredServerConfig);

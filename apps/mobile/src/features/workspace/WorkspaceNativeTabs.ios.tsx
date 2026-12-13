@@ -60,14 +60,16 @@ function RetainedWorkspaceTab(props: {
 export function WorkspaceNativeTabs(props: {
   readonly children: ReactNode;
   readonly hidden: boolean;
+  /** The chat or pull request list is the screen showing, not a chat opened from it. */
+  readonly listShowing: boolean;
   readonly onSelect: () => void;
   readonly onNewTask: () => void;
 }) {
   const [uiMode] = useUiMode();
   const workspace = useWorkspaceTabs()!;
   const metrics = useNativeLayoutMetrics();
-  const phoneBar =
-    Platform.OS === "ios" && !Platform.isPad && (metrics?.verticalBarEdge ?? "none") === "none";
+  const stripEdge = Platform.OS === "ios" && !Platform.isPad ? metrics?.verticalBarEdge : undefined;
+  const phoneBar = Platform.OS === "ios" && !Platform.isPad && (stripEdge ?? "none") === "none";
   const [provenance, setProvenance] = useState(0);
   const systemTabBar = useSystemWorkspaceTabBar();
   const statusAccessoryVisible = useWorkspaceStatusAccessoryVisible();
@@ -156,6 +158,13 @@ export function WorkspaceNativeTabs(props: {
       </Tabs.Host>
       {phoneBar && !NATIVE_LIQUID_GLASS_SUPPORTED ? (
         <WorkspaceStatusAccessory hidden={props.hidden || !systemTabBar} />
+      ) : null}
+      {stripEdge === "left" || stripEdge === "right" ? (
+        <WorkspaceStatusAccessory
+          placement="strip"
+          stripEdge={stripEdge}
+          hidden={props.hidden || !systemTabBar || !props.listShowing}
+        />
       ) : null}
     </View>
   );

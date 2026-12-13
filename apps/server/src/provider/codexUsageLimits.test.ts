@@ -354,9 +354,27 @@ describe("mergeCodexRateLimits", () => {
   });
 });
 
-import { codexUsageLimitResetAt } from "./codexUsageLimits.ts";
+import { activeCodexUsageLimit, codexUsageLimitResetAt } from "./codexUsageLimits.ts";
 
 describe("codexUsageLimitResetAt", () => {
+  it("distinguishes expired, unknown and future exhausted windows during a retry", () => {
+    const now = DateTime.makeUnsafe(2_000_000_000_000);
+    const primary = { usedPercent: 100, resetsAt: 2_000_000_000 };
+    expect(activeCodexUsageLimit({ primary }, now)).toBeUndefined();
+    expect(activeCodexUsageLimit({ primary, secondary: { usedPercent: 100 } }, now)).toEqual({
+      resetAt: null,
+    });
+    expect(
+      activeCodexUsageLimit(
+        { primary, secondary: { usedPercent: 100, resetsAt: 2_000_100_000 } },
+        now,
+      ),
+    ).toEqual({ resetAt: "2033-05-19T07:20:00.000Z" });
+    expect(
+      activeCodexUsageLimit({ limitId: "spark", primary: { usedPercent: 100 } }, now),
+    ).toBeUndefined();
+  });
+
   it("waits for every exhausted window and never invents an unknown reset", () => {
     expect(
       codexUsageLimitResetAt({

@@ -26,11 +26,13 @@ import {
   RuntimeRequestId,
   TurnItemId,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
+import { steerRecovery } from "./MidTurnMessageReplay.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -411,6 +413,145 @@ layer("ProviderEventIngestorV2", (it) => {
       );
       assert.equal(latestThreadSequence, 2);
     }),
+  );
+
+  it.effect.each([
+    "claudeAgent",
+    "atPromptStart",
+    "replayed",
+    "pi",
+    "codex",
+    "legacyCodex",
+  ] as const)(
+    "keeps a steered message pending until the provider reports it read (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const atPromptStart = scenario === "atPromptStart";
+        const legacy = scenario === "legacyCodex";
+        const exact = scenario !== "pi" && !legacy;
+        const driver = ProviderDriverKind.make(
+          scenario === "pi" ? "pi" : scenario === "codex" || legacy ? "codex" : "claudeAgent",
+        );
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+        });
+        const runId = RunId.make("run:steer-read");
+        const messageId = MessageId.make("message:steer-read");
+        const steer: OrchestrationV2TurnItem = {
+          id: idAllocator.derive.userTurnItem({ messageId }),
+          threadId: threadEvent.threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "user_message",
+          createdBy: "user",
+          creationSource: "web",
+          messageId,
+          inputIntent: "steer",
+          text: "Steer behind a command",
+          attachments: [],
+        };
+        yield* eventSink.write({ events: [threadEvent] });
+        const ingest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+          ingestor.ingestNormalized({
+            providerSessionId,
+            providerInstanceId: modelSelection.instanceId,
+            threadId: threadEvent.threadId,
+            event,
+          });
+        const projected = projectionStore.getTurnItem({
+          threadId: threadEvent.threadId,
+          itemId: steer.id,
+        });
+        const steerUpdated = (status: "pending" | "completed" | "cancelled", owner = runId) =>
+          ingest({
+            type: "steer.updated",
+            driver,
+            threadId: threadEvent.threadId,
+            runId: owner,
+            messageId,
+            status,
+            ...(legacy && status === "completed" ? { unconfirmed: true } : {}),
+            ...(atPromptStart && status === "completed" ? { atPromptStart: true } : {}),
+          });
+
+        yield* ingest({ type: "turn_item.updated", driver, turnItem: steer });
+        yield* steerUpdated("pending");
+        assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
+        assert.deepEqual(yield* steerUpdated("completed", RunId.make("old-turn")), []);
+        assert.equal((yield* projected)?.status, "pending");
+        if (scenario === "replayed") {
+          // A native read can arrive even after a continuation was committed. Nothing can
+          // retract a sent prompt, but an interrupted carrier must not replay the same id again.
+          const carrier = RunId.make("run:continuation");
+          yield* ingest({
+            type: "turn_item.updated",
+            driver,
+            turnItem: { ...steer, status: "completed", steerDeliveryRunId: carrier },
+          });
+          assert.deepEqual(yield* steerUpdated("pending"), []);
+        }
+        const firstPosition = (yield* projected)!.ordinal;
+        const answer: OrchestrationV2TurnItem = {
+          id: TurnItemId.make("turn-item:answer-before-steer"),
+          threadId: steer.threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 0,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "assistant_message",
+          messageId: MessageId.make("message:answer-before-steer"),
+          text: "Answer to the original prompt.",
+          streaming: false,
+        };
+        yield* ingest({ type: "turn_item.updated", driver, turnItem: answer });
+        const answerPosition = (yield* projectionStore.getTurnItem({
+          threadId: steer.threadId,
+          itemId: answer.id,
+        }))!.ordinal;
+        assert.isAbove(answerPosition, firstPosition);
+        yield* steerUpdated("completed");
+        const read = yield* projected;
+        assert.ok(read?.type === "user_message");
+        assert.equal(read.status, "completed");
+        assert.equal(read.ordinal, atPromptStart ? answerPosition + 1 : firstPosition);
+        assert.equal(read.steerDeliveryRunId, exact ? runId : undefined);
+        // Pi and older Codex consume a FIFO queue, so a user echo can name the wrong steer.
+        assert.equal(
+          steerRecovery(read, { continuation: true, lastOutput: read.ordinal - 1 }),
+          exact ? "none" : "replay",
+        );
+        assert.equal(
+          steerRecovery(read, { continuation: true, lastOutput: read.ordinal + 1 }),
+          "none",
+        );
+        assert.deepEqual(yield* steerUpdated("completed"), []);
+        assert.equal((yield* projected)?.ordinal, read.ordinal);
+      }),
   );
 
   it.effect("mirrors an attached provider's approval change and ignores stale reports", () =>
@@ -2102,15 +2243,20 @@ layer("ProviderEventIngestorV2", (it) => {
   );
 
   it.effect.each([
+    { parentMoved: false, failure: null, temporaryBranch: "feature/dev/abcd1234" },
+    { parentMoved: false, failure: null, temporaryBranch: "feature-dev-abcd1234" },
+    { parentMoved: false, failure: null, temporaryBranch: "abcd1234" },
     { parentMoved: false, failure: null },
     { parentMoved: true, failure: null },
     { parentMoved: false, failure: "write" },
     { parentMoved: false, failure: "git" },
   ])(
     "rechecks a pending native child's branch after the rename scan: %j",
-    ({ parentMoved, failure }) =>
+    ({ parentMoved, failure, temporaryBranch = "t3/abcd1234" }) =>
       Effect.gen(function* () {
         const { worktreePath, command } = yield* makeSharedWorktree;
+        if (temporaryBranch !== "t3/abcd1234")
+          yield* command(worktreePath, ["branch", "-m", temporaryBranch]);
         const git = yield* GitVcsDriver.GitVcsDriver;
         const now = yield* DateTime.now;
         const eventSink = yield* EventSink.EventSinkV2;
@@ -2120,13 +2266,13 @@ layer("ProviderEventIngestorV2", (it) => {
         if (rootEvent.type !== "thread.created") throw new Error("Expected thread fixture");
         const parent = {
           ...rootEvent.payload,
-          branch: "t3/abcd1234",
+          branch: temporaryBranch,
           worktreePath,
         };
         yield* eventSink.write({ events: [{ ...rootEvent, payload: parent }] });
         const childId = ids.derive.threadFromProviderThread({
           driver: CODEX_DRIVER,
-          nativeThreadId: `child-created-during-rename:${parentMoved}:${failure}`,
+          nativeThreadId: `child-created-during-rename:${parentMoved}:${failure}:${temporaryBranch}`,
         });
         const beforeCommit = yield* Deferred.make<
           void,
@@ -2403,12 +2549,12 @@ layer("ProviderEventIngestorV2", (it) => {
           rootThreadId: rootEvent.threadId,
         },
       };
-      const ingest = (appThread: OrchestrationV2AppThread) =>
+      const ingest = (appThread: OrchestrationV2AppThread, createOnly = false) =>
         ingestor.ingestNormalized({
           providerSessionId,
           providerInstanceId: modelSelection.instanceId,
           threadId: rootEvent.threadId,
-          event: { type: "app_thread.created", driver: CODEX_DRIVER, appThread },
+          event: { type: "app_thread.created", driver: CODEX_DRIVER, appThread, createOnly },
         });
       yield* eventSink.write({ events: [rootEvent] });
       const created = yield* Effect.all([ingest(offered), ingest(offered)], {
@@ -2436,6 +2582,11 @@ layer("ProviderEventIngestorV2", (it) => {
           },
         ],
       });
+      assert.deepEqual(
+        yield* ingest({ ...offered, title: "Fallback from /root/worker" }, true),
+        [],
+      );
+      assert.deepEqual(yield* projectionStore.getThread(childThreadId), saved);
       for (const metadata of [
         { title: "Review checkout", modelSelection },
         { title: "Review checkout", modelSelection: { ...modelSelection, model: "gpt-6.1-sol" } },
@@ -2459,7 +2610,7 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
-  it.effect("moves a native subagent's thread to the its later model through a database lock", () =>
+  const nativeChild = (settled: boolean) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -2472,7 +2623,7 @@ layer("ProviderEventIngestorV2", (it) => {
       }
       const childThreadId = idAllocator.derive.threadFromProviderThread({
         driver: CODEX_DRIVER,
-        nativeThreadId: "native-late-model-subagent",
+        nativeThreadId: settled ? "native-resumed-child" : "native-late-model-subagent",
       });
       const providerSessionId = yield* idAllocator.allocate.providerSession({
         providerInstanceId: modelSelection.instanceId,
@@ -2494,6 +2645,14 @@ layer("ProviderEventIngestorV2", (it) => {
           ...rootEvent.payload,
           id: childThreadId,
           title: "review design",
+          createdBy: "agent",
+          creationSource: "provider",
+          ...(settled
+            ? {
+                settledOverride: "settled" as const,
+                settledAt: DateTime.subtract(now, { seconds: 1 }),
+              }
+            : {}),
           modelSelection: {
             ...modelSelection,
             options: [{ id: "reasoningEffort", value: "xhigh" }],
@@ -2523,7 +2682,7 @@ layer("ProviderEventIngestorV2", (it) => {
           nativeTaskRef: null,
           prompt: "Review the design",
           title: "review design",
-          model: "gpt-6.1-sol",
+          model: settled ? null : "gpt-6.1-sol",
           status: "running",
           result: null,
           startedAt: now,
@@ -2532,6 +2691,79 @@ layer("ProviderEventIngestorV2", (it) => {
         },
       } satisfies ProviderEventIngestor.ProviderEventIngestInput["event"];
 
+      return { now, rootEvent, projectionStore, ingest, childThreadId, subagentUpdated };
+    });
+
+  it.effect("unsettles a resumed native child and lists it until its runless turn ends", () =>
+    Effect.gen(function* () {
+      const { now, projectionStore, ingest, childThreadId, subagentUpdated } =
+        yield* nativeChild(true);
+      // An update for the old task must leave a later manual settlement alone.
+      yield* ingest({
+        ...subagentUpdated,
+        subagent: {
+          ...subagentUpdated.subagent,
+          startedAt: DateTime.subtract(now, { seconds: 2 }),
+        },
+      });
+      assert.equal((yield* projectionStore.getThread(childThreadId)).settledOverride, "settled");
+      const resumed = yield* ingest(subagentUpdated);
+      assert.deepEqual(
+        resumed.map(({ event }) => event.type),
+        ["subagent.updated", "thread.unsettled"],
+      );
+      assert.isNull((yield* projectionStore.getThread(childThreadId)).settledAt);
+      const id = NodeId.make("node:resume-root");
+      const report = (status: "running" | "completed") =>
+        ingest({
+          type: "node.updated",
+          driver: CODEX_DRIVER,
+          node: {
+            id,
+            threadId: childThreadId,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: id,
+            kind: "root_turn",
+            status,
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: now,
+            completedAt: status === "completed" ? now : null,
+          },
+        });
+      const listed = projectionStore.getShellSnapshot({
+        location: "active",
+        omitIdleSubagents: "all",
+      });
+      for (const status of ["running", "completed"] as const) {
+        yield* report(status);
+        const expected = status === "running" ? "running" : null;
+        const projection = yield* projectionStore.getThreadProjection(childThreadId);
+        for (const shell of [
+          yield* projectionStore.getThreadShell(childThreadId),
+          ProjectionStore.threadShellFromProjection(projection),
+        ]) {
+          assert.equal(shell?.activityRunStatus, expected);
+          assert.deepEqual(shell?.activityRunStartedAt, expected ? now : null);
+          assert.isNull(shell?.activeRunId);
+        }
+        assert.equal(
+          (yield* listed).threads.some((thread) => thread.id === childThreadId),
+          status === "running",
+        );
+      }
+    }),
+  );
+
+  it.effect("moves a native subagent's thread to its later model through a database lock", () =>
+    Effect.gen(function* () {
+      const { rootEvent, projectionStore, ingest, childThreadId, subagentUpdated } =
+        yield* nativeChild(false);
       const first = yield* ingest(subagentUpdated);
       const repeated = yield* ingest(subagentUpdated);
       const childThread = yield* projectionStore.getThread(childThreadId);

@@ -27,10 +27,14 @@ import {
 import { newSessionAccountKeys } from "@t3tools/shared/accountBalance";
 import { collectStorage, describeStorage } from "@t3tools/shared/storageUsage";
 import {
+  bankedResetTip,
   borrowedPoolForecast,
+  currentResetCredits,
+  describeBankedResetTip,
   describeLimitForecast,
   headlineWindows,
   poolForecast,
+  type BankedResetTip,
 } from "@t3tools/shared/usageLimitForecast";
 import type { StorageUsageSnapshot } from "@t3tools/contracts";
 import {
@@ -202,8 +206,7 @@ function SegmentPopover({
     account.environments.length > 0
       ? account.environments.map((environment) => environment.label).join(", ")
       : account.sourceLabel;
-  const credits =
-    redeem && account.limits.resetCredits?.availableCount ? account.limits.resetCredits : null;
+  const credits = currentResetCredits(account.limits.resetCredits, now);
   return (
     <div className="flex w-72 max-w-[calc(100vw-3rem)] flex-col gap-2.5 text-xs">
       <div className="flex min-w-0 flex-col gap-0.5">
@@ -257,7 +260,7 @@ function SegmentPopover({
           <Row label="Restores">+{reset.restoresPercent}% of pool</Row>
         ) : null}
       </div>
-      {credits && redeem ? (
+      {credits?.availableCount && redeem ? (
         <div className="border-t border-border/60 pt-2.5 text-muted-foreground">
           <span className="flex items-center gap-3">
             <span className="tabular-nums">{resetCreditsSummary(credits, now, true)}</span>
@@ -305,7 +308,7 @@ function PoolSegment({
   const remaining = remainingPercent(window);
   const remainingLabel = remainingPercentLabel(window);
   const resetsIn = formatResetsIn(window, now);
-  const credits = account.limits.resetCredits?.availableCount ?? 0;
+  const credits = currentResetCredits(account.limits.resetCredits, now)?.availableCount ?? 0;
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -432,7 +435,7 @@ function LegendRow({
 }) {
   const remainingLabel = remainingPercentLabel(window);
   const resetsIn = formatResetsIn(window, now);
-  const credits = account.limits.resetCredits?.availableCount ?? 0;
+  const credits = currentResetCredits(account.limits.resetCredits, now)?.availableCount ?? 0;
   return (
     <PopoverTrigger
       style={{ gridColumn: "1 / -1", gridRow: index + 1 }}
@@ -724,6 +727,18 @@ function PoolSection({
         </p>
       ))}
       <PoolForecast driver={pool.driver} windows={windows} now={now} />
+      {pool.accounts.map((account) => {
+        // An older reading stopped counting when it was read; its pace says nothing now.
+        const tip = account.asOf === undefined ? bankedResetTip(account.limits, now) : null;
+        return tip ? (
+          <BankedResetTipLine
+            key={`banked:${account.key}`}
+            account={account}
+            tip={tip}
+            text={describeBankedResetTip(tip, account.displayName ?? label, now, clock)}
+          />
+        ) : null;
+      })}
       {windows.map((window) => {
         const details = pool.driver === "cursor" ? cursorUsageWindowDetails(window.id) : undefined;
         const shared = borrowedPoolForecast(pool.driver, window, now);
@@ -768,10 +783,74 @@ function PoolSection({
   );
 }
 
+/**
+ * When an account's banked reset is worth spending this period. Once the limit is spent with days
+ * to go, the line carries the redeem itself.
+ */
+function BankedResetTipLine({
+  account,
+  tip,
+  text,
+}: {
+  readonly account: LimitAccount;
+  readonly tip: BankedResetTip;
+  readonly text: string;
+}) {
+  const spent = tip.kind === "now" && tip.out;
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+      <p
+        className={cn(
+          "flex min-w-0 items-start gap-1.5",
+          spent ? "text-foreground" : "text-muted-foreground",
+        )}
+      >
+        <TicketIcon aria-hidden className="mt-0.5 size-3 shrink-0" />
+        <span>{text}</span>
+      </p>
+      {spent && account.redeem ? (
+        <UseBankedReset account={account} redeemAt={account.redeem} />
+      ) : null}
+    </div>
+  );
+}
+
+function UseBankedReset({
+  account,
+  redeemAt,
+}: {
+  readonly account: LimitAccount;
+  readonly redeemAt: NonNullable<LimitAccount["redeem"]>;
+}) {
+  const redeem = useResetCredit(redeemAt.environmentId, redeemAt.input);
+  return (
+    <>
+      <Button
+        size="xs"
+        variant="outline"
+        disabled={redeem.busy || !redeem.canManageProviders}
+        onClick={() => redeem.setConfirming(true)}
+      >
+        {redeem.busy ? "Using…" : "Use reset"}
+      </Button>
+      <ResetCreditDialog
+        open={redeem.confirming}
+        onOpenChange={redeem.setConfirming}
+        onConfirm={() => void redeem.redeem()}
+        disabled={!redeem.canManageProviders}
+      />
+      {redeem.status ? (
+        <span role="status" className="text-muted-foreground">
+          <AccountName account={account} className="font-medium text-foreground" /> {redeem.status}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 /** A plan that read no numbers keeps its place with its one-line notice. */
 function UnreadPlan({ account }: { readonly account: LimitAccount }) {
-  const where =
-    account.environments.map((environment) => environment.label).join(", ") || account.sourceLabel;
+  const where = account.sourceLabel;
   return (
     <div className="flex flex-col gap-1 rounded-lg border border-border/60 p-4 text-xs">
       <span className="flex min-w-0 items-center gap-2 text-sm font-medium text-foreground">

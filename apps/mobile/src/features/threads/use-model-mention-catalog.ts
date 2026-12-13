@@ -10,6 +10,7 @@ export function useModelMentionCatalog(settings: ServerSettings | undefined) {
   return useMemo(
     () => ({
       providerInstances: settings?.providerInstances,
+      balanceAccounts: settings?.balanceAccounts,
       favorites: resolveModelPreferences(settings ?? DEFAULT_SERVER_SETTINGS, {
         favorites: AsyncResult.isSuccess(preferences)
           ? (preferences.value.modelFavorites ?? [])

@@ -33,17 +33,19 @@ import { UsageSessionDetail } from "./usageSessionDetails.ts";
 // v5: Codex records carry their service tier. v4 rows store speed the same
 // way, so v4 entries still load; see `decodeScanCache` for v4 stateful entries.
 // v6: response timing and request/link reducer state; older live files re-read once.
-const USAGE_SCAN_CACHE_VERSION = 6 as const;
+// v7: Grok keys include turn time. Re-read old Grok files to recover resumed turns.
+const USAGE_SCAN_CACHE_VERSION = 7 as const;
 const SPEED_COMPATIBLE_SINCE_VERSION = 4;
 
 /**
  * Each cache version writes its own file in the state directory. An older
  * server sharing that directory cannot read a newer cache and would replace
  * it, dropping saved usage for deleted transcripts. Separate files keep both.
- * A v6 server reads v5/v4 history once, when its own file is missing.
+ * A v7 server reads older history once, when its own file is missing.
  */
-export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v6.json";
+export const SCAN_CACHE_FILE_NAME = "usage-scan-cache-v7.json";
 export const LEGACY_SCAN_CACHE_FILE_NAMES = [
+  "usage-scan-cache-v6.json",
   "usage-scan-cache-v5.json",
   "usage-scan-cache.json",
 ] as const;
@@ -71,6 +73,29 @@ export interface CachedFile {
 }
 
 export type ScanCache = Map<string, CachedFile>;
+
+/** At the same modification time, prefer the larger read. */
+export function isLaterRead(a: Pick<CachedFile, "mtimeMs" | "size">, b: CachedFile): boolean {
+  return a.mtimeMs > b.mtimeMs || (a.mtimeMs === b.mtimeMs && a.size > b.size);
+}
+
+export function missingUsageRecords(
+  previous: readonly UsageRecord[],
+  fresh: readonly UsageRecord[],
+) {
+  const keys = new Set(
+    fresh.flatMap((record) => (record.dedupeKey === null ? [] : [record.dedupeKey])),
+  );
+  return previous.filter((record) => record.dedupeKey !== null && !keys.has(record.dedupeKey));
+}
+
+/** Keep the latest position plus older billed events that a rewrite removed. */
+export function mergeCachedFile(current: CachedFile, saved: CachedFile): CachedFile {
+  if (current.provider !== saved.provider) return current;
+  const [newer, older] = isLaterRead(saved, current) ? [saved, current] : [current, saved];
+  const missing = missingUsageRecords(older.records, [...newer.records, ...newer.tailRecords]);
+  return missing.length === 0 ? newer : { ...newer, records: [...missing, ...newer.records] };
+}
 
 /**
  * Row layout for the serialised form. Positional and interned rather than
@@ -234,10 +259,14 @@ function isRecordArray(value: unknown): value is readonly unknown[] {
  * Anything malformed yields an empty cache rather than an error: a corrupt
  * cache should cost one cold scan, never a broken page. Entries of a provider
  * without a transcript format in `formats` are dropped.
+ *
+ * During a locked merge, omit entries that cannot add history to the newer
+ * in-memory read. A cold load always validates and restores every entry.
  */
 export function decodeScanCache(
   document: unknown,
   formats: ReadonlyMap<UsageProviderKind, TranscriptUsageFormat<unknown>>,
+  options?: { readonly mergingInto: ReadonlyMap<string, CachedFile> },
 ): ScanCache {
   const cache: ScanCache = new Map();
   const isValidState = makeStateValidators(formats);
@@ -311,6 +340,18 @@ export function decodeScanCache(
         return null;
       }
 
+      // A moved transcript can leave a billed copy in the old cache. Give
+      // that copy the same key as the live turn so it is only charged once.
+      let key = typeof dedupeKey === "string" ? dedupeKey : null;
+      if (
+        provider === "grok" &&
+        version < 7 &&
+        key !== null &&
+        key.endsWith(`:${model}`) &&
+        !key.endsWith(`:${timestampMs}:${model}`)
+      ) {
+        key = `${key.slice(0, -model.length)}${timestampMs}:${model}`;
+      }
       records.push({
         provider,
         timestampMs,
@@ -331,7 +372,7 @@ export function decodeScanCache(
           : {
               responseTiming: { startMs: responseStartMs, endMs: responseEndMs },
             }),
-        dedupeKey: typeof dedupeKey === "string" ? dedupeKey : null,
+        dedupeKey: key,
       });
     }
     return records;
@@ -363,14 +404,29 @@ export function decodeScanCache(
     ) {
       continue;
     }
-    // Preserve billed history from deleted files, but re-read every live file
-    // once to acquire timing. No file has size -1, and a zero position cannot resume.
-    const legacy = version < USAGE_SCAN_CACHE_VERSION;
+    // Keep deleted history. Invalidate live files missing timing, and Grok
+    // files that may have collapsed turns, without re-reading other v6 files.
+    const legacy = version < 6 || (entry.p === "grok" && version < 7);
     // A corrupt state disqualifies the entry: resuming with it would attach
     // appended usage to the wrong model or replay fork-copied history.
     if (!legacy && !isValidState.get(entry.p)?.(entry.cs)) continue;
 
     const provider = entry.p;
+    // missingUsageRecords carries over only keyed, complete records from the
+    // older file. Matching keys in order prove the newer read has them all.
+    // A rewrite or a record shifted into the tail falls through to the full merge.
+    const held = options?.mergingInto.get(path);
+    if (
+      !legacy &&
+      held?.provider === provider &&
+      !isLaterRead({ mtimeMs: entry.m, size: entry.s }, held) &&
+      entry.r.every((row, index) => {
+        if (!isRecordArray(row)) return false;
+        const key = row[8]; // SerializedRecord.dedupeKey
+        return key === null || (typeof key === "string" && key === held.records[index]?.dedupeKey);
+      })
+    )
+      continue;
     const records = decodeRecords(entry.r, provider);
     const tailRecords = decodeRecords(entry.t, provider);
     if (records === null || tailRecords === null) continue;

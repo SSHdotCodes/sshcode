@@ -1,5 +1,5 @@
 import { applyThreadPullRequestLinkUpdate } from "@t3tools/shared/threadPullRequests";
-import { isQueuedProviderThreadPlaceholder } from "@t3tools/contracts";
+import { isQueuedProviderThreadPlaceholder, preservesThreadActivityTime } from "@t3tools/contracts";
 import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
@@ -316,7 +316,9 @@ export function applyOrchestrationV2ProjectionEvent(
 
   const partialTimeline = options?.partialTimeline === true;
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
-  const base = { ...projection, updatedAt: event.occurredAt };
+  const base = preservesThreadActivityTime(event)
+    ? projection
+    : { ...projection, updatedAt: event.occurredAt };
   switch (event.type) {
     case "thread.pull-request-link-updated":
       return {

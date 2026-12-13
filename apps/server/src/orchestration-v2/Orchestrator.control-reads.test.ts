@@ -1010,18 +1010,34 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
       ).length,
       4,
     );
-    const waitDelivered = requestEvent("event:wait-delivered", "request:wait-delivered", "live");
-    const waitDeliveredParentCompleted = {
+    // An upgrade also happens on cancellation. A still-pending question
+    // needs a notice even if we missed its initial runtime event.
+    const unconfirmed = requestEvent("event:unconfirmed", "request:unconfirmed", "live");
+    const replied = requestEvent("event:replied", "request:replied", "live");
+    const waitEnded = {
       ...parentCompleted,
-      id: EventId.make("event:wait-delivered-parent-completed"),
+      id: EventId.make("event:wait-ended-parent-completed"),
     };
-    yield* eventSink.write({ events: [waitDelivered, waitDeliveredParentCompleted] });
-    yield* reactor.handle(waitDeliveredParentCompleted);
-    assert.isFalse(
-      (yield* projections.getThreadProjection(parentThreadId)).messages.some((message) =>
-        message.text.includes(`requestId:"${waitDelivered.payload.id}"`),
-      ),
-    );
+    yield* eventSink.write({
+      events: [
+        unconfirmed,
+        replied,
+        {
+          ...replied,
+          id: EventId.make("event:replied-resolved"),
+          payload: { ...replied.payload, status: "resolved", resolvedAt: now },
+        },
+        waitEnded,
+      ],
+    });
+    yield* reactor.handle(waitEnded);
+    yield* reactor.handle(waitEnded);
+    const afterWait = (yield* projections.getThreadProjection(parentThreadId)).messages;
+    const noticesFor = (id: RuntimeRequestId) =>
+      afterWait.filter((message) => message.text.includes(`requestId:"${id}"`));
+    assert.lengthOf(noticesFor(unconfirmed.payload.id), 1);
+    assert.lengthOf(noticesFor(upgradedQuestion.payload.id), 1);
+    assert.lengthOf(noticesFor(replied.payload.id), 0);
     yield* eventSink.write({
       commandId: CommandId.make("command:runtime-reconcile:question-followup"),
       events: [
@@ -2956,4 +2972,170 @@ it.effect(
       });
       assert.isUndefined((yield* store.getThread(threadId)).appearance);
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps a live question's answer after the provider reports it resolved", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const threadId = ThreadId.make("thread:live-answer-kept");
+    const sessionId = ProviderSessionId.make("session:live-answer-kept");
+    const requestId = RuntimeRequestId.make("request:live-answer-kept");
+    const nodeId = NodeId.make("node:live-answer-kept");
+    const itemId = TurnItemId.make("item:live-answer-kept");
+    const now = yield* DateTime.now;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-live-answer-kept"),
+      threadId,
+      projectId: ProjectId.make("project:live-answer-kept"),
+      title: "Live answer kept",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* projections.apply({
+      id: EventId.make("live-answer-kept:session"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: sessionId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    const pendingRequest = {
+      id: requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "user_input" as const,
+      status: "pending" as const,
+      responseCapability: { type: "live" as const, providerSessionId: sessionId },
+      createdAt: now,
+      resolvedAt: null,
+    };
+    const pendingItem = {
+      id: itemId,
+      threadId,
+      runId: null,
+      nodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "waiting" as const,
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      type: "user_input_request" as const,
+      requestId,
+      questions: [
+        {
+          id: "colour",
+          header: "Colour",
+          question: "Which colour should the button be?",
+          options: [
+            { label: "Red", description: "Red" },
+            { label: "Green", description: "Green" },
+          ],
+          multiSelect: false,
+        },
+      ],
+    };
+    yield* projections.apply({
+      id: EventId.make("live-answer-kept:request"),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: now,
+      payload: pendingRequest,
+    });
+    yield* projections.apply({
+      id: EventId.make("live-answer-kept:node"),
+      type: "node.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: nodeId,
+        threadId,
+        runId: null,
+        parentNodeId: null,
+        rootNodeId: nodeId,
+        kind: "user_input_request",
+        status: "waiting",
+        countsForRun: false,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: requestId,
+        checkpointScopeId: null,
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* projections.apply({
+      id: EventId.make("live-answer-kept:item"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: pendingItem,
+    });
+    const answers = { colour: "Green" };
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: CommandId.make("respond-live-answer-kept"),
+      threadId,
+      requestId,
+      answers,
+    });
+
+    // A live adapter (Pi) reports the resolution from its own copy of the request and item.
+    const stored = yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("live-answer-kept:provider-request-resolved"),
+          type: "runtime-request.updated",
+          threadId,
+          nodeId,
+          occurredAt: now,
+          payload: { ...pendingRequest, status: "resolved", resolvedAt: now },
+        },
+        {
+          id: EventId.make("live-answer-kept:provider-item-completed"),
+          type: "turn-item.updated",
+          threadId,
+          nodeId,
+          occurredAt: now,
+          payload: { ...pendingItem, status: "completed", completedAt: now, updatedAt: now },
+        },
+      ],
+    });
+
+    assert.deepEqual((yield* projections.getRuntimeRequest(threadId, requestId))?.answers, answers);
+    const update = stored.find((event) => event.event.type === "runtime-request.updated");
+    assert.ok(update?.event.type === "runtime-request.updated");
+    assert.deepEqual(update.event.payload.answers, answers);
+    const projection = yield* projections.getThreadProjection(threadId);
+    assert.isEmpty(projection.messages);
+    const item = projection.turnItems.find((candidate) => candidate.id === itemId);
+    assert.equal(item?.type, "user_input_request");
+    if (item?.type === "user_input_request") {
+      assert.deepEqual(item.questionAnswer?.answers, answers);
+    }
+  }).pipe(Effect.provide(layerTest)),
 );

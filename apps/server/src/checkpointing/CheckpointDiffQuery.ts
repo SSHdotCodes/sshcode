@@ -31,6 +31,7 @@ import {
   CheckpointWorkspacePathMissingError,
   type CheckpointServiceError,
 } from "./Errors.ts";
+import { collapseBinaryFormatPatches } from "../vcs/binaryFormatDiff.ts";
 import * as CheckpointStore from "./CheckpointStore.ts";
 import { isGitImport, parseTurnDiffFilesFromNumstat, type TurnDiffFileSummary } from "./Diffs.ts";
 
@@ -253,7 +254,7 @@ export const make = Effect.gen(function* () {
               { concurrency: 4 },
             )).join("");
 
-      const turnDiff = buildTurnDiffResult(input, diff);
+      const turnDiff = buildTurnDiffResult(input, collapseBinaryFormatPatches(diff));
       if (!isTurnDiffResult(turnDiff)) {
         return yield* new CheckpointDiffResultInvalidError({
           operation,

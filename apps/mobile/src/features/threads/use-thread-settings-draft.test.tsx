@@ -203,3 +203,11 @@ it("never replays an existing chat runtime correction on Done", () => {
   expect(onSelectModel).not.toHaveBeenCalled();
   expect(onUpdateOptionSelections).not.toHaveBeenCalled();
 });
+
+it("saves Default without an effort option and clears a typed effort prefix", () => {
+  act(() => root.render(<Probe prompt={"Ultrathink:\nCheck this"} />));
+  act(() => draft.applyOptionChange("effort", ""));
+  act(() => draft.save(draft.runtimeMode));
+  expect(onPromptChange).toHaveBeenLastCalledWith("Check this");
+  expect(onUpdateOptionSelections).toHaveBeenLastCalledWith([]);
+});

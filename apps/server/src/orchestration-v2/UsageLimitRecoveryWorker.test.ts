@@ -1,4 +1,4 @@
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { CommandId, RunId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
@@ -66,6 +66,22 @@ describe("usage-limit recovery", () => {
       });
     },
   );
+
+  it("leaves automatic continuations stopped when the setting turns off before reset", () => {
+    const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + HOUR));
+    const thread = stopped(resetAt);
+    const arm = limitRecoveryCommand(thread, true, now)!;
+    const runId = thread.latestRunId!;
+    for (const requestId of [arm.commandId, CommandId.make(`delegated-reset:${runId}`)]) {
+      const armed = { ...thread, limitRecovery: { runId, resetAt, autoResume: true, requestId } };
+      expect(limitRecoveryCommand(armed, false, now + HOUR)).toBeNull();
+      expect(limitRecoveryCommand(armed, true, now + HOUR)?.type).toBe("message.dispatch");
+    }
+    const owner = { runId, resetAt, autoResume: true, requestId: CommandId.make("owner") };
+    expect(limitRecoveryCommand({ ...thread, limitRecovery: owner }, false, now + HOUR)?.type).toBe(
+      "message.dispatch",
+    );
+  });
 
   it("arms a chat that is still waiting for its reset", () => {
     const resetAt = DateTime.formatIso(DateTime.makeUnsafe(now + 2 * HOUR));

@@ -37,7 +37,9 @@ import {
   endRunlessRootTurns,
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
+  latestStartedRun,
   cancelledRosterTaskWork,
+  awaitingProviderThreadId,
   cancelledTurnItemWork,
   withDriverShellWake,
   mergeRestartCancelledBackgroundWork,
@@ -183,22 +185,6 @@ const cancelledItem = (
         updatedAt: now,
       };
 
-/**
- * A provider thread's latest started run: the last turn that provider saw.
- * Restart recovery records the thread's cancelled background work on it, and
- * the next run on the same provider thread delivers it with its input.
- */
-function latestStartedRun(
-  projection: ProjectionStore.ProjectionRuntimeRecoveryState,
-  providerThreadId: ProviderThreadId,
-) {
-  return latestExecutedRun(
-    projection.runs.filter(
-      (run) => run.providerThreadId === providerThreadId && run.status !== "rolled_back",
-    ),
-  );
-}
-
 export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -317,13 +303,16 @@ export const make = Effect.gen(function* () {
         item: OrchestrationV2ThreadProjection["turnItems"][number],
       ) => {
         if (!isBackgroundCapableTurnItemType(item.type)) return;
-        const work = cancelledTurnItemWork(item);
+        const awaiting = awaitingProviderThreadId(item, projection.runs);
+        const child =
+          item.providerThreadId === awaiting
+            ? undefined
+            : projection.providerThreads.find((thread) => thread.id === item.providerThreadId);
+        const work = cancelledTurnItemWork(item, child?.nativeThreadRef?.nativeId ?? undefined);
         if (work === undefined) return;
-        recordCancelledBackgroundWork(
-          item.providerThreadId ??
-            projection.runs.find((run) => run.id === item.runId)?.providerThreadId,
-          work,
-        );
+        recordCancelledBackgroundWork(awaiting, work);
+        if (child?.nativeThreadRef?.nativeId)
+          cancelledBackgroundNativeIds.add(child.nativeThreadRef.nativeId);
         if (item.nativeItemRef?.nativeId != null) {
           cancelledBackgroundNativeIds.add(item.nativeItemRef.nativeId);
         }
@@ -351,21 +340,40 @@ export const make = Effect.gen(function* () {
       );
       const automaticWakeMessageIds = new Set(
         queuedMessages
-          .filter((message) => isAutomaticWakeMessage(message) || isAgentSentMessage(message))
+          .filter(
+            (message) =>
+              message.scheduledTaskId !== undefined ||
+              isAutomaticWakeMessage(message) ||
+              isAgentSentMessage(message),
+          )
           .map((message) => message.id),
       );
-      // Buffered wakes lost their output with the process. Durable queued messages
-      // keep their execution identities and order until the user resumes them.
+      // Graceful shutdown prepares the continuation before reconciliation.
+      // Carry a hold across a second interruption only along that same chain.
+      const interrupted = latestRun ? runs.find((run) => run.id === latestRun.id) : undefined;
+      const knownMessages = new Set(queuedMessages.map((message) => message.id));
       for (const run of queuedRuns) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
-        // A monitor's report, a child's result or another agent's message is between agents:
-        // it stays queued and starts after startup (resumeQueuedRuns) instead of waiting for
-        // the user.
-        if (automaticWakeMessageIds.has(run.userMessageId) || followsPendingMove(run)) continue;
-        if (run.queueHeld === true) continue;
+        const prior = run.queueHoldReason?.kind === "restart" ? run.queueHoldReason : undefined;
+        if (run.queueHeld === true) {
+          if (!prior || interrupted?.restartContinuationOfRunId !== prior.sourceRunId) continue;
+        } else {
+          if (automaticWakeMessageIds.has(run.userMessageId) || followsPendingMove(run)) continue;
+          // Without an interrupted source startup uses the same checks as an ordinary run end.
+          if (!interrupted && knownMessages.has(run.userMessageId)) continue;
+        }
+        const queueHoldReason: OrchestrationV2Run["queueHoldReason"] = interrupted
+          ? {
+              kind: "restart",
+              sourceRunId: interrupted.id,
+              worktreePath: prior ? prior.worktreePath : thread.worktreePath,
+              requiresWorktree:
+                prior?.requiresWorktree ?? interrupted.workspacePreparation?.type === "worktree",
+            }
+          : { kind: "manual" };
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -373,7 +381,7 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, queueHeld: true },
+          payload: { ...run, queueHeld: true, queueHoldReason },
         });
       }
       for (const request of requests) {
@@ -503,15 +511,25 @@ export const make = Effect.gen(function* () {
           (candidate) =>
             candidate.runId === run.id &&
             (candidate.nodeId === null || !messageRequestNodeIds.has(candidate.nodeId)) &&
+            // The orchestrator requeues steers that the provider never read.
+            !(
+              candidate.type === "user_message" &&
+              candidate.status === "pending" &&
+              (candidate.inputIntent === "steer" ||
+                candidate.inputIntent === "promoted_queued_to_steer")
+            ) &&
             candidate.type !== "secret_request" &&
             !isAppOwnedDelegationItem(candidate) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),
         )) {
-          // A waiting run's provider turn already settled; its open items are
-          // background work. A running run's items die with its turn.
-          if (run.status === "waiting" || run.id === moveSource?.id)
+          // A running turn can resume without its native children.
+          if (
+            run.status === "waiting" ||
+            run.id === moveSource?.id ||
+            (item.type === "subagent" && item.origin === "provider_native")
+          )
             recordCancelledBackgroundItem(item);
           events.push({
             id: yield* allocateEventId(),
@@ -593,6 +611,7 @@ export const make = Effect.gen(function* () {
           payload: { ...task, completionWake: "always", updatedAt: now },
         });
       }
+      const cleanupStart = events.length;
       // Process loss also orphans background-capable turn items on already-
       // settled runs (e.g. post-settle Waiting work). Skip items already
       // cancelled above for recovered nonterminal runs to avoid duplicate
@@ -679,7 +698,12 @@ export const make = Effect.gen(function* () {
         }
         if (providerThread.ownerNodeId === null) {
           for (const task of providerThread.pendingBackgroundTasks ?? []) {
-            if (cancelledBackgroundNativeIds.has(task.taskId)) continue;
+            if (
+              cancelledBackgroundNativeIds.has(task.taskId) ||
+              (task.parentTaskId !== undefined &&
+                cancelledBackgroundNativeIds.has(task.parentTaskId))
+            )
+              continue;
             cancelledBackgroundNativeIds.add(task.taskId);
             recordCancelledBackgroundWork(providerThread.id, cancelledRosterTaskWork(task));
           }
@@ -713,7 +737,7 @@ export const make = Effect.gen(function* () {
         });
       }
       for (const [providerThreadId, work] of cancelledBackgroundWork) {
-        const noteRun = latestStartedRun(projection, providerThreadId);
+        const noteRun = latestStartedRun(projection.runs, providerThreadId);
         if (noteRun === null) continue;
         // Its own event: a run snapshot read before this commit could regress
         // a lifecycle change (e.g. a checkpoint completing the run) made since.
@@ -732,6 +756,11 @@ export const make = Effect.gen(function* () {
             ),
           },
         });
+      }
+      // Keep activity for interrupted turns and explicit moves. Repairing
+      // stale items, rosters and sessions leaves settled chats in place.
+      for (let index = cleanupStart; index < events.length; index++) {
+        events[index] = { ...events[index]!, cleanup: true };
       }
       if (applyingMove) {
         const target = applyingMove.modelSelection;

@@ -175,6 +175,8 @@ describe("readOpenCodeUsage", () => {
         yield* db.unsafe("COMMIT");
 
         let pageReads = 0;
+        let pendingPage = false;
+        let backToBack = false;
         const originalAll = NodeSqlite.StatementSync.prototype.all;
         yield* Effect.acquireRelease(
           Effect.sync(() =>
@@ -183,7 +185,16 @@ describe("readOpenCodeUsage", () => {
               ...params
             ) {
               const rows = originalAll.apply(this, params);
-              if (this.sourceSQL.includes("SELECT id, session_id, data,")) pageReads++;
+              if (this.sourceSQL.includes("SELECT id, session_id, data,")) {
+                pageReads++;
+                // The reader declines non-WAL databases. A synchronous fallback
+                // still needs to let pending server work run between pages.
+                if (pendingPage) backToBack = true;
+                pendingPage = true;
+                queueMicrotask(() => {
+                  pendingPage = false;
+                });
+              }
               return rows;
             }),
           ),
@@ -196,6 +207,7 @@ describe("readOpenCodeUsage", () => {
           Array.from({ length: 5 }, (_, index) => `opencode:msg-${index + 300}`),
         );
         assert.strictEqual(pageReads, 5, "each page seeks to 64 existing messages");
+        assert.isFalse(backToBack);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

@@ -5,7 +5,7 @@
  *
  * @module usageLimitForecast
  */
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import type { ServerProviderResetCredits, ServerProviderUsageWindow } from "@t3tools/contracts";
 
 import {
   formatDuration,
@@ -330,4 +330,135 @@ export function describeLimitForecast(
     case "lasts":
       return { text: `On pace to make it to ${reset}.`, warn: false };
   }
+}
+
+/**
+ * A banked reset clears the current limits, so it is worth spending only when it gives back at
+ * least this long before the limit would have reset anyway.
+ */
+export const BANKED_RESET_MIN_GAIN_MS = 12 * HOUR;
+
+/**
+ * When an account's banked reset is worth using: now (out or almost out, long before the reset),
+ * when a limit runs out later this period, before the credit expires, or not this period.
+ */
+export type BankedResetTip =
+  | { readonly kind: "now"; readonly out: boolean; readonly resetsAt: number }
+  | {
+      readonly kind: "atRunOut";
+      readonly at: number;
+      readonly resetsAt: number;
+      readonly pace: "average" | "recent";
+    }
+  | { readonly kind: "beforeExpiry"; readonly expiresAt: number; readonly resetsAt: number }
+  | { readonly kind: "notNeeded"; readonly resetsAt: number; readonly out: boolean }
+  | { readonly kind: "notNeeded"; readonly resetsAt: number; readonly runsOutAt?: number };
+
+/**
+ * Only the next credit has a reported expiry. Once it passes, even a larger
+ * cached balance cannot establish that another credit is still redeemable.
+ */
+export function currentResetCredits(credits: ServerProviderResetCredits | undefined, now: number) {
+  if (credits?.nextExpiresAt && Date.parse(credits.nextExpiresAt) <= now) return undefined;
+  return credits;
+}
+
+export function bankedResetTip(
+  limits: {
+    readonly windows: readonly ServerProviderUsageWindow[];
+    readonly resetCredits?: ServerProviderResetCredits | undefined;
+  },
+  now: number,
+): BankedResetTip | null {
+  const credits = currentResetCredits(limits.resetCredits, now);
+  if (credits === undefined || credits.availableCount <= 0) return null;
+  const forecasts = limits.windows.flatMap((window) => {
+    const forecast = usageWindowForecast(window, now);
+    return forecast === null ? [] : [forecast];
+  });
+  if (forecasts.length === 0) return null;
+  const emptyAt = (forecast: LimitForecast) =>
+    forecast.kind === "runsOut"
+      ? forecast.at
+      : forecast.kind === "out" || forecast.kind === "almostOut"
+        ? now
+        : null;
+  const parsedExpiry = credits.nextExpiresAt ? Date.parse(credits.nextExpiresAt) : Number.NaN;
+  const expiresAt = Number.isFinite(parsedExpiry) ? parsedExpiry : null;
+  const short = forecasts
+    .flatMap((forecast) => {
+      const at = emptyAt(forecast);
+      return at === null ? [] : [{ forecast, at }];
+    })
+    .sort((left, right) => left.at - right.at);
+  const worthIt = short.find(
+    ({ forecast, at }) => forecast.resetsAt - at >= BANKED_RESET_MIN_GAIN_MS,
+  );
+  if (worthIt && (expiresAt === null || expiresAt > worthIt.at)) {
+    const { forecast, at } = worthIt;
+    return forecast.kind === "runsOut"
+      ? { kind: "atRunOut", at, resetsAt: forecast.resetsAt, pace: forecast.pace }
+      : { kind: "now", out: forecast.kind === "out", resetsAt: forecast.resetsAt };
+  }
+  const resetsAt = Math.max(...forecasts.map((forecast) => forecast.resetsAt));
+  if (expiresAt !== null && expiresAt <= resetsAt) {
+    return { kind: "beforeExpiry", expiresAt, resetsAt };
+  }
+  const first = short[0];
+  if (!first) return { kind: "notNeeded", resetsAt };
+  const { forecast } = first;
+  return forecast.kind === "runsOut"
+    ? { kind: "notNeeded", resetsAt: forecast.resetsAt, runsOutAt: forecast.at }
+    : { kind: "notNeeded", resetsAt: forecast.resetsAt, out: forecast.kind === "out" };
+}
+
+/** `2 days`, `20 hours`: how long before its own reset a limit runs dry. */
+function gapPhrase(ms: number): string {
+  const days = Math.round(ms / DAY);
+  if (ms >= 36 * HOUR) return `${days} days`;
+  const hours = Math.max(1, Math.round(ms / HOUR));
+  return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+}
+
+/** The Limits page's sentence for an account's banked reset, `name` being the account. */
+export function describeBankedResetTip(
+  tip: BankedResetTip,
+  name: string,
+  now: number,
+  clock: (ms: number) => string = defaultClock,
+): string {
+  const reset = resetPhrase(tip.resetsAt, now, clock);
+  switch (tip.kind) {
+    case "now":
+      return tip.out
+        ? `${name} is out until ${reset}. Use the banked reset now to keep work running.`
+        : `${name} is almost out, ${gapPhrase(tip.resetsAt - now)} before ${reset}. Use the banked reset when it runs out to keep work running.`;
+    case "atRunOut":
+      return `At ${tip.pace === "recent" ? "the last hour's" : "this"} pace ${name} runs out ${whenPhrase(tip.at, now, clock)}, ${gapPhrase(tip.resetsAt - tip.at)} before ${reset}. Use the banked reset then to keep work running.`;
+    case "beforeExpiry":
+      return `The banked reset expires ${whenPhrase(tip.expiresAt, now, clock)}, before ${reset}. Use it before then, best once ${name} is nearly out.`;
+    case "notNeeded":
+      if ("out" in tip) {
+        return `${name} is ${tip.out ? "out" : "nearly out"}, but ${reset} is close. Keep the banked reset.`;
+      }
+      if (tip.runsOutAt === undefined) {
+        return `No need for the banked reset yet: at this pace ${name} lasts to ${reset}.`;
+      }
+      return `No need for the banked reset yet: ${name} runs out only ${gapPhrase(tip.resetsAt - tip.runsOutAt)} before ${reset}.`;
+  }
+}
+
+/**
+ * The line a run-out warning adds when spending the banked reset then keeps work going, or null
+ * when the limit's own reset comes soon enough.
+ */
+export function bankedResetMomentText(tip: BankedResetTip | null): string | null {
+  if (tip?.kind === "now") {
+    return tip.out
+      ? "Use your banked reset now to keep work running."
+      : "Use your banked reset when it runs out to keep work running.";
+  }
+  if (tip?.kind === "atRunOut")
+    return "Use your banked reset when it runs out to keep work running.";
+  return null;
 }

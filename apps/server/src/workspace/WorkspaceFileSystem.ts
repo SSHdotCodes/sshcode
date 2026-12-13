@@ -25,9 +25,11 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
 
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
@@ -149,6 +151,17 @@ export const make = Effect.gen(function* () {
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
 
+  // Stalled iCloud downloads can occupy libuv workers even after cancellation.
+  // Leave two of the default four available for other server work.
+  const readSlots = yield* Semaphore.make(2);
+  const boundedRead = <A, E>(read: Effect.Effect<A, E>) =>
+    Effect.uninterruptibleMask((restore) =>
+      restore(readSlots.take(1)).pipe(
+        Effect.andThen(Effect.forkDetach(Effect.ensuring(read, readSlots.release(1)))),
+        Effect.flatMap((fiber) => restore(Fiber.join(fiber))),
+      ),
+    ).pipe(Effect.timeout("10 seconds"));
+
   const metadataForPath = Effect.fnUntraced(function* (requestedPath: string) {
     const expandedPath = expandHomePath(requestedPath, yield* HostProcess.HomeDirectory);
     if (!path.isAbsolute(expandedPath)) return null;
@@ -160,23 +173,25 @@ export const make = Effect.gen(function* () {
     // Named extensions already choose the icon without a content read. For an
     // extensionless regular file, read at most 512 bytes, never the whole file.
     if (path.extname(expandedPath) === "" && stat.value.size > 0) {
-      mimeType = yield* Effect.tryPromise({
-        try: async () => {
-          const handle = await NodeFSP.open(
-            expandedPath,
-            NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
-          );
-          try {
-            if (!(await handle.stat()).isFile()) return undefined;
-            const buffer = Buffer.alloc(512);
-            const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-            return fileHeaderMimeType(buffer.subarray(0, bytesRead));
-          } finally {
-            await handle.close();
-          }
-        },
-        catch: () => undefined,
-      }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+      mimeType = yield* boundedRead(
+        Effect.tryPromise({
+          try: async () => {
+            const handle = await NodeFSP.open(
+              expandedPath,
+              NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
+            );
+            try {
+              if (!(await handle.stat()).isFile()) return undefined;
+              const buffer = Buffer.alloc(512);
+              const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+              return fileHeaderMimeType(buffer.subarray(0, bytesRead));
+            } finally {
+              await handle.close();
+            }
+          },
+          catch: () => undefined,
+        }),
+      ).pipe(Effect.orElseSucceed(() => undefined));
     }
     return {
       kind: "file",
@@ -275,7 +290,7 @@ export const make = Effect.gen(function* () {
     const target = yield* resolveReadTarget(input);
     const realTargetPath = target.realTargetPath;
 
-    return yield* Effect.acquireUseRelease(
+    const read = Effect.acquireUseRelease(
       Effect.tryPromise({
         // Non-blocking so a FIFO cannot hang the open; the stat below rejects
         // it. O_NOFOLLOW ensures a symlink swapped in after realpath is not
@@ -364,6 +379,21 @@ export const make = Effect.gen(function* () {
               cause,
             }),
         }),
+    );
+    return yield* boundedRead(read).pipe(
+      Effect.catchTags({
+        TimeoutError: (cause) =>
+          Effect.fail(
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "read",
+              cause,
+            }),
+          ),
+      }),
     );
   });
 

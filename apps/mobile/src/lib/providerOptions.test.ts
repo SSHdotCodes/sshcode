@@ -1,13 +1,9 @@
+import { applyProviderOptionSelection } from "@t3tools/shared/model";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ProviderInstanceId, type ModelCapabilities } from "@t3tools/contracts";
 
-import {
-  applyProviderOptionSelection,
-  fastModeControl,
-  modelTraits,
-  resolveProviderOptionDescriptors,
-} from "./providerOptions";
+import { fastModeControl, modelTraits, resolveProviderOptionDescriptors } from "./providerOptions";
 
 const CODEX_CAPABILITIES: ModelCapabilities = {
   optionDescriptors: [
@@ -64,10 +60,7 @@ describe("mobile provider options", () => {
 
     expect(
       applyProviderOptionSelection(descriptors, { id: "serviceTier", value: "priority" }),
-    ).toEqual([
-      { id: "reasoningEffort", value: "medium" },
-      { id: "serviceTier", value: "priority" },
-    ]);
+    ).toEqual([{ id: "serviceTier", value: "priority" }]);
     // Choices the model doesn't advertise are rejected, not stored.
     expect(
       applyProviderOptionSelection(descriptors, { id: "serviceTier", value: "turbo" }),
@@ -100,10 +93,14 @@ describe("mobile provider options", () => {
       offValue: "default",
       choices: null,
     });
-    const options = applyProviderOptionSelection(descriptors, {
-      id: "serviceTier",
-      value: control!.onValue,
-    });
+    const options = applyProviderOptionSelection(
+      descriptors,
+      {
+        id: "serviceTier",
+        value: control!.onValue,
+      },
+      [{ id: "reasoningEffort", value: "medium" }],
+    );
     const selection = {
       instanceId: ProviderInstanceId.make("codex"),
       model: "gpt",
@@ -119,7 +116,11 @@ describe("mobile provider options", () => {
     });
     expect(fastModeControl(enabled[1]!)?.enabled).toBe(true);
     expect(
-      applyProviderOptionSelection(enabled, { id: "serviceTier", value: control!.offValue }),
+      applyProviderOptionSelection(
+        enabled,
+        { id: "serviceTier", value: control!.offValue },
+        options,
+      ),
     ).toEqual([
       { id: "reasoningEffort", value: "medium" },
       { id: "serviceTier", value: "default" },

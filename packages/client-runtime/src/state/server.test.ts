@@ -769,7 +769,7 @@ describe("server state projection", () => {
     ).toBe(live);
   });
 
-  it.effect("throttles server configuration writes and flushes the latest on teardown", () =>
+  it.effect("throttles server configuration writes and flushes pending changes", () =>
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<ServerConfigStreamEvent>();
       const client = {
@@ -785,6 +785,7 @@ describe("server state projection", () => {
         retryNow: Effect.void,
       } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
       const savedConfigs = yield* Queue.unbounded<ServerConfig>();
+      let failNext = false;
       const cache = Persistence.EnvironmentCacheStore.of({
         loadShell: () => Effect.succeed(Option.none()),
         saveShell: () => Effect.void,
@@ -792,7 +793,16 @@ describe("server state projection", () => {
         saveThread: () => Effect.void,
         removeThread: () => Effect.void,
         loadServerConfig: () => Effect.succeed(Option.some(CONFIG)),
-        saveServerConfig: (_environmentId, config) => Queue.offer(savedConfigs, config),
+        saveServerConfig: (_environmentId, config) => {
+          if (!failNext) return Queue.offer(savedConfigs, config);
+          failNext = false;
+          return Effect.fail(
+            new Persistence.ConnectionPersistenceError({
+              operation: "save-server-config",
+              message: "busy",
+            }),
+          );
+        },
         loadVcsRefs: () => Effect.succeed(Option.none()),
         saveVcsRefs: () => Effect.void,
         removeVcsRefs: () => Effect.void,
@@ -801,7 +811,10 @@ describe("server state projection", () => {
       });
 
       const scope = yield* Scope.make();
-      const state = yield* makeEnvironmentServerConfigState({}).pipe(
+      const state = yield* makeEnvironmentServerConfigState({
+        usageLimitSources: true,
+        environmentThemes: true,
+      }).pipe(
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
         Effect.provideService(Persistence.EnvironmentCacheStore, cache),
         Effect.provideService(Scope.Scope, scope),
@@ -823,7 +836,58 @@ describe("server state projection", () => {
       expect(yield* Queue.poll(savedConfigs)).toEqual(Option.none());
       yield* TestClock.adjust("1 second");
       expect((yield* Queue.take(savedConfigs)).cwd).toBe("/repo-9");
+      const sendStorage = Effect.fn(function* (usedBytes: number) {
+        const storage = {
+          label: "Storage",
+          totalBytes: 100,
+          usedBytes,
+          trashedBytes: 0,
+          checkedAt: "2026-11-19T12:00:00.000Z",
+        };
+        yield* Queue.offer(events, {
+          version: 1,
+          type: "usageLimitSourcesUpdated",
+          payload: { sources: [], storage },
+        });
+        yield* SubscriptionRef.changes(state).pipe(
+          Stream.filter(
+            (value) => Option.isSome(value) && value.value.config.storage?.usedBytes === usedBytes,
+          ),
+          Stream.runHead,
+        );
+      });
+      // Give each live-only update a complete cache window. They must
+      // still reach the UI without serializing the provider catalog again.
+      for (let used = 1; used <= 5; used++) {
+        yield* sendStorage(used);
+        yield* TestClock.adjust("10 seconds");
+      }
+      yield* Queue.offer(events, {
+        version: 1,
+        type: "environmentThemesUpdated",
+        payload: { themes: [] },
+      });
+      yield* SubscriptionRef.changes(state).pipe(
+        Stream.filter(
+          (value) =>
+            Option.isSome(value) && value.value.latestEvent.type === "environmentThemesUpdated",
+        ),
+        Stream.runHead,
+      );
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* Queue.size(savedConfigs)).toBe(0);
+      // A failed durable save still retries on the next event.
+      failNext = true;
+      yield* sendConfig("/pending");
+      yield* TestClock.adjust("10 seconds");
+      expect(failNext).toBe(false);
+      yield* sendStorage(6);
+      yield* TestClock.adjust("1 second");
+      const retry = Option.getOrThrow(yield* Queue.poll(savedConfigs));
+      expect(retry.cwd).toBe("/pending");
+      expect(retry.storage).toBeUndefined();
       yield* sendConfig("/final");
+      expect(yield* Queue.poll(savedConfigs)).toEqual(Option.none());
       yield* Scope.close(scope, Exit.void);
       expect((yield* Queue.take(savedConfigs)).cwd).toBe("/final");
       expect(yield* Queue.poll(savedConfigs)).toEqual(Option.none());

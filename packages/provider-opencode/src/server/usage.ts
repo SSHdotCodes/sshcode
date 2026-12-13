@@ -190,7 +190,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         const predicates =
           table === "session_message" ? ["type IN ('assistant', 'compaction')"] : [];
         if (timestamp !== "NULL") predicates.push("time_created >= ?");
-        predicates.push("rowid > ?", "rowid <= page.through");
+        predicates.push("rowid > ?", "rowid <= (SELECT through FROM page)");
         const [range] = yield* sql.unsafe<{
           readonly first_row_id: number | null;
           readonly last_row_id: number | null;
@@ -204,8 +204,16 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
         // rowid ranges spend queries in holes left by deleted messages, and a
         // filtered page can be empty even when newer messages still match. The
         // last row carries the page boundary from the same SQLite snapshot.
+        // A scalar upper bound lets SQLite stream in rowid order. Joining the
+        // boundary first sorts the message bodies into a temporary B-tree.
         let after = firstRowId - 1;
         while (after < lastRowId) {
+          // Worker reads already return to the event loop. Only a synchronous
+          // fallback (including non-WAL stores) needs a yield between pages.
+          let inline = true;
+          queueMicrotask(() => {
+            inline = false;
+          });
           const rows = yield* sql
             .unsafe<{
               readonly cursor: number;
@@ -222,7 +230,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
                  ), ?) AS through
                )
                SELECT id, session_id, data, ${timestamp} AS created, rowid AS cursor, 0 AS boundary
-               FROM page CROSS JOIN ${table} WHERE ${predicates.join(" AND ")}
+               FROM ${table} NOT INDEXED WHERE ${predicates.join(" AND ")}
                UNION ALL
                SELECT NULL, NULL, NULL, NULL, page.through, 1 FROM page
                ORDER BY cursor, boundary`,
@@ -240,7 +248,7 @@ export const readOpenCodeUsage = Effect.fn("readOpenCodeUsage")(function* (
               }),
             );
           }
-          yield* Effect.yieldNow;
+          if (inline) yield* Effect.yieldNow;
         }
       }
     }).pipe(

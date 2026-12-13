@@ -41,6 +41,8 @@ export interface ProviderContinuationRequest {
    * reach the provider as a real prompt.
    */
   readonly delivery?: "adapter_buffered" | "message_text";
+  /** Captured by the queue so an explicit Stop invalidates pending text offers. */
+  readonly textIsCurrent?: () => boolean;
   /**
    * The message the continuation run starts from, when the adapter picks it:
    * its turn input carries this id, so the adapter can tell which of its held
@@ -54,6 +56,12 @@ export interface ProviderContinuationRequest {
   readonly clearIfCurrent?: () => Effect.Effect<void>;
 }
 
+/** A text dispatch can be waiting for the thread lock while Stop runs. */
+export const TextWakeIsCurrent = Context.Reference<() => boolean>(
+  "@t3tools/provider-core/server/TextWakeIsCurrent",
+  { defaultValue: () => () => true },
+);
+
 /**
  * Adapters offer a continuation request when provider-native work completes
  * outside an active turn (for example a Claude background task wake turn) so
@@ -65,6 +73,7 @@ export interface ProviderContinuationRequest {
 export class ProviderContinuationRequests extends Context.Reference<{
   readonly offer: (request: ProviderContinuationRequest) => Effect.Effect<void>;
   readonly take: Effect.Effect<ProviderContinuationRequest>;
+  readonly stopText?: (threadId: ThreadId) => void;
 }>("@t3tools/provider-core/server/ProviderContinuationRequests", {
   defaultValue: () => ({ offer: () => Effect.void, take: Effect.never }),
 }) {}
@@ -73,9 +82,20 @@ export const layer = Layer.effect(
   ProviderContinuationRequests,
   Effect.gen(function* () {
     const queue = yield* Queue.unbounded<ProviderContinuationRequest>();
+    const generations = new Map<ThreadId, symbol>();
     return {
       offer: (request: ProviderContinuationRequest) =>
-        Queue.offer(queue, request).pipe(Effect.asVoid),
+        Effect.suspend(() => {
+          if (request.delivery !== "message_text" || request.delegatedCompletion !== undefined)
+            return Queue.offer(queue, request).pipe(Effect.asVoid);
+          const generation = generations.get(request.threadId) ?? Symbol();
+          generations.set(request.threadId, generation);
+          const current = () => generations.get(request.threadId) === generation;
+          return Queue.offer(queue, { ...request, textIsCurrent: current }).pipe(Effect.asVoid);
+        }),
+      stopText: (id: ThreadId) => {
+        generations.delete(id);
+      },
       take: Queue.take(queue),
     };
   }),

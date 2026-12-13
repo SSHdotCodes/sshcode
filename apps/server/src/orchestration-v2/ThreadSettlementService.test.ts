@@ -3,6 +3,7 @@ import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import {
   DEFAULT_SERVER_SETTINGS,
+  RunId,
   ProjectId,
   EventId,
   ProviderInstanceId,
@@ -106,6 +107,28 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
 }
 
 describe("isAutoSettlementCandidate", () => {
+  it("leaves an armed usage-limit recovery alone until another turn replaces it", () => {
+    const runId = RunId.make("limited");
+    const candidate = shell({
+      status: "failed",
+      lineage: {
+        rootThreadId: ThreadId.make("lead"),
+        parentThreadId: ThreadId.make("lead"),
+        relationshipToParent: "subagent",
+      },
+      creationSource: "server",
+      latestRunId: runId,
+      limitRecovery: { runId, autoResume: true, resetAt: DateTime.formatIso(at(DAY_MS)) },
+    });
+    expect(ThreadSettlementService.isAutoSettlementCandidate(candidate, NOW_MS)).toBe(false);
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        { ...candidate, latestRunId: RunId.make("newer") },
+        NOW_MS,
+      ),
+    ).toBe(true);
+  });
+
   it("excludes overridden, pinned, blocked, and working threads", () => {
     expect(ThreadSettlementService.isAutoSettlementCandidate(shell(), NOW_MS)).toBe(true);
     expect(

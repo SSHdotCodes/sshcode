@@ -17,6 +17,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -1186,3 +1187,101 @@ describe("ProviderContinuationService", () => {
     },
   );
 });
+
+it.effect.each(["retry", "archive", "abandon"] as const)(
+  "handles a native child's final message after a transient error (%s)",
+  (afterFailure) =>
+    Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<unknown>();
+      const firstAttempt = yield* Deferred.make<void>();
+      const attempted: Array<{ commandId: CommandId; messageId: MessageId }> = [];
+      let archived = false;
+      const warnings: unknown[] = [];
+      const abandoned: unknown[] = [];
+      const logger = Logger.make(({ message }) => {
+        if (!Array.isArray(message)) return;
+        if (message[0] === "orchestration-v2.provider-continuation.dispatch-failed")
+          warnings.push(message[1]);
+        if (message[0] === "orchestration-v2.provider-continuation.abandoned")
+          abandoned.push(message[1]);
+      });
+      const threads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadRecords: () =>
+          Effect.succeed(
+            archived
+              ? {
+                  ...projection,
+                  thread: {
+                    ...projection.thread,
+                    archivedAt: DateTime.makeUnsafe("2026-08-03T00:00:00.000Z"),
+                  },
+                }
+              : projection,
+          ),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            if (command.type !== "message.dispatch")
+              return yield* Effect.die("Expected message.dispatch");
+            attempted.push({ commandId: command.commandId, messageId: command.messageId });
+            if (attempted.length <= 2 || afterFailure === "abandon") {
+              yield* Deferred.succeed(firstAttempt, undefined);
+              return yield* new Orchestrator.OrchestratorProjectionError({ threadId });
+            }
+            yield* Queue.offer(dispatched, command);
+            return { sequence: 1, storedEvents: [] };
+          }),
+      });
+      const worker = ProviderContinuationService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            ProviderContinuationRequests.layer,
+            threads,
+            Logger.layer([logger]),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer({
+          ...request(),
+          driver: ProviderDriverKind.make("codex"),
+          delivery: "message_text",
+          detail: "Native result",
+        });
+        yield* Deferred.await(firstAttempt);
+        yield* TestClock.adjust("150 millis");
+        assert.lengthOf(attempted, 2, "the offer must still be retrying before archive");
+        assert.equal(attempted[0]?.messageId, attempted[1]?.messageId);
+        assert.notEqual(attempted[0]?.commandId, attempted[1]?.commandId);
+        if (afterFailure === "archive") archived = true;
+        if (afterFailure === "abandon") {
+          yield* TestClock.adjust("599 seconds");
+          assert.lengthOf(abandoned, 0);
+          yield* TestClock.adjust("1 second");
+          const count = attempted.length;
+          assert.isAbove(count, 2);
+          assert.deepEqual(abandoned, [
+            {
+              threadId,
+              messageId: attempted[0]!.messageId,
+              attempts: count,
+              lastErrorClass: "OrchestratorProjectionError",
+            },
+          ]);
+          assert.isAtLeast(warnings.length, 1);
+          assert.isAtMost(warnings.length, 10);
+          yield* TestClock.adjust("20 minutes");
+          assert.lengthOf(abandoned, 1);
+          assert.lengthOf(attempted, count);
+          return;
+        }
+        yield* TestClock.adjust("1 minute");
+        assert.equal(attempted.length, afterFailure === "archive" ? 2 : 3);
+        assert.equal(yield* Queue.size(dispatched), afterFailure === "archive" ? 0 : 1);
+      }).pipe(
+        Effect.provide(Layer.merge(ProviderContinuationRequests.layer, worker)),
+        Effect.scoped,
+      );
+    }),
+);

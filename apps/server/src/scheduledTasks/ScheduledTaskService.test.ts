@@ -11,7 +11,9 @@ import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
@@ -192,11 +194,8 @@ it.effect(
       // it.effect freezes the clock; pin it just past the seeded due time so
       // the poll sees the rows as due.
       yield* TestClock.setTime(Date.parse(now) + 1_000);
-      // Runs are dispatched serially, so the fourth dispatch can only happen
-      // after the first three runs' completions were recorded — a drain
-      // receipt for the poll fiber, never a sleep. The fourth launch is held
-      // open so its in-flight state is observed deterministically.
-      const dispatched = yield* Ref.make(0);
+      // Observe the other dispatches finishing while one launch is still held.
+      const finishing = yield* Queue.unbounded<Fiber.Fiber<unknown, unknown>>();
       const lastDispatched = yield* Deferred.make<void>();
       const releaseLast = yield* Deferred.make<void>();
       yield* Effect.scoped(
@@ -206,17 +205,16 @@ it.effect(
               ScheduledTaskService.layer,
               Layer.mergeAll(
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
-                  launch: () =>
-                    Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
-                      Effect.andThen((n) =>
-                        n === 4
-                          ? Deferred.succeed(lastDispatched, undefined).pipe(
-                              Effect.andThen(Deferred.await(releaseLast)),
-                            )
-                          : Effect.void,
-                      ),
-                      Effect.andThen(Effect.die(new Error("test launch failure"))),
-                    ),
+                  launch: ({ commandId }) =>
+                    Effect.gen(function* () {
+                      if (commandId.startsWith("scheduled-task:due-third:")) {
+                        yield* Deferred.succeed(lastDispatched, undefined);
+                        yield* Deferred.await(releaseLast);
+                      } else {
+                        yield* Queue.offer(finishing, yield* Effect.fiber);
+                      }
+                      return yield* Effect.die(new Error("test launch failure"));
+                    }),
                 }),
                 Layer.mock(ThreadManagementService.ThreadManagementService)({}),
                 Layer.mock(SecretRequests.SecretRequests)({}),
@@ -230,8 +228,7 @@ it.effect(
           // clock must advance once to trigger it.
           yield* TestClock.adjust("6 seconds");
           yield* Deferred.await(lastDispatched);
-          // The fourth dispatch implies the first three completions landed;
-          // markRunning commits before dispatch, so due-third is 'running'.
+          for (let n = 0; n < 3; n++) yield* Fiber.await(yield* Queue.take(finishing));
           const inflight = yield* sql<{
             last_run_status: string;
           }>`SELECT last_run_status FROM scheduled_tasks WHERE task_id = 'due-third'`;
@@ -287,7 +284,6 @@ it.effect(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const now = "2026-09-09T12:00:00.000Z";
-      // Equal next_run_at means dispatch order follows task_id order.
       for (const row of [
         { id: "run-a", next: now, status: "never" },
         { id: "run-b-victim", next: now, status: "never" },
@@ -298,8 +294,29 @@ it.effect(
       }
       yield* TestClock.setTime(Date.parse(now) + 1_000);
       const dispatched = yield* Ref.make(0);
-      const lastDispatched = yield* Deferred.make<void>();
-      const releaseLast = yield* Deferred.make<void>();
+      const reading = new Set<unknown>();
+      const readers = yield* Queue.unbounded<Fiber.Fiber<unknown, unknown>>();
+      // Corrupt the row after the poll's snapshot but just before the victim reads it.
+      // This works regardless of which of the independent dispatches runs first.
+      const corruptOnRead: Statement.Transformer = (statement, _sql, fiber) =>
+        Effect.gen(function* () {
+          const [query, params] = statement.compile();
+          if (
+            query.trimStart().startsWith("SELECT") &&
+            /FROM scheduled_tasks\s+WHERE task_id =/.test(query) &&
+            String(params[0]).startsWith("run-") &&
+            !reading.has(params[0])
+          ) {
+            reading.add(params[0]);
+            yield* Queue.offer(readers, fiber);
+            if (params[0] === "run-b-victim") {
+              yield* sql`UPDATE scheduled_tasks SET next_run_at = '' WHERE task_id = 'run-b-victim'`.pipe(
+                Effect.orDie,
+              );
+            }
+          }
+          return statement;
+        });
       yield* Effect.scoped(
         Effect.gen(function* () {
           yield* Layer.build(
@@ -308,22 +325,7 @@ it.effect(
               Layer.mergeAll(
                 Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                   launch: () =>
-                    Ref.updateAndGet(dispatched, (n) => n + 1).pipe(
-                      // A concurrent writer (the CLI shares the SQLite file)
-                      // corrupts the next row between the poll read and its
-                      // dispatch re-read. Serial dispatch makes the
-                      // interleaving deterministic.
-                      Effect.andThen((n) =>
-                        n === 1
-                          ? sql`UPDATE scheduled_tasks
-                                SET next_run_at = ''
-                                WHERE task_id = 'run-b-victim'`.pipe(Effect.asVoid, Effect.orDie)
-                          : n === 3
-                            ? Deferred.succeed(lastDispatched, undefined).pipe(
-                                Effect.andThen(Deferred.await(releaseLast)),
-                              )
-                            : Effect.void,
-                      ),
+                    Ref.update(dispatched, (n) => n + 1).pipe(
                       Effect.andThen(Effect.die(new Error("test launch failure"))),
                     ),
                 }),
@@ -336,9 +338,7 @@ it.effect(
             ),
           );
           yield* TestClock.adjust("6 seconds");
-          // The third dispatch (run-d) can only happen after the victim's
-          // re-read was handled — a receipt that the poll fiber survived.
-          yield* Deferred.await(lastDispatched);
+          for (let n = 0; n < 4; n++) yield* Fiber.await(yield* Queue.take(readers));
           assert.equal(yield* Ref.get(dispatched), 3);
           const rows = yield* sql<{
             task_id: string;
@@ -357,8 +357,7 @@ it.effect(
             assert.equal(row?.last_run_status, "failed");
             assert.equal(row?.run_count, 1);
           }
-          yield* Deferred.succeed(releaseLast, undefined);
-        }),
+        }).pipe(Effect.provideService(Statement.CurrentTransformer, corruptOnRead)),
       );
     }).pipe(
       Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),

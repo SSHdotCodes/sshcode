@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -47,7 +48,28 @@ const appendDetail = (detail: string, reason: string): string => {
 
 export const formatFailureDetail = (detail: string, cause?: unknown): string => {
   const unwrapped = Cause.isCause(cause) ? Cause.squash(cause) : cause;
-  return isAcpRequestError(unwrapped) ? appendDetail(detail, unwrapped.errorMessage) : detail;
+  if (!isAcpRequestError(unwrapped)) return detail;
+  // Qwen returns "Internal error" and puts the missing key in JSON-RPC data.
+  // Keep arbitrary diagnostics and their possible credential values out of the failed state.
+  const data = unwrapped.data;
+  const reason = Predicate.hasProperty(data, "details") ? data.details : data;
+  if (
+    unwrapped.method === "authenticate" &&
+    typeof reason === "string" &&
+    /^Missing API key\b/iu.test(reason) &&
+    !/API key/iu.test(unwrapped.errorMessage)
+  ) {
+    const variable = /set the environment variable ['"]([A-Z][A-Z0-9_]{0,48}_API_KEY)['"]/u.exec(
+      reason.slice(0, MAX_ERROR_MESSAGE_LENGTH),
+    )?.[1];
+    return appendDetail(
+      detail,
+      variable === undefined
+        ? "Set an API key in the agent's settings and try again."
+        : `Set an API key in the agent's settings or set ${variable} and try again.`,
+    );
+  }
+  return appendDetail(detail, unwrapped.errorMessage);
 };
 
 type Runtime = Pick<

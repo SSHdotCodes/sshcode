@@ -60,6 +60,8 @@ import {
   WARM_WORKTREES_DIRECTORY,
 } from "./worktreesDirectory.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import { isUncPath } from "@t3tools/shared/path";
+import { resolveDeepestRealPath } from "./workspace/WorkspaceScope.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as WarmWorktreePool from "./project/WarmWorktreePool.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -343,6 +345,12 @@ const make = Effect.gen(function* () {
       !path.isAbsolute(relative)
     );
   };
+  // A missing package may still live under a symlinked checkout. Keep network
+  // paths lexical so checking a binding never authenticates to a Windows share.
+  const localFolder = (folder: string) =>
+    isUncPath(folder)
+      ? Effect.succeed(folder)
+      : resolveDeepestRealPath(folder, path).pipe(Effect.map((real) => real ?? folder));
   const hasTerminal = (worktreePath: string) =>
     [...liveTerminals.values()]
       .flatMap((entries) => [...entries.values()])
@@ -414,16 +422,16 @@ const make = Effect.gen(function* () {
   const containsProjectRoot = Effect.fn("StorageCleanup.containsProjectRoot")(function* (
     worktreePath: string,
     projects: ReadonlyArray<{ readonly workspaceRoot: string }>,
+    realWorktree = worktreePath,
   ) {
+    const contains = (folder: string) =>
+      pathKey(worktreePath) === pathKey(folder) ||
+      inside(worktreePath, folder) ||
+      (realWorktree !== worktreePath &&
+        (pathKey(realWorktree) === pathKey(folder) || inside(realWorktree, folder)));
     for (const project of projects) {
       const projectPath = path.resolve(project.workspaceRoot);
-      if (pathKey(projectPath) === pathKey(worktreePath) || inside(worktreePath, projectPath))
-        return true;
-      const realPath = yield* fs
-        .realPath(projectPath)
-        .pipe(Effect.orElseSucceed(() => projectPath));
-      if (pathKey(realPath) === pathKey(worktreePath) || inside(worktreePath, realPath))
-        return true;
+      if (contains(projectPath) || contains(yield* localFolder(projectPath))) return true;
     }
     return false;
   });
@@ -722,6 +730,9 @@ const make = Effect.gen(function* () {
       snapshot.threads.filter((thread) => thread.worktreePath !== null),
       (thread) => path.resolve(thread.worktreePath!),
     );
+    // Resolve ordinary paths once per sweep. Recheck aliases after measurement,
+    // since a link can change targets without a new binding in the database.
+    const canonicalBindings = new Set<string>();
     const candidates = [
       ...[...groups.values()].map((group) => worktreeOwner(group) ?? group[0]!),
       ...deletedThreads.filter((thread) => !groups.has(path.resolve(thread.worktreePath!))),
@@ -770,11 +781,13 @@ const make = Effect.gen(function* () {
           return keep("worktree is a symbolic link");
         if (!roots.some((root) => inside(root, realPath)))
           return keep("outside the managed worktree folder");
-        if (yield* containsProjectRoot(worktreePath, [project, ...snapshot.projects]))
+        if (yield* containsProjectRoot(worktreePath, [project, ...snapshot.projects], realPath))
           return keep("contains a project checkout");
         // A linked worktree has a .git file. Never remove a main checkout.
-        if ((yield* fs.stat(path.join(worktreePath, ".git"))).type !== "File")
-          return keep("not a linked worktree");
+        const gitLink = yield* fs
+          .stat(path.join(worktreePath, ".git"))
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (gitLink?.type !== "File") return keep("not a linked worktree");
         if (yield* branchChanged(worktreePath, thread.branch))
           return keep("repository or branch changed");
         const changes = yield* localChangesReason(worktreePath, settings);
@@ -874,11 +887,25 @@ const make = Effect.gen(function* () {
         const blockedSinceCheck = Effect.fnUntraced(function* () {
           if (yield* ownsCwd(worktreePath)) return "owned execution is still using this checkout";
           const latestProjects = yield* projectStore.listShells();
-          if (yield* containsProjectRoot(worktreePath, [project, ...latestProjects]))
+          if (yield* containsProjectRoot(worktreePath, [project, ...latestProjects], realPath))
             return "contains a project checkout";
-          const latest = (yield* projections.getThreadWorktreePaths()).filter(
-            (entry) => path.resolve(entry.worktreePath) === worktreePath,
-          );
+          const bindings = yield* projections.getThreadWorktreePaths();
+          const latest = [];
+          for (const entry of bindings) {
+            const folder = path.resolve(entry.worktreePath);
+            if (folder === worktreePath) {
+              latest.push(entry);
+              continue;
+            }
+            const real = canonicalBindings.has(folder) ? folder : yield* localFolder(folder);
+            if (real === folder) canonicalBindings.add(folder);
+            if (
+              inside(worktreePath, folder) ||
+              pathKey(real) === pathKey(realPath) ||
+              inside(realPath, real)
+            )
+              return "contains another thread's workspace";
+          }
           if (hasTerminal(worktreePath)) return "open terminal";
           if (deleted) {
             if (
@@ -1146,9 +1173,18 @@ const make = Effect.gen(function* () {
     const rows: (typeof allRows)[number][] = [];
     for (const row of allRows) {
       const ownerPath = path.resolve(row.ownerPath);
-      if (ownerPath === canonical) rows.push(row);
-      else if ((yield* canonicalCwd(ownerPath)) === canonical)
+      if (ownerPath === canonical) {
+        rows.push(row);
+        continue;
+      }
+      const folder = yield* localFolder(ownerPath);
+      if (pathKey(folder) === pathKey(canonical))
         return keep("A thread uses this worktree through a filesystem alias");
+      if (
+        (!row.deleted || row.pendingCleanup) &&
+        (inside(canonical, ownerPath) || inside(canonical, folder))
+      )
+        return keep("Contains another thread's workspace");
     }
     const now = yield* Clock.currentTimeMillis;
     const owners: OrchestrationV2ThreadShell[] = [];

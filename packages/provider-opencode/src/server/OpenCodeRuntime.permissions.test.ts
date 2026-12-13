@@ -79,7 +79,7 @@ describe("buildOpenCodePermissionRules", () => {
 describe("toOpenCodePermissionReply", () => {
   it.each([
     ["accept", "once"],
-    ["acceptForSession", "always"],
+    ["acceptForSession", "once"],
     ["acceptAlways", "always"],
     ["decline", "reject"],
     ["cancel", "reject"],

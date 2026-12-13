@@ -2,7 +2,7 @@ import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
 import type { EncryptedStream, RequestHead, ResponseHead } from "@t3tools/shared/e2e/streams";
 
 import type { ConnectionAttemptError } from "../connection/model.ts";
-import { createBodyInflater } from "./inflate.ts";
+import { createBodyInflater, INFLATE_STEP } from "./inflate.ts";
 import {
   E2eSessionUnavailable,
   type E2eSessionHandle,
@@ -37,8 +37,6 @@ const RESPONSE_HEADERS = new Set([
 ]);
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
 const BODY_RECORD_BYTES = 16 * 1024;
-/** Compressed bytes inflated (and credited) per read: at most about 1 MiB of output (M7). */
-const INFLATE_STEP = 1024;
 
 /** A request on the pseudo-origin that could not be carried. Extends TypeError like `fetch`. */
 export class EnvironmentFetchError extends TypeError {

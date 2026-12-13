@@ -2,6 +2,18 @@ import { describe, expect, it } from "vite-plus/test";
 import { filePreviewDelimiter, parseDelimitedPreview } from "./delimitedPreview.ts";
 
 describe("delimited file previews", () => {
+  it("recognizes an Excel-labeled CSV without treating a workbook as text", () => {
+    const mimeType = "application/vnd.ms-excel";
+    expect(filePreviewDelimiter({ name: "report.CSV", mimeType })).toBe(",");
+    expect(filePreviewDelimiter({ name: "report.xls", mimeType })).toBeNull();
+  });
+
+  it("accepts application/csv for .csv files", () => {
+    const mimeType = "application/csv; charset=utf-8";
+    expect(filePreviewDelimiter({ name: "data.csv", mimeType })).toBe(",");
+    expect(filePreviewDelimiter({ name: "data.tsv", mimeType })).toBeNull();
+  });
+
   it("respects a specific MIME type before the extension", () => {
     expect(filePreviewDelimiter({ name: "data.CSV", mimeType: "text/plain" })).toBe(",");
     expect(filePreviewDelimiter({ name: "data.csv", mimeType: "application/pdf" })).toBeNull();

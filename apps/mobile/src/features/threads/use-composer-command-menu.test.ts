@@ -577,6 +577,27 @@ describe("mobile model mentions", () => {
     });
   });
 
+  it("inserts the chosen account for a shared model and labels an explicit plan", () => {
+    const options = [
+      option("traex:gpt-6.1", { providerLabel: "Max 2" }),
+      option("codex:gpt-6.1", { providerLabel: "Max 1" }),
+    ];
+    const providers = [provider("traex"), provider("codex")];
+    const items = buildComposerModelItems(options, "gpt", providers, { balanceAccounts: false });
+    expect(items).toMatchObject([{ label: "GPT-6.1", description: "" }]);
+    expect(
+      resolveComposerCommandSelection({
+        draftMessage: "@gpt",
+        trigger: { rangeStart: 0, rangeEnd: 4 },
+        item: items[0]!,
+        allowInteractionMode: true,
+      }).text,
+    ).toBe("[GPT-6.1](t3-model://v1/codex/gpt-6.1) ");
+    expect(buildComposerModelItems(options, "gpt 2", providers)).toMatchObject([
+      { id: "model:traex:gpt-6.1", description: "Max 2" },
+    ]);
+  });
+
   it("offers current, visible models labelled with their provider", () => {
     const items = buildComposerModelItems(
       [

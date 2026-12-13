@@ -1,5 +1,5 @@
 import { useNavigation } from "@react-navigation/native";
-import { NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
+import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
 import {
   formatOverviewElapsed,
   formatOverviewTime,
@@ -114,9 +114,7 @@ export function OverviewStuckChat({
           environmentId,
           input: {
             threadId: shell.id,
-            ...(shell.lastErrorClass === "usage_limit" && shell.latestRunId
-              ? { manualContinuationOfRunId: shell.latestRunId }
-              : {}),
+            ...failedRunContinuation(shell),
             message: {
               messageId: MessageId.make(uuidv4()),
               role: "user",

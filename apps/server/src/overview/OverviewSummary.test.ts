@@ -91,3 +91,20 @@ it("leaves questions older than three days out of the summary", () => {
   assert.notInclude(digest.text, "Asked old");
   assert.notInclude(digest.key, '"old"');
 });
+
+it("omitting archived chats leaves the summary and its cache key unchanged", () => {
+  const now = Date.UTC(2026, 11, 7, 6);
+  const at = DateTime.makeUnsafe(now - 60_000);
+  const question = {
+    kind: "question",
+    id: "archived",
+    threadId: v2ThreadShell.id,
+    at,
+    text: "Old question",
+  };
+  const archived = { ...v2ThreadShell, archivedAt: at };
+  assert.deepEqual(
+    overviewSummaryDigest([archived], [question], now),
+    overviewSummaryDigest([], [question], now),
+  );
+});

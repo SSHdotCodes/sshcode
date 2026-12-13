@@ -24,14 +24,17 @@ function sseStream<E>(
   );
 }
 
-const SSE_EVENT_SEPARATOR = /\n\n|\r\n\r\n/u;
+const SSE_EVENT_SEPARATOR = /(?:\r\n|\r(?!\n)|\n){2}/u;
 // A separator is at most four characters, so one that a new chunk completes starts within the
 // last three characters already read. Scanning only those plus the chunk keeps parsing linear.
 const SEPARATOR_OVERLAP = 3;
 
 function sseEventData(rawEvent: string): string {
-  return rawEvent
-    .split(/\r?\n/u)
+  const lines = rawEvent.split(/\r\n|\r|\n/u);
+  const eventType = lines.findLast((line) => line === "event" || line.startsWith("event:"));
+  // MCP messages travel as default `message` events; other named events are not JSON-RPC.
+  if (eventType !== undefined && !/^event(?:: ?(?:message)?)?$/u.test(eventType)) return "";
+  return lines
     .filter((line) => line.startsWith("data:"))
     .map((line) => line.slice("data:".length).trimStart())
     .join("\n");
@@ -103,8 +106,8 @@ export function responsePayloads<E>(
   }
   const body = response.body;
   if (body === null) return Stream.empty;
-  const contentType = response.headers.get("content-type") ?? "";
-  if (contentType.includes("text/event-stream")) {
+  const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim();
+  if (mediaType?.toLowerCase() === "text/event-stream") {
     return Stream.unwrap(
       scopedReader(body).pipe(Effect.map((reader) => sseStream(reader, onError))),
     ).pipe(Stream.mapEffect((data) => Effect.try({ try: () => JSON.parse(data), catch: onError })));

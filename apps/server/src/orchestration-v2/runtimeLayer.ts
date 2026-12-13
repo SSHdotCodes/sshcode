@@ -69,6 +69,7 @@ import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as TeamBoardRuntime from "../teamBoard/TeamBoardRuntime.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadLifecycleService from "./ThreadLifecycleService.ts";
@@ -195,6 +196,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
   Layer.provide(TerminalHandoffState.layer),
   Layer.provide(
     Layer.mergeAll(
+      layerThreadWorktreeRestore,
       layerHandoffBriefsProvided,
       GitVcsDriver.layer,
       layerContextHandoffServiceProvided,
@@ -240,6 +242,7 @@ const layerCheckpointCaptureServiceProvided = CheckpointCaptureService.layer.pip
     Layer.mergeAll(
       layerCheckpointServiceProvided,
       layerEventSinkProvided,
+      ThreadCommandExecutor.layer,
       IdAllocator.layer,
       ProjectionStore.layer,
     ),
@@ -300,6 +303,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
   Layer.provide(TerminalHandoffState.layer),
   Layer.provide(
     Layer.mergeAll(
+      layerThreadWorktreeRestore,
       layerOrchestratorProvided,
       layerLegacyV1ThreadImporterProvided,
       layerCommandReceiptStoreProvided,
@@ -329,8 +333,8 @@ const layerManagedProjectFoldersProvided = ManagedProjectFolders.layer.pipe(
 const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      layerProjectService,
       layerProjectSetupScriptRunner,
+      ProjectionStore.layer,
       layerWarmWorktreePool,
       layerManagedProjectFoldersProvided,
       layerThreadManagementProvided,
@@ -447,7 +451,6 @@ const layerTerminalHandoffProvided = TerminalHandoffService.layer.pipe(
       TerminalHandoffState.layer,
       layerThreadManagementProvided,
       layerProviderSessionManagerProvided,
-      layerProjectService,
       layerEventSinkProvided,
       IdAllocator.layer,
       TerminalHandoffService.layerLauncher,
@@ -475,8 +478,7 @@ export const layerProduction = Layer.mergeAll(
   ),
   layerTerminalHandoffProvided,
   // The effect worker prepares the workspace of a run a restart starts over.
-  layer.pipe(Layer.provide(Layer.merge(layerProjectService, layerThreadLaunchProvided))),
-  layerProjectService,
+  layer.pipe(Layer.provide(layerThreadLaunchProvided)),
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadLifecycleProvided,
@@ -514,6 +516,7 @@ export const layerProduction = Layer.mergeAll(
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
+  Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),
   Layer.provideMerge(MonitorService.layer),

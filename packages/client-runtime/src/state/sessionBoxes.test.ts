@@ -1,4 +1,4 @@
-import { EnvironmentId, RunId } from "@t3tools/contracts";
+import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { sessionBoxName } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
@@ -8,6 +8,8 @@ import { v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   presentSessionBoxCached,
   sessionBoxConnectionPresentation,
+  sessionBoxFacesFor,
+  sessionBoxSiblingShare,
   sessionBoxStepText,
 } from "./sessionBoxes.ts";
 
@@ -75,6 +77,42 @@ describe("a working chat that reports its stages", () => {
 });
 
 describe("session box presentation cache", () => {
+  it("keeps paintings through activity and respects creation order and preferred faces", () => {
+    const first = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      boxFace: "topic-mobile-3",
+    });
+    const second = {
+      ...first,
+      id: ThreadId.make("second"),
+      createdAt: "2026-07-01T00:00:00.000Z",
+    };
+    const original = sessionBoxFacesFor([first, second]);
+    expect(original.get(first.id)).toBe("topic-mobile-3");
+    expect(original.get(second.id)).not.toBe("topic-mobile-3");
+    const active = { ...second, updatedAt: "2026-08-01T00:00:00.000Z" };
+    expect(sessionBoxFacesFor([first, active])).toBe(original);
+    const earlier = { ...second, createdAt: "2026-05-01T00:00:00.000Z" };
+    expect(sessionBoxFacesFor([first, earlier]).get(second.id)).toBe("topic-mobile-3");
+    const picked = { ...earlier, source: { ...earlier.source, boxFace: "topic-mobile-2" } };
+    expect(sessionBoxFacesFor([first, picked]).get(second.id)).toBe("topic-mobile-2");
+  });
+
+  it("keeps the same labels through a reorder and counts each duplicate title", () => {
+    const thread = presentThreadShell(environmentId, { ...v2ThreadShell, title });
+    const present = (titles: string[]) =>
+      presentSessionBoxCached(thread, {
+        now,
+        compact: true,
+        unseen: false,
+        siblingShare: sessionBoxSiblingShare(titles),
+      });
+    const original = present([title, "Show projects", "Show projects"]);
+    expect(present(["Show projects", title, "Show projects"])).toBe(original);
+    expect(present(["Show projects", title, title])).not.toBe(original);
+    expect(sessionBoxSiblingShare(["project\nproject", "test"]).get("project")).toBe(0.5);
+    expect(sessionBoxSiblingShare(["project", "project\ntest"]).get("project")).toBe(1);
+  });
   it("replaces cached work with connection state while preserving requests and failures", () => {
     const thread = presentThreadShell(environmentId, { ...v2ThreadShell, title });
     const base = presentSessionBoxCached(thread, { now, unseen: false });

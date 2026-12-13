@@ -29,6 +29,58 @@ import { codexModelFamily, getModelSelectionStringOptionValue } from "@t3tools/s
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+const decodeNamingError = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Union([
+      Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
+      Schema.Struct({
+        type: Schema.Literal("turn.failed"),
+        error: Schema.Struct({ message: Schema.String }),
+      }),
+    ]),
+  ),
+);
+
+// A proxy can leave Codex sleeping on a 429 well past the naming deadline.
+// Keep provider response bodies out of the returned error and its cause.
+const readNamingEvents = <E>(operation: string, stdout: Stream.Stream<Uint8Array, E>) =>
+  stdout.pipe(
+    Stream.decodeText(),
+    Stream.splitLines,
+    Stream.mapError((cause) =>
+      normalizeCliError("codex", operation, cause, "Failed to collect process output"),
+    ),
+    Stream.runFoldEffect(
+      () => "",
+      (last, line) => {
+        const event = decodeNamingError(line);
+        if (Option.isNone(event)) return Effect.succeed(last);
+        const message =
+          event.value.type === "error" ? event.value.message : event.value.error.message;
+        if (
+          /\b(?:429 Too Many Requests|usage limit|usage_limit_reached|model_cooldown)\b/iu.test(
+            message,
+          )
+        ) {
+          return Effect.fail(
+            new TextGenerationError({
+              operation,
+              reason: "usage_limit",
+              detail: "Codex was rate limited.",
+            }),
+          );
+        }
+        return Effect.succeed(
+          /\b(?:401|403|unauthori[sz]ed|forbidden)\b/iu.test(message)
+            ? "Codex authorization failed."
+            : /\bquota\b/iu.test(message)
+              ? "Codex quota exceeded."
+              : "Codex declined the naming request.",
+        );
+      },
+    ),
+  );
+
 const CODEX_TIMEOUT_MS = 180_000;
 const CODEX_MCP_LIST_TIMEOUT_MS = 10_000;
 // Plugins and apps bring MCP servers of their own; the user's are listed and
@@ -189,6 +241,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           env: input.env,
           cwd: input.cwd,
           shell: spawnCommand.shell,
+          forceKillAfter: "1 second",
         }),
       );
       const [stdout, , exitCode] = yield* Effect.all(
@@ -293,6 +346,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
             }
           : {}),
       };
+      const naming = operation === "generateBranchName" || operation === "generateThreadTitle";
       const execLaunchArgs = codexExecLaunchArgs(launchArgs);
       const mcpServersOff = yield* listEnabledMcpServers({
         binary,
@@ -312,6 +366,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
           ...CODEX_NO_PLUGIN_ARGS,
           ...(mcpServersOff ? ["--config", mcpServersOff] : []),
           "--ephemeral",
+          ...(naming ? ["--json"] : []),
           "--skip-git-repo-check",
           "-s",
           "read-only",
@@ -338,6 +393,7 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
         env,
         cwd,
         shell: spawnCommand.shell,
+        forceKillAfter: "1 second",
         stdin: {
           stream: Stream.encodeText(Stream.make(prompt)),
         },
@@ -353,7 +409,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
 
       const [stdout, stderr, exitCode] = yield* Effect.all(
         [
-          readStreamAsString(operation, child.stdout),
+          naming
+            ? readNamingEvents(operation, child.stdout)
+            : readStreamAsString(operation, child.stdout),
           readStreamAsString(operation, child.stderr),
           child.exitCode.pipe(
             Effect.mapError((cause) =>
@@ -367,6 +425,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
       if (exitCode !== 0) {
         const stderrDetail = stderr.trim();
         const stdoutDetail = stdout.trim();
+        if (naming && stdoutDetail)
+          return yield* new TextGenerationError({ operation, detail: stdoutDetail });
         const detail = stderrDetail.length > 0 ? stderrDetail : stdoutDetail;
         return yield* new TextGenerationError({
           operation,

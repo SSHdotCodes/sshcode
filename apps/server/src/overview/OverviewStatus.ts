@@ -30,7 +30,7 @@ export const layer = Layer.effect(
       forThread: (threadId, runId) =>
         isOverviewThreadId(threadId)
           ? Effect.gen(function* () {
-              const { threads } = yield* projections.getShellSnapshot();
+              const { threads } = yield* projections.getShellSnapshot({ location: "active" });
               const now = DateTime.toEpochMillis(yield* DateTime.now);
               const { items } = yield* needsYou.list({
                 planThreadIds: threads

@@ -393,6 +393,165 @@ describe("connectOverRoutes", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect.each([
+    { client: "phone", hedge: 1_200, timeout: 30_000 },
+    { client: "desktop", hedge: 1_500, timeout: 15_000 },
+  ])("reaches the relay when both direct dials stall on $client", ({ hedge, timeout }) =>
+    Effect.gen(function* () {
+      const relay = {
+        target: new RelayConnectionTarget({
+          environmentId: entry.target.environmentId,
+          label: "Desk",
+        }),
+        profile: Option.none(),
+      };
+      const clock = yield* Clock.Clock;
+      const before = clock.currentTimeMillisUnsafe();
+      const attempts: Array<[string, number]> = [];
+      const closed: string[] = [];
+      const started = yield* Deferred.make<void>();
+      const connection = yield* connectOverRoutes(
+        { ...entry, alternateRoutes: [routes[1]!, relay] },
+        // Pinned routes cannot send an HTTP probe ahead of the encrypted socket.
+        () => Effect.succeed("unchecked"),
+        (route) =>
+          Effect.gen(function* () {
+            const name = route === relay ? "relay" : routeId(route);
+            attempts.push([name, clock.currentTimeMillisUnsafe() - before]);
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                closed.push(name);
+              }),
+            );
+            if (route === relay) return yield* Effect.sleep(150).pipe(Effect.as(lease));
+            yield* Deferred.succeed(started, undefined);
+            yield* Effect.sleep(timeout);
+            return yield* new ConnectionTransientError({
+              reason: "timeout",
+              detail: "silent direct route",
+            });
+          }),
+        () => Effect.void,
+        hedge,
+      ).pipe(
+        Effect.map(() => clock.currentTimeMillisUnsafe() - before),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust(timeout + 150);
+      expect(yield* Fiber.join(connection)).toBe(2 * hedge + 150);
+      expect(attempts).toEqual([
+        ["lan", 0],
+        ["tailnet", hedge],
+        ["relay", 2 * hedge],
+      ]);
+      expect(closed.toSorted()).toEqual(["lan", "tailnet"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("holds a third dial while either active route receives data and caps the race", () =>
+    Effect.gen(function* () {
+      const relay = {
+        target: new RelayConnectionTarget({
+          environmentId: entry.target.environmentId,
+          label: "Desk",
+        }),
+        profile: Option.none(),
+      };
+      const extra = {
+        target: new BearerConnectionTarget({
+          environmentId: entry.target.environmentId,
+          label: "Desk",
+          connectionId: "extra",
+        }),
+        profile: Option.none(),
+      };
+      const first = yield* Deferred.make<() => void>();
+      const next = yield* Deferred.make<() => void>();
+      const started: string[] = [];
+      const connecting = yield* connectOverRoutes(
+        { ...entry, alternateRoutes: [routes[1]!, relay, extra] },
+        () => Effect.succeed("unchecked"),
+        (route) =>
+          Effect.gen(function* () {
+            started.push(route === relay ? "relay" : routeId(route));
+            const progress = yield* RequestProgress;
+            yield* Deferred.succeed(started.length === 1 ? first : next, () =>
+              progress?.received(),
+            );
+            return yield* Effect.never;
+          }),
+        () => Effect.void,
+        1_200,
+      ).pipe(Effect.forkChild);
+      const onFirst = yield* Deferred.await(first);
+      yield* TestClock.adjust(1_200);
+      const onNext = yield* Deferred.await(next);
+      yield* TestClock.adjust(1_000);
+      onFirst();
+      yield* TestClock.adjust(1_000);
+      onNext();
+      yield* TestClock.adjust(1_199);
+      expect(started).toEqual(["lan", "tailnet"]);
+      yield* TestClock.adjust(1);
+      expect(started).toEqual(["lan", "tailnet", "relay"]);
+      yield* TestClock.adjust(5_000);
+      expect(started).toHaveLength(3);
+      yield* Fiber.interrupt(connecting);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "cancels both stalled routes together and waits for their releases before returning",
+    () =>
+      Effect.gen(function* () {
+        const relay = {
+          target: new RelayConnectionTarget({
+            environmentId: entry.target.environmentId,
+            label: "Desk",
+          }),
+          profile: Option.none(),
+        };
+        const clock = yield* Clock.Clock;
+        const before = clock.currentTimeMillisUnsafe();
+        const started = yield* Deferred.make<void>();
+        const closed: string[] = [];
+        const result = yield* connectOverRoutes(
+          { ...entry, alternateRoutes: [routes[1]!, relay] },
+          () => Effect.succeed("unchecked"),
+          (route) =>
+            Effect.gen(function* () {
+              if (route === relay) return yield* Effect.sleep(150).pipe(Effect.as(lease));
+              const name = routeId(route);
+              yield* Effect.addFinalizer(() =>
+                Effect.sleep(name === "lan" ? 250 : 350).pipe(
+                  Effect.map(() => {
+                    closed.push(name);
+                  }),
+                ),
+              );
+              yield* Deferred.succeed(started, undefined);
+              return yield* Effect.never;
+            }),
+          () => Effect.void,
+          1_200,
+        ).pipe(
+          Effect.map((value) => ({
+            value,
+            elapsed: clock.currentTimeMillisUnsafe() - before,
+            closed: closed.toSorted(),
+          })),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(started);
+        yield* TestClock.adjust(4_000);
+        const done = yield* Fiber.join(result);
+        expect(done.value).toBe(lease);
+        expect(done.closed).toEqual(["lan", "tailnet"]);
+        expect(done.elapsed).toBe(2 * 1_200 + 150 + 350);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("hedges a stalled preferred route without discarding the route that connects", () =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();

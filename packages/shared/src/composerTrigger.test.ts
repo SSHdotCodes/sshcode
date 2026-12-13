@@ -6,11 +6,28 @@ import {
   detectChatMentionTrigger,
   detectComposerEmojiTrigger,
   detectComposerTrigger,
+  isTriggerAtPromptStart,
   serializeComposerFileLink,
 } from "./composerTrigger.ts";
 import { resolveMarkdownFileLinkTarget } from "./markdownLinks.ts";
 
 describe("detectComposerTrigger", () => {
+  it.each([
+    ["", true],
+    ["  ", true],
+    ["\t\n  ", true],
+    ["\u00a0", true],
+    ["Use ", false],
+    ["Use\n  ", false],
+    ["\uFFFC ", false],
+  ] as const)("checks for leading commands after %j", (prefix, atStart) => {
+    const text = `${prefix}/deb more`;
+    const trigger = detectComposerTrigger(text, text.indexOf(" more"))!;
+    expect(trigger.kind).toBe("slash-command");
+    expect(isTriggerAtPromptStart(text, trigger)).toBe(atStart);
+    expect(text.slice(trigger.rangeStart, trigger.rangeEnd)).toBe("/deb");
+  });
+
   it.each(["Use ", "Use\t", "Use\n  "])("detects inline slash skills after %j", (prefix) => {
     const text = `${prefix}/skill:review later`;
     const cursor = `${prefix}/skill:review`.length;

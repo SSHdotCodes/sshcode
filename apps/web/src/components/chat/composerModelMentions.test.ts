@@ -59,10 +59,10 @@ const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<ModelEs
   [claude.instanceId, [{ slug: "claude-opus-5-5", name: "Claude Opus 5.5" }]],
 ]);
 
-function match(
+function items(
   query: string,
   overrides: Partial<Parameters<typeof matchComposerModelItems>[0]> = {},
-): string[] {
+) {
   const options = overrides.modelOptionsByInstance ?? modelOptionsByInstance;
   return matchComposerModelItems({
     query,
@@ -83,10 +83,35 @@ function match(
         })),
       },
     })),
-  }).map((item) => `${item.instanceId}:${item.model}`);
+  });
+}
+
+function match(query: string, overrides?: Parameters<typeof items>[1]) {
+  return items(query, overrides).map((item) => `${item.instanceId}:${item.model}`);
 }
 
 describe("matchComposerModelItems", () => {
+  it("hides the plan only for shared models and retains a plan-specific pick", () => {
+    const main = { ...traex, instanceId: ProviderInstanceId.make("codex"), displayName: "Max 1" };
+    const other = { ...traex, displayName: "Max 2" };
+    const input = {
+      instanceEntries: [other, main],
+      modelOptionsByInstance: new Map(
+        [main, other].map((entry) => [
+          entry.instanceId,
+          modelOptionsByInstance.get(traex.instanceId)!,
+        ]),
+      ),
+      catalogInput: { balanceAccounts: false },
+    };
+    expect(items("gpt", input)).toMatchObject([
+      { instanceId: "codex", label: "GPT-6.1", driverKind: "codex", description: "" },
+    ]);
+    expect(items("gpt 2", input)).toMatchObject([
+      { instanceId: "traex", label: "GPT-6.1", description: "Max 2" },
+    ]);
+  });
+
   it("uses the picker's native route and skips legacy and hidden routes", () => {
     expect(match("gpt")).toEqual(["traex:gpt-6.1"]);
   });

@@ -51,6 +51,7 @@ import {
   extractXAiAskUserQuestions,
   extractXAiBackgroundTaskCompletion,
   extractXAiKilledBackgroundTasks,
+  xAiBackgroundShellTaskId,
   extractXAiMonitorTaskId,
   isXAiPersistentMonitor,
   extractXAiExitPlanMarkdown,
@@ -91,6 +92,13 @@ export const GROK_PROVIDER = ProviderDriverKind.make("grok");
 const GROK_DRIVER_KIND = GROK_PROVIDER;
 export const GROK_DEFAULT_INSTANCE_ID = defaultInstanceIdForDriver(GROK_DRIVER_KIND);
 const DEFAULT_GROK_SETTINGS = Schema.decodeSync(GrokSettings)({});
+const interjectionQueued = Schema.Struct({ status: Schema.Literal("queued") });
+const isInterjectionQueued = Schema.is(
+  Schema.Union([
+    interjectionQueued,
+    Schema.Struct({ status: Schema.optional(Schema.Never), result: interjectionQueued }),
+  ]),
+);
 const isAcpRequestError = Schema.is(EffectAcpErrors.AcpRequestError);
 
 export const GrokProviderCapabilitiesV2 = {
@@ -381,7 +389,8 @@ export function makeGrokAcpAdapterFlavor(
     driver: GROK_PROVIDER,
     runtimeHarness: "Grok",
     capabilities: GrokProviderCapabilitiesV2,
-    steer: ({ runtime, sessionId, text, messageId, providerThreadId, providerTurnId }) =>
+    supportsImageSteering: true,
+    steer: ({ runtime, sessionId, text, images, messageId, providerThreadId, providerTurnId }) =>
       Effect.gen(function* () {
         const unsupported = new ProviderAdapter.ProviderAdapterSteerRunUnsupportedError({
           driver: GROK_PROVIDER,
@@ -389,7 +398,12 @@ export function makeGrokAcpAdapterFlavor(
         });
         // Grok's interjection buffer drains at a safe point. sendNow instead
         // cancels the model turn, so it must never be used for ordinary steering.
-        const payload = { sessionId, text, interjectionId: messageId };
+        const payload = {
+          sessionId,
+          text,
+          interjectionId: messageId,
+          ...(images?.length ? { content: images } : {}),
+        };
         const result = yield* runtime.request("_x.ai/interject", payload).pipe(
           Effect.catchIf(
             (cause) => isAcpRequestError(cause) && cause.code === -32601,
@@ -406,11 +420,7 @@ export function makeGrokAcpAdapterFlavor(
                 }),
           ),
         );
-        if (
-          typeof result !== "object" ||
-          result === null ||
-          Reflect.get(result, "status") !== "queued"
-        ) {
+        if (!isInterjectionQueued(result)) {
           return yield* unsupported;
         }
       }),
@@ -511,6 +521,7 @@ export function makeGrokAcpAdapterFlavor(
         environment: options.environment,
         homeDirectory,
       }),
+    isBackgroundCommandTool: (tool) => xAiBackgroundShellTaskId(tool) !== undefined,
     extractBackgroundTaskId: extractXAiMonitorTaskId,
     extractBackgroundToolMutation: extractXAiAcpBackgroundToolMutation,
     extractBackgroundTaskCompletion: (toolCall) => [
@@ -521,6 +532,7 @@ export function makeGrokAcpAdapterFlavor(
     isProviderWakeNotification: isXAiTaskCompletedWakeNotification,
     deferFinalizeForBackgroundWork: true,
     enablePostSettleContinuation: true,
+    waitForWakeOutput: true,
     ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }

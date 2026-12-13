@@ -822,6 +822,56 @@ describe("Antigravity CLI quota stops", () => {
     `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ${reset}.`;
   const now = DateTime.makeUnsafe("2026-11-21T21:52:58.990Z");
 
+  it.each([false, true])(
+    "reads nested Google quota times from a native 429 (compact=%s)",
+    (compact) => {
+      const error = (metadata: Record<string, string>) => {
+        const body = JSON.stringify(
+          {
+            error: {
+              code: 429,
+              status: "RESOURCE_EXHAUSTED",
+              details: [
+                {
+                  "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                  domain: "cloudcode-pa.googleapis.com",
+                  reason: "QUOTA_EXHAUSTED",
+                  metadata,
+                },
+                { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "42s" },
+              ],
+            },
+          },
+          null,
+          compact ? undefined : 2,
+        );
+        return antigravityPromptStopFailure({
+          stopReason: "error",
+          replyText: undefined,
+          now,
+          error: {
+            code: -32603,
+            message: `HTTP 429 Too Many Requests\n${body}\nError ID: fixture`,
+          },
+        });
+      };
+      const absolute = error({
+        quotaResetTimeStamp: "2026-11-22T00:00:00Z",
+        quotaResetDelay: "3600s",
+      });
+      expect(absolute).toMatchObject({
+        class: "usage_limit",
+        retryable: false,
+        resetAt: "2026-11-22T00:00:00.000Z",
+      });
+      expect(error({ quotaResetTimeStamp: "bad", quotaResetDelay: "1h3m1.5s" })?.resetAt).toBe(
+        "2026-11-21T22:56:00.490Z",
+      );
+      expect(error({})?.resetAt).toBe("2026-11-21T21:53:40.990Z");
+      expect(absolute?.message).not.toContain("fixture");
+    },
+  );
+
   it("keeps the duration on an ACP quota error", () => {
     expect(
       antigravityPromptStopFailure({

@@ -573,8 +573,8 @@ const make = (options?: StartupOptions) =>
         ).pipe(Effect.map((targets): AutoBootstrapWelcomeTargets => targets)),
       });
       yield* Effect.logInfo("V2 orchestration recovery completed", recovery);
-      // Recovery leaves the server's own wakes (a monitor's report, a child's result)
-      // queued but not held; start them now. A user's queued messages stay held.
+      // Resume eligible queues, including restart holds whose continuation
+      // finished just before another restart.
       yield* runStartupPhase(
         "orchestration-v2.queued-wakes.resume",
         orchestrator.resumeQueuedRuns.pipe(

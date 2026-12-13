@@ -1,12 +1,19 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { ThreadId } from "@t3tools/contracts";
 import { useTempDirs } from "@t3tools/shared/testing/tempDirs";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const state = vi.hoisted(() => ({ root: "", writeSize: 0, bytesWritten: 0, move: vi.fn() }));
+const state = vi.hoisted(() => ({
+  root: "",
+  writeSize: 0,
+  bytesWritten: 0,
+  mtimeReads: 0,
+  move: vi.fn(),
+}));
 
 vi.mock("expo-crypto", () => ({
   CryptoDigestAlgorithm: { SHA256: "SHA-256" },
@@ -48,6 +55,10 @@ vi.mock("expo-file-system", () => {
     }
   }
   class File extends Entry {
+    get modificationTime() {
+      state.mtimeReads++;
+      return this.info?.mtimeMs ?? null;
+    }
     get size() {
       return BigInt(this.info?.size ?? 0);
     }
@@ -95,6 +106,7 @@ const dirs = useTempDirs();
 beforeEach(() => {
   state.root = NodeURL.pathToFileURL(dirs("t3-e2e-cache-")).href;
   state.writeSize = 0;
+  state.mtimeReads = 0;
   state.bytesWritten = 0;
   state.move.mockClear();
 });
@@ -107,6 +119,94 @@ const resource = {
 } as const;
 
 describe("encrypted phone file cache", () => {
+  const video = `${origin}/api/assets/signed/review_draft1.mp4`;
+  const videoIdentity = JSON.stringify({ ...resource, path: "review_draft1.mp4" });
+  const mb = 1024 * 1024;
+
+  it("reports large video bytes to a late subscriber and keeps its download after the first cancels", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      cancel,
+      start(controller) {
+        controller.enqueue(new Uint8Array(mb));
+      },
+    });
+    const request = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(body, { headers: { "content-length": String(148 * mb), etag: '"video"' } }),
+      )
+      .mockResolvedValueOnce(new Response("replaced"));
+    const cache = createEnvironmentFileCache(request);
+    const first = new AbortController();
+    const second = new AbortController();
+    const started = Promise.withResolvers<number>();
+    const initial = cache.load(video, videoIdentity, {
+      signal: first.signal,
+      onProgress: started.resolve,
+    });
+    expect(await started.promise).toBe(1 / 148);
+    const joined = Promise.withResolvers<void>();
+    const other = cache.load(video, videoIdentity, {
+      signal: second.signal,
+      onBytes: (written, total) => {
+        expect([written, total]).toEqual([mb, 148 * mb]);
+        joined.resolve();
+      },
+    });
+    await joined.promise;
+    first.abort();
+    await expect(initial).rejects.toThrow();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    second.abort();
+    await expect(other).rejects.toThrow();
+    expect(request.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(state.move).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
+    // Retrying while the old writer closes must wait for it and use the partial.
+    const retry = await cache.load(video, videoIdentity);
+    expect(request.mock.calls[1]?.[1]?.headers).toEqual({
+      Range: `bytes=${mb}-`,
+      "If-Range": '"video"',
+    });
+    expect(await NodeFSP.readFile(NodeURL.fileURLToPath(retry), "utf8")).toBe("replaced");
+  });
+
+  it("rejects a video above the phone limit before writing and gives both sizes", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const cache = createEnvironmentFileCache(
+      async () => new Response("unused", { headers: { "content-length": String(201 * mb) } }),
+    );
+    await expect(cache.load(video, videoIdentity)).rejects.toThrow(/201 MB.*200 MB/);
+    expect(state.bytesWritten).toBe(0);
+  });
+
+  it("distinguishes a refused video from a broken connection", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const cache = createEnvironmentFileCache(async () => new Response(null, { status: 403 }));
+    await expect(cache.load(video, videoIdentity)).rejects.toThrow(/server refused.*403/i);
+  });
+
+  it("does not publish a large video interrupted mid-stream, even with unknown length", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (state.bytesWritten === 3 * mb) controller.error(new TypeError("session closed"));
+          else controller.enqueue(new Uint8Array(mb));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const cache = createEnvironmentFileCache(async () => new Response(body));
+    const onBytes = vi.fn();
+    await expect(cache.load(video, videoIdentity, { onBytes })).rejects.toThrow("session closed");
+    expect(onBytes).toHaveBeenLastCalledWith(3 * mb, undefined);
+    expect(state.move).not.toHaveBeenCalled();
+  });
+
   it("does not alias same-named assets, persist the token, or miss after a new token", async () => {
     const { createEnvironmentFileCache, environmentFileIdentity } =
       await import("./environmentFileCache");
@@ -124,6 +224,57 @@ describe("encrypted phone file cache", () => {
     expect(first).toMatch(/\/e2e-files\/[a-f0-9]{64}\//);
     expect(first).not.toContain("token");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  // PHONE_FILE_CACHE_BENCH=1 pnpm exec vp test run src/lib/environmentFileCache.test.ts
+  it.skipIf(process.env.PHONE_FILE_CACHE_BENCH !== "1").each([100, 500])(
+    "measures a cache miss with %i existing encrypted files",
+    async (count) => {
+      const { createEnvironmentFileCache } = await import("./environmentFileCache");
+      const root = NodePath.join(NodeURL.fileURLToPath(state.root), "e2e-files");
+      const image = new Uint8Array(4096);
+      for (let i = 0; i < count; i++) {
+        const dir = NodePath.join(root, i.toString(16).padStart(64, "0"));
+        NodeFS.mkdirSync(dir, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(dir, "used"), "");
+        NodeFS.writeFileSync(NodePath.join(dir, "file.png"), image);
+      }
+      const cache = createEnvironmentFileCache(async () => new Response(image));
+      const samples: number[] = [];
+      for (let i = -2; i < 15; i++) {
+        const start = performance.now();
+        const uri = await cache.load(`${origin}/image-${i}.png`);
+        const elapsed = performance.now() - start;
+        expect(NodeFS.statSync(NodeURL.fileURLToPath(uri)).size).toBe(image.length);
+        if (i >= 0) samples.push(elapsed);
+      }
+      samples.sort((a, b) => a - b);
+      process.stdout.write(
+        JSON.stringify({
+          count,
+          samples: samples.length,
+          p50Ms: samples[7],
+          p90Ms: samples[13],
+          mtimeReads: state.mtimeReads,
+        }) + "\n",
+      );
+    },
+    30_000,
+  );
+
+  it("uses persisted recency for older entries only when eviction is necessary", async () => {
+    const { createEnvironmentFileCache } = await import("./environmentFileCache");
+    const request = async () => new Response("123");
+    const first = createEnvironmentFileCache(request, 6);
+    const newer = NodeURL.fileURLToPath(await first.load(`${origin}/newer`));
+    const older = NodeURL.fileURLToPath(await first.load(`${origin}/older`));
+    expect(state.mtimeReads).toBe(0);
+    NodeFS.utimesSync(NodePath.join(NodePath.dirname(newer), "used"), 2000, 2000);
+    NodeFS.utimesSync(NodePath.join(NodePath.dirname(older), "used"), 1000, 1000);
+    const restarted = createEnvironmentFileCache(request, 6);
+    await restarted.load(`${origin}/latest`);
+    expect(NodeFS.existsSync(newer)).toBe(true);
+    expect(NodeFS.existsSync(older)).toBe(false);
   });
 
   it("evicts the least recently used completed file when the byte budget is exceeded", async () => {
@@ -165,7 +316,12 @@ describe("encrypted phone file cache", () => {
     const url = `${origin}/video.mp4`;
     await expect(cache.load(url)).rejects.toThrow("session closed");
     expect(state.move).not.toHaveBeenCalled();
-    const file = await cache.load(url);
+    const onBytes = vi.fn();
+    const file = await cache.load(url, undefined, { onBytes });
+    expect(onBytes.mock.calls).toEqual([
+      [2, 4],
+      [4, 4],
+    ]);
     const headers = new Headers(request.mock.calls[1]?.[1]?.headers);
     expect(headers.get("range")).toBe("bytes=2-");
     expect(headers.get("if-range")).toBe('"asset-1"');
@@ -192,31 +348,48 @@ describe("encrypted phone file cache", () => {
     expect(state.move).not.toHaveBeenCalled();
   });
 
-  it("writes 50 MiB in bounded chunks when Expo returns a BigInt file size", async () => {
-    const { createEnvironmentFileCache } = await import("./environmentFileCache");
-    const total = 50 * 1024 * 1024;
-    const chunk = 64 * 1024;
-    let emitted = 0;
-    const response = new Response(
-      new ReadableStream<Uint8Array>(
-        {
-          pull(controller) {
-            expect(emitted - state.bytesWritten).toBe(0);
-            if (emitted === total) return controller.close();
-            emitted += chunk;
-            controller.enqueue(new Uint8Array(chunk));
+  it.each([48_875_904, 48_885_817, 50 * mb])(
+    "streams %i video bytes in bounded chunks and reports the final short chunk",
+    async (total) => {
+      const { createEnvironmentFileCache } = await import("./environmentFileCache");
+      const chunk = 64 * 1024;
+      const resume = Promise.withResolvers<void>();
+      const firstWrite = Promise.withResolvers<number>();
+      let emitted = 0;
+      const response = new Response(
+        new ReadableStream<Uint8Array>(
+          {
+            async pull(controller) {
+              expect(emitted - state.bytesWritten).toBe(0);
+              if (emitted === total) return controller.close();
+              if (emitted === chunk) await resume.promise;
+              const length = Math.min(chunk, total - emitted);
+              emitted += length;
+              controller.enqueue(new Uint8Array(length));
+            },
           },
-        },
-        { highWaterMark: 0 },
-      ),
-      { headers: { "content-length": String(total) } },
-    );
-    const buffer = vi.spyOn(response, "arrayBuffer");
-    const file = await createEnvironmentFileCache(async () => response).load(`${origin}/video.mp4`);
-    expect(NodeFS.statSync(NodeURL.fileURLToPath(file)).size).toBe(total);
-    expect(state.writeSize).toBe(chunk);
-    expect(buffer).not.toHaveBeenCalled();
-  });
+          { highWaterMark: 0 },
+        ),
+        { headers: { "content-length": String(total) } },
+      );
+      const buffer = vi.spyOn(response, "arrayBuffer");
+      const onBytes = vi.fn((written: number, _total: number | undefined) => {
+        if (written > 0) firstWrite.resolve(written);
+      });
+      const loading = createEnvironmentFileCache(async () => response).load(video, videoIdentity, {
+        onBytes,
+      });
+      expect(await firstWrite.promise).toBe(chunk);
+      expect(state.move).not.toHaveBeenCalled();
+      expect(onBytes).toHaveBeenLastCalledWith(chunk, total);
+      resume.resolve();
+      const file = await loading;
+      expect(onBytes).toHaveBeenLastCalledWith(total, total);
+      expect(NodeFS.statSync(NodeURL.fileURLToPath(file)).size).toBe(total);
+      expect(state.writeSize).toBe(chunk);
+      expect(buffer).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("encrypted native presenters", () => {

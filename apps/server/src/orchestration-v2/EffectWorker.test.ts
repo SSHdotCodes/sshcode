@@ -116,6 +116,7 @@ function layerExecutorFor(input: {
     Layer.succeed(
       ProviderSessionManager.ProviderSessionManagerV2,
       ProviderSessionManager.ProviderSessionManagerV2.of({
+        holdForTurnStart: (_input, effect) => effect,
         shutdown: Effect.void,
         open: () => Effect.die("unused open"),
         get: () => Effect.succeed(Option.none()),
@@ -1145,6 +1146,76 @@ it.effect.each([true, false])(
         });
       }).pipe(Effect.provide(layer));
       assert.deepEqual(yield* Ref.get(events), []);
+    }),
+);
+
+it.effect.each(["pending", "replayed", "failed", "unconfirmed"] as const)(
+  "a rearmed steer effect respects its %s delivery record",
+  (state) =>
+    Effect.gen(function* () {
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const messageId = MessageId.make("message:rearmed-steer");
+      const layer = layerExecutorFor({
+        events,
+        steer: () =>
+          Effect.fail(
+            new ProviderTurnControlService.ProviderTurnControlError({
+              threadId,
+              operation: "steer",
+              providerTurnId,
+              turnCompleted: true,
+              cause: "Previous turn ended",
+            }),
+          ),
+        threads: {
+          getThreadRecords: () =>
+            Effect.succeed({
+              runs: [{ id: runId, status: "cancelled" }],
+              messages: [
+                {
+                  id: messageId,
+                  runId,
+                  text: "Steer",
+                  attachments: [],
+                  createdBy: "user",
+                  creationSource: "web",
+                },
+              ],
+              turnItems: [
+                {
+                  type: "user_message",
+                  messageId,
+                  runId,
+                  inputIntent: "steer",
+                  status:
+                    state === "pending" ? "pending" : state === "failed" ? "failed" : "completed",
+                  ...(state === "replayed"
+                    ? { steerDeliveryRunId: RunId.make("run:continued") }
+                    : {}),
+                },
+              ],
+            } as never),
+          dispatch: (command) =>
+            Ref.update(events, (ids) => [
+              ...ids,
+              command.type === "message.dispatch" ? command.messageId : command.type,
+            ]).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
+        },
+      });
+      const now = yield* DateTime.now;
+      yield* EffectWorker.OrchestrationEffectExecutorV2.use((executor) =>
+        executor.execute({
+          ...restartEffect(now, { type: "detach" }),
+          request: {
+            type: "provider-turn.steer",
+            providerSessionId: oldSessionId,
+            providerThreadId,
+            providerTurnId,
+            messageId,
+          },
+        }),
+      ).pipe(Effect.provide(layer));
+      assert.deepEqual(yield* Ref.get(events), state === "unconfirmed" ? [messageId] : []);
     }),
 );
 

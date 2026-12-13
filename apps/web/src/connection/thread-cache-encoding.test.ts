@@ -17,11 +17,12 @@ import { describe, expect, it } from "@effect/vitest";
 import { makeThreadProjectionFixture } from "../test-fixtures";
 import {
   decodeStoredThreadSnapshot,
-  encodeStoredThreadSnapshot,
+  makeStoredThreadSnapshotEncoder,
   WEB_THREAD_CACHE_SCHEMA_VERSION,
 } from "./thread-cache-encoding";
 
 const v2Projection = makeThreadProjectionFixture();
+const encodeStoredThreadSnapshot = makeStoredThreadSnapshotEncoder();
 const v2Now = v2Projection.updatedAt;
 
 const message = {
@@ -92,6 +93,46 @@ const encodeLegacy = Schema.encodeEffect(legacyCodec);
 const decodeLegacy = Schema.decodeUnknownEffect(legacyCodec);
 
 describe("web thread cache encoding", () => {
+  it.effect(
+    "matches a fresh save as the same visible item loses and regains its duplicate message body",
+    () =>
+      Effect.gen(function* () {
+        const encode = makeStoredThreadSnapshotEncoder();
+        const changedMessage = { ...message, text: "Changed independently" };
+        for (const messages of [[message], [message], [changedMessage], [], [message]]) {
+          const current = {
+            ...stored,
+            snapshot: { ...stored.snapshot, projection: { ...projection, messages } },
+          };
+          const warm = yield* encode(current);
+          expect(warm).toBe(yield* makeStoredThreadSnapshotEncoder()(current));
+          const restored = yield* decodeStoredThreadSnapshot(warm);
+          expect(restored.snapshot.projection.messages).toEqual(messages);
+          expect(restored.snapshot.projection.visibleTurnItems[0]!.item).toEqual(item);
+        }
+      }),
+  );
+
+  it.effect(
+    "validates replacements among previously saved rows and recovers after a failed save",
+    () =>
+      Effect.gen(function* () {
+        const encode = makeStoredThreadSnapshotEncoder();
+        const first = yield* encode(stored);
+        yield* encode(stored);
+        const row = projection.visibleTurnItems[0]!;
+        const invalid = {
+          ...stored,
+          snapshot: {
+            ...stored.snapshot,
+            projection: { ...projection, visibleTurnItems: [row, { ...row, position: -1 }] },
+          },
+        };
+        expect(yield* encode(invalid).pipe(Effect.isFailure)).toBe(true);
+        expect(yield* encode(stored)).toBe(first);
+      }),
+  );
+
   it.effect("stores bodies once and restores the full projection and resume metadata", () =>
     Effect.gen(function* () {
       const full = yield* encodeLegacy(stored);

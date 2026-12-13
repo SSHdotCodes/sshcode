@@ -7,7 +7,6 @@ import type {
 import { acpSpeedChoices, acpSpeedIcon } from "@t3tools/shared/acpComposer";
 import { effortDisplay } from "@t3tools/client-runtime/composer-model-display";
 import {
-  buildProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
   getProviderOptionCurrentValue,
   getProviderOptionCurrentLabel,
@@ -125,38 +124,4 @@ export function composerModelTraits(input: ModelTraitInput & { prompt?: string |
       : null,
     speed,
   };
-}
-
-/**
- * Applies one option change (by descriptor id) and returns the full selection
- * list to store on the model selection, or null when the change doesn't match
- * an advertised descriptor / choice.
- */
-export function applyProviderOptionSelection(
-  descriptors: ReadonlyArray<ProviderOptionDescriptor>,
-  change: ProviderOptionSelection,
-): ReadonlyArray<ProviderOptionSelection> | null {
-  const descriptor = descriptors.find((candidate) => candidate.id === change.id);
-  if (!descriptor) {
-    return null;
-  }
-  if (
-    (descriptor.type === "boolean" && typeof change.value !== "boolean") ||
-    (descriptor.type === "select" &&
-      (typeof change.value !== "string" ||
-        !descriptor.options.some((option) => option.id === change.value)))
-  ) {
-    return null;
-  }
-
-  const nextDescriptors = descriptors.map((candidate) =>
-    candidate.id === descriptor.id
-      ? {
-          ...candidate,
-          currentValue: change.value,
-        }
-      : candidate,
-  ) as ReadonlyArray<ProviderOptionDescriptor>;
-
-  return buildProviderOptionSelectionsFromDescriptors(nextDescriptors) ?? [];
 }

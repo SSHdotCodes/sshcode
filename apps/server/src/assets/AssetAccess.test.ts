@@ -5,6 +5,8 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeFSP from "node:fs/promises";
 import {
   AssetAccessError,
+  AssetCreateUrlInput,
+  AssetCreateUrlResult,
   AssetPreviewTypeValidationError,
   MessageId,
   ThreadId,
@@ -143,6 +145,9 @@ const layerTest = Layer.mergeAll(
   NativeAppIconResolver.layer.pipe(Layer.provide(layerConfig)),
   ServerSecretStore.layer.pipe(Layer.provide(layerConfig)),
 ).pipe(Layer.provideMerge(NodeServices.layer));
+
+const decodeCreateUrlInput = Schema.decodeEffect(AssetCreateUrlInput);
+const decodeCreateUrlResult = Schema.decodeEffect(AssetCreateUrlResult);
 
 describe("AssetAccess", () => {
   describe("readMcpAppHtml", () => {
@@ -508,6 +513,11 @@ describe("AssetAccess", () => {
         0x06, 0x40, 0, 0, 0x03, 0x84,
       ]);
       yield* fs.writeFile(path.join(root, "shot.png"), png);
+      // JPEG SOI and baseline SOF, 320 by 184.
+      yield* fs.writeFile(
+        path.join(root, "photo.jfif"),
+        Uint8Array.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 184, 1, 64]),
+      );
       yield* fs.writeFileString(path.join(root, "clip.mp4"), "video");
       yield* fs.writeFileString(path.join(root, "broken.png"), "not a png");
       const issue = (name: string) =>
@@ -517,6 +527,7 @@ describe("AssetAccess", () => {
         });
 
       expect((yield* issue("shot.png")).imageDimensions).toEqual({ width: 1600, height: 900 });
+      expect((yield* issue("photo.jfif")).imageDimensions).toEqual({ width: 320, height: 184 });
       expect((yield* issue("clip.mp4")).imageDimensions).toBeUndefined();
       expect((yield* issue("broken.png")).imageDimensions).toBeUndefined();
     }).pipe(Effect.provide(layerTest)),
@@ -999,6 +1010,43 @@ describe("AssetAccess", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("keeps the same revision for renewed media URLs until the file changes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-media-revision-" });
+      const filePath = path.join(root, "recording.mp4");
+      yield* fs.writeFileString(filePath, "original");
+      yield* Effect.promise(() => NodeFSP.utimes(filePath, 1_000, 1_000));
+      const input = {
+        resource: {
+          _tag: "media-file" as const,
+          threadId: ThreadId.make("thread-1"),
+          path: filePath,
+        },
+      };
+      const original = yield* issueAssetUrl(input);
+      expect(original.fileRevision).toEqual(expect.any(String));
+
+      yield* TestClock.adjust("1 minute");
+      const renewed = yield* issueAssetUrl(input);
+      expect(renewed.relativeUrl).not.toBe(original.relativeUrl);
+      expect(renewed.fileRevision).toBe(original.fileRevision);
+
+      yield* fs.writeFileString(filePath, "modified");
+      yield* Effect.promise(() => NodeFSP.utimes(filePath, 2_000, 2_000));
+      const edited = yield* issueAssetUrl(input);
+      expect(edited.fileRevision).not.toBe(original.fileRevision);
+
+      const replacement = path.join(root, "replacement.mp4");
+      yield* fs.writeFileString(replacement, "modified");
+      yield* Effect.promise(() => NodeFSP.utimes(replacement, 2_000, 2_000));
+      yield* fs.rename(replacement, filePath);
+      const replaced = yield* issueAssetUrl(input);
+      expect(replaced.fileRevision).not.toBe(edited.fileRevision);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("keeps in-place edits readable but requires a new URL after atomic replacement", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1409,6 +1457,26 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  // macOS cannot create a 3 KiB path. Exercise the real signed claim on Linux.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "issues URLs the contract accepts for a deeply nested image",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-asset-deep-" });
+        const directory = path.join(root, ...Array.from({ length: 16 }, () => "d".repeat(200)));
+        yield* fs.makeDirectory(directory, { recursive: true });
+        const filePath = path.join(directory, "photo.png");
+        yield* fs.writeFileString(filePath, "png bytes");
+        const input = yield* decodeCreateUrlInput({
+          resource: { _tag: "workspace-file", threadId: "thread-1", path: filePath },
+        });
+        const result = yield* issueAssetUrl({ ...input, workspaceRoot: root });
+        yield* decodeCreateUrlResult(result);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("issues exact workspace URLs for image previews", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1424,7 +1492,7 @@ describe("AssetAccess", () => {
       yield* fileSystem.writeFile(siblingPath, new Uint8Array([137, 80, 78, 71]));
       const canonicalImagePath = yield* fileSystem.realPath(imagePath);
 
-      const result = yield* issueAssetUrl({
+      const issue = issueAssetUrl({
         resource: {
           _tag: "workspace-file",
           threadId: ThreadId.make("thread-1"),
@@ -1432,6 +1500,12 @@ describe("AssetAccess", () => {
         },
         workspaceRoot: root,
       });
+      const result = yield* issue;
+      expect(result.fileRevision).toEqual(expect.any(String));
+      yield* TestClock.adjust("1 minute");
+      expect((yield* issue).fileRevision).toBe(result.fileRevision);
+      yield* fileSystem.writeFile(imagePath, new Uint8Array([137, 80, 78, 71, 13, 10]));
+      expect((yield* issue).fileRevision).not.toBe(result.fileRevision);
       const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
       const separatorIndex = suffix.indexOf("/");
       const token = suffix.slice(0, separatorIndex);

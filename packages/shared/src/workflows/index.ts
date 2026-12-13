@@ -20,6 +20,8 @@ export const workflowChildren = (workflow: WorkflowDefinition, nodeId: WorkflowN
   return workflowAgents(workflow).filter((node) => ids.has(node.id));
 };
 
+export const workflowLabelKey = (label: string) => label.trim().toLowerCase();
+
 /**
  * Run snapshots name every agent box, because subagent titles start with the box
  * name: the label, else the first typed line, else "Agent". Repeated names get a
@@ -37,16 +39,22 @@ export function withRunLabels(workflow: WorkflowDefinition): WorkflowDefinition 
     }),
   );
   const totals = new Map<string, number>();
-  for (const name of base.values()) totals.set(name, (totals.get(name) ?? 0) + 1);
+  for (const name of base.values()) {
+    const key = workflowLabelKey(name);
+    totals.set(key, (totals.get(key) ?? 0) + 1);
+  }
   const seen = new Map<string, number>();
   const names = new Map<WorkflowNodeId, string>();
   // Hermes (the phone) lacks Array#toSorted.
   for (const n of [...agents].sort((a, b) => a.y - b.y || a.x - b.x)) {
     const name = base.get(n.id)!;
-    if ((totals.get(name) ?? 0) < 2) names.set(n.id, name);
+    const key = workflowLabelKey(name);
+    if ((totals.get(key) ?? 0) < 2) names.set(n.id, name);
     else {
-      const index = (seen.get(name) ?? 0) + 1;
-      seen.set(name, index);
+      let index = (seen.get(key) ?? 0) + 1;
+      // Leave explicit labels such as "Review 1" available to their own boxes.
+      while (totals.has(`${key} ${index}`)) index++;
+      seen.set(key, index);
       names.set(n.id, `${name} ${index}`);
     }
   }

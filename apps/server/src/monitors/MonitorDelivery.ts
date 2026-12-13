@@ -32,6 +32,7 @@ const deliveryRetry = Schedule.exponential("2 seconds").pipe(
 
 interface MonitorDeliveryState {
   lastDeliveredAt: number | null;
+  latestSequence: number;
   held: Array<MonitorService.MonitorEvent>;
   timer: Fiber.Fiber<void> | null;
   retrying: Set<ReadonlyArray<MonitorService.MonitorEvent>>;
@@ -98,9 +99,16 @@ export const layer = Layer.effectDiscard(
       state: MonitorDeliveryState,
       events: ReadonlyArray<MonitorService.MonitorEvent>,
     ) => {
-      const acknowledgeAll = Effect.forEach(events, monitors.acknowledge, { discard: true });
       if (events.length === 0) return Effect.void;
       const event = combineEvents(events);
+      const acknowledgeAll = monitors.acknowledge(
+        events.length === 1
+          ? event
+          : {
+              ...event,
+              sequences: events.flatMap((e) => e.sequences ?? [e.sequence]),
+            },
+      );
       const key = `${event.generation}:${event.monitorId}:${event.sequence}`;
       const terminal = event.notification.outcome !== "updated";
       const rejected = (error: { readonly _tag: string }) =>
@@ -111,6 +119,11 @@ export const layer = Layer.effectDiscard(
       // The ids are fixed per event, so a retry after an unclear failure can't post twice.
       const send = Effect.suspend(() => {
         if (!monitors.canDeliver(event)) return Effect.void;
+        // A retry can arrive after newer progress. Never make an exit wait for it.
+        const delayed =
+          !terminal && event.sequence < state.latestSequence
+            ? `[Earlier update #${event.sequence}, latest #${state.latestSequence}] `
+            : "";
         // The orchestrator checks the generation in the message ID again under the thread lock.
         return engine
           .dispatch({
@@ -118,8 +131,10 @@ export const layer = Layer.effectDiscard(
             commandId: CommandId.make(`server:monitor:${key}`),
             threadId: event.threadId,
             messageId: MessageId.make(`message:monitor:${key}`),
-            text: event.text,
-            notification: event.notification,
+            text: delayed + event.text,
+            notification: delayed
+              ? { ...event.notification, summary: delayed + event.notification.summary }
+              : event.notification,
             attachments: [],
             dispatchMode: { type: "queue_after_active" },
             createdBy: "agent",
@@ -193,10 +208,12 @@ export const layer = Layer.effectDiscard(
           const key = `${event.threadId}\u0000${event.monitorId}`;
           const state: MonitorDeliveryState = states.get(key) ?? {
             lastDeliveredAt: null,
+            latestSequence: event.sequence,
             held: [],
             timer: null,
             retrying: new Set(),
           };
+          state.latestSequence = Math.max(state.latestSequence, event.sequence);
           states.set(key, state);
           const now = yield* Clock.currentTimeMillis;
           const timer = state.timer;

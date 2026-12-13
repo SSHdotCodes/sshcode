@@ -3,6 +3,12 @@ import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthOrchestrationReadScope,
+  AuthSourceControlWriteScope,
+  AuthTerminalOperateScope,
+  ProjectId,
+  ThreadId,
+  TerminalCwdNotFoundError,
   DEFAULT_TERMINAL_ID,
   type TerminalAttachStreamEvent,
   type TerminalEvent,
@@ -44,6 +50,10 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { makePrepareTerminalLaunch } from "./prepareTerminalLaunch.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as TerminalManager from "./Manager.ts";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import {
@@ -438,6 +448,116 @@ it.layer(
   Layer.merge(NodeServices.layer, ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer))),
   { excludeTestServices: true },
 )("TerminalManager", (it) => {
+  it.effect.each([
+    { method: "open", location: "managed" },
+    { method: "restart", location: "managed" },
+    { method: "open", location: "no Git permission" },
+    { method: "open", location: "no chat permission" },
+    { method: "attach", location: "read-only terminal" },
+    { method: "open", location: "unrelated" },
+    { method: "open", location: "changed binding" },
+    { method: "attach", location: "managed" },
+    { method: "open", location: "subdirectory" },
+    { method: "open", location: "unmanaged" },
+    { method: "open", location: "no-worktree" },
+  ] as const)(
+    "recovers $method with a $location cwd without a cleanup gap",
+    ({ method, location }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { manager, ptyAdapter, baseDir } = yield* createManager();
+        const worktreesDir = path.join(baseDir, "worktrees");
+        const worktreePath =
+          location === "unmanaged"
+            ? path.join(baseDir, "missing")
+            : path.join(worktreesDir, "project", "feature");
+        const cwd =
+          location === "subdirectory"
+            ? path.join(worktreePath, "src")
+            : location === "unrelated"
+              ? path.join(baseDir, "other")
+              : worktreePath;
+        const cleanupQueued = yield* Deferred.make<Fiber.Fiber<void>>();
+        let creations = 0;
+        const prepareLaunch = yield* makePrepareTerminalLaunch(
+          () =>
+            Effect.succeed({
+              id: ThreadId.make("thread-1"),
+              projectId: ProjectId.make("project-1"),
+              worktreePath:
+                location === "no-worktree"
+                  ? null
+                  : location === "changed binding"
+                    ? path.join(worktreesDir, "other")
+                    : worktreePath,
+              branch: "feature",
+            }),
+          [
+            ...(location === "read-only terminal" ? [] : ([AuthTerminalOperateScope] as const)),
+            ...(location === "no chat permission" ? [] : ([AuthOrchestrationReadScope] as const)),
+            ...(location === "no Git permission" ? [] : ([AuthSourceControlWriteScope] as const)),
+          ],
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ServerConfig.ServerConfig)({
+                worktreesDir,
+              } as ServerConfig.ServerConfig["Service"]),
+              ServerSettings.layerTest(),
+              Layer.mock(ProjectService.ProjectService)({
+                getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
+              }),
+              Layer.mock(GitWorkflowService.GitWorkflowService)({
+                pruneWorktrees: () => Effect.void,
+                createWorktree: () =>
+                  Effect.gen(function* () {
+                    creations++;
+                    yield* fs.makeDirectory(cwd, { recursive: true }).pipe(Effect.orDie);
+                    const cleanup = yield* withWorkspaceLease(
+                      worktreePath,
+                      Effect.sync(() => {
+                        assert.equal(ptyAdapter.spawnInputs.length, 1);
+                      }),
+                    ).pipe(Effect.forkChild({ startImmediately: true }));
+                    yield* Deferred.succeed(cleanupQueued, cleanup);
+                    return {} as never;
+                  }),
+              }),
+            ),
+          ),
+        );
+        const input = openInput({
+          cwd,
+          worktreePath: location === "subdirectory" ? null : worktreePath,
+        });
+        const launch = prepareLaunch(input).pipe(
+          Effect.flatMap(({ input, recover }) =>
+            (method === "attach"
+              ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
+              : method === "restart"
+                ? manager
+                    .restart(restartInput({ cwd: input.cwd, worktreePath: input.worktreePath }))
+                    .pipe(Effect.asVoid)
+                : manager.open(input).pipe(Effect.asVoid)
+            ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+          ),
+        );
+        if (location !== "managed" && location !== "subdirectory") {
+          const error = yield* launch.pipe(Effect.flip);
+          assert.deepEqual(error, new TerminalCwdNotFoundError({ cwd }));
+          assert.equal(creations, 0);
+          assert.equal(ptyAdapter.spawnInputs.length, 0);
+          return;
+        }
+        yield* launch;
+        yield* Fiber.join(yield* Deferred.await(cleanupQueued));
+        assert.equal(creations, 1);
+        assert.equal(ptyAdapter.spawnInputs.length, 1);
+        assert.isTrue(yield* fs.exists(cwd));
+      }),
+  );
+
   it.effect("spawns lazily and reuses running terminal per thread", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();
@@ -2539,6 +2659,7 @@ it.layer(
         env: {
           CODEX_HOME: "~/.codex-work",
           CLAUDE_CONFIG_DIR: "~/.claude-work",
+          GROK_HOME: "~/.grok-work",
           CUSTOM_ACCOUNT: "~/leave-this-value-alone",
         },
       });
@@ -2546,6 +2667,9 @@ it.layer(
       const environment = ptyAdapter.spawnInputs[0]?.env;
       expect(environment?.CODEX_HOME).toMatch(/[\\/][.]codex-work$/);
       expect(environment?.CLAUDE_CONFIG_DIR).toMatch(/[\\/][.]claude-work$/);
+      const path = yield* Path.Path;
+      const home = yield* HostProcess.HomeDirectory;
+      expect(environment?.GROK_HOME).toBe(path.join(home, ".grok-work"));
       expect(environment?.CUSTOM_ACCOUNT).toBe("~/leave-this-value-alone");
     }),
   );
@@ -2664,6 +2788,20 @@ it.layer(
       expect(snapshot).not.toHaveProperty("env");
       expect(snapshot).not.toHaveProperty("providerInstanceId");
     }),
+  );
+
+  it.effect("expands a provider home named in any case on Windows", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const home = yield* HostProcess.HomeDirectory;
+      const { manager, ptyAdapter } = yield* createManager(5, {
+        env: { GROK_HOME: "C:\\inherited-grok" },
+      });
+
+      yield* manager.open(openInput({ env: { grok_home: "~/.grok-work" } }));
+
+      expect(ptyAdapter.spawnInputs[0]?.env.GROK_HOME).toBe(path.join(home, ".grok-work"));
+    }).pipe(Effect.provide(layerWithHostPlatform("win32"))),
   );
 
   it.effect("fails closed when a provider instance is missing", () =>

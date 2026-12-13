@@ -91,8 +91,11 @@ and maintenance turns such as `/compact` before dispatching. Intent and delivery
 refuse a thread that is archived, settled, or still snoozed, a cut turn whose provider
 turn already ended, and a run waiting on the user: an approval, question, or secret that was pending,
 or that recovery closed on the cut turn. Message-capable questions stay answerable, so
-they do not block. Delivery also stops after three consecutive continuations in one
-`restartContinuationOfRunId` chain, so a turn that crashes the server cannot loop. Stable
+they do not block. To break crash loops, delivery stops when three consecutive automatic
+continuations each lasted at most ten minutes. Measure each run from `startedAt` to
+`completedAt` so a delayed outbox retry cannot turn a quick cut into a long run.
+Missing timestamps count as quick cuts. Even slow crashes stop after 20 automatic
+continuations. An account move or provider change resets both limits. Stable
 command and message IDs prevent duplicate submissions after an outbox retry. Codex
 resumes without adding provider prompt text unless the turn lost background work;
 other adapters receive the continuation message through their normal turn path.

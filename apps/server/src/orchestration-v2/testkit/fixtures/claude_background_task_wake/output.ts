@@ -85,6 +85,7 @@ export function assertClaudeBackgroundTaskWakeOutput(
     .find((task) => task.taskId === BACKGROUND_TASK_ID);
   assert.deepEqual(rosterTask, {
     taskId: BACKGROUND_TASK_ID,
+    runId: projection.runs[0]?.id,
     description: "Background sleep test",
     kind: "command",
     // Claude background commands wake the agent when they finish (445e5965c2).

@@ -59,6 +59,8 @@ export interface ExecuteGitInput {
    * consumed through `progress`.
    */
   readonly keepLineCallbacksAfterTruncation?: boolean;
+  /** A read-only preview can stop Git at the stdout cap and accept the truncated result. */
+  readonly stopAtOutputLimit?: boolean;
   readonly progress?: ExecuteGitProgress;
 }
 

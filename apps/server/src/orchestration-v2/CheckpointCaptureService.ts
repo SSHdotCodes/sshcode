@@ -9,6 +9,7 @@ import {
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -18,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class CheckpointCaptureExecutionError extends Schema.TaggedError<CheckpointCaptureExecutionError>()(
@@ -34,10 +36,11 @@ const isCheckpointCaptureExecutionError = Schema.is(CheckpointCaptureExecutionEr
 
 export interface CheckpointCaptureServiceV2Shape {
   readonly execute: (input: {
+    readonly willRetry?: boolean;
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly scopeId: CheckpointScopeId;
-  }) => Effect.Effect<void, CheckpointCaptureExecutionError>;
+  }) => Effect.Effect<void | "already-captured", CheckpointCaptureExecutionError>;
 }
 
 export class CheckpointCaptureServiceV2 extends Context.Service<
@@ -51,6 +54,7 @@ export const layer: Layer.Layer<
   | CheckpointService.CheckpointServiceV2
   | EventSink.EventSinkV2
   | IdAllocator.IdAllocatorV2
+  | ThreadCommandExecutor.ThreadCommandExecutor
   | ProjectionStore.ProjectionStoreV2
 > = Layer.effect(
   CheckpointCaptureServiceV2,
@@ -58,6 +62,7 @@ export const layer: Layer.Layer<
     const checkpoints = yield* CheckpointService.CheckpointServiceV2;
     const eventSink = yield* EventSink.EventSinkV2;
     const ids = yield* IdAllocator.IdAllocatorV2;
+    const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
 
     const execute = Effect.fn("orchestrationV2.checkpointCapture.execute")(function* (input: {
@@ -73,34 +78,36 @@ export const layer: Layer.Layer<
         readyCheckpointOrdinals,
         runCheckpointOrdinals,
       } = yield* projections.getCheckpointCaptureContext(input.threadId, input);
-      // A stopped run is already terminal. Its checkpoint is the rollback point
-      // for the message after it, so capture leaves its status alone.
-      const stopped = run?.status === "interrupted" || run?.status === "cancelled";
+      // A failed or stopped run is already terminal. Saving its checkpoint
+      // must preserve the outcome and completion time.
+      const alreadyTerminal =
+        run?.status === "interrupted" || run?.status === "cancelled" || run?.status === "failed";
 
       // The effect is at-least-once. A settled run with a checkpoint proves
       // that an earlier execution committed its result.
       if (
         run !== undefined &&
         run.checkpointId !== null &&
-        (run.status === "completed" || stopped)
+        (run.status === "completed" || alreadyTerminal)
       ) {
-        return;
+        return "already-captured" as const;
       }
-      // Rollback shares this effect lane, so it can only land before a capture
-      // runs, e.g. while a failed capture waits to retry. The workspace now
-      // holds the rollback target, and the run must stay discarded.
+      // A conversation-only rewind can pass a capture, including a pending retry.
       if (run?.status === "rolled_back") {
         return;
       }
 
       if (
         run === undefined ||
-        (run.status !== "waiting" && !stopped) ||
+        (run.status !== "waiting" && !alreadyTerminal) ||
         rootNode === undefined ||
         scope === undefined ||
         rootNode.checkpointScopeId !== scope.id ||
         providerThread === undefined
       ) {
+        // An incomplete terminal target cannot be repaired by retrying. Backoff
+        // would block the next turn on this thread's effect lane.
+        if (alreadyTerminal) return;
         return yield* new CheckpointCaptureExecutionError({
           threadId: input.threadId,
           runId: input.runId,
@@ -150,7 +157,7 @@ export const layer: Layer.Layer<
       // (ProjectionStore preserves the field when absent from the payload).
       const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
       const commandId = CommandId.make(`command:effect:checkpoint.capture:${run.id}`);
-      yield* eventSink.commitCommand({
+      const commit = eventSink.commitCommand({
         commandId,
         threadId: input.threadId,
         commandType: "checkpoint.capture",
@@ -222,7 +229,7 @@ export const layer: Layer.Layer<
             nodeId: rootNode.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: capturedAt,
-            payload: stopped
+            payload: alreadyTerminal
               ? { ...runWithoutDelegatedCompletion, checkpointId: checkpoint.id }
               : {
                   ...runWithoutDelegatedCompletion,
@@ -231,7 +238,7 @@ export const layer: Layer.Layer<
                   checkpointId: checkpoint.id,
                 },
           },
-          ...(stopped
+          ...(alreadyTerminal
             ? []
             : [
                 {
@@ -252,11 +259,94 @@ export const layer: Layer.Layer<
               ]),
         ],
       });
+      if (!alreadyTerminal) {
+        yield* commit;
+        return;
+      }
+
+      // Git ran outside the thread lock. The rewind either sees this checkpoint
+      // under the same lock or wins the race and we discard the new ref.
+      const rewound = yield* threadCommands.withLock(
+        input.threadId,
+        Effect.gen(function* () {
+          const { runs } = yield* projections.getThreadRecords(input.threadId, ["runs"], {
+            runIds: [run.id],
+          });
+          if (runs[0]?.status === "rolled_back") return true;
+          yield* commit;
+          return false;
+        }),
+      );
+      if (rewound && checkpoint.status === "ready") {
+        yield* checkpoints
+          .deleteStaleRefs({ scope, checkpoints: [checkpoint] })
+          .pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Could not discard a rewound checkpoint", { runId: run.id, cause }),
+            ),
+          );
+      }
+    });
+
+    // A successful provider turn waits for its checkpoint before the queue can advance.
+    // If the write itself keeps failing, finish the turn without inventing a rollback point.
+    const finishWithoutCheckpoint = Effect.fnUntraced(function* (
+      input: Parameters<CheckpointCaptureServiceV2Shape["execute"]>[0],
+    ) {
+      const { run, rootNode } = yield* projections.getCheckpointCaptureContext(
+        input.threadId,
+        input,
+      );
+      if (
+        run?.status !== "waiting" ||
+        run.activeAttemptId === null ||
+        run.checkpointId !== null ||
+        rootNode?.status !== "waiting" ||
+        rootNode.checkpointScopeId !== input.scopeId
+      )
+        return;
+      const now = yield* DateTime.now;
+      const commandId = CommandId.make(`command:effect:checkpoint.unsaved:${run.id}`);
+      const { delegatedCompletion: _delegatedCompletion, ...current } = run;
+      const event = {
+        threadId: input.threadId,
+        runId: run.id,
+        nodeId: rootNode.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+      };
+      yield* eventSink.writeIfRunCurrent({
+        threadId: input.threadId,
+        runId: run.id,
+        commandId,
+        activeAttemptId: run.activeAttemptId,
+        expectedStatus: "waiting",
+        effects: [],
+        events: [
+          {
+            ...event,
+            id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
+            type: "run.updated",
+            payload: { ...current, status: "completed", completedAt: now },
+          },
+          {
+            ...event,
+            id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
+            type: "node.updated",
+            payload: { ...rootNode, status: "completed", completedAt: now },
+          },
+        ],
+      });
     });
 
     return CheckpointCaptureServiceV2.of({
       execute: (input) =>
         execute(input).pipe(
+          Effect.tapCause((cause) =>
+            input.willRetry === false && !Cause.hasInterruptsOnly(cause)
+              ? finishWithoutCheckpoint(input)
+              : Effect.void,
+          ),
           Effect.mapError((cause) =>
             isCheckpointCaptureExecutionError(cause)
               ? cause

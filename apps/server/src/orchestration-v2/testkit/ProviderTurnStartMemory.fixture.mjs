@@ -41,7 +41,11 @@ const count = Number(process.argv[4] ?? 4);
 const bytes = Number(process.argv[5] ?? 32768);
 const session = {
   driver: "codex",
-  providerSession: { id: "session", driver: "codex" },
+  providerSession: {
+    id: "session",
+    driver: "codex",
+    capabilities: { threads: { rollbackStartsNewSession: false } },
+  },
   resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
   startTurn: () =>
     mode === "handoff-failure" ? Effect.fail("Synthetic startup failure") : Effect.void,
@@ -85,7 +89,10 @@ const dependencies = Layer.mergeAll(
     getInheritedBackgroundTurnItems: () => Effect.succeed([]),
     getRuntimeRecoveryProjection: () => Effect.sync(() => current),
   }),
-  Layer.mock(Sessions.ProviderSessionManagerV2)({ open: () => Effect.succeed(session) }),
+  Layer.mock(Sessions.ProviderSessionManagerV2)({
+    open: () => Effect.succeed(session),
+    holdForTurnStart: (_input, effect) => effect,
+  }),
   Layer.mock(Policy.RuntimePolicyV2)({
     resolve: () =>
       Effect.succeed({ cwd: "/synthetic", interactionMode: "default", runtimeMode: "full-access" }),

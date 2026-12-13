@@ -132,6 +132,7 @@ import {
 } from "./chat/ExpandedImagePreview";
 import { ExpandedImageDialog } from "./chat/ExpandedImageDialog";
 import { markdownImageGallery, markdownImageItems } from "./chat/markdownImageGallery";
+import { cancelDetachedImage } from "./media/cancelDetachedImage";
 import { MediaVideoPlayer } from "./media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "./media/MediaActions";
 import { resolveProtocolRelativeMediaUrl } from "./media/mediaContent";
@@ -1545,6 +1546,7 @@ function ChatMarkdownImage(props: {
         actionsSource: props.actionsSource,
         ...(props.originalUrl ? { originalUrl: props.originalUrl } : {}),
       });
+      return cancelDetachedImage(image);
     },
     [props.actionsSource, props.alt, props.originalUrl, src],
   );

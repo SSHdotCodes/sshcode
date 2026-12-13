@@ -48,6 +48,15 @@ function normalizeLabel(value: string | null | undefined): string | null {
   return trimmed && trimmed.length > 0 ? trimmed : null;
 }
 
+// Computer names default to "<owner>'s MacBook Pro" (hostname "<owner>s-MacBook-Pro"),
+// which put the owner's name on every screenshot. Labels keep only the device.
+export function withoutOwnerName(label: string): string {
+  const device = label
+    .replace(/^[^\s'’‘`].*?['’‘`]s\s+(?=\S)/u, "")
+    .replace(/^[^\s.-]+?s-(?=(?:MacBook|iMac|Mac)[\w-]*)/u, "");
+  return device.length > 0 ? device : label;
+}
+
 function parseMachineInfoValue(raw: string, key: string): string | null {
   for (const line of raw.split(/\r?\n/g)) {
     const trimmed = line.trim();
@@ -189,12 +198,12 @@ export const resolveServerEnvironmentLabel = Effect.fn("resolveServerEnvironment
   }
   const friendlyHostLabel = yield* resolveFriendlyHostLabel();
   if (friendlyHostLabel) {
-    return friendlyHostLabel;
+    return withoutOwnerName(friendlyHostLabel);
   }
 
   const hostname = normalizeLabel(yield* HostProcess.Hostname);
   if (hostname) {
-    return hostname;
+    return withoutOwnerName(hostname);
   }
 
   return normalizeLabel(input.cwdBaseName) ?? "SSHCode environment";

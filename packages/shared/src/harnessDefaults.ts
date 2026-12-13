@@ -7,6 +7,7 @@ import type {
   ProviderOptionDescriptor,
   ProviderOptionSelection,
 } from "@t3tools/contracts";
+import { isReasoningOptionId } from "./model.ts";
 
 export function patchHarnessDefaults(
   current: HarnessDefaultsState,
@@ -105,7 +106,7 @@ export function defaultModelOptions(model: ServerProviderModel) {
   });
 }
 
-/** Select values shown in the composer must reach the adapter even when no option was edited. */
+/** An omitted effort belongs to the provider. Freeze the other displayed selects for delivery. */
 export function withDefaultSelectOptions(
   descriptors: ReadonlyArray<ProviderOptionDescriptor>,
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
@@ -114,7 +115,13 @@ export function withDefaultSelectOptions(
   return [
     ...(selections ?? []),
     ...descriptors.flatMap((descriptor) => {
-      if (descriptor.type !== "select" || explicit.has(descriptor.id)) return [];
+      if (
+        descriptor.type !== "select" ||
+        explicit.has(descriptor.id) ||
+        descriptor.role === "reasoning" ||
+        isReasoningOptionId(descriptor.id)
+      )
+        return [];
       const value =
         descriptor.currentValue ?? descriptor.options.find((choice) => choice.isDefault)?.id;
       return value === undefined ? [] : [{ id: descriptor.id, value }];

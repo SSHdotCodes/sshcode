@@ -1156,6 +1156,26 @@ it.effect("reads a fresh OpenCode 2 directory again once its scan has ended", ()
     const load = yield* loadOpenCode2Workspace(
       Effect.sync(() => reads.shift()!),
       Deferred.await(scanEnded),
+      false,
+    ).pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+    NodeAssert.equal(reads.length, 1);
+    yield* Deferred.succeed(scanEnded, undefined);
+    NodeAssert.deepEqual(yield* Fiber.join(load), scanned);
+  }),
+);
+
+it.effect("waits for project skills even if an OpenCode 2 scan already lists built-ins", () =>
+  Effect.gen(function* () {
+    const reads: Array<OpenCode2Workspace> = [
+      { commands: builtinCommands, skills: builtinSkills },
+      scanned,
+    ];
+    const scanEnded = yield* Deferred.make<void>();
+    const load = yield* loadOpenCode2Workspace(
+      Effect.sync(() => reads.shift()!),
+      Deferred.await(scanEnded),
+      false,
     ).pipe(Effect.forkChild);
     yield* Effect.yieldNow;
     NodeAssert.equal(reads.length, 1);
@@ -1166,7 +1186,7 @@ it.effect("reads a fresh OpenCode 2 directory again once its scan has ended", ()
 
 it.effect("takes a served OpenCode 2 directory's first listing as is", () =>
   Effect.gen(function* () {
-    const workspace = yield* loadOpenCode2Workspace(Effect.succeed(scanned), Effect.never);
+    const workspace = yield* loadOpenCode2Workspace(Effect.succeed(scanned), Effect.never, true);
     NodeAssert.deepEqual(workspace, scanned);
   }),
 );

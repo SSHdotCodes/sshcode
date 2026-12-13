@@ -12,7 +12,7 @@ import {
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
 
-const ASSET_PATH_MAX_LENGTH = 1024;
+const ASSET_PATH_MAX_LENGTH = 4096;
 
 export const AssetResource = Schema.Union([
   Schema.TaggedStruct("workspace-file", {
@@ -101,11 +101,14 @@ export const AssetImageDimensions = Schema.Struct({
 export type AssetImageDimensions = typeof AssetImageDimensions.Type;
 
 export const AssetCreateUrlResult = Schema.Struct({
-  relativeUrl: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+  // The signed URL includes the encoded workspace root and relative path.
+  relativeUrl: TrimmedNonEmptyString.check(Schema.isMaxLength(16_384)),
   expiresAt: Schema.Number,
   sourcePath: Schema.optional(
     TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
   ),
+  /** File identity and write time remain stable when only the URL is renewed. */
+  fileRevision: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
   /** Pixel size read from the image header, so a client can reserve the exact box before the bytes arrive. */
   imageDimensions: Schema.optional(AssetImageDimensions),
 });

@@ -162,6 +162,42 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
       }),
   );
 
+  it.effect("preserves the background work snapshot through ACP state updates", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+      });
+      const work = [
+        { type: "terminal", terminalId: "term" },
+        { type: "future", detail: "child" },
+      ];
+      const updates = [
+        { state: "running", background: work },
+        { state: "requires_action", background: work },
+        { state: "idle", stopReason: "end_turn", background: work },
+        { state: "idle", background: [] },
+      ].map((update) => ({ sessionUpdate: "state_update", ...update }));
+      const wire = updates.map((update) =>
+        encodeUnknownJsonString({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: "root", update },
+        }),
+      );
+      yield* Queue.offer(input, encoder.encode(wire.join("\n") + "\n"));
+      yield* Queue.end(input);
+      const events = yield* transport.incoming.pipe(Stream.runCollect);
+      assert.deepEqual(
+        Array.from(events).flatMap((event) =>
+          event._tag === "SessionUpdate" ? [event.params.update] : [],
+        ),
+        updates,
+      );
+    }),
+  );
+
   it.effect("keeps only recent raw notifications after their callbacks run", () =>
     Effect.gen(function* () {
       const { stdio, input } = yield* makeInMemoryStdio();

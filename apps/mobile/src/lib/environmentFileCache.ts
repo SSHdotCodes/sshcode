@@ -20,9 +20,22 @@ function remove(file: File) {
   if (file.exists) file.delete();
 }
 
+export type FileProgress = (written: number, total: number | undefined) => void;
+
+export class EnvironmentFileError extends Error {}
+
+function tooLarge(size: number, limit: number, exact: boolean) {
+  const mb = 1024 ** 2;
+  const description = exact ? `${Math.ceil(size / mb)} MB` : `more than ${limit / mb} MB`;
+  return new EnvironmentFileError(
+    `This file is too large for the phone cache (${description}). The limit is ${limit / mb} MB.`,
+  );
+}
+
 type DownloadOptions = {
   readonly signal?: AbortSignal | undefined;
   readonly onProgress?: ((fraction: number) => void) | undefined;
+  readonly onBytes?: FileProgress | undefined;
 };
 
 function assertNotAborted(signal: AbortSignal | undefined) {
@@ -53,7 +66,8 @@ export function createEnvironmentFileCache(
     {
       readonly controller: AbortController;
       readonly result: Promise<string>;
-      subscribers: number;
+      readonly subscribers: Set<FileProgress>;
+      readonly progress: { written: number; total: number | undefined };
     }
   >();
   const accessed = new Map<string, number>();
@@ -102,19 +116,26 @@ export function createEnvironmentFileCache(
               (total, file) => total + (file instanceof File ? Number(file.size) : 0),
               0,
             ),
-            priorUse: Number(new File(entry, "used").modificationTime ?? 0),
-            use: accessed.get(entry.name) ?? 0,
           },
         ];
       });
       let total = entries.reduce((sum, entry) => sum + entry.size, 0);
-      entries.sort((a, b) => a.use - b.use || a.priorUse - b.priorUse);
-      for (const entry of entries) {
+      if (total <= maxBytes) return;
+      // The process-local access order is unique. Only older entries need a
+      // filesystem timestamp, and only when there is actually something to evict.
+      const candidates = entries.flatMap(({ entry, size }) => {
+        const name = entry.name;
+        if (name === key || jobs.has(name)) return [];
+        const use = accessed.get(name) ?? 0;
+        const priorUse = use === 0 ? Number(new File(entry, "used").modificationTime ?? 0) : 0;
+        return [{ entry, size, name, use, priorUse }];
+      });
+      candidates.sort((a, b) => a.use - b.use || a.priorUse - b.priorUse);
+      for (const { entry, name, size } of candidates) {
         if (total <= maxBytes) break;
-        if (entry.entry.name === key || jobs.has(entry.entry.name)) continue;
-        entry.entry.delete();
-        accessed.delete(entry.entry.name);
-        total -= entry.size;
+        entry.delete();
+        accessed.delete(name);
+        total -= size;
       }
     };
     if (file.exists) {
@@ -130,6 +151,16 @@ export function createEnvironmentFileCache(
     if (!job) {
       const controller = new AbortController();
       const signal = controller.signal;
+      const subscribers = new Set<FileProgress>();
+      const progress: { written: number; total: number | undefined } = {
+        written: 0,
+        total: undefined,
+      };
+      const report: FileProgress = (written, total) => {
+        progress.written = written;
+        progress.total = total;
+        for (const subscriber of subscribers) subscriber(written, total);
+      };
       const result = (async () => {
         directory.create({ idempotent: true, intermediates: true });
         touch();
@@ -142,6 +173,7 @@ export function createEnvironmentFileCache(
           etag = null;
         }
         let reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
+        const cancelRead = () => void reader?.cancel().catch(() => undefined);
         let finished = false;
         try {
           const response = await request(uri, {
@@ -149,6 +181,8 @@ export function createEnvironmentFileCache(
             ...(etag === null ? {} : { headers: { Range: `bytes=${offset}-`, "If-Range": etag } }),
           });
           reader = response.body?.getReader();
+          signal.addEventListener("abort", cancelRead, { once: true });
+          assertNotAborted(signal);
           const responseEtag = response.headers.get("etag");
           let total: number | undefined;
           if (response.status === 206 && etag !== null && responseEtag === etag) {
@@ -157,7 +191,9 @@ export function createEnvironmentFileCache(
           if (response.status === 206 && total === undefined) {
             remove(partial);
             remove(validator);
-            throw new Error("The encrypted file returned an invalid range.");
+            throw new EnvironmentFileError(
+              "The server returned an invalid download range. Try again.",
+            );
           }
           if (response.status === 200) {
             remove(partial);
@@ -173,11 +209,16 @@ export function createEnvironmentFileCache(
               remove(partial);
               remove(validator);
             }
-            throw new Error(`Encrypted file request failed (${response.status}).`);
+            throw new EnvironmentFileError(
+              `The server refused the download (HTTP ${response.status}). Try opening the file again.`,
+            );
           }
-          if (!reader) throw new Error("The encrypted file response has no readable body.");
-          if (total !== undefined && total > maxBytes)
-            throw new Error("The file is too large for the cache.");
+          if (total !== undefined && total > maxBytes) {
+            remove(validator);
+            throw tooLarge(total, maxBytes, true);
+          }
+          if (!reader) throw new EnvironmentFileError("The server returned no file data.");
+          report(offset, total);
           if (!partial.exists) partial.create();
           const handle = partial.open(FileMode.Append);
           try {
@@ -191,17 +232,20 @@ export function createEnvironmentFileCache(
               offset += chunk.value.byteLength;
               if (offset > (total ?? maxBytes)) {
                 remove(validator);
-                throw new Error("The encrypted file exceeded its expected size.");
+                if (total === undefined) throw tooLarge(offset, maxBytes, false);
+                throw new EnvironmentFileError("The server sent more file data than expected.");
               }
               await handle.writeBytes(chunk.value);
-              if (total && !options.signal?.aborted) options.onProgress?.(offset / total);
+              if (chunk.value.byteLength > 0) report(offset, total);
             }
           } finally {
             await handle.close();
           }
           assertNotAborted(signal);
           if (total !== undefined && offset !== total)
-            throw new Error("The encrypted file ended before its expected size.");
+            throw new EnvironmentFileError(
+              "Connection lost before the download finished. Reconnect and try again.",
+            );
           await partial.move(file);
           remove(validator);
           touch();
@@ -215,21 +259,29 @@ export function createEnvironmentFileCache(
           throw error;
         } finally {
           try {
-            if (!finished) await reader?.cancel().catch(() => undefined);
+            signal.removeEventListener("abort", cancelRead);
+            if (!finished) cancelRead();
           } finally {
             reader?.releaseLock();
             trim();
           }
         }
       })().finally(() => jobs.delete(key));
-      job = { controller, result, subscribers: 0 };
+      job = { controller, result, subscribers, progress };
       jobs.set(key, job);
     }
     const { result: downloaded } = job;
-    job.subscribers++;
     const signal = options.signal;
+    const subscriber: FileProgress = (written, total) => {
+      if (signal?.aborted) return;
+      options.onBytes?.(written, total);
+      if (total && written > 0) options.onProgress?.(written / total);
+    };
+    job.subscribers.add(subscriber);
     let detach = () => {};
     try {
+      const { written, total } = job.progress;
+      if (written || total !== undefined) subscriber(written, total);
       const result =
         signal === undefined
           ? await downloaded
@@ -243,7 +295,8 @@ export function createEnvironmentFileCache(
       return result + url.hash;
     } finally {
       detach();
-      if (--job.subscribers === 0 && jobs.get(key) === job) job.controller.abort();
+      job.subscribers.delete(subscriber);
+      if (job.subscribers.size === 0 && jobs.get(key) === job) job.controller.abort();
     }
   }
   return { load };

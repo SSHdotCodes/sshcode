@@ -425,3 +425,47 @@ it.effect(
       }).pipe(Effect.provide(serviceLayer(() => Effect.succeed({} as never))));
     }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
 );
+
+it.effect("history follows the actual run when a one-shot steers a busy chat", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("busy-chat");
+    const run = {
+      id: RunId.make("already-running"),
+      userMessageId: MessageId.make("original-prompt"),
+      status: "running",
+      completedAt: null as DateTime.Utc | null,
+    };
+    const messages: { id: MessageId; runId: RunId }[] = [];
+    const layer = serviceLayer(() => Effect.die("unexpected launch"), {
+      sendToThread: ({ messageId, mode }) =>
+        Effect.sync(() => {
+          assert.equal(mode, "auto");
+          const message = { id: messageId, runId: run.id };
+          messages.push(message);
+          return {
+            projection: { thread: { id: threadId }, runs: [run], messages },
+            delivery: "steered",
+            message,
+            run,
+          } as never;
+        }),
+      getThreadRecords: () => Effect.succeed({ runs: [run], messages } as never),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* Tasks.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        ...input,
+        threadId,
+        schedule: { type: "once", runAt: "2027-01-15T14:30:00.000Z" },
+      });
+      yield* service.runNow({ id: task.id });
+      assert.lengthOf(messages, 1);
+      run.status = "failed";
+      run.completedAt = yield* DateTime.now;
+      const history = (yield* service.listRuns({ id: task.id })).runs[0]!;
+      assert.equal(history.dispatchStatus, "dispatched");
+      assert.equal(history.runId, run.id);
+      assert.equal(history.runStatus, "failed");
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(Layer.mergeAll(Sqlite.layerMemory, layerFiles))),
+);

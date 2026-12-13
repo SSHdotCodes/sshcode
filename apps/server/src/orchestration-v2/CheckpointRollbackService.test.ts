@@ -564,6 +564,20 @@ it.effect.each([
   { restoreFiles: false, shared: "worktree" },
   { restoreFiles: true, shared: "historical" },
   { restoreFiles: false, shared: "none", targetOrdinal: 1 },
+  {
+    restoreFiles: false,
+    shared: "none",
+    targetOrdinal: 1,
+    interruptedRun: true,
+    capture: "before",
+  },
+  {
+    restoreFiles: false,
+    shared: "none",
+    targetOrdinal: 1,
+    interruptedRun: true,
+    capture: "during",
+  },
   { restoreFiles: false, shared: "none", targetOrdinal: 1, multipleTurns: true },
   // No git repository: every checkpoint is missing, so only the conversation
   // rewinds, even past a stopped run and in a shared folder.
@@ -584,6 +598,7 @@ it.effect.each([
     targetOrdinal = 0,
     multipleTurns = false,
     checkpointStatus = "ready",
+    capture,
     interruptedRun = false,
   }) => {
     const discardedRoots = (targetOrdinal === 0 ? [1, 2] : [2]).map((ordinal) =>
@@ -670,15 +685,27 @@ it.effect.each([
             : ordinal === 2 && interruptedRun
               ? "interrupted"
               : "completed",
+        checkpointId: null,
         rootNodeId: `root-${ordinal}`,
         activeAttemptId: `attempt-${ordinal}`,
       })),
     } as unknown as OrchestrationV2ThreadProjection;
+    const captured = {
+      ...projection.checkpoints[0]!,
+      id: CheckpointId.make("rewind-captured"),
+      appRunOrdinal: 2,
+    };
+    const withCapture = { ...projection, checkpoints: [...projection.checkpoints, captured] };
     const layerTest = layerCheckpointRollbackService.pipe(
       Layer.provide(
         Layer.mergeAll(
           layerThreadCommands,
           Layer.mock(CheckpointService.CheckpointServiceV2)({
+            deleteStaleRefs: ({ checkpoints }) =>
+              Effect.sync(() => {
+                assert.deepEqual(checkpoints, [captured]);
+                calls.push("cleanup");
+              }),
             restore: () =>
               Effect.sync(() => {
                 calls.push("files");
@@ -704,6 +731,16 @@ it.effect.each([
                   ),
                   discardedRoots,
                 );
+                if (capture) {
+                  assert.isTrue(
+                    events.some(
+                      (event) =>
+                        event.type === "checkpoint.captured" &&
+                        event.payload.id === captured.id &&
+                        event.payload.status === "stale",
+                    ),
+                  );
+                }
                 const updated = events.find((event) => event.type === "provider-thread.updated");
                 assert.isNull(updated?.payload.contextUsage);
                 calls.push("projection");
@@ -713,6 +750,9 @@ it.effect.each([
           IdAllocator.layer,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getThreadRecords: (_threadId, fields, filter) => {
+              if (capture === "before" || (capture === "during" && calls.includes("provider"))) {
+                return Effect.succeed(withCapture);
+              }
               if (!fields.some((field) => field === "nodes")) return Effect.succeed(projection);
               // Large threads cannot afford a full history read to rewind a single turn.
               assert.sameMembers([...(filter?.nodeIds ?? [])], discardedRoots);
@@ -775,10 +815,12 @@ it.effect.each([
         return;
       }
       yield* service.execute(request);
-      assert.deepEqual(
-        calls,
-        restoresFiles ? ["provider", "files", "projection"] : ["provider", "projection"],
-      );
+      assert.deepEqual(calls, [
+        "provider",
+        ...(restoresFiles ? ["files"] : []),
+        "projection",
+        ...(capture ? ["cleanup"] : []),
+      ]);
     }).pipe(Effect.provide(layerTest));
   },
 );

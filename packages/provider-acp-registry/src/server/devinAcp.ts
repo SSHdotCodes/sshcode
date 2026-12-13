@@ -1,4 +1,5 @@
 import type { ProviderDriverKind, ServerProviderModel } from "@t3tools/contracts";
+import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import type * as AcpSchema from "effect-acp/compat";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
 import type {
@@ -225,3 +226,17 @@ export const steerDevinTurn = Effect.fn("steerDevinTurn")(function* (input: Devi
   yield* input.runtime.cancel.pipe(Effect.ignore);
   return yield* unsupported;
 });
+
+// Devin's plan exit offers several allow_once options in no promised order; T3 never answers with bypass.
+export function devinAnswerablePermissionOptions(
+  request: AcpSchema.RequestPermissionRequest,
+): ReadonlyArray<AcpSchema.PermissionOption> {
+  return request.options.filter((option) => option.optionId.trim() !== "plan_bypass");
+}
+
+// Devin invokes skills as `/name`; T3 composers insert `$name`.
+export function rewriteDevinSkillMentions(text: string, skillNames: ReadonlySet<string>): string {
+  return text.replace(SKILL_MENTION_PATTERN, (match, prefix: string, name: string) =>
+    skillNames.has(name) ? `${prefix}/${name}` : match,
+  );
+}

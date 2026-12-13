@@ -5,6 +5,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  RunId,
   ThreadId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -112,6 +113,42 @@ const seedProviderThread = Effect.gen(function* () {
   return { eventSink, now, thread, threadUpdate, stored };
 });
 
+it.effect("attributes background tasks to the run that introduced each one", () =>
+  Effect.gen(function* () {
+    const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
+    const first = RunId.make("run:first");
+    const second = RunId.make("run:second");
+    const one = { taskId: "one", kind: "monitor" as const };
+    const two = { taskId: "two", kind: "command" as const };
+    yield* eventSink.write({
+      events: [
+        { ...(yield* threadUpdate({ ...thread, pendingBackgroundTasks: [one] })), runId: first },
+      ],
+    });
+    const both = { ...thread, pendingBackgroundTasks: [one, two] };
+    yield* eventSink.write({ events: [{ ...(yield* threadUpdate(both)), runId: second }] });
+    assert.deepEqual((yield* stored)?.pendingBackgroundTasks, [
+      { ...one, runId: first },
+      { ...two, runId: second },
+    ]);
+    // The session reports the remaining task with no run, then reuses its id in a new session.
+    const remaining = { ...thread, pendingBackgroundTasks: [one] };
+    yield* eventSink.write({ events: [yield* threadUpdate(remaining)] });
+    assert.deepEqual((yield* stored)?.pendingBackgroundTasks, [{ ...one, runId: first }]);
+    const replacement = { ...remaining, providerSessionId: ProviderSessionId.make("session:next") };
+    yield* eventSink.write({ events: [{ ...(yield* threadUpdate(replacement)), runId: second }] });
+    assert.deepEqual((yield* stored)?.pendingBackgroundTasks, [{ ...one, runId: second }]);
+    yield* eventSink.write({
+      events: [
+        yield* threadUpdate({ ...replacement, pendingBackgroundTasks: [] }),
+        { ...(yield* threadUpdate(replacement)), runId: first },
+        yield* threadUpdate(replacement),
+      ],
+    });
+    assert.deepEqual((yield* stored)?.pendingBackgroundTasks, [{ ...one, runId: first }]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a status write keeps the stored native metadata and reading of its native session", () =>
   Effect.gen(function* () {
     const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
@@ -134,6 +171,80 @@ it.effect("a status write keeps the stored native metadata and reading of its na
     assert.strictEqual(afterFinal?.status, "idle");
     assert.deepStrictEqual(afterFinal?.nativeMetadata, compacted.nativeMetadata);
     assert.strictEqual(afterFinal?.contextUsage?.usedTokens, 31_382);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["before", "after"] as const)(
+  "keeps late usage written %s the run's closing snapshots",
+  (order) =>
+    Effect.gen(function* () {
+      const { eventSink, now, thread, threadUpdate, stored } = yield* seedProviderThread;
+      const at = (milliseconds: number) => DateTime.add(now, { milliseconds });
+      const runId = RunId.make("late-usage-run");
+      const report = yield* threadUpdate({
+        ...thread,
+        status: "idle",
+        contextUsage: { usedTokens: 22_521 },
+        updatedAt: at(11),
+      });
+      if (order === "before") yield* eventSink.write({ events: [report] });
+      // Both snapshots were buffered before the session emitted its final usage.
+      for (const tick of [0, 10]) {
+        const snapshot = yield* threadUpdate({
+          ...thread,
+          contextUsage: { usedTokens: 100 },
+          updatedAt: at(tick),
+        });
+        yield* eventSink.write({ events: [{ ...snapshot, runId }] });
+      }
+      const closing = EventSink.providerThreadStatusWrite({
+        ...thread,
+        status: "idle",
+        updatedAt: at(15),
+      });
+      yield* eventSink.writeWithEffects({
+        events: [{ ...(yield* threadUpdate(closing)), runId }],
+        effects: [],
+      });
+      if (order === "after") yield* eventSink.write({ events: [report] });
+      const result = yield* stored;
+      assert.strictEqual(result?.contextUsage?.usedTokens, 22_521);
+      assert.strictEqual(result?.status, "idle");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("an older run from another provider session gets its own context", () =>
+  Effect.gen(function* () {
+    const { eventSink, now, thread, threadUpdate, stored } = yield* seedProviderThread;
+    yield* eventSink.write({
+      events: [
+        yield* threadUpdate({
+          ...thread,
+          updatedAt: DateTime.add(now, { milliseconds: 1 }),
+          contextUsage: { usedTokens: 22_521 },
+        }),
+      ],
+    });
+    const replaced = yield* threadUpdate({
+      ...thread,
+      providerSessionId: ProviderSessionId.make("session:replacement"),
+      contextUsage: { usedTokens: 110 },
+    });
+    yield* eventSink.write({ events: [{ ...replaced, runId: RunId.make("replacement") }] });
+    assert.strictEqual((yield* stored)?.contextUsage?.usedTokens, 110);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a compaction can clear usage in the same clock tick", () =>
+  Effect.gen(function* () {
+    const { eventSink, thread, threadUpdate, stored } = yield* seedProviderThread;
+    const runId = RunId.make("same-tick");
+    yield* eventSink.write({
+      events: [yield* threadUpdate({ ...thread, contextUsage: { usedTokens: 500_000 } })],
+    });
+    const reset = yield* threadUpdate({ ...thread, contextUsage: null });
+    yield* eventSink.write({ events: [{ ...reset, runId }] });
+    assert.isNull((yield* stored)?.contextUsage);
   }).pipe(Effect.provide(layerTest)),
 );
 

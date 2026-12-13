@@ -137,6 +137,15 @@ describe("composer attachment files", () => {
     expect(normalizeComposerImageFileMimeType(png).type).toBe("image/png");
   });
 
+  it("treats untyped JFIF photos as JPEG before compression", () => {
+    const file = new File(["jpeg"], "photo.JFIF", { type: "application/octet-stream" });
+    expect(classifyComposerAttachmentFile(file)).toBe("image");
+    expect(normalizeComposerImageFileMimeType(file).type).toBe("image/jpeg");
+    expect(classifyComposerAttachmentFile({ name: file.name, type: "application/pdf" })).toBe(
+      "file",
+    );
+  });
+
   it("does not infer images for unknown extensions or specific conflicting MIME types", () => {
     const binary = new File(["binary"], "archive.bin", { type: "application/octet-stream" });
     const unknownDocument = new File(["pdf"], "report.pdf", {

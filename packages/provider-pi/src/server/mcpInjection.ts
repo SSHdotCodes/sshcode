@@ -104,7 +104,7 @@ const PI_ARGUMENTS_WITHOUT_VALUES = new Set([
 ]);
 
 export type PiLaunchArgsResolution =
-  | { readonly ok: true; readonly args: ReadonlyArray<string> }
+  | { readonly ok: true; readonly args: ReadonlyArray<string>; readonly sessionDir?: string }
   | { readonly ok: false; readonly message: string };
 
 function reservedPiArgument(arg: string, flavor: PiFlavor): string | undefined {
@@ -142,6 +142,7 @@ export function resolvePiLaunchArgs(
   // matches a built-in option. Split known built-ins while leaving arbitrary
   // extension flags in their native form.
   const args = normalizePiBuiltInEqualsArguments(tokenizeCliArgs(launchArgs));
+  let sessionDir: string | undefined;
   let hasProvider = false;
   let hasModel = false;
   for (let index = 0; index < args.length; index += 1) {
@@ -168,6 +169,7 @@ export function resolvePiLaunchArgs(
       ) {
         return { ok: false, message: `${flavor.label} launch argument '${arg}' requires a value.` };
       }
+      if (arg === "--session-dir") sessionDir = value;
       if (arg === "--provider") hasProvider = true;
       if (arg === "--model") hasModel = true;
       index += 1;
@@ -208,7 +210,7 @@ export function resolvePiLaunchArgs(
       message: `${flavor.label} launch argument '--provider' requires '--model'.`,
     };
   }
-  return { ok: true, args };
+  return { ok: true, args, ...(sessionDir ? { sessionDir } : {}) };
 }
 
 function bearerTokenFromAuthorizationHeader(header: string): string {
@@ -330,6 +332,7 @@ export function buildPiRpcLaunch(input: {
   readonly environment: NodeJS.ProcessEnv;
   readonly mcpSession: McpProviderSessionConfig | undefined;
   readonly extensionPath: string | undefined;
+  readonly sessionPath?: string | undefined;
   readonly ephemeral?: boolean;
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
@@ -361,7 +364,11 @@ export function buildPiRpcLaunch(input: {
     "--mode",
     "rpc",
     ...(stepCode ? ["--no-update-check", "--include-live-events"] : []),
-    ...(input.ephemeral === true ? ["--no-session"] : []),
+    ...(input.ephemeral === true
+      ? ["--no-session"]
+      : input.sessionPath !== undefined
+        ? ["--session", input.sessionPath]
+        : []),
     ...launchArgs,
     ...(stepCode
       ? [

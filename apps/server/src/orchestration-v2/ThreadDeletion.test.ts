@@ -235,6 +235,8 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
       thread: {
         ...base.thread,
         deletedAt: createdAt,
+        worktreePath: null,
+        worktreePending: true,
         appearance: {
           picture: { kind: "image", assetId: "private-picture", mimeType: "image/png" },
         },
@@ -286,6 +288,7 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
     });
     const deleted = plan.events.reduce(applyToProjection, projection);
     assert.deepEqual(deleted.thread.deletedAt, createdAt);
+    assert.isUndefined(deleted.thread.worktreePending);
     assert.deepEqual(
       deleted.providerSessions.map((session) => session.status),
       ["stopped", "error"],

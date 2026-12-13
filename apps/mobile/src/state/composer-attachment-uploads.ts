@@ -20,6 +20,7 @@ import { flattenQueuedThreadMessages, threadOutboxManager } from "./thread-outbo
 import { useThreadOutboxMessages } from "./use-thread-outbox";
 import {
   ComposerDraftPersistenceError,
+  composerAttachmentDraftsAtom,
   composerDraftsAtom,
   ensureComposerDraftsLoaded,
   flushComposerDrafts,
@@ -57,7 +58,7 @@ export function retryComposerAttachmentUpload(environmentId: EnvironmentId, atta
 
 /** Runs outside mounted composers so a transfer can finish after navigation. */
 export function useComposerAttachmentUploadWorker() {
-  const drafts = useAtomValue(composerDraftsAtom);
+  const drafts = useAtomValue(composerAttachmentDraftsAtom);
   const queuedMessages = useThreadOutboxMessages();
   const serverConfigs = useServerConfigs();
   const { connectedEnvironments } = useRemoteConnectionStatus();
@@ -136,8 +137,13 @@ export function useComposerAttachmentUploadWorker() {
     const knownEnvironmentIds = connectedEnvironments.map(
       (environment) => environment.environmentId,
     );
-    const requests = Object.entries(drafts).flatMap(([key, draft]) => {
-      const environmentId = composerDraftEnvironmentId(key, knownEnvironmentIds, queued, draft);
+    const requests = drafts.flatMap((draft) => {
+      const environmentId = composerDraftEnvironmentId(
+        draft.key,
+        knownEnvironmentIds,
+        queued,
+        draft,
+      );
       if (
         environmentId === null ||
         !connected.has(environmentId) ||

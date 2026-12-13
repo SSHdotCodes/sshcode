@@ -6,6 +6,7 @@ import {
   type ThreadId,
   type ThreadToolOverrides,
 } from "@t3tools/contracts";
+import { WrenchIcon } from "lucide-react";
 import { useState } from "react";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -23,13 +24,17 @@ import {
   DialogFooter,
 } from "../ui/dialog";
 import { Select, SelectItem, SelectTrigger, SelectPopup, SelectValue } from "../ui/select";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function ChatTools({
   environmentId,
   threadId,
+  compact = false,
 }: {
   environmentId: EnvironmentId;
   threadId: ThreadId;
+  /** An icon instead of the label, where a split pane needs the room for the title. */
+  compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<ThreadToolOverrides | null>(null);
@@ -44,19 +49,35 @@ export function ChatTools({
     reportFailure: false,
   });
   const choices = draft ?? query.data?.overrides ?? {};
+  const openTools = () => {
+    setDraft(null);
+    setError("");
+    setOpen(true);
+  };
   return (
     <>
-      <Button
-        size="sm"
-        variant="ghost"
-        onClick={() => {
-          setDraft(null);
-          setError("");
-          setOpen(true);
-        }}
-      >
-        Chat tools
-      </Button>
+      {compact ? (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Chat tools"
+                className="shrink-0"
+                onClick={openTools}
+              />
+            }
+          >
+            <WrenchIcon />
+          </TooltipTrigger>
+          <TooltipPopup side="bottom">Chat tools</TooltipPopup>
+        </Tooltip>
+      ) : (
+        <Button size="sm" variant="ghost" onClick={openTools}>
+          Chat tools
+        </Button>
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogPopup>
           <DialogHeader>

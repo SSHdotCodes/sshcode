@@ -81,10 +81,23 @@ function mergeLiveThinkingConfig(
     : next;
 }
 
-function sessionModelSlug(setup: SessionSetupResult): string | undefined {
-  const config = setup.configOptions?.find(
-    (option) => option.id === "model" || option.category === "model",
+function sessionModelConfig(configOptions: SessionSetupResult["configOptions"]) {
+  return configOptions?.find((option) => option.id === "model" || option.category === "model");
+}
+
+function hasSessionModels(setup: SessionSetupResult) {
+  const config = sessionModelConfig(setup.configOptions);
+  if (!config) return setup.models?.availableModels.some((model) => model.modelId.trim()) ?? false;
+  return (
+    config.type === "select" &&
+    config.options.some((entry) =>
+      "value" in entry ? entry.value.trim() : entry.options.some((choice) => choice.value.trim()),
+    )
   );
+}
+
+function sessionModelSlug(setup: SessionSetupResult): string | undefined {
+  const config = sessionModelConfig(setup.configOptions);
   return config?.type === "select" ? config.currentValue : setup.models?.currentModelId;
 }
 
@@ -96,9 +109,7 @@ export function buildAntigravityModelsFromSession(
     readonly authoritative?: boolean;
   },
 ): ReadonlyArray<ServerProviderModel> {
-  const config = setup.configOptions?.find(
-    (option) => option.id === "model" || option.category === "model",
-  );
+  const config = sessionModelConfig(setup.configOptions);
   const currentValue =
     config?.type === "select" ? config.currentValue : setup.models?.currentModelId;
   const entries =
@@ -201,6 +212,7 @@ interface AntigravityProviderOptions {
   readonly onUncheckedGoogleSignIn?: Effect.Effect<void>;
   /** Reads Google subscription limits; without it a Google sign-in shows they are not shared. */
   readonly usageLimits?: {
+    readonly fresh?: Effect.Effect<{ readonly read: AgyUsageRead; readonly checkedAt: string }>;
     readonly probe: Effect.Effect<{ readonly read: AgyUsageRead; readonly checkedAt: string }>;
     readonly clear: Effect.Effect<void>;
   };
@@ -272,9 +284,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined,
     authoritative: boolean,
   ) => {
-    const model = configOptions?.find(
-      (option) => option.id === "model" || option.category === "model",
-    );
+    const model = sessionModelConfig(configOptions);
     if (model?.type !== "select" || !model.currentValue) return;
     const next = antigravityThinkingConfig(configOptions) ?? null;
     if (authoritative) {
@@ -352,6 +362,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           ...(missingInstallation
             ? {
                 models: [],
+                modelsIncomplete: undefined,
                 slashCommands: [],
                 skills: [],
                 workspaceSnapshots: [],
@@ -380,6 +391,36 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       provider: ProviderDriverKind.make("antigravity"),
       packageName: null,
     });
+  const readUsageLimits = (readProbe: NonNullable<typeof usageProbe>["probe"]) =>
+    Effect.gen(function* () {
+      const { draft } = yield* SubscriptionRef.get(metadata);
+      const read =
+        draft.auth.status === "unauthenticated"
+          ? undefined
+          : yield* readProbe.pipe(
+              Effect.map(({ read, checkedAt }) =>
+                agyUsageToLimits(
+                  read,
+                  checkedAt,
+                  draft.models.map((model) => model.slug),
+                ),
+              ),
+            );
+      const signedOut = signedOutLimits(DateTime.formatIso(yield* DateTime.now));
+      // Snapshots come from the draft, so the reading lives there too. A sign-out
+      // during the read wins over it.
+      const state = yield* SubscriptionRef.updateAndGet(metadata, (current) => ({
+        ...current,
+        draft: {
+          ...current.draft,
+          usageLimits:
+            read === undefined || current.draft.auth.status === "unauthenticated"
+              ? (current.draft.usageLimits ?? signedOut)
+              : read,
+        },
+      }));
+      return state.draft.usageLimits ?? signedOut;
+    });
   const managed = yield* makeManagedServerProvider({
     resolveMaintenance:
       options.resolveMaintenance ?? (() => Effect.succeed(maintenanceCapabilities)),
@@ -388,39 +429,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     haveSettingsChanged: () => false,
     initialSnapshot: () => getSnapshot,
     checkProvider: checkProvider(),
-    ...(usageProbe === undefined
-      ? {}
-      : {
-          checkUsageLimits: Effect.gen(function* () {
-            const { draft } = yield* SubscriptionRef.get(metadata);
-            const read =
-              draft.auth.status === "unauthenticated"
-                ? undefined
-                : yield* usageProbe.probe.pipe(
-                    Effect.map(({ read, checkedAt }) =>
-                      agyUsageToLimits(
-                        read,
-                        checkedAt,
-                        draft.models.map((model) => model.slug),
-                      ),
-                    ),
-                  );
-            const signedOut = signedOutLimits(DateTime.formatIso(yield* DateTime.now));
-            // Snapshots come from the draft, so the reading lives there too. A sign-out
-            // during the read wins over it.
-            const state = yield* SubscriptionRef.updateAndGet(metadata, (current) => ({
-              ...current,
-              draft: {
-                ...current.draft,
-                usageLimits:
-                  read === undefined || current.draft.auth.status === "unauthenticated"
-                    ? (current.draft.usageLimits ?? signedOut)
-                    : read,
-              },
-            }));
-            return state.draft.usageLimits ?? signedOut;
-          }),
-        }),
+    ...(usageProbe === undefined ? {} : { checkUsageLimits: readUsageLimits(usageProbe.probe) }),
     enrichSnapshot: ({ publishSnapshot }) =>
       SubscriptionRef.changes(metadata).pipe(
         Stream.runForEach((state) =>
@@ -436,11 +445,9 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   ) {
     if (!settings.enabled) return;
     const authoritative = session?.resumed !== true;
-    if (authoritative) {
-      const modelSlug = sessionModelSlug(started.sessionSetupResult);
-      if (modelSlug) defaultModelSlug = modelSlug;
-    }
-    observeThinkingLevels(started.sessionSetupResult.configOptions, authoritative);
+    const setup = started.sessionSetupResult;
+    // A real session may resume offline. A catalog probe can authoritatively report no models.
+    const incomplete = session !== undefined && !hasSessionModels(setup);
     const before = yield* SubscriptionRef.get(metadata);
     const supportsTextGeneration = yield* options.supportsTextGeneration;
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
@@ -452,6 +459,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         return state;
       }
       const { message: _previousMessage, refreshing: _refreshing, ...draft } = state.draft;
+      if (!incomplete) {
+        if (authoritative) defaultModelSlug = sessionModelSlug(setup) || defaultModelSlug;
+        observeThinkingLevels(setup.configOptions, authoritative);
+      }
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
       const skills = cwd ? discoveredSkills.get(cwd) : undefined;
@@ -468,10 +479,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             label: options.auth?.label ?? "Google account",
           },
           checkedAt: updatedAt,
-          models: buildAntigravityModelsFromSession(started.sessionSetupResult, thinkingLevels, {
-            defaultModel: defaultModelSlug,
-            authoritative,
-          }),
+          models: incomplete
+            ? draft.models
+            : buildAntigravityModelsFromSession(setup, thinkingLevels, {
+                defaultModel: defaultModelSlug,
+                authoritative,
+              }),
+          modelsIncomplete: incomplete && draft.models.length === 0 ? true : undefined,
           supportsTextGeneration,
           ...(cwd
             ? {
@@ -499,16 +513,23 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   ) {
     // Only catalog probes report a model's default level; live sessions carry per-thread overrides.
     const authoritative = update?.fromCatalogProbe === true;
+    if (!authoritative && !hasSessionModels({ configOptions })) return;
     observeThinkingLevels(configOptions, authoritative);
     const models = buildAntigravityModelsFromSession({ configOptions }, thinkingLevels, {
       defaultModel: defaultModelSlug,
       authoritative,
     });
     yield* SubscriptionRef.updateSome(metadata, (state) => {
-      if (state.draft.auth.status !== "authenticated" || Equal.equals(state.draft.models, models)) {
+      if (
+        state.draft.auth.status !== "authenticated" ||
+        (!state.draft.modelsIncomplete && Equal.equals(state.draft.models, models))
+      ) {
         return Option.none();
       }
-      return Option.some({ ...state, draft: { ...state.draft, models } });
+      return Option.some({
+        ...state,
+        draft: { ...state.draft, models, modelsIncomplete: undefined },
+      });
     });
   });
 
@@ -567,6 +588,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
             message: signInMessage,
             checkedAt: updatedAt,
             models: [],
+            modelsIncomplete: undefined,
             slashCommands: [],
             skills: [],
             workspaceSnapshots: [],
@@ -615,7 +637,13 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   return {
-    snapshot: { ...managed, getSnapshot },
+    snapshot: {
+      ...managed,
+      getSnapshot,
+      ...(usageProbe?.fresh === undefined
+        ? {}
+        : { refreshUsage: readUsageLimits(usageProbe.fresh).pipe(Effect.asVoid) }),
+    },
     checkAvailability: checkProvider(),
     hasUncheckedGoogleSignIn,
     onSessionStarted,

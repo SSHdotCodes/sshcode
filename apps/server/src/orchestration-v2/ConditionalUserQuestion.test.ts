@@ -208,7 +208,9 @@ describe("server-stepped conditional ask_user", () => {
         { question: "Notes?" },
       ]);
       assert.equal(asked.status, "asked");
-      assert.include(asked.note, "The user sees the question now.");
+      assert.include(asked.note, "Card sent.");
+      assert.include(asked.note, "unless any question is important");
+      assert.include(asked.note, "over 70 min old at restart");
 
       yield* orchestrator.dispatch({
         type: "runtime-request.respond",

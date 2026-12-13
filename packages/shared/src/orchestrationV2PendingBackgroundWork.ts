@@ -8,7 +8,7 @@ import type {
   ThreadId,
   ThreadPullRequestLink,
 } from "@t3tools/contracts";
-import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import { isOrchestrationV2WorkActive, isProviderNativeSubagentThread } from "@t3tools/contracts";
 
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
@@ -17,6 +17,25 @@ import { latestExecutedRun } from "./orchestrationV2ThreadError.ts";
 import { truncate } from "./String.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 import { threadPullRequestKeyOf } from "./threadPullRequests.ts";
+
+/** Native children work without a run. Their root node drives activity but grants no run controls. */
+export function nativeSubagentActivity(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "nodes">,
+) {
+  if (!isProviderNativeSubagentThread(projection.thread)) return null;
+  const root = projection.nodes.findLast(
+    (node) => node.kind === "root_turn" && node.runId === null,
+  );
+  if (
+    !root ||
+    (root.status !== "running" && root.status !== "pending" && root.status !== "waiting")
+  )
+    return null;
+  return {
+    activityRunStatus: root.status === "pending" ? "starting" : root.status,
+    activityRunStartedAt: root.startedAt,
+  } as const;
+}
 
 const BACKGROUND_TURN_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>([
   "command_execution",

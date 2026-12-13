@@ -473,6 +473,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  /** An isolated launch has no checkout yet. A missing path must not fall back to the project. */
+  worktreePending: Schema.optional(Schema.Literal(true)),
   /** Pull request the user linked to this thread (#8160); optional so
       pre-linking servers still decode. */
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -624,6 +626,8 @@ export type OrchestrationV2DelegatedCompletionCohort =
 export const OrchestrationV2RestartCancelledBackgroundWork = Schema.Struct({
   kind: Schema.Literals(["subagent", "shell", "monitor", "task"]),
   label: TrimmedNonEmptyString,
+  /** Preserve the reason if the work is reported on a later user turn. */
+  providerExited: Schema.optional(Schema.Literal(true)),
   /** Stable identity (turn item or provider task id) so same-named work is not merged. */
   id: Schema.optional(TrimmedNonEmptyString),
   /**
@@ -707,8 +711,29 @@ export const OrchestrationV2Run = Schema.Struct({
   activeAttemptId: Schema.NullOr(RunAttemptId),
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
-  /** The queue is paused until the user explicitly resumes it or sends a new message. */
   queueHeld: Schema.optional(Schema.Boolean),
+  /** Older held rows have no reason. Only explicit resume and the legacy retry path release those. */
+  queueHoldReason: Schema.optional(
+    Schema.Union([
+      // A client from before automatic release sees a safe manual hold.
+      Schema.Struct({
+        // EventStore validates both the encoded row and its decoded event.
+        kind: Schema.Union([
+          Schema.Literal("manual").transform("background_work"),
+          Schema.Literal("background_work"),
+        ]),
+        providerSessionId: ProviderSessionId,
+      }),
+      Schema.Struct({ kind: Schema.Literal("manual") }),
+      Schema.Struct({ kind: Schema.Literal("failure"), sourceRunId: RunId }),
+      Schema.Struct({
+        kind: Schema.Literal("restart"),
+        sourceRunId: RunId,
+        worktreePath: Schema.NullOr(Schema.String),
+        requiresWorktree: Schema.Boolean,
+      }),
+    ]),
+  ),
   /** The sender asked for a separate turn that later auto sends can steer past. */
   explicitQueue: Schema.optionalKey(Schema.Literal(true)),
   /** The user asked to interrupt the active turn and deliver this queued run first. */
@@ -733,9 +758,8 @@ export const OrchestrationV2Run = Schema.Struct({
   /** Outstanding child results included in this run's provider input. */
   carriedTaskIds: Schema.optional(Schema.Array(NodeId)),
   /**
-   * Set on wake runs (background notifications, delegated task results,
-   * restart continuations): when the work they continue started. Read it
-   * through orchestrationV2RunWorkStartedAt.
+   * Wakes and continuations keep the start of the work they carry on.
+   * Read it through orchestrationV2RunWorkStartedAt.
    */
   workStartedAt: Schema.optional(Schema.DateTimeUtc),
   /**
@@ -1120,6 +1144,10 @@ function kindUnionWithFallback<
 
 const PendingBackgroundTaskFields = {
   taskId: TrimmedNonEmptyString,
+  /** Native subagent waiting for this task. */
+  parentTaskId: Schema.optional(TrimmedNonEmptyString),
+  /** The run that introduced this task, when reported during a turn. */
+  runId: Schema.optional(RunId),
   /** The work's name: a subagent's title, a command's description, a monitor's. */
   description: Schema.optional(TrimmedNonEmptyString),
 };
@@ -1164,8 +1192,10 @@ export const OrchestrationV2PendingBackgroundTask = kindUnionWithFallback(
     }),
   ],
   (kind) => Schema.Struct({ ...PendingBackgroundTaskFields, kind }),
-  ({ taskId, description }) => ({
+  ({ taskId, runId, parentTaskId, description }) => ({
     taskId,
+    ...(parentTaskId === undefined ? {} : { parentTaskId }),
+    ...(runId === undefined ? {} : { runId }),
     ...(description === undefined ? {} : { description }),
     kind: "background_task",
   }),
@@ -1185,6 +1215,8 @@ export const OrchestrationV2ProviderThreadNativeMetadata = Schema.Struct({
   itemIdentityVersion: Schema.optional(Schema.Literal(2)),
   /** Codex deduplicates additional context in memory; this survives its restart. */
   codexAdditionalContextDigest: Schema.optional(TrimmedNonEmptyString),
+  /** ACP rejected this specific conversation's history. A broken transport alone is resumable. */
+  invalidatedAcpSessionId: Schema.optional(TrimmedNonEmptyString),
   /** ACP instruction blocks the native session already holds; survives runtime restarts. */
   acpInstructions: Schema.optional(
     Schema.Struct({
@@ -1507,6 +1539,18 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   answers: Schema.optional(ProviderUserInputAnswers),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
+
+/** A question that suspends a particular native turn until its response arrives. */
+export function isLiveTurnQuestion(
+  request: OrchestrationV2RuntimeRequest,
+): request is OrchestrationV2RuntimeRequest & { readonly providerTurnId: ProviderTurnId } {
+  return (
+    request.kind === "user_input" &&
+    request.status === "pending" &&
+    request.responseCapability.type === "live" &&
+    request.providerTurnId != null
+  );
+}
 
 const SubagentNotificationSource = Schema.Struct({
   kind: Schema.Literal("subagent"),
@@ -2002,6 +2046,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     ...threadSendFields,
     inputIntent: OrchestrationV2UserMessageInputIntent,
+    /** This run read the steer natively, or carried it inside its continuation prompt. */
+    steerDeliveryRunId: Schema.optional(RunId),
     /**
      * A steer that reached an agent whose reply had ended and that was only waiting on background
      * work. Clients show it as a new message, not a steer.
@@ -2298,6 +2344,8 @@ const OrchestrationV2EventBase = Schema.Struct({
   nodeId: Schema.optional(NodeId),
   driver: Schema.optional(ProviderDriverKind),
   providerInstanceId: Schema.optional(ProviderInstanceId),
+  /** Closes leftover state without recording new activity in the thread. */
+  cleanup: Schema.optional(Schema.Literal(true)),
   rawEventId: Schema.optional(RawEventId),
   occurredAt: Schema.DateTimeUtc,
 });
@@ -2449,6 +2497,16 @@ export const OrchestrationV2DomainEvent = Schema.Union([
   }),
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
+
+/** A process can attach or stop long after the thread did any work. */
+export function preservesThreadActivityTime(event: OrchestrationV2DomainEvent): boolean {
+  return (
+    event.cleanup === true ||
+    event.type === "provider-session.attached" ||
+    event.type === "provider-session.updated" ||
+    event.type === "provider-session.detached"
+  );
+}
 
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
@@ -3001,6 +3059,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     ...threadSendFields,
     inputIntent: OrchestrationV2UserMessageInputIntent,
+    /** This run read the steer natively, or carried it inside its continuation prompt. */
+    steerDeliveryRunId: Schema.optional(RunId),
     agentWasWaiting: Schema.optional(Schema.Literal(true)),
     text: Schema.String,
     context: Schema.optional(OrchestrationMessageContext),
@@ -3502,6 +3562,8 @@ export const OrchestrationV2MessageDispatchCommand = Schema.Struct({
   usageLimitContinuationOfRunId: Schema.optional(RunId),
   providerRetryContinuationOfRunId: Schema.optional(RunId),
   manualContinuationOfRunId: Schema.optional(RunId),
+  /** Keep the clock on a Continue message that has no provider resume or prompt recovery. */
+  continueWorkOfRunId: Schema.optional(RunId),
   usageLimitRecoveryRequestId: Schema.optional(CommandId),
   /** Resolve untargeted delivery against the server's serialized thread state. */
   deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
@@ -4140,10 +4202,15 @@ export type OrchestrationV2ServerCommand =
           | "delegated_task.request"
           | "message.dispatch"
           | "runtime-request.respond"
+          | "thread.create"
           | "thread.metadata.update";
       }
     >
+  | (Extract<OrchestrationV2Command, { readonly type: "thread.create" }> & {
+      readonly worktreePending?: true;
+    })
   | (Extract<OrchestrationV2Command, { readonly type: "thread.metadata.update" }> & {
+      readonly worktreePending?: boolean;
       /** Prepared by owner picture intake. Public metadata commands cannot supply asset references. */
       readonly appearancePatch?: {
         readonly picture?: ThreadPicture | null;
@@ -4157,6 +4224,18 @@ export type OrchestrationV2ServerCommand =
       readonly selectedOptionLabelsByQuestionId?: Readonly<Record<string, ReadonlyArray<string>>>;
     })
   | (typeof OrchestrationV2MessageDispatchCommand.Type & {
+      /** Recheck read receipts under the thread lock before committing a continuation. */
+      readonly midTurnReplay?: {
+        readonly prompt: string;
+        readonly messages: ReadonlyArray<OrchestrationV2ConversationMessage>;
+      };
+      /** The provider queued but never read this steer. Restore its position on the server. */
+      readonly unreadSteer?: {
+        readonly runId: RunId;
+        readonly afterRunOrdinal: number;
+        readonly earlierMessages: ReadonlyArray<MessageId>;
+        readonly requestedAt: OrchestrationV2Run["requestedAt"];
+      };
       /** Server-owned redelivery after the adapter returned an unsupported steer. */
       readonly declinedSteerTurnId?: ProviderTurnId;
       /** Server-owned redelivery of a steer the turn refused; the turn stays steerable. */

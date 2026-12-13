@@ -244,3 +244,40 @@ describe("workflow delegation policy", () => {
     ).toMatchObject({ error: expect.stringContaining("started successor") });
   });
 });
+
+it("each same-model sibling can be selected by its displayed workflow label", () => {
+  const run = runFixture();
+  const legacy = {
+    ...run.snapshot,
+    nodes: run.snapshot.nodes.map((node) =>
+      node.kind === "agent" && node.id !== "lead"
+        ? { ...node, label: node.id === "worker" ? "Review" : "review" }
+        : node,
+    ),
+    edges: run.snapshot.edges.map((edge) => ({ ...edge, from: WorkflowNodeId.make("lead") })),
+  };
+  const snapshot = withRunLabels(legacy);
+  const plan = (title: string) =>
+    planWorkflowDelegation(
+      { ...run, snapshot: legacy },
+      run.leadThreadId,
+      { task: "Check", target: { model: selection.model }, title },
+      selection,
+    );
+  expect(plan("REVIEW: Check")).toHaveProperty("error");
+  expect(plan("review: Check")).toMatchObject({ node: { id: "helper" } });
+  for (const node of snapshot.nodes) {
+    if (node.kind !== "agent" || node.id === "lead") continue;
+    const planned = planWorkflowDelegation(
+      { ...run, snapshot },
+      run.leadThreadId,
+      {
+        task: "Check",
+        target: { model: selection.model },
+        title: node.label.toUpperCase() + ": Check",
+      },
+      selection,
+    );
+    expect(planned).toMatchObject({ node: { id: node.id } });
+  }
+});

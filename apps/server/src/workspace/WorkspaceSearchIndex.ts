@@ -233,6 +233,36 @@ function codePointBefore(line: string, index: number): string | undefined {
   return codePointAt(line, previousIndex);
 }
 
+// fff reads leading folder, type and glob filters before the pattern.
+// A slash alone is text, but the '?' in an inline regex flag can turn it into a glob.
+function isGrepFilterWord(token: string): boolean {
+  const word = token.replace(/^!+/, "");
+  if (word !== token && Buffer.byteLength(token.slice(1)) >= 3 && /[\p{L}\p{N}]/u.test(word))
+    return true;
+  if (word.startsWith("\\")) return false;
+  if (word.startsWith("/")) return /[^/]/.test(word);
+  if (!word.startsWith("*") && (word.endsWith("/") || word.startsWith("type:"))) return true;
+  if (/^\*\.[^*?[{]+$/.test(word)) return true;
+  if (!/[*?[{]/.test(word)) return false;
+  if (word.includes("/")) return true;
+  const open = word.indexOf("{");
+  const close = word.lastIndexOf("}");
+  const braces = open >= 0 && close > open ? word.slice(open + 1, close) : "";
+  return braces.includes(",") && /[A-Za-z]/.test(braces);
+}
+
+function caseInsensitiveRegexQuery(query: string): string {
+  const words = [...query.matchAll(/\S+/g)];
+  // A single folder name is a search for that literal path.
+  const first = words[0];
+  const lonePath = words.length === 1 && first && /^\/.*[^/]|^[^*!].*\/$/s.test(first[0]);
+  const pattern = lonePath ? first : words.find(([word]) => !isGrepFilterWord(word));
+  if (!pattern) return query;
+  // An escaped first character forces text in fff. Match zero of them.
+  const flag = isGrepFilterWord(`(?i)${pattern[0]}`) ? String.raw`\x00{0}(?i)` : "(?i)";
+  return `${query.slice(0, pattern.index)}${flag}${query.slice(pattern.index)}`;
+}
+
 function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">): {
   readonly searchQuery: string;
   readonly regexMode: boolean;
@@ -243,7 +273,7 @@ function buildContentSearchQuery(input: Omit<ProjectSearchContentsInput, "cwd">)
   // Plain mode relies on smart case: an all-lowercase needle matches
   // case-insensitively. Regex mode needs an explicit inline flag instead.
   return input.useRegex
-    ? { searchQuery: `(?i)${input.query}`, regexMode: true }
+    ? { searchQuery: caseInsensitiveRegexQuery(input.query), regexMode: true }
     : { searchQuery: input.query.toLowerCase(), regexMode: false };
 }
 

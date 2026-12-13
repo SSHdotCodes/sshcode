@@ -53,9 +53,30 @@ export function getProviderSkillsForSlashMenu(
 export function getProviderSlashCommandsForSlashMenu(
   slashCommands: ReadonlyArray<ServerProviderSlashCommand>,
   visibleSkills: ReadonlyArray<ServerProviderSkill>,
-): ServerProviderSlashCommand[] {
+  driver: ServerProvider["driver"],
+): ReadonlyArray<ServerProviderSlashCommand> {
+  // Antigravity runs its advertised commands natively. Filter the matching skill only
+  // when the command survives the composer's position and search checks.
+  if (driver === "antigravity") return slashCommands;
   const skillNames = new Set(visibleSkills.map((skill) => skill.name.trim().toLowerCase()));
   return slashCommands.filter((command) => !skillNames.has(command.name.trim().toLowerCase()));
+}
+
+export function dedupeSlashMenuItems<
+  T extends {
+    readonly type: string;
+    readonly command?: string | ServerProviderSlashCommand;
+    readonly skill?: ServerProviderSkill;
+  },
+>(items: T[], driver: ServerProvider["driver"] | undefined): T[] {
+  if (driver !== "antigravity") return items;
+  const commands = new Set<string>();
+  for (const item of items) {
+    if (item.type === "provider-slash-command" && typeof item.command === "object") {
+      commands.add(item.command.name.trim().toLowerCase());
+    }
+  }
+  return items.filter((item) => !item.skill || !commands.has(item.skill.name.trim().toLowerCase()));
 }
 
 export function resolveProviderSkillSourceKind(

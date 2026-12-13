@@ -27,6 +27,7 @@ import {
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import * as Record from "effect/Record";
 
 import { threadEnvironment } from "../state/threads";
 import { scopedThreadKey, scopedRequestKey } from "../lib/scopedEntities";
@@ -54,6 +55,14 @@ const userInputDraftsByRequestKeyAtom = Atom.make<
 
 // The last edited question owns the existing composer on multi-question cards.
 const composerQuestionIdsAtom = Atom.make<Record<string, string>>({}).pipe(Atom.keepAlive);
+
+// Include closed questions so a late attachment can still be cleaned up.
+// Ordinary edits in the composer must not re-render the entire thread route.
+const questionDraftsAtom = Atom.family((prefix: string | null) =>
+  Atom.map(composerDraftsAtom, (drafts) =>
+    Record.filter(drafts, (_, key) => prefix !== null && key.startsWith(prefix)),
+  ).pipe(Atom.withEquality(Record.makeEquivalence(Object.is))),
+);
 
 function setUserInputDraftOption(
   requestKey: string,
@@ -236,15 +245,14 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     composerDraftKey,
   ]);
   const questionServerConfigs = useServerConfigs();
-  const attachmentDrafts = useAtomValue(composerDraftsAtom);
+  const questionPrefix = selectedThreadShell
+    ? questionAttachmentDraftPrefix(selectedThreadShell.environmentId, selectedThreadShell.id)
+    : null;
+  const attachmentDrafts = useAtomValue(questionDraftsAtom(questionPrefix));
   const preparationCounts = useAtomValue(questionAttachmentPreparationAtom);
   const uploadStates = useAtomValue(composerAttachmentUploadsAtom);
   useEffect(() => {
-    if (!selectedThreadShell || !pendingRequests) return;
-    const prefix = questionAttachmentDraftPrefix(
-      selectedThreadShell.environmentId,
-      selectedThreadShell.id,
-    );
+    if (!selectedThreadShell || !pendingRequests || questionPrefix === null) return;
     const retained = new Set(
       activePendingUserInputs.flatMap((request) =>
         request.questions.map((question) =>
@@ -260,7 +268,7 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
     const counts = { ...appAtomRegistry.get(questionAttachmentPreparationAtom) };
     let changed = false;
     for (const key of new Set([...Object.keys(attachmentDrafts), ...Object.keys(counts)])) {
-      if (!key.startsWith(prefix) || retained.has(key)) continue;
+      if (!key.startsWith(questionPrefix) || retained.has(key)) continue;
       if (attachmentDrafts[key]) clearComposerDraft(key);
       if (key in counts) {
         delete counts[key];
@@ -268,7 +276,13 @@ export function useSelectedThreadRequests(composerDraftKey?: string | null) {
       }
     }
     if (changed) appAtomRegistry.set(questionAttachmentPreparationAtom, counts);
-  }, [activePendingUserInputs, attachmentDrafts, pendingRequests, selectedThreadShell]);
+  }, [
+    activePendingUserInputs,
+    attachmentDrafts,
+    pendingRequests,
+    questionPrefix,
+    selectedThreadShell,
+  ]);
   const activePendingUserInputDrafts =
     activePendingUserInput && selectedThreadShell
       ? Object.fromEntries(

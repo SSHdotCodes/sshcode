@@ -193,6 +193,7 @@ interface StartThreadBootstrap {
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
   readonly manualContinuationOfRunId?: RunId;
+  readonly continueWorkOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
     readonly role: "user";
@@ -779,6 +780,10 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
   }
 
   const requestedMode = input.dispatchMode ?? "auto";
+  const continuedWork =
+    input.continueWorkOfRunId === undefined
+      ? {}
+      : { continueWorkOfRunId: input.continueWorkOfRunId };
   if (requestedMode === "start") {
     return {
       type: "message.dispatch",
@@ -787,6 +792,7 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
       messageId: input.message.messageId,
+      ...continuedWork,
       ...(input.manualContinuationOfRunId === undefined
         ? {}
         : { manualContinuationOfRunId: input.manualContinuationOfRunId }),
@@ -846,6 +852,7 @@ export const prepareThreadTurn = Effect.fn("EnvironmentCommands.prepareThreadTur
     creationSource: input.creationSource ?? "web",
     threadId: input.threadId,
     messageId: input.message.messageId,
+    ...continuedWork,
     text,
     ...(context ? { context } : {}),
     attachments,

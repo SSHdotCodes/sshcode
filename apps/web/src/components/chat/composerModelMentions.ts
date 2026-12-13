@@ -1,11 +1,11 @@
-import {
-  createModelPickerCatalog,
-  type ModelPickerCatalogInput,
-} from "@t3tools/client-runtime/model-picker-catalog";
 import { modelFamilySupersessions, modelRankingSelectionKey } from "@t3tools/shared/modelRankings";
-import { rankComposerModelMentions } from "@t3tools/client-runtime/composerModelMentions";
+import {
+  rankComposerModelRoutes,
+  type ComposerModelCatalogInput,
+} from "@t3tools/client-runtime/composerModelMentions";
 import type { ServerSettings, ProviderInstanceId } from "@t3tools/contracts";
 
+import { readModelRouteMemory } from "../../modelRouteMemory";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { getDisplayModelName, type ModelEsque } from "./providerIconUtils";
@@ -30,10 +30,11 @@ export function matchComposerModelItems(input: {
   readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   readonly query: string;
   readonly modelPreferences?: ServerSettings["providerModelPreferences"];
-  readonly catalogInput?: Omit<ModelPickerCatalogInput, "providers" | "selected" | "search">;
+  readonly catalogInput?: ComposerModelCatalogInput;
 }): ComposerModelItem[] {
   if (!input.query.trim()) return [];
-  const superseded = modelFamilySupersessions(input.instanceEntries.map((entry) => entry.snapshot));
+  const providers = input.instanceEntries.map((entry) => entry.snapshot);
+  const superseded = modelFamilySupersessions(providers);
   const candidates: Array<{ entry: ComposerModelMentionProvider; option: ModelEsque }> = [];
   for (const entry of input.instanceEntries) {
     if (!isProviderInstancePickerReady(entry)) continue;
@@ -54,39 +55,24 @@ export function matchComposerModelItems(input: {
     }
   }
 
-  const catalog = createModelPickerCatalog(
+  return rankComposerModelRoutes(
     candidates.map(({ entry, option }) => ({
       instanceId: entry.instanceId,
       driver: entry.driverKind,
       instanceName: entry.displayName,
       slug: option.slug,
       name: option.name,
+      shortName: option.shortName,
       subProvider: option.subProvider,
       family: entry.snapshot.models.find((model) => model.slug === option.slug)?.family,
       isLegacy: option.isLegacy,
       entry,
       option,
     })),
-    { ...input.catalogInput, providers: input.instanceEntries.map((entry) => entry.snapshot) },
-  );
-  const favorites = new Map(
-    (input.catalogInput?.favorites ?? []).map((ref, index) => {
-      const resolved = catalog.resolveFavorite(ref) ?? ref;
-      return [JSON.stringify([resolved.instanceId, resolved.slug]), index];
-    }),
-  );
-  const ordered = [...catalog.sources].sort(
-    (a, b) =>
-      (favorites.get(JSON.stringify([a.instanceId, a.slug])) ?? Infinity) -
-      (favorites.get(JSON.stringify([b.instanceId, b.slug])) ?? Infinity),
-  );
-  return rankComposerModelMentions(ordered, input.query, ({ entry, option }) => ({
-    name: option.name,
-    ...(option.shortName ? { shortName: option.shortName } : {}),
-    ...(option.subProvider ? { subProvider: option.subProvider } : {}),
-    driverKind: entry.driverKind,
-    providerDisplayName: entry.displayName,
-  })).map(({ entry, option }) => ({
+    input.query,
+    { ...input.catalogInput, providers, now: Date.now() },
+    readModelRouteMemory,
+  ).map(({ source: { entry, option }, description }) => ({
     id: `model:${entry.instanceId}:${option.slug}`,
     type: "model",
     instanceId: entry.instanceId,
@@ -96,6 +82,6 @@ export function matchComposerModelItems(input: {
     acpRegistryAgentId: entry.acpRegistryAgentId,
     acpRegistryIconUrl: entry.acpRegistryIconUrl,
     label: getDisplayModelName(option),
-    description: entry.displayName,
+    description,
   }));
 }

@@ -164,14 +164,16 @@ it("offers the route's choices when no ranked effort is selected", () => {
   try {
     show("high");
     expect(host.querySelector("[role=slider]")?.getAttribute("aria-valuetext")).toBe("High");
+    act(() => host.querySelector<HTMLButtonElement>("[role=radio]:last-of-type")!.click());
+    expect(onPick).toHaveBeenLastCalledWith("");
     for (const value of ["none", undefined]) {
       show(value);
       expect(host.querySelector("[role=slider]")).toBeNull();
       expect(host.querySelector("[role=radio][aria-checked=true]")?.textContent).toBe(
-        value === "none" ? "None" : undefined,
+        value === "none" ? "None" : "Default",
       );
       const rows = [...host.querySelectorAll("button")];
-      expect(rows.map((row) => row.textContent)).toEqual(["Low", "High", "None"]);
+      expect(rows.map((row) => row.textContent)).toEqual(["Low", "High", "None", "Default"]);
       act(() => rows[0]!.click());
       expect(onPick).toHaveBeenLastCalledWith("low");
     }

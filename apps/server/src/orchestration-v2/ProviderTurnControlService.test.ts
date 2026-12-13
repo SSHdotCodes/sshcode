@@ -224,6 +224,7 @@ it.effect(
           getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
           getSignedOutStops: () => Effect.die("unused getSignedOutStops"),
           getShellSnapshot: () => Effect.die("unused getShellSnapshot"),
+          getThreadWorkspaces: () => Effect.die("unused getThreadWorkspaces"),
           getChatVisitSnapshot: () => Effect.die("unused getChatVisitSnapshot"),
           getLiveThreadModels: () => Effect.die("unused getLiveThreadModels"),
           readShellSnapshot: () => Effect.die("unused readShellSnapshot"),
@@ -251,6 +252,7 @@ it.effect(
           hasMessages: () => Effect.die("unused hasMessages"),
           hasStartedRunAfter: () => Effect.die("unused hasStartedRunAfter"),
           getMessageCount: () => Effect.die("unused message count"),
+          getLatestProviderTurnOrdinal: () => Effect.die("unused provider ordinal read"),
           getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
           getTurnItem: () => Effect.die("unused turn item read"),
           getThreadRecords: () => Effect.die("unused record read"),
@@ -289,6 +291,7 @@ it.effect(
       const layerSessionManager = Layer.succeed(
         ProviderSessionManager.ProviderSessionManagerV2,
         ProviderSessionManager.ProviderSessionManagerV2.of({
+          holdForTurnStart: (_input, effect) => effect,
           shutdown: Effect.void,
           open: () => Effect.die("unused open"),
           get: (providerSessionId) =>

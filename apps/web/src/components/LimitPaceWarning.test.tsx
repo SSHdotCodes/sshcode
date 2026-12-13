@@ -6,7 +6,9 @@ const state = vi.hoisted(() => ({
   add: vi.fn((_toast: unknown) => "toast-1"),
   update: vi.fn(),
   close: vi.fn(),
+  navigate: vi.fn(),
 }));
+vi.mock("@tanstack/react-router", () => ({ useNavigate: () => state.navigate }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => state.providers }));
 vi.mock("../state/server", () => ({ primaryServerProvidersAtom: null }));
 vi.mock("../hooks/useSettings", () => ({
@@ -32,16 +34,16 @@ const weekly = (usedPercent: number, resetsAt: number, recentPercentPerHour = 10
   recentPercentPerHour,
   resetsAt: new Date(resetsAt).toISOString(),
 });
-const provider = (windows: unknown[]) => ({
+const provider = (windows: unknown[], resetCredits?: { availableCount: number }) => ({
   instanceId,
   driver: "claudeAgent",
   displayName: "Claude",
   enabled: true,
-  usageLimits: { windows },
+  usageLimits: { windows, ...(resetCredits ? { resetCredits } : {}) },
 });
 
-async function show(windows: unknown[]) {
-  state.providers = [provider(windows)];
+async function show(windows: unknown[], resetCredits?: { availableCount: number }) {
+  state.providers = [provider(windows, resetCredits)];
   await act(async () => {
     if (renderer) renderer.update(<LimitPaceWarning />);
     else renderer = create(<LimitPaceWarning />);
@@ -127,4 +129,48 @@ it("warns once per period, and again in the next one", async () => {
   expect(state.add).toHaveBeenCalledTimes(1);
   await show([weekly(95, now + HOUR)]);
   expect(state.add).toHaveBeenCalledTimes(2);
+});
+
+it("keeps fractional headroom visible and drops advice for an expired reset", async () => {
+  const credits = { availableCount: 1, nextExpiresAt: new Date(now - 1).toISOString() };
+  await show([weekly(99.5, now + 3 * 24 * HOUR)], credits);
+  expect(state.add.mock.calls[0]![0]).toMatchObject({
+    title: "Claude · Weekly: <1% left",
+    description: "At the last hour's pace it runs out around 01:03.",
+    actionProps: undefined,
+  });
+});
+
+it("tells to spend a banked reset when the week runs dry days early", async () => {
+  await show([weekly(95, now + 3 * 24 * HOUR)], { availableCount: 1 });
+  expect(state.add).toHaveBeenCalledTimes(1);
+  expect(state.add.mock.calls[0]![0]).toMatchObject({
+    description:
+      "At the last hour's pace it runs out around 01:30. Use your banked reset when it runs out to keep work running.",
+    actionProps: { children: "Open Limits" },
+  });
+});
+
+it("speaks once when a limit with a banked reset is spent with days to go", async () => {
+  await show([weekly(100, now + 3 * 24 * HOUR)]);
+  expect(state.add).not.toHaveBeenCalled();
+  await show([weekly(100, now + 3 * 24 * HOUR)], { availableCount: 1 });
+  expect(state.add).toHaveBeenCalledTimes(1);
+  expect(state.add.mock.calls[0]![0]).toMatchObject({
+    title: "Claude · Weekly: 100% used",
+    description: "It is used up until it resets. Use your banked reset now to keep work running.",
+  });
+  await show([weekly(100, now + 3 * 24 * HOUR)], { availableCount: 1 });
+  expect(state.add).toHaveBeenCalledTimes(1);
+});
+
+it("says the reset is worth using at the run-out even after the pace warning was dismissed", async () => {
+  await show([weekly(95, now + 3 * 24 * HOUR)], { availableCount: 1 });
+  const first = state.add.mock.calls[0]![0] as { data: { onClose: () => void } };
+  first.data.onClose();
+  await show([weekly(100, now + 3 * 24 * HOUR)], { availableCount: 1 });
+  expect(state.add).toHaveBeenCalledTimes(2);
+  expect(state.add.mock.calls[1]![0]).toMatchObject({
+    description: "It is used up until it resets. Use your banked reset now to keep work running.",
+  });
 });

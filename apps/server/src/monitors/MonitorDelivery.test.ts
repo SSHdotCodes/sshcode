@@ -544,7 +544,7 @@ it.effect.each([false, true])(
       const threadId = ThreadId.make("exit-during-progress-backoff");
       const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
       const attempts = yield* Queue.unbounded<number>();
-      const acknowledged = yield* Queue.unbounded<number>();
+      const acknowledged = yield* Queue.unbounded<ReadonlyArray<number>>();
       const progress: MonitorService.MonitorEvent = {
         monitorId: "monitor:build",
         threadId,
@@ -580,7 +580,7 @@ it.effect.each([false, true])(
         yield* TestClock.adjust("2 seconds");
         expect(yield* Queue.clear(attempts)).toEqual(failExit ? [2] : []);
         expect(delivered).toEqual(["ready"]);
-        expect(yield* Queue.takeAll(acknowledged)).toEqual([1, 2]);
+        expect(yield* Queue.takeAll(acknowledged)).toEqual([[1, 2]]);
       }).pipe(
         Effect.provide(
           MonitorDelivery.layer.pipe(
@@ -588,7 +588,9 @@ it.effect.each([false, true])(
               Layer.mock(MonitorService.MonitorService)({
                 events: Stream.fromQueue(events),
                 acknowledge: (event) =>
-                  Queue.offer(acknowledged, event.sequence).pipe(Effect.asVoid),
+                  Queue.offer(acknowledged, event.sequences ?? [event.sequence]).pipe(
+                    Effect.asVoid,
+                  ),
                 canDeliver: () => true,
                 hasOpenWork: () => true,
                 ownsCwd: () => false,
@@ -616,4 +618,66 @@ it.effect.each([false, true])(
         ),
       );
     }).pipe(Effect.scoped),
+);
+
+it.effect("a retry cannot present older progress as the latest monitor state", () =>
+  Effect.gen(function* () {
+    const events = yield* Queue.unbounded<MonitorService.MonitorEvent>();
+    const attempted = yield* Queue.unbounded<number>();
+    const delivered: string[] = [];
+    const threadId = ThreadId.make("busy");
+    let first = true;
+    const send = (sequence: number) =>
+      Queue.offer(events, {
+        monitorId: "monitor:watch",
+        generation: 0,
+        sequence,
+        threadId,
+        text: "Progress " + sequence,
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Progress",
+          detail: String(sequence),
+        },
+      });
+    yield* Effect.gen(function* () {
+      yield* send(1);
+      yield* Queue.take(attempted);
+      yield* send(2);
+      yield* TestClock.adjust("4 seconds");
+      expect(delivered).toEqual(["Progress 2", "[Earlier update #1, latest #2] Progress 1"]);
+    }).pipe(
+      Effect.provide(
+        MonitorDelivery.layer.pipe(
+          Layer.provide(
+            Layer.mock(MonitorService.MonitorService)({
+              events: Stream.fromQueue(events),
+              acknowledge: () => Effect.void,
+              canDeliver: () => true,
+              ownsCwd: () => false,
+              hasOpenWork: () => true,
+              recover: () => Effect.void,
+            }),
+          ),
+          Layer.provide(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadShell: () =>
+                Effect.succeed({ activeRunId: "live" } as unknown as OrchestrationV2ThreadShell),
+              dispatch: (command) =>
+                Effect.gen(function* () {
+                  yield* Queue.offer(attempted, 1);
+                  if (first) {
+                    first = false;
+                    return yield* new Orchestrator.OrchestratorProjectionError({ threadId });
+                  }
+                  if (command.type === "message.dispatch") delivered.push(command.text);
+                  return { sequence: 0, storedEvents: [] };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped),
 );

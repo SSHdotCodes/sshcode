@@ -155,7 +155,8 @@ NodeTest.describe("cli", () => {
     }
     db.exec("COMMIT");
     db.close();
-    const started = performance.now();
+    // CPU time, not wall time: a busy test machine must not fail a speed check.
+    const started = process.cpuUsage();
     const rows = readRows(path);
     const report = buildReport(rows.threads, rows.runs, {
       until: Date.parse("2026-11-10T00:00:00Z"),
@@ -164,7 +165,8 @@ NodeTest.describe("cli", () => {
     });
     renderJson(report);
     renderText(report);
-    const elapsed = performance.now() - started;
+    const used = process.cpuUsage(started);
+    const elapsed = (used.user + used.system) / 1000;
     NodeAssert.equal(rows.runs.length, 200_000);
     NodeAssert.equal(report.totals.subagentTasks, 1500);
     NodeAssert.ok(elapsed < 3000, `took ${Math.round(elapsed)} ms`);

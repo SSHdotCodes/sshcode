@@ -89,6 +89,10 @@ const stopHub = async hub => {
     if (pidAlive(hub.pid)) {
       try { process.kill(-hub.pid, 'SIGKILL'); } catch {}
       try { process.kill(hub.pid, 'SIGKILL'); } catch {}
+      const killedDeadline = Date.now() + 2000;
+      while (Date.now() < killedDeadline && pidAlive(hub.pid)) {
+        await sleep(50);
+      }
     }
   }
 };

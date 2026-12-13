@@ -303,10 +303,19 @@ it.layer(NodeServices.layer)("Antigravity installation", (it) => {
           executablePath: alias,
           harnessPath: null,
         });
-        expect(yield* installation.resolve("agy", { PATH: cliDirectory })).toMatchObject({
+        let unrelatedReads = 0;
+        const lookup = {
+          PATH: [baseDir, cliDirectory].join(":"),
+          get UNRELATED() {
+            unrelatedReads++;
+            return "value";
+          },
+        };
+        expect(yield* installation.resolve("agy", lookup)).toMatchObject({
           executablePath: alias,
           harnessPath: null,
         });
+        expect(unrelatedReads).toBe(0);
         expect(yield* installation.resolve(other).pipe(Effect.flip)).toMatchObject({
           operation: "resolve",
         });

@@ -484,6 +484,10 @@ ask the user. The message says whether the child is blocked or, for a Codex
 async question, still working. If the question is answered or dismissed before
 the notification starts a turn, that queued turn is cancelled. Approvals are not
 routed, because those tools cannot answer them.
+When a task ends, however it ends, the async questions and secret cards from its
+runs are dismissed: its parent has the result and waits on no answer. Startup
+dismisses any an ended task still has open. A top-level chat's async questions
+outlive their turn.
 A parent still blocked in a `delegate_task` wait gets the blocking question
 through that wait instead.
 If the provider cuts that wait short, a still-pending live question wakes the

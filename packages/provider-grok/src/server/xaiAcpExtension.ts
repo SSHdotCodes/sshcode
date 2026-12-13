@@ -303,7 +303,7 @@ export function isXAiMonitorTool(toolCall: AcpToolCallState): boolean {
  * while the process still runs. Like a monitor, it ends only with
  * `x.ai/task_completed` for that task id.
  */
-function xAiBackgroundShellTaskId(toolCall: AcpToolCallState): string | undefined {
+export function xAiBackgroundShellTaskId(toolCall: AcpToolCallState): string | undefined {
   const rawOutput = unknownRecord(toolCall.data.rawOutput);
   return nonEmptyString(rawOutput?.type) === "BackgroundTaskStarted"
     ? nonEmptyString(rawOutput?.task_id)
@@ -428,18 +428,22 @@ export function extractXAiKilledBackgroundTasks(toolCall: AcpToolCallState): Rea
       status: "completed" as const,
       appendOutput: "",
     }));
-  // A batch kill reports each task: only the ones it actually killed ended.
+  const ended = (value: unknown) => {
+    const outcome = nonEmptyString(value)?.toLowerCase();
+    return outcome === "killed" || outcome === "already_exited";
+  };
+  // A batch kill reports each task separately.
   const batch = unknownRecord(rawOutput?.MultiResult) ?? unknownRecord(rawOutput?.multiResult);
   if (Array.isArray(batch?.results)) {
     for (const entry of batch.results) {
       const each = unknownRecord(entry);
-      if (nonEmptyString(each?.outcome)?.toLowerCase() === "killed") push(each?.task_id);
+      if (ended(each?.outcome)) push(each?.task_id);
     }
     return toEnd();
   }
   const result = unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result);
-  const outcome = nonEmptyString(result?.outcome)?.toLowerCase();
-  if (outcome !== undefined && outcome !== "killed") return [];
+  const outcome = result?.outcome ?? rawOutput?.outcome;
+  if (outcome !== undefined && !ended(outcome)) return [];
   if (Array.isArray(rawInput?.task_ids)) {
     for (const entry of rawInput.task_ids) push(entry);
   }
@@ -903,6 +907,17 @@ function taskIdsFromGetOutputTool(
   return [...new Set(ids)];
 }
 
+function structuredTaskIdFromGetOutputTool(toolCall: AcpToolCallState): string | undefined {
+  const rawOutput = unknownRecord(toolCall.data.rawOutput);
+  const result = unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result);
+  return (
+    nonEmptyString(result?.task_id) ??
+    nonEmptyString(result?.taskId) ??
+    nonEmptyString(rawOutput?.task_id) ??
+    nonEmptyString(rawOutput?.taskId)
+  );
+}
+
 /**
  * Identity of the task the get_output envelope actually reports (not the
  * request list). Subagent ids are UUIDs; background task callers pass
@@ -913,13 +928,7 @@ function resultTaskIdFromGetOutputTool(
   output: string | undefined,
   idPattern: string = XAI_UUID_RE,
 ): string | undefined {
-  const rawOutput = unknownRecord(toolCall.data.rawOutput);
-  const result = unknownRecord(rawOutput?.Result) ?? unknownRecord(rawOutput?.result);
-  const structured =
-    nonEmptyString(result?.task_id) ??
-    nonEmptyString(result?.taskId) ??
-    nonEmptyString(rawOutput?.task_id) ??
-    nonEmptyString(rawOutput?.taskId);
+  const structured = structuredTaskIdFromGetOutputTool(toolCall);
   if (structured !== undefined && new RegExp(`^${idPattern}$`, "i").test(structured)) {
     return structured;
   }
@@ -1002,6 +1011,10 @@ export function extractXAiAcpSubagentUpdate(
   const output = xAiToolOutputText(toolCall);
 
   if (isXAiGetSubagentOutputTool(toolCall, rawInput)) {
+    // A mixed poll can request a child first but return a command. Trust the result.
+    const returned = structuredTaskIdFromGetOutputTool(toolCall);
+    if (returned !== undefined && !new RegExp(`^${XAI_UUID_RE}$`, "i").test(returned))
+      return undefined;
     const taskIds = taskIdsFromGetOutputTool(toolCall, rawInput);
     // Prefer the completed task identity from the result/header over the first
     // requested task_ids entry (one call can poll multiple task_ids).

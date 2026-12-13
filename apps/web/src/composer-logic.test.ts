@@ -286,7 +286,7 @@ describe("composerSubmissionIntentForKey", () => {
 });
 
 describe("detectComposerTrigger", () => {
-  it.each(["Use ", "Use\t", "Use\n  "])("detects inline slash skills after %j", (prefix) => {
+  it.each(["Use ", "Use\t", "Use\n  ", "\u00a0"])("detects a slash skill after %j", (prefix) => {
     const text = `${prefix}/skill:review later`;
     const cursor = `${prefix}/skill:review`.length;
     expect(detectComposerTrigger(text, cursor)).toEqual({

@@ -1,4 +1,4 @@
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   MessageId,
@@ -26,6 +26,7 @@ import * as ThreadManagementService from "../../../orchestration-v2/ThreadManage
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { normalizeAnswerKeys } from "../../pendingQuestions.ts";
 import * as ThreadHandlers from "./handlers.ts";
 import { PendingRequestToolkit } from "./tools.ts";
 
@@ -327,7 +328,7 @@ describe("pending request tools fallback to owned subagents", () => {
         assert.deepEqual(
           yield* runRespond({
             requestId: nativeId,
-            answers: { q1: "Allow (Recommended)" },
+            answers: { '"q1"': "Allow (Recommended)" },
           }),
           { sequence: 2 },
         );
@@ -337,7 +338,10 @@ describe("pending request tools fallback to owned subagents", () => {
         assert.equal(first?.type, "runtime-request.respond");
         assert.equal(second?.type, "runtime-request.respond");
         if (first?.type === "runtime-request.respond") assert.equal(first.threadId, childId);
-        if (second?.type === "runtime-request.respond") assert.equal(second.threadId, childId);
+        if (second?.type === "runtime-request.respond") {
+          assert.equal(second.threadId, childId);
+          assert.deepEqual(second.answers, { q1: "Allow (Recommended)" });
+        }
       }),
   );
 
@@ -499,4 +503,26 @@ describe("pending request tools fallback to owned subagents", () => {
         assert.equal(dispatched.length, 1);
       }),
   );
+});
+
+it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a question id", () => {
+  expect(normalizeAnswerKeys({ '"0"': "Allow" }, new Set(["0"]))).toEqual({ "0": "Allow" });
+
+  const withQuotes = 'Should I update "fs_backend.py"?';
+  expect(
+    normalizeAnswerKeys({ [JSON.stringify(withQuotes)]: "Yes" }, new Set([withQuotes])),
+  ).toEqual({ [withQuotes]: "Yes" });
+  expect(normalizeAnswerKeys({ [`"${withQuotes}"`]: "Yes" }, new Set([withQuotes]))).toEqual({
+    [withQuotes]: "Yes",
+  });
+
+  for (const [answers, ids] of [
+    [{ '"0"': "Literal" }, ['"0"']],
+    [{ "0": "Direct", '"0"': "Quoted" }, ["0"]],
+    [{ '"a\\"b"': "First", '"a"b"': "Second" }, ['a"b']],
+    [{ '"a\\"b"': "Ambiguous" }, ['a"b', 'a\\"b']],
+    [{ '"99"': "Unknown" }, ["0"]],
+  ] as const) {
+    expect(normalizeAnswerKeys(answers, new Set(ids))).toBe(answers);
+  }
 });

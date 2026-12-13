@@ -1,6 +1,19 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ThreadId } from "@t3tools/contracts";
+import {
+  CommandId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Deferred from "effect/Deferred";
+import * as MonitorDelivery from "./MonitorDelivery.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -16,7 +29,7 @@ const threadId = ThreadId.make("thread:monitor-restart-test");
 
 /** One server lifetime: the layer's scope closing is the server shutting down. */
 const serverRun =
-  (baseDir: string) =>
+  (baseDir: string, storage?: FileSystem.FileSystem) =>
   <A, E>(body: (service: MonitorService.MonitorService["Service"]) => Effect.Effect<A, E>) =>
     Effect.gen(function* () {
       return yield* body(yield* MonitorService.MonitorService);
@@ -24,6 +37,7 @@ const serverRun =
       Effect.scoped,
       Effect.provide(
         MonitorService.layer.pipe(
+          Layer.provide(storage ? Layer.succeed(FileSystem.FileSystem, storage) : Layer.empty),
           Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
           Layer.provideMerge(NodeServices.layer),
         ),
@@ -42,9 +56,27 @@ const readJournal = (baseDir: string) =>
     const file = yield* journalFile(baseDir);
     if (!(yield* fs.exists(file))) return [];
     return (
-      JSON.parse(yield* fs.readFileString(file)) as { monitors: Array<{ monitorId: string }> }
+      JSON.parse(yield* fs.readFileString(file)) as {
+        monitors: Array<{
+          monitorId: string;
+          delivered: string[];
+          pendingMatches?: Array<{ sequence: number; detail: string }>;
+        }>;
+      }
     ).monitors;
   });
+
+const recordJournalWrites = (
+  fs: FileSystem.FileSystem,
+  writes: string[],
+): FileSystem.FileSystem => ({
+  ...fs,
+  writeFileString: (...args) =>
+    Effect.suspend(() => {
+      if (args[0].endsWith("monitors.json.partial")) writes.push(args[1]);
+      return fs.writeFileString(...args);
+    }),
+});
 
 const start = (
   service: MonitorService.MonitorService["Service"],
@@ -120,6 +152,7 @@ describe("monitors across a server restart", () => {
               lastEventAt: expect.any(String),
               lastEventSummary: `${info!.description}: ${event!.notification.detail!.split("\n").at(-1)}`,
             });
+            yield* service.acknowledge(event!);
             return { monitorId, sequence: event!.sequence, summary: info!.lastEventSummary };
           }),
         );
@@ -340,6 +373,72 @@ describe("monitors across a server restart", () => {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live.each(["READY", false] as const)(
+    "a repeated unmatched line does not reset the silence notice on restart (wakeOn=%s)",
+    (wakeOn) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-silent-reprint-" });
+        const marker = (yield* Path.Path).join(baseDir, "relaunch");
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            yield* start(service, {
+              command: `printf 'waiting for ready\\n'; if [ -f '${marker}' ]; then sleep 2; else exec tail -f /dev/null; fi`,
+              restartable: true,
+              wakeOn,
+              silenceMs: 1500,
+            });
+            const [quiet] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            expect(quiet?.notification.summary).toContain("no output");
+            yield* service.acknowledge(quiet!);
+          }),
+        );
+        expect((yield* readJournal(baseDir))[0]?.delivered).toHaveLength(1);
+        yield* fs.writeFileString(marker, "relaunch");
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            yield* service.recover(() => Effect.succeed("ok"));
+            const [next] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+            expect(next?.notification.outcome).toBe("completed");
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("a crash before removal cannot restart a stopped watcher or replay its matches", () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-stop-crash-" });
+      const file = yield* journalFile(baseDir);
+      const writes: string[] = [];
+      yield* serverRun(
+        baseDir,
+        recordJournalWrites(fs, writes),
+      )((service) =>
+        Effect.gen(function* () {
+          const { monitorId } = yield* start(service, {
+            command: "printf 'ready\\n'; exec tail -f /dev/null",
+            restartable: true,
+          });
+          yield* service.events.pipe(Stream.runHead);
+          writes.length = 0;
+          yield* service.stop(threadId, monitorId);
+        }),
+      );
+      expect(writes.length).toBeGreaterThanOrEqual(2);
+      yield* fs.writeFileString(file, writes[0]!);
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          expect(yield* service.list(threadId)).toEqual([]);
+          expect(service.hasOpenWork(threadId)).toBe(false);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live("keeps a quiet monitor from waking twice across a restart", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;
@@ -402,3 +501,197 @@ describe("monitors across a server restart", () => {
     }),
   );
 });
+
+it.live(
+  "restart replays a matched milestone still awaiting delivery with its original identity",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-unacked-" });
+      const marker = (yield* Path.Path).join(baseDir, "relaunch");
+      const command = `if [ -f '${marker}' ]; then printf 'milestone\\nnext\\n'; else printf 'milestone\\n'; fi; exec tail -f /dev/null`;
+      const original = yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* start(service, { command, restartable: true, wakeOn: "milestone|next" });
+          const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(event?.notification.detail).toBe("milestone");
+          // Server exits during MonitorDelivery's idle hold, before dispatch and acknowledgement.
+          return event!;
+        }),
+      );
+      yield* fs.writeFileString(marker, "relaunch");
+      const pending = yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const events = yield* service.events.pipe(Stream.take(2), Stream.runCollect);
+          expect(events.map((e) => e.notification.detail)).toEqual(["milestone", "next"]);
+          expect(events[0]).toMatchObject(original);
+          expect(events[1]!.sequence).toBeGreaterThan(original.sequence);
+          return events;
+        }),
+      );
+      const last = pending[1]!;
+      const combined = yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          expect(event?.sequence).toBe(last.sequence);
+          expect(event?.notification.detail).toBe("milestone\nnext");
+          return event!;
+        }),
+      );
+      // Crash once more before acknowledgement. Exercise the actual mailbox
+      // against a temporary SQLite database with provider execution disabled.
+      const instanceId = ProviderInstanceId.make("codex");
+      const adapter = {
+        instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+        openSession: () => Effect.die("No provider should start"),
+      } as ProviderAdapter.ProviderAdapterV2["Service"];
+      const writes: string[] = [];
+      yield* serverRun(
+        baseDir,
+        recordJournalWrites(fs, writes),
+      )((service) =>
+        Effect.gen(function* () {
+          const engine = yield* Orchestrator.OrchestratorV2;
+          yield* engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("monitor:restart"),
+            threadId,
+            projectId: ProjectId.make("monitor:restart"),
+            title: "Monitor recovery",
+            modelSelection: { instanceId, model: "gpt-5.1-codex" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const accepted = yield* Deferred.make<void>();
+          const delivery = MonitorDelivery.layer.pipe(
+            Layer.provide(
+              Layer.merge(
+                Layer.succeed(Orchestrator.OrchestratorV2, engine),
+                Layer.succeed(MonitorService.MonitorService, {
+                  ...service,
+                  acknowledge: (event) =>
+                    Effect.gen(function* () {
+                      writes.length = 0;
+                      yield* service.acknowledge(event);
+                      yield* Deferred.succeed(accepted, undefined);
+                    }),
+                }),
+              ),
+            ),
+          );
+          yield* Deferred.await(accepted).pipe(Effect.provide(delivery));
+          expect(writes).toHaveLength(1);
+          const messages = (yield* engine.getThreadProjection(threadId)).messages;
+          expect(messages.map((m) => m.id)).toEqual([
+            `message:monitor:${combined.generation}:${combined.monitorId}:${combined.sequence}`,
+          ]);
+          expect(messages.map((m) => m.notification?.detail)).toEqual([
+            combined.notification.detail,
+          ]);
+          expect(
+            (yield* readJournal(baseDir).pipe(Effect.provide(NodeServices.layer)))[0],
+          ).toMatchObject({ pendingMatches: [] });
+          yield* service.stop(threadId, original.monitorId);
+        }).pipe(
+          Effect.provide(
+            ProviderReplayHarness.layerWithRegistry(
+              { name: "monitor-restart" },
+              ProviderAdapterRegistry.layerFromAdapters([adapter]),
+              { runEffectWorker: false },
+            ),
+          ),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "keeps the newest pending output within 8000 bytes and counts earlier batches across restarts",
+  () =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32") return;
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-large-match-" });
+      const marker = (yield* Path.Path).join(baseDir, "data");
+      const command = `cat '${marker}'; exec tail -f /dev/null`;
+      // Each launch contributes a new match while no server acknowledges any.
+      const lines = [
+        "first" + "a".repeat(3900),
+        "next" + "b".repeat(3900),
+        "new" + "界".repeat(1600),
+        "🟣".repeat(3500) + "end",
+      ];
+      for (const [index, line] of lines.entries()) {
+        yield* fs.writeFileString(marker, line + "\n");
+        yield* serverRun(baseDir)((service) =>
+          Effect.gen(function* () {
+            if (index === 0) yield* start(service, { command, restartable: true });
+            else yield* service.recover(() => Effect.succeed("ok"));
+            yield* service.events.pipe(
+              Stream.filter((event) => event.notification.detail === line),
+              Stream.runHead,
+            );
+          }),
+        );
+        const matches = (yield* readJournal(baseDir))[0]?.pendingMatches;
+        expect(Buffer.byteLength(JSON.stringify(matches))).toBeLessThanOrEqual(8000);
+      }
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [replay] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+          const detail = replay!.notification.detail!;
+          expect(detail).toContain("[3 omitted]");
+          expect(detail).toMatch(/🟣end$/u);
+          expect(detail).not.toContain("�");
+          expect(Buffer.byteLength(detail)).toBeLessThanOrEqual(8000);
+          yield* service.acknowledge(replay!);
+        }),
+      );
+      expect((yield* readJournal(baseDir))[0]?.pendingMatches).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("an unacknowledged match survives a relaunch that exits and another restart", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return;
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "monitor-unacked-exit-" });
+    const marker = (yield* Path.Path).join(baseDir, "done");
+    const command = `if [ -f '${marker}' ]; then exit 0; fi; printf 'milestone\\n'; exec tail -f /dev/null`;
+    const first = yield* serverRun(baseDir)((service) =>
+      Effect.gen(function* () {
+        yield* start(service, { command, restartable: true, wakeOn: "milestone" });
+        const [event] = yield* service.events.pipe(Stream.take(1), Stream.runCollect);
+        return event!;
+      }),
+    );
+    yield* fs.writeFileString(marker, "done");
+    for (const ack of [false, true]) {
+      yield* serverRun(baseDir)((service) =>
+        Effect.gen(function* () {
+          yield* service.recover(() => Effect.succeed("ok"));
+          const [progress, exit] = yield* service.events.pipe(Stream.take(2), Stream.runCollect);
+          expect(progress).toMatchObject(first);
+          expect(exit?.notification.outcome).toBe("completed");
+          expect(exit?.sequence).toBe(first.sequence + 1);
+          if (ack) {
+            yield* service.acknowledge(progress!);
+            yield* service.acknowledge(exit!);
+          }
+        }),
+      );
+    }
+    expect(yield* readJournal(baseDir)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

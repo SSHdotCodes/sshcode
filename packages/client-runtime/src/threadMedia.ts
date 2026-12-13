@@ -233,12 +233,22 @@ function messagesForMedia(projection: MediaProjection) {
   return messages;
 }
 
+const NO_MEDIA: readonly ThreadMediaItem[] = [];
+
 function rowMedia(
   row: MediaProjection["visibleTurnItems"][number],
   messages: ReturnType<typeof messagesForMedia>,
   options: MediaOptions,
 ) {
   const item = row.item;
+  // Command and activity rows still participate in first-occurrence ordering,
+  // but have no gallery entries to extract or cache.
+  if (
+    item.type !== "user_message" &&
+    item.type !== "assistant_message" &&
+    item.type !== "dynamic_tool"
+  )
+    return NO_MEDIA;
   const message =
     item.type === "user_message" || item.type === "assistant_message"
       ? messages.get(item.messageId)
@@ -255,7 +265,7 @@ function rowMedia(
 function visitMedia(
   projection: MediaProjection,
   options: MediaOptions,
-  visit: (items: ThreadMediaItem[], index: number) => boolean,
+  visit: (items: readonly ThreadMediaItem[], index: number) => boolean,
 ) {
   const messages = messagesForMedia(projection);
   const seenRows = new Map<ThreadId, Set<TurnItemId>>();
@@ -300,12 +310,11 @@ interface MediaPresenceSummary {
   readonly revisionId: number;
   readonly originRevisionId: number;
   readonly index: number | null;
-  readonly identities: ReadonlyMap<number, ReturnType<typeof mediaRowIdentity>>;
+  readonly identities: ReadonlyArray<ReturnType<typeof mediaRowIdentity> | undefined>;
   readonly messagesId: number;
   readonly workspaceRoot: MediaOptions["workspaceRoot"];
   readonly firstMediaIndex: number;
   readonly complete: boolean;
-  readonly eligible: ReadonlySet<number>;
 }
 const presenceSummaries = new WeakMap<object, MediaPresenceSummary>();
 
@@ -334,8 +343,7 @@ export function threadHasMedia(projection: MediaProjection, options: MediaOption
     (version.previousRevision && presenceSummaries.get(version.previousRevision)) ||
     presenceSummaries.get(version.originRevision);
   let firstMediaIndex = -1;
-  let eligible: ReadonlySet<number> | undefined;
-  let identities = previous?.identities;
+  let identities: MediaPresenceSummary["identities"] | undefined;
   let complete = previous?.complete ?? false;
   if (
     previous &&
@@ -345,12 +353,12 @@ export function threadHasMedia(projection: MediaProjection, options: MediaOption
     version.index !== null
   ) {
     const index = version.index;
-    const before = previous.identities.get(index);
+    const before = previous.identities[index];
     const after = projection.visibleTurnItems[index];
     const identity = after ? mediaRowIdentity(after) : undefined;
     if (previous.firstMediaIndex >= 0 && index > previous.firstMediaIndex && !previous.complete) {
       firstMediaIndex = previous.firstMediaIndex;
-      eligible = previous.eligible;
+      identities = previous.identities;
     } else if (
       before &&
       after &&
@@ -362,49 +370,41 @@ export function threadHasMedia(projection: MediaProjection, options: MediaOption
     ) {
       if (previous.firstMediaIndex >= 0 && previous.firstMediaIndex !== index) {
         firstMediaIndex = previous.firstMediaIndex;
-        eligible = previous.eligible;
-        if (
-          complete &&
-          previous.eligible.has(index) &&
-          rowMedia(after, messagesForMedia(projection), options).length > 0
-        )
+        identities = previous.identities;
+        if (complete && rowMedia(after, messagesForMedia(projection), options).length > 0)
           complete = false;
-      } else if (previous.eligible.has(index)) {
+      } else {
         const hasMedia = rowMedia(after, messagesForMedia(projection), options).length > 0;
         if (hasMedia || previous.firstMediaIndex < 0 || previous.complete) {
           firstMediaIndex = hasMedia ? index : -1;
-          eligible = previous.eligible;
+          identities = previous.identities;
         }
-      } else if (previous.firstMediaIndex < 0) {
-        eligible = previous.eligible;
       }
     }
   }
-  if (!eligible) {
-    const seen = new Set<number>();
+  if (!identities) {
+    // Presence of an identity at a position also records that the row passed
+    // deduplication. Gaps must be rescanned if a duplicate changes identity.
+    const seen: Array<ReturnType<typeof mediaRowIdentity> | undefined> = [];
     visitMedia(projection, options, (items, index) => {
-      seen.add(index);
+      seen[index] = mediaRowIdentity(projection.visibleTurnItems[index]!);
       if (items.length === 0) return false;
       firstMediaIndex = index;
       return true;
     });
     complete = firstMediaIndex < 0 || firstMediaIndex === projection.visibleTurnItems.length - 1;
-    eligible = seen;
-    identities = new Map(
-      [...seen].map((index) => [index, mediaRowIdentity(projection.visibleTurnItems[index]!)]),
-    );
+    identities = seen;
   }
   // Store only primitive IDs and row identities, never revision tokens or messages arrays.
   presenceSummaries.set(version.revision, {
     revisionId: objectId(version.revision),
     originRevisionId: objectId(version.originRevision),
     index: version.index,
-    identities: identities!,
+    identities,
     messagesId,
     workspaceRoot: options.workspaceRoot,
     firstMediaIndex,
     complete,
-    eligible,
   });
   return firstMediaIndex >= 0;
 }

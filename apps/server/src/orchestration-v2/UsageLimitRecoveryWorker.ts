@@ -35,6 +35,7 @@ export function limitRecoveryCommand(
   // on the child's own banner still runs. Snoozing their cards remains independent.
   const mayResume = autoResume && !ProjectionStore.isLeadManagedTask(thread);
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
+  const armId = `limit-arm:${identity}`;
   const recovery = thread.limitRecovery;
   if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
     // Only a chat still waiting for its reset takes a continuation. Turning
@@ -42,7 +43,7 @@ export function limitRecoveryCommand(
     if (resetMs <= nowMs || (!mayResume && !snooze)) return null;
     return {
       type: "thread.metadata.update",
-      commandId: CommandId.make(`limit-arm:${identity}`),
+      commandId: CommandId.make(armId),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
@@ -53,6 +54,13 @@ export function limitRecoveryCommand(
     };
   }
   if (!recovery.autoResume || resetMs > nowMs) return null;
+  // The setting may have changed since the server armed this run. An explicit
+  // request from the chat's banner has its own command ID and still applies.
+  if (
+    !autoResume &&
+    (recovery.requestId === armId || recovery.requestId === `delegated-reset:${thread.latestRunId}`)
+  )
+    return null;
   const deliveryIdentity = `${identity}:${recovery.requestId ?? "legacy"}`;
   return {
     type: "message.dispatch",

@@ -20,6 +20,7 @@ import {
   type RuntimeMode,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import * as Equivalence from "effect/Equivalence";
 import { useEffect, useMemo } from "react";
 import { Atom } from "effect/reactivity";
 
@@ -198,24 +199,29 @@ function withReferencedContextFiles(
   text: string,
   context: OrchestrationMessageContext | undefined,
 ): ComposerDraft {
+  // Plain typing leaves the referenced records and the attachment strip intact.
+  if (draft.context === context || !draft.context || draft.attachments.length === 0) {
+    return { ...draft, text, context };
+  }
   const previousIds = new Set(
-    draft.context?.records.flatMap((record) =>
+    draft.context.records.flatMap((record) =>
       "attachmentId" in record ? [record.attachmentId] : [],
     ),
   );
   const retainedIds = new Set(
     context?.records.flatMap((record) => ("attachmentId" in record ? [record.attachmentId] : [])),
   );
+  const attachments = draft.attachments.filter(
+    (attachment) =>
+      attachment.type === "image" ||
+      !previousIds.has(attachment.id) ||
+      retainedIds.has(attachment.id),
+  );
   return {
     ...draft,
     text,
     context,
-    attachments: draft.attachments.filter(
-      (attachment) =>
-        attachment.type === "image" ||
-        !previousIds.has(attachment.id) ||
-        retainedIds.has(attachment.id),
-    ),
+    attachments: attachments.length === draft.attachments.length ? draft.attachments : attachments,
   };
 }
 
@@ -281,14 +287,25 @@ export function createComposerDraftContextHistory(environmentId?: EnvironmentId)
   };
 }
 
+const sameContextRecords = Equivalence.Array<ComposerContextRecord>(Object.is);
+
 export function setComposerDraftContext(
   draftKey: string,
   context: OrchestrationMessageContext | undefined,
 ): void {
-  updateComposerDrafts((current) => ({
-    ...current,
-    [draftKey]: { ...normalizeDraft(current[draftKey]), context },
-  }));
+  updateComposerDrafts((current) => {
+    const draft = current[draftKey];
+    // Native undo rebuilds the context array after every text edit. A real
+    // restore changes at least one record or its position.
+    if (
+      draft &&
+      (draft.context === context ||
+        (draft.context && context && sameContextRecords(draft.context.records, context.records)))
+    ) {
+      return current;
+    }
+    return { ...current, [draftKey]: { ...normalizeDraft(draft), context } };
+  });
 }
 
 export function insertComposerDraftContext(
@@ -489,6 +506,24 @@ const EMPTY_DRAFT: ComposerDraft = {
 export const composerDraftsAtom = Atom.make<Record<string, ComposerDraft>>({}).pipe(
   Atom.keepAlive,
   Atom.withLabel("mobile:composer-drafts"),
+);
+
+type UploadDraft = Pick<ComposerDraft, "attachments" | "project"> & { readonly key: string };
+
+/** The upload queue needs attachment order and routing, independent of draft text. */
+export const composerAttachmentDraftsAtom = Atom.map(composerDraftsAtom, (drafts) =>
+  Object.keys(drafts)
+    .filter((key) => drafts[key]!.attachments.length > 0)
+    .map((key) => {
+      const { attachments, project } = drafts[key]!;
+      return { key, attachments, ...(project ? { project } : {}) };
+    }),
+).pipe(
+  Atom.withEquality(
+    Equivalence.Array<UploadDraft>(
+      (a, b) => a.key === b.key && a.attachments === b.attachments && a.project === b.project,
+    ),
+  ),
 );
 
 export const stickyComposerModelSelectionAtom = Atom.make<ModelSelection | null>(null).pipe(
@@ -1446,7 +1481,11 @@ export function setComposerDraftText(draftKey: string, value: string): void {
     const existing = normalizeDraft(current[draftKey]);
     const context = referencedComposerContext(value, existing.context);
     const draft = withReferencedContextFiles(existing, value, context);
-    removed = existing.attachments.filter((attachment) => !draft.attachments.includes(attachment));
+    if (draft.attachments !== existing.attachments) {
+      removed = existing.attachments.filter(
+        (attachment) => !draft.attachments.includes(attachment),
+      );
+    }
     return withComposerDraft(current, draftKey, draft);
   });
   scheduleUnusedComposerAttachmentCleanup(removed);

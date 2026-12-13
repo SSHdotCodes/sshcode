@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
@@ -82,7 +83,8 @@ export interface OpenCode2Api {
       OpenCode2StreamEvent,
       HttpClientError.HttpClientError | Sse.Retry | Sse.SseError | OpenCode2SilentStreamError
     >,
-    HttpClientError.HttpClientError
+    HttpClientError.HttpClientError,
+    Scope.Scope
   >;
 }
 
@@ -101,6 +103,7 @@ export class OpenCode2Client extends Context.Service<
  * OpenCode writes a `: heartbeat` comment every 10 to 15 seconds, so this long
  * without a single byte means the server is stuck, not idle.
  */
+const SUBSCRIPTION_TIMEOUT = "10 seconds";
 const SILENT_STREAM_TIMEOUT = "45 seconds";
 
 const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
@@ -144,9 +147,14 @@ const undecodable = (data: string) =>
   });
 
 /** Subscribes to `/api/event`, then streams every frame this build can route. */
-const readEvents = HttpClient.get("/api/event", {
-  headers: { accept: "text/event-stream" },
-}).pipe(
+// A disconnected session can be closed while history is loading, before anyone
+// consumes the new stream. Tie the subscription to its borrowed connection.
+const readEvents = HttpClient.HttpClient.pipe(
+  Effect.flatMap((client) =>
+    HttpClient.withScope(client).get("/api/event", {
+      headers: { accept: "text/event-stream" },
+    }),
+  ),
   Effect.flatMap(HttpClientResponse.filterStatusOk),
   Effect.map((response) =>
     response.stream.pipe(
@@ -198,7 +206,21 @@ export const make = Effect.gen(function* () {
           events: readEvents.pipe(
             Effect.provideService(
               HttpClient.HttpClient,
-              HttpClient.mapRequest(authenticated, HttpClientRequest.prependUrl(baseUrl)),
+              HttpClient.mapRequest(authenticated, HttpClientRequest.prependUrl(baseUrl)).pipe(
+                HttpClient.transform((send, request) =>
+                  send.pipe(
+                    Effect.timeout(SUBSCRIPTION_TIMEOUT),
+                    Effect.catchTags({
+                      TimeoutError: (cause) =>
+                        Effect.fail(
+                          new HttpClientError.HttpClientError({
+                            reason: new HttpClientError.TransportError({ request, cause }),
+                          }),
+                        ),
+                    }),
+                  ),
+                ),
+              ),
             ),
           ),
         })),

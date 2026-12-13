@@ -16,10 +16,12 @@ import type {
 const COPILOT_META_KEY = "github.com/copilot";
 const COPILOT_SESSION_EVENT = "github.com/copilot/sessionEvent";
 
-/** Subscribes to the raw events subagent routing needs, and nothing else. */
+/** Raw events for foreground completion and child routing. */
 export const copilotClientCapabilitiesMeta = {
   [COPILOT_META_KEY]: {
     events: [
+      "assistant.turn_start",
+      "assistant.idle",
       "subagent.started",
       "subagent.completed",
       "subagent.failed",
@@ -71,12 +73,27 @@ export function makeCopilotSubagentRouting() {
   const registerExtensions = (context: AcpAdapterV2ExtensionContext) =>
     context.runtime.handleExtNotification(COPILOT_SESSION_EVENT, CopilotSessionEvent, (event) => {
       const data = event.data ?? {};
-      const task = typeof data.parentToolCallId === "string" ? data.parentToolCallId : undefined;
       switch (event.type) {
+        // Copilot holds session/prompt for attached asynchronous shells.
+        case "assistant.turn_start":
+        case "assistant.idle":
+          if (event.agentId !== undefined || data.aborted === true) return Effect.void;
+          return context.reportForegroundWork({
+            sessionId: event.sessionId,
+            state: event.type === "assistant.idle" ? "idle" : "running",
+          });
         case "assistant.message_delta":
         case "assistant.reasoning_delta": {
           if (typeof data.deltaContent !== "string") return Effect.void;
-          session(event.sessionId).delta = {
+          const current = session(event.sessionId);
+          // Copilot 1.0.114+ names a subagent's deltas only by agentId, without parentToolCallId.
+          const task =
+            typeof data.parentToolCallId === "string"
+              ? data.parentToolCallId
+              : event.agentId === undefined
+                ? undefined
+                : current.taskByAgentId.get(event.agentId);
+          current.delta = {
             kind: event.type,
             text: data.deltaContent,
             ...(task === undefined ? {} : { task }),

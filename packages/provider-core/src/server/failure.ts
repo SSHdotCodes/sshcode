@@ -41,6 +41,10 @@ export const MAX_PROVIDER_FAILURE_CODE_LENGTH = 128;
 
 const DEFAULT_PROVIDER_FAILURE_MESSAGE = "Provider turn failed.";
 
+// Codex 0.177+ checks access against managed `allowed_permission_profiles`.
+const CODEX_PERMISSION_PROFILE_REJECTION =
+  /managed requirements do not allow `(:?[A-Za-z][\w-]{0,63})`/u;
+
 const MAX_DETAIL_LENGTH = 600;
 
 function detailText(value: unknown): string | undefined {
@@ -131,11 +135,41 @@ function causeDetails(
         case "AcpModelSelectionError":
         case "ProviderModelOptionError":
           return { message: stringField(cause, "message"), invalidSelection: true };
+        case "CodexAppServerProcessExitedError":
+          if (record.diagnosis === "out_of_memory")
+            return { message: "Codex stopped unexpectedly (out of memory)." };
+          if (record.diagnosis === "sign_in_expired")
+            return { message: "Codex stopped unexpectedly (sign-in expired)." };
+          if (
+            typeof record.signal === "number" &&
+            Number.isSafeInteger(record.signal) &&
+            record.signal > 0 &&
+            record.signal < 128
+          )
+            return { message: `Codex was killed by signal ${record.signal}.` };
+          return {
+            message:
+              typeof record.code === "number" &&
+              Number.isSafeInteger(record.code) &&
+              record.code !== 0
+                ? `Codex exited unexpectedly with code ${record.code}.`
+                : "Codex exited unexpectedly.",
+          };
+        case "CodexAppServerInputStreamEndedError":
+          return { message: "Codex stopped sending responses." };
         case "CodexAppServerRequestError":
           if (record.operation === "receive-response") {
             const statusCode = rpcHttpStatus(record);
+            const message = stringField(cause, "message");
+            const profile = message && CODEX_PERMISSION_PROFILE_REJECTION.exec(message)?.[1];
+            if (profile && statusCode === undefined) {
+              return {
+                message: `Codex policy blocks the ${profile} permission profile. Choose an access mode allowed by your organization.`,
+                invalidSelection: true,
+              };
+            }
             return {
-              message: stringField(cause, "message"),
+              message,
               ...(statusCode === undefined ? {} : { statusCode }),
             };
           }
@@ -159,6 +193,9 @@ function causeDetails(
         }
         case "CommandExecutionError": {
           const rejection = stringField(cause, "message");
+          if (record.command === "goal" && rejection === "No paused goal to resume.") {
+            return { message: "OpenCode has no paused goal to resume." };
+          }
           if (
             record.command === "goal" &&
             rejection !== undefined &&
@@ -711,7 +748,8 @@ export function makeProviderFailureTurnItem(input: {
 }
 
 /**
- * Codex bounds the whole retry window. Claude bounds silence since its latest attempt.
+ * Codex bounds the full retry window except for advancing capacity attempts.
+ * Claude bounds silence since its latest attempt.
  */
 export const PROVIDER_RETRY_BUDGET_MS = 10 * 60 * 1000;
 

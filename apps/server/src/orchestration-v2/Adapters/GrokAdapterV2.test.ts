@@ -133,7 +133,7 @@ describe("GrokAdapterV2 capabilities", () => {
     assert.isUndefined(flavor.extractContextUsage(aggregateUsage, null));
   });
 
-  it.effect.each(["queued", "refused", "unsupported"] as const)(
+  it.effect.each(["queued", "wrapped", "refused", "unsupported"] as const)(
     "uses native interjection without cancel for %s",
     (status) =>
       Effect.gen(function* () {
@@ -148,7 +148,9 @@ describe("GrokAdapterV2 capabilities", () => {
                     errorMessage: "Method not found",
                   }),
                 )
-              : Effect.succeed({ status });
+              : Effect.succeed(
+                  status === "wrapped" ? { result: { status: "queued" } } : { status },
+                );
           },
         } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
         const flavor = makeGrokAcpAdapterFlavor(
@@ -175,9 +177,12 @@ describe("GrokAdapterV2 capabilities", () => {
           text: "Check the parser",
           interjectionId: "message",
         });
-        if (result._tag === "Failure")
-          assert.equal(result.failure._tag, "ProviderAdapterSteerRunUnsupportedError");
-        else assert.equal(status, "queued");
+        if (status === "queued" || status === "wrapped") assert.equal(result._tag, "Success");
+        else {
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure")
+            assert.equal(result.failure._tag, "ProviderAdapterSteerRunUnsupportedError");
+        }
       }),
   );
   it("preserves Grok's rate-limit stop and distinguishes other prompt failures", () => {
@@ -617,6 +622,14 @@ describe("Grok launch permission mode", () => {
             outbound("session/prompt"),
             notification("session/update", {
               sessionId: "agent-session",
+              _meta: { isReplay: true, totalTokens: 37_115 },
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "earlier answer" },
+              },
+            }),
+            notification("session/update", {
+              sessionId: "agent-session",
               _meta: { totalTokens: 42_731 },
               update: {
                 sessionUpdate: "plan",
@@ -624,6 +637,14 @@ describe("Grok launch permission mode", () => {
                   { content: "Started step", priority: "medium", status: "in_progress" },
                   { content: "Later step", priority: "medium", status: "pending" },
                 ],
+              },
+            }),
+            notification("session/update", {
+              sessionId: "agent-session",
+              _meta: { isReplay: true, totalTokens: 8_111 },
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "stale history" },
               },
             }),
             answer("session/prompt", { stopReason: "end_turn" }),
@@ -685,9 +706,26 @@ describe("Grok launch permission mode", () => {
         events.some(
           (event) =>
             event.type === "provider_thread.updated" &&
+            event.providerThread.contextUsage?.usedTokens === 37_115 &&
+            event.providerThread.contextUsage.maxTokens === 272_000,
+        ),
+        "Grok's replay reports the restored context before the first live update",
+      );
+      assert.isTrue(
+        events.some(
+          (event) =>
+            event.type === "provider_thread.updated" &&
             event.providerThread.contextUsage?.usedTokens === 42_731 &&
             event.providerThread.contextUsage.maxTokens === 272_000,
         ),
+      );
+      assert.isFalse(
+        events.some(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            event.providerThread.contextUsage?.usedTokens === 8_111,
+        ),
+        "live usage wins over trailing replay",
       );
       const todoItem = events.find(
         (event) => event.type === "turn_item.updated" && event.turnItem.type === "todo_list",

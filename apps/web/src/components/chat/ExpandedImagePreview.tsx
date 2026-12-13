@@ -5,7 +5,12 @@ import {
 import type { SnapShotSource } from "@t3tools/contracts";
 
 import type { ComposerFileAttachment, ComposerThreadTarget } from "../../composerDraftStore";
-import { type ChatFileAttachment, type ChatImageAttachment, isVideoAttachment } from "../../types";
+import {
+  type ChatFileAttachment,
+  type ChatImageAttachment,
+  isImageAttachment,
+  isVideoAttachment,
+} from "../../types";
 import type {
   AssetCreateUrlResult,
   AssetResource,
@@ -218,19 +223,24 @@ export function attachVideoThumbnail(video: HTMLVideoElement, file: File): () =>
 }
 
 export function buildExpandedImagePreview(
-  images: ReadonlyArray<ChatImageAttachment | ComposerFileAttachment>,
+  images: ReadonlyArray<ChatImageAttachment | ChatFileAttachment | ComposerFileAttachment>,
   selectedImageId: string,
   environmentId?: EnvironmentId,
 ): ExpandedImagePreview | null {
   const selected = images.find((image) => image.id === selectedImageId);
-  if (selected?.type === "file" && selected.file && isVideoAttachment(selected)) {
+  if (
+    selected?.type === "file" &&
+    "file" in selected &&
+    selected.file &&
+    isVideoAttachment(selected)
+  ) {
     return {
       images: [{ src: URL.createObjectURL(selected.file), name: selected.name, type: "video" }],
       index: 0,
     };
   }
   const previewableImages = images.flatMap((image) =>
-    image.type === "image" && image.previewUrl
+    "previewUrl" in image && image.previewUrl && isImageAttachment(image)
       ? [
           {
             id: image.id,

@@ -10,7 +10,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { pendingUserQuestion } from "../../pendingQuestions.ts";
+import { normalizeAnswerKeys, pendingUserQuestion } from "../../pendingQuestions.ts";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -235,7 +235,8 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
   ),
   t3_pending_request_respond: writesThread((input) =>
     Effect.gen(function* () {
-      const { threads, projection, caller, resolvedFromOwnedSubagent } = yield* readQuestion(input);
+      const { threads, projection, caller, item, resolvedFromOwnedSubagent } =
+        yield* readQuestion(input);
       if (resolvedFromOwnedSubagent) {
         yield* assertWritableResolvedTarget(projection.thread.id);
       }
@@ -248,7 +249,10 @@ const pendingRequestHandlers: McpToolAccess.Handlers<(typeof PendingRequestToolk
           commandId: yield* newCommandId(),
           requestId: input.requestId,
           ...(actor === undefined ? {} : { mcpCallerThreadId: actor.id }),
-          answers: input.answers,
+          answers: normalizeAnswerKeys(
+            input.answers,
+            new Set(item.questions.map((question) => question.id)),
+          ),
         })
         .pipe(Effect.mapError(dispatchFailure));
       return { sequence: result.sequence };

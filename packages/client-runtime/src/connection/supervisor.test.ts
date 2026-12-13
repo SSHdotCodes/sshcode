@@ -4732,7 +4732,7 @@ it.effect("records routeKind on connect, session.ready, probe, and route-failed 
                 detail: rawDiagnostic,
               }),
             )
-          : Effect.succeed(preparedFor(target)),
+          : Effect.succeed({ ...preparedFor(target), e2e: true }),
     });
     const supervisor = yield* EnvironmentSupervisor.make(LAN_THEN_RELAY_ENTRY, {
       initiallyDesired: true,
@@ -4742,6 +4742,15 @@ it.effect("records routeKind on connect, session.ready, probe, and route-failed 
     yield* harness.wake("application-focus");
     yield* TestClock.adjust("50 millis");
 
+    yield* harness.wake("network-changed");
+    yield* TestClock.adjust("50 millis");
+    expect(marks).toContainEqual({
+      name: "connect.path.changed",
+      detail: {
+        environment: LAN_THEN_RELAY_ENTRY.target.environmentId.slice(0, 8),
+        network: "changed",
+      },
+    });
     expect(JSON.stringify(marks)).not.toContain(rawDiagnostic);
 
     expect(marks).toContainEqual(
@@ -4763,7 +4772,7 @@ it.effect("records routeKind on connect, session.ready, probe, and route-failed 
     expect(marks).toContainEqual(
       expect.objectContaining({
         name: "session.ready",
-        detail: expect.objectContaining({ routeKind: "relay" }),
+        detail: expect.objectContaining({ routeKind: "relay", encrypted: true }),
       }),
     );
     expect(marks).toContainEqual(

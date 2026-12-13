@@ -147,6 +147,8 @@ export class CodexAppServerSpawnError extends Schema.TaggedError<CodexAppServerS
 export class CodexAppServerProcessExitedError extends Schema.TaggedError<CodexAppServerProcessExitedError>()(
   "CodexAppServerProcessExitedError",
   {
+    diagnosis: Schema.optional(Schema.Literals(["out_of_memory", "sign_in_expired"])),
+    signal: Schema.optional(Schema.Int),
     code: Schema.optional(Schema.Number),
     pid: Schema.optionalKey(Schema.Int),
     cause: Schema.optional(Schema.Defect()),

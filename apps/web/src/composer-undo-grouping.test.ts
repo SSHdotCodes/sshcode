@@ -1,5 +1,6 @@
 import { getSchema } from "@tiptap/core";
-import { history, undo } from "@tiptap/pm/history";
+import { saveComposerHistory, restoreComposerHistory } from "./composerUndoHistory";
+import { history, undo, undoDepth } from "@tiptap/pm/history";
 import { EditorState, TextSelection, type Transaction } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
 import { describe, expect, it } from "vite-plus/test";
@@ -140,4 +141,14 @@ describe("composer undo grouping", () => {
     expect(composer().type("hello").wait(700).type(" world").undo().text()).toBe("");
     expect(composer().type("hello").wait(1100).type(" world").undo().text()).toBe("hello");
   });
+});
+
+it("evicts the oldest unmounted chat when the history cache is full", () => {
+  const initial = EditorState.create({ schema, plugins: [history()] });
+  const edited = initial.apply(initial.tr.insertText("draft"));
+  const reopened = EditorState.create({ doc: edited.doc, plugins: [history()] });
+  for (let i = 0; i < 17; i++) saveComposerHistory("thread-" + i, edited);
+  expect(undoDepth(restoreComposerHistory("thread-0", reopened))).toBe(0);
+  expect(undoDepth(restoreComposerHistory("thread-1", reopened))).toBe(1);
+  expect(undoDepth(restoreComposerHistory("thread-16", reopened))).toBe(1);
 });

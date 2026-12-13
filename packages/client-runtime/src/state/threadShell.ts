@@ -13,6 +13,7 @@ import {
   isModelManagerThreadId,
   isProviderNativeSubagentThread,
 } from "@t3tools/contracts";
+import { nativeSubagentActivity } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { isPersonMessage } from "@t3tools/shared/teamBoardNote";
 import { Atom } from "effect/reactivity";
 
@@ -515,6 +516,7 @@ export function threadDetailToShell(
   const thread = projection.thread;
   const latestRun = deriveLatestThreadRun(projection);
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(projection);
+  const nativeChild = latestRun === null && isProviderNativeSubagentThread(thread);
   const runtime = deriveThreadRuntime(projection, pendingBackgroundTasks);
   const waitingProvider = runtime?.waitingOnBackgroundWork
     ? projection.providerThreads.find((provider) => provider.id === thread.activeProviderThreadId)
@@ -552,6 +554,7 @@ export function threadDetailToShell(
     createdBy: thread.createdBy,
     creationSource: thread.creationSource,
     latestRunId: latestRun?.runId ?? null,
+    ...(nativeChild ? nativeSubagentActivity(projection) : null),
     activeRunId: runtime?.activeRunId ?? null,
     status: latestRun?.status ?? "idle",
     pendingBackgroundTasks,
@@ -585,5 +588,5 @@ export function threadDetailToShell(
     snoozedAt: thread.snoozedAt ?? null,
     deletedAt: thread.deletedAt,
   });
-  return { ...shell, latestRun, runtime };
+  return { ...shell, latestRun, runtime: nativeChild ? shell.runtime : runtime };
 }

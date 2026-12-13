@@ -153,6 +153,26 @@ describe("pi T3 MCP injection", () => {
     assert.equal(launch.env[T3_PI_RUNTIME_MODE_ENV], "approval-required");
   });
 
+  it("passes a persisted Pi session as a single path and keeps the permission extension", () => {
+    const sessionPath = "/fake/work space/chat.jsonl";
+    const extensionPath = "/tmp/cache/pi-t3-mcp-extension.ts";
+    const { args } = buildPiRpcLaunch({
+      sessionPath,
+      launchArgs: [],
+      environment: {},
+      mcpSession: undefined,
+      extensionPath,
+    });
+    assert.deepEqual(args, [
+      "--mode",
+      "rpc",
+      "--session",
+      sessionPath,
+      "--extension",
+      extensionPath,
+    ]);
+  });
+
   it("forces tools and user extensions off for unattended text generation", () => {
     const launch = buildPiRpcLaunch({
       launchArgs: [
@@ -167,6 +187,7 @@ describe("pi T3 MCP injection", () => {
       environment: {},
       mcpSession,
       extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      sessionPath: "/fake/persisted.jsonl",
       ephemeral: true,
       disableExtensions: true,
       disableTools: true,

@@ -2144,6 +2144,30 @@ describe("AcpSessionRuntime", () => {
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  it.effect("fails startup when the agent never answers initialize", () =>
+    Effect.gen(function* () {
+      const initializeSent = yield* Deferred.make<void>();
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        // A live child that reads stdin and never replies, like one stuck in disk sleep.
+        spawn: { command: process.execPath, args: ["-e", "process.stdin.resume()"] },
+        requestLogger: (event) =>
+          event.method === "initialize" && event.status === "started"
+            ? Deferred.succeed(initializeSent, undefined)
+            : Effect.void,
+      });
+      const startup = yield* runtime.start().pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(initializeSent);
+      yield* TestClock.adjust("89 seconds");
+      expect(startup.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust("1 second");
+      expect(startup.pollUnsafe()).toMatchObject({
+        _tag: "Success",
+        value: { _tag: "AcpTransportError", method: "initialize", operation: "call-rpc" },
+      });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("sends a cancel after the cancel timeout when its prompt never goes out", () =>
     Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.make({

@@ -14,7 +14,13 @@ import { TextGenerationError } from "@t3tools/contracts";
 import { PI_FLAVOR, STEP_CODE_FLAVOR, type PiFlavor } from "./flavor.ts";
 import type { PiSettings } from "../settings.ts";
 
-import { makePiRpcConnection, parsePiModelSlug } from "./rpc.ts";
+import {
+  makePiRpcConnection,
+  parsePiModelSlug,
+  findReportedPiModel,
+  isAmbiguousPiModel,
+  piRecordField,
+} from "./rpc.ts";
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 
@@ -65,10 +71,18 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
         // `customModels` accepts arbitrary strings, so an unusable slug is
         // rejected rather than skipped: running Pi's default model here would
         // report success for a model the caller never asked for.
-        const parsed = parsePiModelSlug(
-          modelSelection.model,
-          flavor === STEP_CODE_FLAVOR ? flavor.defaultProvider : undefined,
-        );
+        const slug = modelSelection.model;
+        const models = isAmbiguousPiModel(slug)
+          ? piRecordField(
+              yield* connection
+                .request({ type: "get_available_models" })
+                .pipe(Effect.orElseSucceed(() => undefined)),
+              "models",
+            )
+          : undefined;
+        const parsed =
+          (Array.isArray(models) ? findReportedPiModel(slug, models) : undefined) ??
+          parsePiModelSlug(slug, flavor === STEP_CODE_FLAVOR ? flavor.defaultProvider : undefined);
         if (parsed === null) {
           return yield* new TextGenerationError({
             operation,

@@ -555,6 +555,7 @@ describe("downloadFileName", () => {
 
   it("keeps a matching extension and leaves other files alone", () => {
     expect(downloadFileName("clip.MP4", "video/mp4")).toBe("clip.MP4");
+    expect(downloadFileName("photo.JFIF", "image/jpeg")).toBe("photo.JFIF");
     expect(downloadFileName("photo.jpeg", "image/jpeg")).toBe("photo.jpeg");
     expect(downloadFileName("notes", "text/plain")).toBe("notes");
     expect(downloadFileName("", "image/png")).toBe("attachment.png");

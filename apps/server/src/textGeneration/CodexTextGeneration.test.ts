@@ -32,6 +32,10 @@ const layerCodexTextGenerationTest = ServerConfig.ServerConfig.layerTest(process
 interface FakeCodexInput {
   output: string;
   exitCode?: number;
+  event?:
+    | { type: "error" | "item.completed"; message: string }
+    | { type: "turn.failed"; error: { message: string } };
+  waitAfterEvent?: boolean;
   stderr?: string;
   requireImage?: boolean;
   requireServiceTier?: string;
@@ -60,6 +64,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
     stdinMustContain: input.stdinMustContain ?? null,
     stdinMustNotContain: input.stdinMustNotContain ?? null,
     mcpServers: input.mcpServers ?? [],
+    event: input.event,
+    waitAfterEvent: input.waitAfterEvent,
     stderr: input.stderr ?? null,
     output: input.output,
     exitCode: input.exitCode ?? 0,
@@ -132,6 +138,8 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
         "if (check.stdinMustNotContain !== null && stdinContent.includes(check.stdinMustNotContain)) {",
         '  fail("stdin contained forbidden content", 4);',
         "}",
+        "if (check.event) console.log(JSON.stringify(check.event));",
+        "if (check.waitAfterEvent) await new Promise(resolve => setTimeout(resolve, 30_000));",
         'if (check.stderr !== null) process.stderr.write(check.stderr + "\\n");',
         'if (outputPath !== null) NodeFS.writeFileSync(outputPath, check.output + "\\n");',
         "process.exitCode = check.exitCode;",
@@ -187,6 +195,72 @@ function withFakeCodexEnv<A, E, R>(
 }
 
 it.layer(layerCodexTextGenerationTest)("CodexTextGeneration", (it) => {
+  it.effect("stops naming when a Codex proxy puts the CLI into a rate-limit wait", () =>
+    withFakeCodexEnv(
+      {
+        output: "",
+        requireArg: "--json",
+        waitAfterEvent: true,
+        event: {
+          type: "error",
+          message: "Reconnecting... 1/5 (last status: 429 Too Many Requests)",
+        },
+      },
+      (generation) =>
+        Effect.gen(function* () {
+          const error = yield* generation
+            .generateBranchName({
+              cwd: process.cwd(),
+              message: "Fix the parser",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            })
+            .pipe(Effect.flip);
+          expect(error.reason).toBe("usage_limit");
+        }),
+    ),
+  );
+
+  it.effect("does not treat a title about a rate limit as a refusal", () =>
+    withFakeCodexEnv(
+      {
+        output: JSON.stringify({ title: "Show usage limits" }),
+        event: { type: "item.completed", message: "Handle 429 Too Many Requests" },
+      },
+      (generation) =>
+        Effect.gen(function* () {
+          const result = yield* generation.generateThreadTitle({
+            cwd: process.cwd(),
+            message: "Track API errors",
+            modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+          });
+          expect(result.title).toBe("Show usage limits");
+        }),
+    ),
+  );
+
+  it.effect("keeps a raw provider error body out of the naming failure", () =>
+    withFakeCodexEnv(
+      {
+        output: "",
+        exitCode: 1,
+        event: { type: "turn.failed", error: { message: "Quota exceeded for SENTINEL" } },
+      },
+      (generation) =>
+        Effect.gen(function* () {
+          const error = yield* generation
+            .generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Fix the parser",
+              modelSelection: DEFAULT_TEST_MODEL_SELECTION,
+            })
+            .pipe(Effect.flip);
+          expect(error.detail).toMatch(/quota/iu);
+          expect(error.detail).not.toContain("SENTINEL");
+          expect(error.cause).toBeUndefined();
+          expect(error.reason).toBeUndefined();
+        }),
+    ),
+  );
   it.effect.each(["gpt-5.6-luna", "openai.gpt-5.6-luna"])(
     "dispatches the qualified live model for %s",
     (selectedModel) =>

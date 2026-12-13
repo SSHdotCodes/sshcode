@@ -61,11 +61,12 @@ it.effect(
             .map((span) => span.attributes.get("db.connection")),
           Array(5).fill("reader"),
         );
-        // Recovery skips successful run histories using the existing thread/status index.
-        for (const [alias, marker] of [
-          ["r", "$.automaticProviderRetry.status"],
-          ["r", "AS run_payload_json"],
-          ["failed", "AS failure_payload_json"],
+        // Retry finds failed runs by status. The other sweeps already have
+        // candidate run IDs from the sparse error index.
+        for (const [marker, lookup] of [
+          ["$.automaticProviderRetry.status", "runs_thread_status_idx (thread_id=? AND status=?)"],
+          ["AS run_payload_json", "runs_1 (run_id=?)"],
+          ["AS failure_payload_json", "runs_1 (run_id=?)"],
         ] as const) {
           const query = spans
             .map((span) => span.attributes.get("db.query.text"))
@@ -76,17 +77,20 @@ it.effect(
           assert.isDefined(query, marker);
           const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
           assert.isTrue(
-            plan.some(
-              ({ detail }) =>
-                detail.startsWith(`SEARCH ${alias} `) &&
-                detail.includes("runs_thread_status_idx (thread_id=? AND status=?)"),
-            ),
+            plan.some(({ detail }) => detail.startsWith("SEARCH r ") && detail.includes(lookup)),
             `${marker}: ${plan.map((row) => row.detail).join(", ")}`,
           );
-          if (marker === "AS run_payload_json") {
+          if (marker !== "$.automaticProviderRetry.status") {
+            const candidates = plan.findIndex(
+              ({ detail }) =>
+                detail.includes(
+                  "USING COVERING INDEX orchestration_v2_projection_turn_items_failed_error_idx",
+                ) && detail.startsWith("SCAN "),
+            );
             const match = plan.findIndex(({ detail }) => detail.startsWith("SEARCH error "));
             const history = plan.findIndex(({ detail }) => detail.startsWith("SEARCH latest "));
-            assert.isAtLeast(match, 0);
+            assert.isAtLeast(candidates, 0);
+            assert.isAbove(match, candidates);
             assert.isAbove(history, match);
           }
         }

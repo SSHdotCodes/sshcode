@@ -743,6 +743,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       (next._tag === "NetworkChanged" && next.initialDiscovery !== true) ||
       (next._tag === "Wakeup" && next.reason === "network-changed");
     if (pathChanged) {
+      markLoad("connect.path.changed", {
+        environment: target.environmentId.slice(0, 8),
+        network: next._tag === "NetworkChanged" ? next.network : "changed",
+      });
       yield* driver.invalidatePrepared?.(target.environmentId) ?? Effect.void;
     }
     // A new network may restore previously timed-out LAN or tailnet routes right away, but
@@ -1835,6 +1839,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     const readyRouteKind = yield* routeKindFor(active.lease.prepared.target);
     markLoad("session.ready", {
       environment: target.environmentId.slice(0, 8),
+      ...(active.lease.prepared.e2e === true ? { encrypted: true } : {}),
       ...(readyRouteKind === undefined ? {} : { routeKind: readyRouteKind }),
     });
     // Publish `session` BEFORE clearing `openingSession` so pipelined subscribers

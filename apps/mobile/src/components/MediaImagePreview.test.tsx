@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { setLoadMarkSink } from "@t3tools/client-runtime/load-marks";
 import { act, createElement, useState, type ComponentType, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
@@ -36,7 +37,9 @@ vi.mock("react-native", () => ({
   Modal: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   View: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   ScrollView: ({ children }: { children: ReactNode }) => <div>{children}</div>,
-  Image: ({ source }: { source: { uri: string } }) => <div data-page-uri={source.uri} />,
+  Image: ({ source, onLoad }: { source: { uri: string }; onLoad?: () => void }) => (
+    <img alt="" data-page-uri={source.uri} onLoad={onLoad} />
+  ),
   Pressable: ({
     onPress,
     accessibilityLabel,
@@ -104,6 +107,8 @@ it.each([false, true])(
   "returns from markup to the displayed image and shares that same image (mixed pager: %s)",
   (mixed) => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const sink = vi.fn();
+    setLoadMarkSink(sink);
     shared.mockClear();
     const host = document.createElement("div");
     const root = createRoot(host);
@@ -123,14 +128,25 @@ it.each([false, true])(
       act(() =>
         root.render(
           <MediaImagePreview
-            source={{ ...gallery[0]!, gallery, galleryIndex: 0 }}
+            source={{ ...gallery[0]!, gallery, galleryIndex: 0, previewStartedAtMs: 5 }}
             onRequestClose={() => {}}
           />,
         ),
       );
       expect(button("Close image").closest('[data-safe-edges="left,right"]')).toBeTruthy();
       expect(button("Markup").closest('[data-safe-edges="left,right"]')).toBeTruthy();
+      const loaded = () => host.querySelector("[data-page-uri]")!.dispatchEvent(new Event("load"));
+      loaded();
+      loaded();
       act(() => button("Next image").click());
+      loaded();
+      expect(sink).toHaveBeenCalledTimes(mixed ? 1 : 0);
+      if (mixed) {
+        expect(sink).toHaveBeenCalledWith("media.image.loaded", expect.any(Number), {
+          encrypted: false,
+          startMs: 5,
+        });
+      }
       act(() => button("Markup").click());
       act(() => button("Cancel markup").click());
       expect(host.querySelector("[data-page-uri]")?.getAttribute("data-page-uri")).toBe(
@@ -141,6 +157,7 @@ it.each([false, true])(
         expect.objectContaining({ uri: "file:///two.png", name: "two" }),
       );
     } finally {
+      setLoadMarkSink(null);
       act(() => root.unmount());
       vi.unstubAllGlobals();
     }

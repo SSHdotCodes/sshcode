@@ -156,7 +156,7 @@ export function aggregateThreadUsage(input: {
   const weekly = new Map<ThreadId, number>();
   let weeklyTotal = 0;
   let ownWeekly = 0;
-  const seen = new Set<string>();
+  const seen = new Map<UsageRecord["provider"], Map<string, Set<string>>>();
   const subagentRuns = new Set<string>();
   const models = new Map<string, { runs: Set<string>; tokens: number }>();
   const appRunThreads = new Set<ThreadId>();
@@ -198,13 +198,17 @@ export function aggregateThreadUsage(input: {
       if (reportedChildren.has(sessionKey)) recordedSessions.add(sessionKey);
       if (raw.timestampMs > input.now) continue;
       const inAccount = accountInstances.has(instance);
-      // Copies in different homes of this account share a billing-event key.
-      const eventKey =
-        raw.dedupeKey === null
-          ? null
-          : `${raw.provider}:${inAccount ? key(null, session) : sessionKey}:${raw.dedupeKey}`;
-      if (eventKey && seen.has(eventKey)) continue;
-      if (eventKey) seen.add(eventKey);
+      // Copies in different homes of this account share a session. Keep event
+      // keys within that scope instead of prefixing every record with it.
+      if (raw.dedupeKey !== null) {
+        let sessions = seen.get(raw.provider);
+        if (!sessions) seen.set(raw.provider, (sessions = new Map()));
+        const identity = inAccount ? key(null, session) : sessionKey;
+        let events = sessions.get(identity);
+        if (!events) sessions.set(identity, (events = new Set()));
+        if (events.has(raw.dedupeKey)) continue;
+        events.add(raw.dedupeKey);
+      }
       const owned = ownerOf(sessionKey);
       const chain = owned ? ancestors(owned.owner) : noAncestors;
       const belongsToChat = chain.has(input.threadId);

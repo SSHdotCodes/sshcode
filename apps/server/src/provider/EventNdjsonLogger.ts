@@ -5,6 +5,7 @@
  * Native and canonical views share batching, rotation, and retention state so
  * they cannot race while appending to the same thread-scoped file.
  */
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -16,14 +17,18 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Latch from "effect/Latch";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import * as SynchronizedRef from "effect/SynchronizedRef";
+import * as Semaphore from "effect/Semaphore";
 
-import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
+import {
+  ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import type * as ResourceAttribution from "../resourceTelemetry/ResourceAttribution.ts";
 
 const MEBIBYTE = 1024 * 1024;
@@ -65,6 +70,13 @@ const transientNativeMethods = new Set([
   "turn/diff/updated",
 ]);
 const transientAcpUpdates = new Set(["agent_message_chunk", "agent_thought_chunk"]);
+const transientCursorUpdates = new Set([
+  "text-delta",
+  "thinking-delta",
+  "token-delta",
+  "shell-output-delta",
+  "partial-tool-call",
+]);
 
 export type EventNdjsonStream = "native" | "canonical" | "orchestration";
 
@@ -143,16 +155,16 @@ export interface PendingRecord {
 
 type AsyncFileSink = Effect.Success<ReturnType<typeof makeAsyncRotatingFileSink>>;
 
-interface StoreState {
-  readonly pending: Array<PendingRecord>;
-  readonly pendingBytes: number;
-  readonly sinks: ReadonlyMap<
-    string,
-    { readonly sink: AsyncFileSink; readonly lastWriteAt: number }
-  >;
-  readonly flushScheduled: boolean;
-  readonly closed: boolean;
-  readonly lastRetentionAt: number;
+interface PendingBatch {
+  readonly records: Array<PendingRecord>;
+  readonly flushRequested: Latch.Latch;
+  bytes: number;
+  dropped: number;
+}
+
+interface WriterState {
+  readonly sinks: Map<string, { readonly sink: AsyncFileSink; readonly lastWriteAt: number }>;
+  lastRetentionAt: number;
 }
 
 interface AttributionSummary {
@@ -180,8 +192,13 @@ function logWarning(message: string, context: Record<string, unknown>): Effect.E
 }
 
 function resolveThreadSegment(raw: string | null | undefined): string {
-  const normalized = typeof raw === "string" ? toSafeThreadAttachmentSegment(raw) : null;
-  return normalized ?? GLOBAL_THREAD_SEGMENT;
+  if (typeof raw !== "string") return GLOBAL_THREAD_SEGMENT;
+  const normalized = toSafeThreadAttachmentSegment(raw);
+  if (normalized === null) return GLOBAL_THREAD_SEGMENT;
+  // Delegated thread ids share a prefix longer than the segment, so ids that may be cut get a hash.
+  if (raw.length <= ATTACHMENT_ID_THREAD_SEGMENT_MAX_CHARS) return normalized;
+  const hash = NodeCrypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  return `${normalized}-${hash}`;
 }
 
 function resolveStreamLabel(stream: EventNdjsonStream): string {
@@ -231,6 +248,9 @@ export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unk
     }
 
     const nativeType = Reflect.get(nativeEvent, "type");
+    if (nativeType === "system" && Reflect.get(nativeEvent, "subtype") === "thinking_tokens") {
+      return false;
+    }
     if (nativeType === "message.part.delta") return false;
     if (nativeType === "stream_event") {
       const streamEvent = Reflect.get(nativeEvent, "event");
@@ -241,6 +261,18 @@ export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unk
       ) {
         return false;
       }
+    }
+
+    if (nativeType === "interaction.update") {
+      let update = Reflect.get(nativeEvent, "update");
+      if (typeof update !== "object" || update === null) return true;
+      // Subagent updates arrive wrapped; keep the wrapper when it carries a lifecycle record.
+      if (Reflect.get(update, "type") === "tool-call-delta") {
+        update = Reflect.get(update, "taskUpdate");
+        if (typeof update !== "object" || update === null) return true;
+      }
+      const updateType = Reflect.get(update, "type");
+      return typeof updateType !== "string" || !transientCursorUpdates.has(updateType);
     }
 
     const payload = Reflect.get(nativeEvent, "payload");
@@ -537,20 +569,15 @@ function resolveOptions(
 const drainPending = Effect.fnUntraced(function* (input: {
   readonly directory: string;
   readonly options: ResolvedOptions;
-  readonly state: StoreState;
+  readonly state: WriterState;
+  readonly records: ReadonlyArray<PendingRecord>;
   readonly filePrefix: string;
   readonly now: number;
-  readonly timerFired: boolean;
-  readonly close: boolean;
   readonly makeSink: (
     filePath: string,
   ) => Effect.Effect<AsyncFileSink, Effect.Error<ReturnType<typeof makeAsyncRotatingFileSink>>>;
-}): Effect.fn.Return<readonly [DrainResult, StoreState]> {
-  if (input.state.closed) {
-    return [{ attributions: [], failures: [] }, input.state];
-  }
-
-  const sinks = new Map(input.state.sinks);
+}): Effect.fn.Return<DrainResult> {
+  const { sinks } = input.state;
   // A sink caches its file size. Forget it before retention can remove the
   // file, so the next write reads the new size instead of rotating stale state.
   for (const [segment, entry] of sinks) {
@@ -563,7 +590,7 @@ const drainPending = Effect.fnUntraced(function* (input: {
   >();
   const recordsBySegment = new Map<string, Array<PendingRecord>>();
 
-  for (const record of input.state.pending) {
+  for (const record of input.records) {
     const records = recordsBySegment.get(record.threadSegment) ?? [];
     records.push(record);
     recordsBySegment.set(record.threadSegment, records);
@@ -624,23 +651,11 @@ const drainPending = Effect.fnUntraced(function* (input: {
       )
     : { failures: [] };
 
-  return [
-    {
-      attributions: Array.from(attributionByStream, ([stream, value]) => ({
-        stream,
-        ...value,
-      })),
-      failures: [...failures, ...retention.failures],
-    },
-    {
-      pending: [],
-      pendingBytes: 0,
-      sinks: input.close ? new Map() : sinks,
-      flushScheduled: input.timerFired ? false : input.state.flushScheduled,
-      closed: input.close,
-      lastRetentionAt: retentionDue ? input.now : input.state.lastRetentionAt,
-    },
-  ];
+  if (retentionDue) input.state.lastRetentionAt = input.now;
+  return {
+    attributions: Array.from(attributionByStream, ([stream, value]) => ({ stream, ...value })),
+    failures: [...failures, ...retention.failures],
+  };
 });
 
 const serializeEvent = Effect.fnUntraced(function* (event: unknown) {
@@ -698,30 +713,26 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     });
   }
 
-  const stateRef = yield* SynchronizedRef.make<StoreState>({
-    pending: [],
-    pendingBytes: 0,
+  const writer = yield* Semaphore.make(1);
+  const writerState: WriterState = {
     sinks: new Map(),
-    flushScheduled: false,
-    closed: false,
     lastRetentionAt: initializedAt,
-  });
+  };
   const timerScope = yield* Scope.make();
+  let pending: PendingBatch | undefined;
+  let closed = false;
 
-  const flush = Effect.fnUntraced(function* (timerFired: boolean, close: boolean) {
+  const flush = Effect.fnUntraced(function* (records: ReadonlyArray<PendingRecord>) {
     const startedAt = yield* Clock.currentTimeMillis;
-    const result = yield* SynchronizedRef.modifyEffect(stateRef, (state) =>
-      drainPending({
-        directory,
-        options: resolved,
-        state,
-        filePrefix,
-        now: startedAt,
-        timerFired,
-        close,
-        makeSink,
-      }),
-    );
+    const result = yield* drainPending({
+      directory,
+      options: resolved,
+      state: writerState,
+      records,
+      filePrefix,
+      now: startedAt,
+      makeSink,
+    });
 
     for (const failure of result.failures) {
       yield* logWarning("provider event log write or retention failed", {
@@ -755,23 +766,78 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     }
   }, Effect.uninterruptible);
 
-  const scheduleFlush = Effect.fnUntraced(function* () {
-    yield* Effect.forkIn(
-      Effect.sleep(resolved.batchWindowMs).pipe(Effect.andThen(flush(true, false))),
-      timerScope,
-      { startImmediately: true },
-    );
-  });
+  // Detach only after acquiring the writer so at most one batch waits behind the active append.
+  const flushPending = writer.withPermit(
+    Effect.gen(function* () {
+      const batch = pending;
+      pending = undefined;
+      yield* flush(batch?.records ?? []);
+      if (batch && batch.dropped > 0) {
+        yield* logWarning("provider event log buffer full", { droppedRecords: batch.dropped });
+      }
+    }),
+  );
 
-  const close = Effect.fnUntraced(function* () {
-    yield* flush(false, true);
-    yield* Scope.close(timerScope, Exit.void);
-  });
+  const enqueue = Effect.fnUntraced(function* (record: PendingRecord) {
+    if (resolved.batchWindowMs === 0) {
+      yield* writer.withPermit(Effect.suspend(() => (closed ? Effect.void : flush([record]))));
+      return;
+    }
+    if (closed) return;
+
+    const scheduleFlush = pending === undefined;
+    const batch = (pending ??= {
+      records: [],
+      bytes: 0,
+      dropped: 0,
+      flushRequested: Latch.makeUnsafe(),
+    });
+    if (
+      // Leave one extra batch of headroom during a slow write. An individual
+      // record is already size bounded and must still schedule a flush.
+      batch.records.length >= resolved.maxBufferedRecords * 2 ||
+      (batch.records.length > 0 && batch.bytes + record.bytes > resolved.maxBufferedBytes * 2)
+    ) {
+      batch.dropped++;
+      return;
+    }
+    batch.records.push(record);
+    batch.bytes += record.bytes;
+    if (
+      batch.records.length >= resolved.maxBufferedRecords ||
+      batch.bytes >= resolved.maxBufferedBytes
+    ) {
+      yield* batch.flushRequested.open;
+    }
+    if (scheduleFlush) {
+      yield* batch.flushRequested.await.pipe(
+        Effect.timeoutOption(resolved.batchWindowMs),
+        Effect.andThen(flushPending),
+        Effect.forkIn(timerScope, { startImmediately: true }),
+      );
+    }
+  }, Effect.uninterruptible);
+
+  const stopAccepting = (drain: Effect.Effect<void>) =>
+    Effect.suspend(() => {
+      closed = true;
+      return drain;
+    });
+  const shutdown = yield* Effect.cached(
+    (resolved.batchWindowMs === 0
+      ? writer.withPermit(stopAccepting(flush([])))
+      : stopAccepting(flushPending)
+    ).pipe(
+      Effect.ensuring(Scope.close(timerScope, Exit.void)),
+      Effect.ensuring(Effect.sync(() => writerState.sinks.clear())),
+      Effect.uninterruptible,
+    ),
+  );
 
   // Retention must also progress when no provider emits another event.
   yield* Effect.forkIn(
     Effect.sleep(resolved.retentionCheckIntervalMs).pipe(
-      Effect.andThen(flush(false, false)),
+      Effect.andThen(writer.withPermit(flush([]))),
       Effect.forever,
     ),
     timerScope,
@@ -797,32 +863,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
       const observedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
       const line = `[${observedAt}] ${resolveStreamLabel(stream)}: ${payload}\n`;
       const bytes = Buffer.byteLength(line);
-      const action = yield* SynchronizedRef.modifyEffect(stateRef, (state) => {
-        if (state.closed) {
-          return Effect.succeed([{ flush: false }, state] as const);
-        }
-        const pending = state.pending;
-        pending.push({ stream, threadSegment: resolveThreadSegment(threadId), line, bytes });
-        const pendingBytes = state.pendingBytes + bytes;
-        const flush =
-          resolved.batchWindowMs === 0 ||
-          pending.length >= resolved.maxBufferedRecords ||
-          pendingBytes >= resolved.maxBufferedBytes;
-        const schedule = !flush && !state.flushScheduled;
-        const nextState = {
-          ...state,
-          pending,
-          pendingBytes,
-          flushScheduled: state.flushScheduled || schedule,
-        };
-        return (schedule ? scheduleFlush() : Effect.void).pipe(
-          Effect.as([{ flush }, nextState] as const),
-        );
-      }).pipe(Effect.uninterruptible);
-
-      if (action.flush) {
-        yield* flush(false, false);
-      }
+      yield* enqueue({ stream, threadSegment: resolveThreadSegment(threadId), line, bytes });
     });
 
     const view = {
@@ -834,7 +875,7 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     return view;
   };
 
-  return { filePath, logger, close } satisfies EventNdjsonLogStore;
+  return { filePath, logger, close: () => shutdown } satisfies EventNdjsonLogStore;
 });
 
 export const makeEventNdjsonLogger = Effect.fnUntraced(function* (

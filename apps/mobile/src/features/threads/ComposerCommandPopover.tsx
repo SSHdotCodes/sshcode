@@ -12,8 +12,18 @@ import type {
   WorkflowDefinition,
 } from "@t3tools/contracts";
 import type { ComposerTriggerKind } from "@t3tools/shared/composerTrigger";
-import { memo } from "react";
-import { FlatList, Pressable, StyleSheet, View, type ViewStyle } from "react-native";
+import { memo, useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import {
+  FlatList,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+  useWindowDimensions,
+  type ViewInstance,
+  type ViewStyle,
+} from "react-native";
+import { ComposerPopoverAnchor } from "./ComposerPopoverAnchor";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
@@ -79,6 +89,9 @@ export type ComposerCommandItem =
     };
 
 interface ComposerCommandPopoverProps {
+  readonly screenRef: RefObject<ViewInstance | null>;
+  readonly draftDock?: { readonly keyboardOpenedOffset: number };
+  readonly query: string;
   readonly items: ReadonlyArray<ComposerCommandItem>;
   readonly triggerKind: ComposerTriggerKind | null;
   readonly isLoading: boolean;
@@ -86,13 +99,23 @@ interface ComposerCommandPopoverProps {
   readonly onSelect: (item: ComposerCommandItem) => void;
 }
 
-function PopoverSurface(props: { readonly children: React.ReactNode; readonly style?: ViewStyle }) {
+function PopoverSurface(props: { readonly children: React.ReactNode }) {
   const baseStyle: ViewStyle = {
     borderRadius: 16,
     overflow: "hidden",
-    ...props.style,
+    flexShrink: 1,
+    borderWidth: 1,
   };
 
+  // The window overlay can cover native title text as well as feed content.
+  // Clear glass leaves both readable through the results.
+  if (Platform.OS === "ios") {
+    return (
+      <View className="bg-sheet-solid border-border" style={baseStyle}>
+        {props.children}
+      </View>
+    );
+  }
   return (
     <GlassSurface
       glassEffectStyle="clear"
@@ -145,6 +168,8 @@ function groupLabel(
       return "Pull requests";
     case "slash-command":
       return "Commands";
+    case "slash-model":
+      return "Models";
     case "skill":
       return "Skills";
     case "path":
@@ -253,59 +278,119 @@ const CommandRow = memo(function CommandRow(props: {
   );
 });
 
-export const ComposerCommandPopover = memo(function ComposerCommandPopover(
-  props: ComposerCommandPopoverProps,
-) {
+export function ComposerCommandPopover(props: ComposerCommandPopoverProps) {
   const isSlashMenu = props.triggerKind === "slash-command";
   const hasModels =
     props.triggerKind === "path" && props.items.some((item) => item.type === "model");
-  const label = isSlashMenu || hasModels ? null : groupLabel(props.triggerKind, props.items);
   const Row = isSlashMenu ? SlashCommandRow : CommandRow;
+  const list = useRef<FlatList<ComposerCommandItem>>(null);
+  const [visibleGroup, setVisibleGroup] = useState<string | null>(null);
+  const onViewableItemsChanged = useCallback(
+    ({ viewableItems }: { viewableItems: readonly { item: ComposerCommandItem }[] }) => {
+      if (hasModels && viewableItems.length) setVisibleGroup(mentionGroup(viewableItems[0]?.item));
+    },
+    [hasModels],
+  );
+  const label = hasModels
+    ? (visibleGroup ?? mentionGroup(props.items[0]))
+    : groupLabel(props.triggerKind, props.items);
 
+  // A refined search can reuse the same list and even the same leading match.
+  const { triggerKind, query } = props;
+  const firstId = props.items[0]?.id;
+  const previousSearch = useRef({ triggerKind, query, firstId });
+  useLayoutEffect(() => {
+    const previous = previousSearch.current;
+    if (
+      previous.triggerKind === triggerKind &&
+      previous.query === query &&
+      previous.firstId === firstId
+    )
+      return;
+    previousSearch.current = { triggerKind, query, firstId };
+    list.current?.scrollToOffset({ offset: 0, animated: false });
+  }, [triggerKind, query, firstId]);
+
+  const { height, fontScale } = useWindowDimensions();
+  const [labelHeight, setLabelHeight] = useState(27);
+  const [heights, setHeights] = useState<readonly number[]>([]);
+  // Only measure the opening viewport. Descriptions, text size and wrapping
+  // can change how many complete results fit above the composer.
+  const minimumRowHeight = 38.5; // h-11 at the mobile 14pt rem
+  const count = Math.min(Math.max(1, props.items.length), Math.ceil(height / minimumRowHeight));
+  const measureRow = (index: number, height: number) => {
+    setHeights((old) => {
+      if (old[index] === height) return old;
+      const next = old.slice();
+      next[index] = height;
+      return next;
+    });
+  };
+  const rowHeights = Array.from(
+    { length: count },
+    (_, index) => heights[index] ?? Math.ceil(23 * fontScale + 18),
+  );
   return (
-    <PopoverSurface>
-      {label ? (
-        <View className="px-3.5 pt-2.5 pb-1">
+    <ComposerPopoverAnchor
+      screenRef={props.screenRef}
+      draftDock={props.draftDock}
+      labelHeight={labelHeight + 2}
+      rowHeights={rowHeights}
+    >
+      <PopoverSurface>
+        <View
+          className="px-3.5 pt-2.5 pb-1"
+          onLayout={(event) => setLabelHeight(event.nativeEvent.layout.height)}
+        >
           <Text className="text-3xs font-t3-bold tracking-[0.8px] uppercase text-foreground-muted">
             {label}
           </Text>
         </View>
-      ) : null}
-      {props.items.length > 0 ? (
-        <FlatList
-          style={{ maxHeight: isSlashMenu ? 232 : 180 }}
-          data={props.items}
-          keyExtractor={(item) => item.id}
-          initialNumToRender={8}
-          maxToRenderPerBatch={8}
-          windowSize={3}
-          keyboardShouldPersistTaps="always"
-          showsVerticalScrollIndicator={false}
-          renderItem={({ item, index }) => (
-            <>
-              {hasModels &&
-              (index === 0 || mentionGroup(item) !== mentionGroup(props.items[index - 1])) ? (
-                <View className="px-3.5 pt-2.5 pb-1">
-                  <Text className="text-3xs font-t3-bold tracking-[0.8px] uppercase text-foreground-muted">
-                    {mentionGroup(item)}
-                  </Text>
-                </View>
-              ) : null}
-              <Row
-                item={item}
-                onPress={() => props.onSelect(item)}
-                isLast={index === props.items.length - 1}
-              />
-            </>
-          )}
-        />
-      ) : (
-        <View className="px-3.5 py-2.5">
-          <Text className="text-xs text-foreground-tertiary">
-            {props.error ?? emptyText(props.triggerKind, props.isLoading)}
-          </Text>
-        </View>
-      )}
-    </PopoverSurface>
+        {props.items.length > 0 ? (
+          <FlatList
+            ref={list}
+            style={
+              Platform.OS === "ios"
+                ? { flexShrink: 1, flexGrow: 0 }
+                : { maxHeight: isSlashMenu ? 232 : 180 }
+            }
+            data={props.items}
+            keyExtractor={(item) => item.id}
+            initialNumToRender={8}
+            maxToRenderPerBatch={8}
+            windowSize={3}
+            keyboardShouldPersistTaps="always"
+            contentInsetAdjustmentBehavior="never"
+            automaticallyAdjustContentInsets={false}
+            showsVerticalScrollIndicator={false}
+            onViewableItemsChanged={onViewableItemsChanged}
+            renderItem={({ item, index }) => (
+              <View
+                onLayout={
+                  Platform.OS === "ios" && index < count
+                    ? (event) => measureRow(index, event.nativeEvent.layout.height)
+                    : undefined
+                }
+              >
+                <Row
+                  item={item}
+                  onPress={() => props.onSelect(item)}
+                  isLast={index === props.items.length - 1}
+                />
+              </View>
+            )}
+          />
+        ) : (
+          <View
+            className="px-3.5 py-2.5"
+            onLayout={(event) => measureRow(0, event.nativeEvent.layout.height)}
+          >
+            <Text className="text-xs text-foreground-tertiary">
+              {props.error ?? emptyText(props.triggerKind, props.isLoading)}
+            </Text>
+          </View>
+        )}
+      </PopoverSurface>
+    </ComposerPopoverAnchor>
   );
-});
+}

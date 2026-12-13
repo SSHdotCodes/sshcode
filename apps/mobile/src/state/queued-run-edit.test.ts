@@ -22,7 +22,7 @@ import {
 } from "./queued-run-edit";
 
 // The draft store reaches the pending-send outbox, whose ids come from expo-crypto.
-vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "0000" }));
+vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid" }));
 
 import { Atom } from "effect/reactivity";
 import { appAtomRegistry } from "./atom-registry";

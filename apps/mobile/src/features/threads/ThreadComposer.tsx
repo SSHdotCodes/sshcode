@@ -66,9 +66,18 @@ import {
   useState,
   type RefObject,
 } from "react";
-import { Alert, Keyboard, Platform, Pressable, View, type ViewStyle } from "react-native";
+import {
+  Alert,
+  Keyboard,
+  Platform,
+  Pressable,
+  View,
+  type ViewInstance,
+  type ViewStyle,
+} from "react-native";
 import { composerImageGallery } from "../../lib/composerImageGallery";
 import { filePreviewGallery } from "../../lib/filePreviewGallery";
+import { interactionTimings } from "../../lib/interaction-timings";
 import { FilePreviewModal, type FilePreviewSource } from "../../components/FilePreviewModal";
 import {
   composerAttachmentUploadBlockReason,
@@ -139,7 +148,6 @@ import {
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { ComposerCommandPopover } from "./ComposerCommandPopover";
-import { ComposerPopoverAnchor } from "./ComposerPopoverAnchor";
 import { PlanTip } from "./PlanTip";
 import { ComposerQueuedEditAttachments } from "./ComposerQueuedEdit";
 import { useComposerCommandMenu } from "./use-composer-command-menu";
@@ -212,6 +220,8 @@ export interface ThreadComposerProps {
   /** Where the composer's content lives. Defaults to this thread's own draft. */
   readonly draftKey?: string;
   readonly hidden?: boolean;
+  readonly screenRef: RefObject<ViewInstance | null>;
+  readonly onMenuOpenChange: (open: boolean) => void;
   readonly planTipBlocked?: boolean;
   /**
    * Set while a queued message is open for editing: the send button saves the
@@ -502,6 +512,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       : null,
   );
   const draftMessage = props.draftMessage ?? subscribedDraft.text;
+  const pendingEdit = useRef<{ key: string; value: string; at: number } | null>(null);
+  useLayoutEffect(() => {
+    const edit = pendingEdit.current;
+    pendingEdit.current = null;
+    if (edit && edit.key === composerDraftKey && edit.value === draftMessage) {
+      interactionTimings.edit(edit.at, performance.now());
+    }
+  }, [composerDraftKey, draftMessage]);
   const draftAttachments = props.draftAttachments ?? subscribedDraft.attachments;
   const hasDraftText = draftMessage.trim().length > 0;
   const hasContent =
@@ -664,6 +682,14 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
     onChangeSelection: composerMenu.onSelectionChange,
   });
   const isSubmissionLocked = queuedEdit?.saving === true || voiceInput.blocksSubmission;
+  const menuTrigger = props.hidden || isSubmissionLocked ? null : composerMenu.trigger;
+  const menuOpen = !!menuTrigger;
+  const { onMenuOpenChange } = props;
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    onMenuOpenChange(true);
+    return () => onMenuOpenChange(false);
+  }, [menuOpen, onMenuOpenChange]);
   const voicePresentation = resolveVoiceComposerPresentation(
     voiceInput.state,
     voiceInput.elapsedSeconds,
@@ -1185,16 +1211,16 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         className="relative w-full self-center"
         style={{ maxWidth: props.contentMaxWidth }}
       >
-        {!isSubmissionLocked && composerMenu.trigger ? (
-          <ComposerPopoverAnchor>
-            <ComposerCommandPopover
-              items={composerMenu.items}
-              triggerKind={composerMenu.trigger.kind}
-              isLoading={composerMenu.isLoading}
-              error={composerMenu.error}
-              onSelect={composerMenu.onSelect}
-            />
-          </ComposerPopoverAnchor>
+        {menuTrigger ? (
+          <ComposerCommandPopover
+            screenRef={props.screenRef}
+            query={menuTrigger.query}
+            items={composerMenu.items}
+            triggerKind={menuTrigger.kind}
+            isLoading={composerMenu.isLoading}
+            error={composerMenu.error}
+            onSelect={composerMenu.onSelect}
+          />
         ) : null}
 
         {selectedProviderStatus?.compatibilityAdvisory?.message &&
@@ -1368,7 +1394,12 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 skills={composerMenu.skills}
                 selection={composerMenu.selection}
                 onChangeText={(text) => {
-                  if (!isSubmissionLocked) props.onChangeDraftMessage(text);
+                  if (isSubmissionLocked) return;
+                  pendingEdit.current =
+                    text === draftMessage
+                      ? null
+                      : { key: composerDraftKey, value: text, at: performance.now() };
+                  props.onChangeDraftMessage(text);
                 }}
                 onSelectionChange={composerMenu.onSelectionChange}
                 onPasteImages={(uris) => {

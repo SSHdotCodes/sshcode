@@ -767,7 +767,8 @@ export const make = Effect.gen(function* () {
     const environmentId = yield* serverEnvironment.getEnvironmentId;
     const [projectSnapshot, shellSnapshot] = yield* Effect.all([
       projects.snapshot,
-      threads.getShellSnapshot(),
+      // projectThreadAwarenessV2 ignores subagent chats, including running ones.
+      threads.getShellSnapshot({ location: "active", excludeSubagents: true }),
     ]);
     const activeThreadIds = resolveAgentAwarenessRelayActiveThreadIds({
       environmentId,

@@ -106,7 +106,7 @@ function baseThread(input: {
 function makeRun(input: {
   readonly id: RunId;
   readonly ordinal: number;
-  readonly status: "running" | "waiting" | "cancelled" | "queued" | "completed";
+  readonly status: "running" | "waiting" | "cancelled" | "queued" | "completed" | "failed";
   readonly instanceId?: ProviderInstanceId;
 }) {
   return {
@@ -120,7 +120,10 @@ function makeRun(input: {
     providerInstanceId: input.instanceId ?? parentInstanceId,
     requestedAt: now,
     startedAt: input.status === "cancelled" || input.status === "queued" ? null : now,
-    completedAt: input.status === "cancelled" || input.status === "completed" ? now : null,
+    completedAt:
+      input.status === "cancelled" || input.status === "completed" || input.status === "failed"
+        ? now
+        : null,
   };
 }
 
@@ -700,16 +703,29 @@ it("read and list expose pending work, omit empty state, and keep provider metad
     { taskId: "opaque:1", kind: "background_task" as const },
   ];
   let shell: OrchestrationV2ThreadShell = {
-    ...liveThreadShell(parentThreadId),
+    ...liveThreadShell(parentThreadId, { activeRunId: null }),
+    status: "completed",
+    latestRunId: activeRunId,
     pinnedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
     blockedOnThreadWait: true as const,
     pendingBackgroundTasks: tasks,
   } satisfies OrchestrationV2ThreadShell;
+  const projection = () =>
+    ({
+      ...idleThreadProjection(shell),
+      runs: [
+        makeRun({
+          id: activeRunId,
+          ordinal: 1,
+          status: shell.status === "failed" ? "failed" : "completed",
+        }),
+      ],
+    }) as unknown as OrchestrationV2ThreadProjection;
   const dependencies = Layer.mergeAll(
     NodeCrypto.layer,
     Layer.mock(ThreadManagementService.ThreadManagementService)({
-      getThreadRecords: () => Effect.succeed(idleThreadProjection(shell)),
-      getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(shell)),
+      getThreadRecords: () => Effect.succeed(projection()),
+      getProjectThreadRecords: () => Effect.succeed(projection()),
       getThreadShell: () => Effect.succeed(shell),
       listProjectThreads: () => Effect.succeed([shell]),
       getTimelinePage: () => Effect.succeed({ items: [], totalItems: 0, hasMore: false }),
@@ -734,10 +750,29 @@ it("read and list expose pending work, omit empty state, and keep provider metad
       { taskId: "opaque:1", kind: "background_task" },
     ];
     for (const result of [read.thread, list.threads[0]]) {
+      expect(result?.status).toBe("waiting");
       expect(result?.pinned).toBe(true);
       expect(result?.blockedOnThreadWait).toBe(true);
       expect(result?.pendingBackgroundTasks).toEqual(expected);
     }
+    const waiting = yield* service.listThreads(makeScope(), { statuses: ["waiting"] });
+    expect(waiting.threads.map((thread) => thread.threadId)).toEqual([parentThreadId]);
+    shell = { ...shell, status: "failed" };
+    expect(
+      (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread.status,
+    ).toBe("failed");
+    expect((yield* service.listThreads(makeScope(), { statuses: ["waiting"] })).threads).toEqual(
+      [],
+    );
+    shell = {
+      ...shell,
+      status: "completed",
+      pendingBackgroundTasks: [{ kind: "command", taskId: "dev-server" }],
+    };
+    expect(
+      (yield* service.readThread(makeScope(), { threadId: parentThreadId })).thread.status,
+    ).toBe("completed");
+    expect((yield* service.listThreads(makeScope(), {})).threads[0]?.status).toBe("completed");
     // Clear both fields using an older shell shape, as older peers still send it.
     const {
       blockedOnThreadWait: _wait,

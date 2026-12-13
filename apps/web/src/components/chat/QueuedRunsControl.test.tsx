@@ -49,7 +49,9 @@ vi.mock("../../assets/assetUrls", () => ({
 
 import { QueuedRunsControl } from "./QueuedRunsControl";
 
-it.each([false, true])("offers the correct action for a held=%s queue", async (isHeld) => {
+const holds = [null, "manual", "failure", "restart", "background_work"];
+it.each(holds)("offers the correct queue action and notice for %s", async (reason) => {
+  const isHeld = reason !== null;
   state.projection = { projection: { messages: [{ id: "message:queued" }] } };
   state.workflow = {
     activeRun: isHeld ? null : { id: "run:active" },
@@ -59,7 +61,12 @@ it.each([false, true])("offers the correct action for a held=%s queue", async (i
     isHeld,
     queuedRuns: [
       {
-        run: { id: "run:queued", userMessageId: "message:queued" },
+        run: {
+          id: "run:queued",
+          userMessageId: "message:queued",
+          queueHeld: isHeld,
+          queueHoldReason: reason ? { kind: reason } : undefined,
+        },
         text: "Queued follow-up",
         attachments: [],
       },
@@ -86,6 +93,9 @@ it.each([false, true])("offers the correct action for a held=%s queue", async (i
     const buttons = Array.from(host.querySelectorAll("button"));
     expect(buttons.some((button) => button.textContent?.trim() === "Steer")).toBe(false);
     expect(host.textContent).toContain(isHeld ? "Queue held" : "This turn can't accept a steer.");
+    expect(host.textContent?.includes("Starts when the earlier background work finishes.")).toBe(
+      reason === "background_work",
+    );
     const action = buttons.find(
       (button) => button.textContent?.trim() === (isHeld ? "Send queued messages" : "Send now"),
     );

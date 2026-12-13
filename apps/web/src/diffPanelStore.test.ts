@@ -123,3 +123,37 @@ describe("diffPanelStore", () => {
     });
   });
 });
+
+it("can reveal an uncommitted file repeatedly without losing the branch base", () => {
+  const store = useDiffPanelStore.getState();
+  const selection = () =>
+    selectThreadDiffPanelSelection(useDiffPanelStore.getState().byThreadKey, THREAD_REF);
+  store.selectBranchBaseRef(THREAD_REF, "upstream/main");
+  store.selectGitScope(THREAD_REF, "unstaged", "src/index.ts");
+  expect(selection()).toMatchObject({
+    kind: "unstaged",
+    filePath: "src/index.ts",
+    revealRequestId: 1,
+  });
+  store.selectGitScope(THREAD_REF, "unstaged", "src/index.ts");
+  expect(selection()).toMatchObject({ revealRequestId: 2 });
+  store.selectGitScope(THREAD_REF, "branch");
+  expect(selection()).toEqual({ kind: "branch", baseRef: "upstream/main" });
+});
+
+it("keeps Latest turn separate from a pinned turn and other environments", () => {
+  const store = useDiffPanelStore.getState();
+  const other = scopeThreadRef(EnvironmentId.make("elsewhere"), THREAD_REF.threadId);
+  const first = RunId.make("first"),
+    second = RunId.make("second");
+  store.selectTurn(THREAD_REF, first, "file.ts");
+  store.selectLatestTurn(THREAD_REF);
+  store.selectTurn(other, first);
+  for (const ref of [THREAD_REF, other]) store.reconcileTurnSelection(ref, [second, first]);
+  const current = useDiffPanelStore.getState().byThreadKey;
+  expect(selectThreadDiffPanelSelection(current, THREAD_REF)).toEqual({ kind: "latest" });
+  expect(selectThreadDiffPanelSelection(current, other)).toMatchObject({
+    kind: "turn",
+    turnId: first,
+  });
+});

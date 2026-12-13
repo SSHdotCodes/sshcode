@@ -6,6 +6,7 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { parse as parseYamlDocument } from "yaml";
+import { quoteColonPlainScalars } from "./skillFrontmatter.ts";
 
 /**
  * The home directory the agent expands `~` against, matching Python's
@@ -68,6 +69,7 @@ const PLUGIN_MANIFEST_PATHS = [
 const decodePluginManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
+      disabled: Schema.optional(Schema.Boolean),
       $schema: Schema.optional(Schema.String),
       skills: Schema.optional(
         Schema.NullOr(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
@@ -133,13 +135,18 @@ function parseSkillFrontmatter(contents: string, fileName: string) {
   if (start === -1) return undefined;
   const end = contents.indexOf("---", start + 3);
   if (end === -1) return undefined;
+  const yaml = contents.slice(start + 3, end).trim();
+  const parse = (source: string) =>
+    parseYamlDocument(source, { schema: "failsafe", customTags: ["null"] }) ?? {};
   try {
-    const frontmatter = decodeSkillFrontmatter(
-      parseYamlDocument(contents.slice(start + 3, end).trim(), {
-        schema: "failsafe",
-        customTags: ["null"],
-      }) ?? {},
-    );
+    let document: unknown;
+    try {
+      document = parse(yaml);
+    } catch {
+      // agy also accepts a colon followed by a space in a plain description.
+      document = parse(quoteColonPlainScalars(yaml));
+    }
+    const frontmatter = decodeSkillFrontmatter(document);
     const name = frontmatter.name || fileName.slice(0, -3);
     const description = frontmatter.description?.trim();
     // Native names are not trimmed. Do not rename one to fit the picker contract.
@@ -354,7 +361,8 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
       const pluginPreferences =
         preferences?._tag === "Some" ? preferences.value.plugins : undefined;
       for (const plugin of plugins.toSorted()) {
-        if (pluginPreferences?.[plugin]?.enabled === false) continue;
+        const enabled = pluginPreferences?.[plugin]?.enabled;
+        if (enabled === false) continue;
         const pluginDir = path.join(pluginsDir, plugin);
         const stat = yield* readIfPresent(fileSystem.stat(pluginDir), pluginDir);
         if (stat?.type !== "Directory") continue;
@@ -363,6 +371,7 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
           if (raw === undefined) continue;
           const manifest = decodePluginManifest(raw);
           if (manifest._tag === "None") break;
+          if (manifest.value.disabled && enabled !== true) break;
           yield* scanDirectory(path.join(pluginDir, "skills"), "user", "root", plugin);
           const { $schema, skills } = manifest.value;
           if (!$schema?.startsWith("https://agent-plugins.org/schemas/")) {

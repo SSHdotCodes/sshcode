@@ -63,3 +63,10 @@ describe("presentApprovalCard", () => {
     expect(card.secondary.map((option) => option.decision)).toEqual(["cancel", "acceptForSession"]);
   });
 });
+
+it("preserves whitespace in command and edit targets", () => {
+  for (const requestKind of ["command", "file-change"] as const) {
+    const detail = "  target\nsecond ";
+    expect(presentApprovalCard({ requestKind, detail }).detail).toBe(detail);
+  }
+});

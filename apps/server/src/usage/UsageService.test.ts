@@ -898,11 +898,61 @@ describe("UsageService", () => {
   it.live("discovers Pi history in its default home and directory overrides", () =>
     Effect.gen(function* () {
       const { home, settings } = yield* setup;
-      for (const [agentDir, sessionDir, relativeDir] of [
-        [undefined, undefined, ".pi/agent/sessions"],
-        ["~/custom-pi", undefined, "custom-pi/sessions"],
-        ["~/ignored-pi", "~/custom-sessions", "custom-sessions"],
-        ["~/ignored-pi", NodePath.join(home, "absolute-sessions"), "absolute-sessions"],
+      yield* Effect.promise(async () => {
+        for (const [dir, sessionDir] of [
+          ["configured", "~/settings-sessions"],
+          ["absolute", NodePath.join(home, "settings-absolute")],
+          ["relative", "per-project"],
+        ] as const) {
+          await NodeFSP.mkdir(NodePath.join(home, dir), { recursive: true });
+          await NodeFSP.writeFile(
+            NodePath.join(home, dir, "settings.json"),
+            encodeUnknownJsonString({ sessionDir }),
+          );
+        }
+      });
+      for (const [agentDir, sessionDir, relativeDir, launchArgs, instanceHome, platform] of [
+        ["~/configured", undefined, "settings-sessions", undefined],
+        ["~/configured", "~/explicit", "explicit", undefined],
+        ["~/absolute", undefined, "settings-absolute", undefined],
+        ["~/relative", undefined, "relative/sessions", undefined],
+        [undefined, undefined, ".pi/agent/sessions", undefined],
+        ["~/custom-pi", undefined, "custom-pi/sessions", undefined],
+        ["~/spaced-pi ", "", "spaced-pi /sessions", undefined],
+        ["~/ignored-pi", NodePath.join(home, "spaced-sessions "), "spaced-sessions ", undefined],
+        [
+          "~/ignored-pi",
+          undefined,
+          "pi spaced",
+          "--session-dir ~/unused --session-dir='~/pi spaced'",
+        ],
+        ["~/ignored-pi", "~/custom-sessions", "custom-sessions", undefined],
+        ["~/ignored-pi", NodePath.join(home, "absolute-sessions"), "absolute-sessions", undefined],
+        ["~/ignored-pi", undefined, "launch-sessions", "--session-dir ~/launch-sessions"],
+        [
+          "~/ignored-pi",
+          undefined,
+          "instance-home /launch-sessions",
+          "--session-dir ~/launch-sessions",
+          "instance-home ",
+        ],
+        [
+          "~/ignored-pi",
+          undefined,
+          "windows-profile/launch-sessions",
+          "--session-dir ~/launch-sessions",
+          "windows-profile",
+          "win32",
+        ],
+        [undefined, undefined, "pi-home/.pi/agent/sessions", undefined, "pi-home"],
+        ["~/custom-pi", undefined, "pi-agent-home/custom-pi/sessions", undefined, "pi-agent-home"],
+        [
+          "~/ignored-pi",
+          "~/custom-sessions",
+          "pi-session-home/custom-sessions",
+          undefined,
+          "pi-session-home",
+        ],
       ] as const) {
         const dir = NodePath.join(home, relativeDir);
         yield* Effect.promise(async () => {
@@ -942,11 +992,34 @@ describe("UsageService", () => {
             layerService({
               prefix: "usage-pi-" + relativeDir.replaceAll("/", "-"),
               home,
-              settings,
+              settings:
+                launchArgs === undefined && instanceHome === undefined
+                  ? settings
+                  : {
+                      ...settings,
+                      providerInstances: {
+                        ...settings.providerInstances,
+                        [ProviderInstanceId.make("pi")]: {
+                          driver: ProviderDriverKind.make("pi"),
+                          config: launchArgs === undefined ? {} : { launchArgs },
+                          environment:
+                            instanceHome === undefined
+                              ? []
+                              : [
+                                  {
+                                    name: platform === "win32" ? "USERPROFILE" : "HOME",
+                                    value: NodePath.join(home, instanceHome),
+                                    sensitive: false,
+                                  },
+                                ],
+                        },
+                      },
+                    },
               environment: {
                 PI_CODING_AGENT_DIR: agentDir,
                 PI_CODING_AGENT_SESSION_DIR: sessionDir,
               },
+              platform: platform ?? "linux",
             }),
           ),
           Effect.provideService(HostProcess.HomeDirectory, home),
@@ -2088,7 +2161,7 @@ describe("UsageService", () => {
 
         yield* Effect.gen(function* () {
           const { stateDir } = yield* ServerConfig.ServerConfig;
-          const cachePath = NodePath.join(stateDir, "usage-scan-cache-v6.json");
+          const cachePath = NodePath.join(stateDir, "usage-scan-cache-v7.json");
           const legacyPath = NodePath.join(stateDir, "usage-scan-cache.json");
           const first = yield* UsageService.make;
           yield* first.readSummary(WINDOW);
@@ -2282,6 +2355,42 @@ describe("UsageService", () => {
         Effect.provide(layerService({ prefix: "usage-service-rewrite-test", home, settings })),
       );
     }).pipe(Effect.scoped),
+  );
+
+  it.live(
+    "keeps billed events when another writer has a different transcript of the same size and timestamp",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.gen(function* () {
+          // Warm a second writer before either file exists. It has no records to restore.
+          const second = yield* UsageService.make;
+          yield* second.readSummary(WINDOW);
+          yield* second.awaitPersisted;
+          const timestamp = Math.floor(
+            (yield* Effect.promise(() => NodeFSP.stat(home))).mtimeMs / 1000,
+          );
+          const save = (id: number, output: number) =>
+            Effect.promise(async () => {
+              await NodeFSP.writeFile(transcript, claudeLine(id, output));
+              await NodeFSP.utimes(transcript, timestamp, timestamp);
+            });
+          yield* save(1, 5);
+          const first = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* first.readSummary(WINDOW)), 5);
+          yield* first.awaitPersisted;
+          yield* save(2, 7);
+          assert.strictEqual(totalOutputTokens(yield* second.readSummary(WINDOW)), 7);
+          yield* second.awaitPersisted;
+          // Only the locked merge can retain both keys once the transcript is gone.
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          const restored = yield* UsageService.make;
+          assert.strictEqual(totalOutputTokens(yield* restored.readSummary(WINDOW)), 12);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(layerService({ prefix: "usage-identical-stat-test", home, settings })),
+        );
+      }).pipe(Effect.scoped),
   );
 
   it.live(
@@ -2959,7 +3068,7 @@ const persistedCodexFiles = (codexHome: string) =>
     return yield* Effect.promise(async () => {
       const home = await NodeFSP.realpath(codexHome);
       const document = decodeUnknownJsonString(
-        await NodeFSP.readFile(NodePath.join(stateDir, "usage-scan-cache-v6.json"), "utf8"),
+        await NodeFSP.readFile(NodePath.join(stateDir, "usage-scan-cache-v7.json"), "utf8"),
       ) as { files: Record<string, { p: string; gl: number }> };
       return Object.fromEntries(
         Object.entries(document.files)

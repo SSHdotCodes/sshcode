@@ -73,6 +73,20 @@ export function piRecordNumber(input: unknown, key: string): number | undefined 
   return Predicate.isNumber(value) && Number.isFinite(value) ? value : undefined;
 }
 
+/** Both sides of a Pi model selection can contain a slash. */
+export function isAmbiguousPiModel(slug: string): boolean {
+  return slug.indexOf("/") !== slug.lastIndexOf("/");
+}
+
+export function findReportedPiModel(slug: string, models: Iterable<unknown>) {
+  for (const model of models) {
+    const provider = piRecordString(model, "provider");
+    const modelId = piRecordString(model, "id");
+    if (provider && modelId && `${provider}/${modelId}` === slug) return { provider, modelId };
+  }
+  return undefined;
+}
+
 /**
  * Splits a `provider/model` slug into the two fields `set_model` expects.
  * Returns null for slugs without a usable separator so callers can reject the

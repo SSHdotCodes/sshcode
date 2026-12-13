@@ -10,7 +10,7 @@ import {
 } from "./use-model-option-memory";
 
 // The draft store reaches the pending-send outbox, whose ids come from expo-crypto.
-vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "0000" }));
+vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid" }));
 
 const XHIGH = [{ id: "thinking", value: "xhigh" }] as const;
 const HIGH = [{ id: "thinking", value: "high" }] as const;

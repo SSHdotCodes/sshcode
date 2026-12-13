@@ -10,7 +10,7 @@ import {
   needsYouOpensFromRow,
   needsYouPlanThreadIds,
   needsYouRefreshKey,
-  needsYouResumeRunId,
+  needsYouContinuation,
   waitedLabel,
   withoutResolved,
   type NeedsYouAction,
@@ -327,13 +327,13 @@ export function NeedsYouList(props: {
           input: { threadId, requestId: row.item.requestId, answers: needsYouAnswers(action) },
         });
       } else if ((action.type === "retry" || action.type === "continue") && row.shell) {
-        const runId = needsYouResumeRunId(row);
-        if (runId === null && action.type === "retry") return open(row);
+        const continuation = needsYouContinuation(row);
+        if (continuation === null && action.type === "retry") return open(row);
         result = await startTurn({
           environmentId,
           input: {
             threadId: row.shell.id,
-            ...(runId === null ? {} : { manualContinuationOfRunId: runId }),
+            ...continuation,
             message: {
               messageId: MessageId.make(uuidv4()),
               role: "user",

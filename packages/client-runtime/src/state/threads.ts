@@ -18,7 +18,9 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
+import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { HttpClient } from "effect/http";
@@ -225,6 +227,20 @@ function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadStat
     history: { ...value.history, loading: false, error: null },
   };
 }
+
+// Snapshots and completion markers release the first screen and the live
+// indicator. Flush through either one, keeping prior events in order.
+const threadEventBatch = Sink.reduceWhile(
+  (): OrchestrationV2ThreadStreamItem[] => [],
+  (items) => {
+    const last = items.at(-1);
+    return items.length < 64 && last?.kind !== "snapshot" && last?.kind !== "synchronized";
+  },
+  (items, item: OrchestrationV2ThreadStreamItem) => {
+    items.push(item);
+    return items;
+  },
+);
 
 let nextThreadLoadId = 0;
 
@@ -620,6 +636,19 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       }
       if (loadMarksEnabled() && item.event.type === "message.updated") {
         const message = item.event.payload;
+        // A first inbound row is the server echo, distinct from queuing a send
+        // locally or receiving the agent's first text. Edits keep the same count.
+        if (
+          message.role === "user" &&
+          message.creationSource === "mobile" &&
+          next.messages.length > current.data.value.messages.length
+        ) {
+          markLoad("send.echo", {
+            ...markDetail(),
+            message: message.id.slice(-24),
+            replay: waiting,
+          });
+        }
         if (
           message.role === "assistant" &&
           message.text.length > 0 &&
@@ -1218,7 +1247,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       (stream) =>
         eventBatchMs === undefined
           ? Stream.runForEachArray(stream, applyItems)
-          : stream.pipe(Stream.groupedWithin(64, eventBatchMs), Stream.runForEach(applyItems)),
+          : stream.pipe(
+              Stream.aggregateWithin(threadEventBatch, Schedule.spaced(eventBatchMs)),
+              Stream.runForEach(applyItems),
+            ),
       Effect.catchCause((cause) =>
         Cause.hasInterrupts(cause)
           ? Effect.interrupt

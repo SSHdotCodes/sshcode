@@ -10,6 +10,7 @@ import {
   continueOnProviders,
   usedModels,
 } from "@t3tools/shared/continueOnModel";
+import { defaultModelOptions } from "@t3tools/shared/harnessDefaults";
 
 import { modelSelectionForDispatch, type ProviderGroup } from "../../lib/modelOptions";
 import { resolveProviderInteractionMode } from "../../state/legacy-plan-mode";
@@ -147,8 +148,13 @@ export function resolvePhoneContinueDispatch(input: {
   const targetProvider = input.config?.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
+  const model = targetProvider?.models.find((entry) => entry.slug === input.selection.model);
+  const selection =
+    model && input.selection.options === undefined
+      ? { ...input.selection, options: defaultModelOptions(model) }
+      : input.selection;
   return {
-    modelSelection: modelSelectionForDispatch(input.config, input.selection),
+    modelSelection: modelSelectionForDispatch(input.config, selection),
     interactionMode: resolveProviderInteractionMode(targetProvider, input.interactionMode),
   };
 }

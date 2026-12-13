@@ -54,8 +54,10 @@ A thread that finished its turn to wait on a monitor, subagent, or background ta
 is woken and told that this work stopped. A background shell, such as a dev server,
 does not wake it; the thread learns about it with your next message.
 A thread is not resumed while it waits for your approval, answer, or secret, or
-while it is archived, snoozed, or settled. After three automatic resumes in a row,
-the thread waits for your next message.
+while it is archived, snoozed, or settled. To prevent a crash loop, T3 Code pauses a
+thread if three automatic resumes in a row each end within ten minutes. A longer run
+resets that count. After 20 automatic resumes, the thread pauses regardless of how
+long each run lasted. Choose **Continue** in **Needs you** to resume it.
 
 Updates from the previous orchestration system preserve conversation transcripts but cannot carry
 every kind of runtime history forward. Read [Threads from older SSHCode versions](./thread-migration.md)

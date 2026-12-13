@@ -152,6 +152,8 @@ export function handoffBudget(input: {
   const native = usage?.usedTokens ?? input.nativeContextEstimate;
   const current =
     Buffer.byteLength(JSON.stringify(input.userText)) + attachmentTokenAllowance(input.attachments);
+  // A measured session only needs room for the next turn. Keep the larger margin for estimates.
+  const workReserve = usage == null ? Math.max(16_000, Math.ceil(window / 4)) : 16_000;
   return Math.max(
     0,
     Math.min(
@@ -159,7 +161,7 @@ export function handoffBudget(input: {
       // Cap only imported history. Attachment transport limits belong to adapters;
       // they may send binary/base64 data separately from the history request.
       HANDOFF_BYTE_CAP,
-      window - native - current - Math.max(16_000, Math.ceil(window / 4)),
+      window - native - current - workReserve,
     ),
   );
 }

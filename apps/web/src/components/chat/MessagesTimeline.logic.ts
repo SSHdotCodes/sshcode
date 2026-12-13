@@ -581,7 +581,7 @@ function computeElapsedMs(startIso: string, endIso: string): number | null {
 }
 
 function maxIsoTimestamp(a: string | null, b: string | null): string | null {
-  if (a === null) return b;
+  if (a === null || a === b) return b;
   if (b === null) return a;
   const aMs = Date.parse(a);
   const bMs = Date.parse(b);
@@ -2730,7 +2730,7 @@ function sameWorkMetadata(
   );
 }
 
-// Output-only updates to a running dynamic tool cannot change its identity or
+// Output-only updates to a running command or dynamic tool cannot change its identity or
 // execution state. Other tool transitions still use the full projection.
 function isRunningToolOutputUpdate(
   previous: OrchestrationV2ProjectedTurnItem,
@@ -2739,8 +2739,8 @@ function isRunningToolOutputUpdate(
   const { item: before, ...beforeSource } = previous;
   const { item: after, ...afterSource } = next;
   if (
-    before.type !== "dynamic_tool" ||
-    after.type !== "dynamic_tool" ||
+    (before.type !== "dynamic_tool" && before.type !== "command_execution") ||
+    after.type !== before.type ||
     before.status !== "running" ||
     after.status !== "running" ||
     !shallow(beforeSource, afterSource)
@@ -2849,7 +2849,7 @@ function replaceStreamingContentRows(
         workEntryDisplayIndicatesToolFailure(entry.entry)
     ) {
       workUpdates.set(previousEntry.entry.projectedItem, entry.entry);
-      if (entry.entry.projectedItem.item.type === "dynamic_tool") {
+      if (entry.entry.projectedItem.item.type !== "reasoning") {
         runningTools.add(previousEntry.entry.projectedItem);
       }
       continue;

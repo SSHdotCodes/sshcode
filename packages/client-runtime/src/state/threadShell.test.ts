@@ -20,6 +20,7 @@ import {
 } from "./orchestrationV2TestFixtures.ts";
 import { createBotThreadIdsAtom } from "./bots.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
+import { presentThreadShell } from "./models.ts";
 import { isThreadWorking } from "./threadInbox.ts";
 import {
   childThreadInputsTitle,
@@ -379,6 +380,55 @@ describe("v2 thread shell lists", () => {
     expect(registry.get(threads.threadShellsAtom)).toHaveLength(3);
     release();
     registry.dispose();
+  });
+
+  it("shows a provider-native subagent working only while its runless turn is live", () => {
+    const thread = {
+      ...v2ThreadShell,
+      creationSource: "provider" as const,
+      createdBy: "agent" as const,
+      lineage: {
+        parentThreadId: ThreadId.make("thread:native-parent"),
+        relationshipToParent: "subagent" as const,
+        rootThreadId: ThreadId.make("thread:native-parent"),
+      },
+    };
+    const id = NodeId.make("node:runless");
+    for (const active of [true, false]) {
+      const summary = presentThreadShell(environmentId, {
+        ...thread,
+        activityRunStatus: active ? "running" : null,
+        activityRunStartedAt: active ? v2Now : null,
+      });
+      const detail = threadDetailToShell(environmentId, {
+        ...v2Projection,
+        thread: { ...v2Projection.thread, creationSource: "provider", lineage: thread.lineage },
+        nodes: [
+          {
+            id,
+            threadId: thread.id,
+            runId: null,
+            parentNodeId: null,
+            rootNodeId: id,
+            kind: "root_turn",
+            status: active ? "running" : "completed",
+            countsForRun: false,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt: v2Now,
+            completedAt: active ? null : v2Now,
+          },
+        ],
+      });
+      for (const row of [summary, detail]) {
+        expect(isThreadWorking(row)).toBe(active);
+        expect(row.runtime?.status).toBe(active ? "running" : undefined);
+        expect(row.runtime?.activeRunId ?? null).toBeNull();
+      }
+    }
   });
 
   it("hides remote children on web and mobile while preserving direct access", () => {

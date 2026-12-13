@@ -103,13 +103,27 @@ function sizes(name: string, payload: string) {
   );
 }
 
-const configJson = await Effect.runPromise(
-  encodeStoredServerConfig({
-    schemaVersion: 1,
-    environmentId,
-    config: cachedConfigFixture(14, 3),
-  }),
-);
+const cachedConfig = {
+  schemaVersion: 1 as const,
+  environmentId,
+  config: cachedConfigFixture(14, 3),
+};
+const configJson = await Effect.runPromise(encodeStoredServerConfig(cachedConfig));
+for (const changes of [0, 1, 14]) {
+  let revision = 0;
+  await measure(`save configuration with ${changes} changed providers`, () => {
+    const checkedAt = new Date(Date.UTC(2026, 10, 23, 12, 0, ++revision)).toISOString();
+    const providers = cachedConfig.config.providers.map((provider, index) =>
+      index < changes ? { ...provider, checkedAt } : provider,
+    );
+    return Effect.runPromise(
+      encodeStoredServerConfig({
+        ...cachedConfig,
+        config: { ...cachedConfig.config, cwd: `/project-${revision}`, providers },
+      }),
+    );
+  });
+}
 const decodeLegacyConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredServerConfig));
 sizes("cached provider configuration", configJson);
 NodeAssert.deepStrictEqual(

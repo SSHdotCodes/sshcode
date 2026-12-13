@@ -64,7 +64,7 @@ vi.mock("react-native", () => ({
     openURL: (url: string) => (state.openUrl(url), Promise.resolve()),
   },
 }));
-import { UsageLimitsSection } from "./UsageLimitsPooled";
+import { UsageLimitAccountScreen, UsageLimitsSection } from "./UsageLimitsPooled";
 
 it("renders the Step Code subscription's monthly credits from provider status", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -161,7 +161,8 @@ it("shows one Limits account and one status ring for the same unnamed Mistral pl
       root.render(<UsageLimitsSection now={now} failedLabels={[]} selectedEnvironmentIds={null} />),
     );
     expect(host.textContent?.match(/Account details/g)).toHaveLength(1);
-    expect(host.textContent).toContain("Mac, Tower");
+    // Machines stay on the account page, not in the list.
+    expect(host.textContent).not.toContain("Tower");
     const pools = collectLimitPools(collectLimitAccounts(state.presentations), now);
     const rings = statusRowRings(summarizeProviderLimits(pools), undefined, undefined);
     expect(rings).toHaveLength(1);
@@ -214,6 +215,64 @@ it("shows the recent run-out sentence in the phone's pooled limits", () => {
     expect(host.textContent).not.toContain("On pace to make it to");
   } finally {
     act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("removes the reset offer from account details when its credit expires", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const now = Date.parse("2026-11-10T12:00:00Z");
+  vi.setSystemTime(now);
+  const instanceId = ProviderInstanceId.make("codex");
+  state.accounts = [
+    {
+      key: "work",
+      sourceKeys: [],
+      driver: ProviderDriverKind.make("codex"),
+      displayName: "Work",
+      primary: true,
+      email: undefined,
+      plan: undefined,
+      accentColor: undefined,
+      environments: [],
+      sourceLabel: null,
+      redeem: { environmentId: EnvironmentId.make("mac"), input: { instanceId } },
+      limits: {
+        checkedAt: new Date(now).toISOString(),
+        windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 100 }],
+        resetCredits: { availableCount: 1, nextExpiresAt: new Date(now + 60_000).toISOString() },
+      },
+    },
+  ];
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const render = () =>
+    act(() =>
+      root.render(
+        <UsageLimitAccountScreen
+          route={{
+            params: {
+              accountKey: "work",
+              windowId: "weekly",
+              windowKind: "weekly",
+              environmentIds: null,
+            },
+          }}
+        />,
+      ),
+    );
+  try {
+    render();
+    expect(host.textContent).toContain("Reset credits");
+    vi.setSystemTime(now + 60_000);
+    render();
+    expect(host.textContent).toContain("Work");
+    expect(host.textContent).not.toContain("Reset credits");
+  } finally {
+    act(() => root.unmount());
+    state.accounts = null;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

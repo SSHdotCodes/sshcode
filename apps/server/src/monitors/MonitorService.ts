@@ -47,6 +47,8 @@ export interface MonitorEvent {
   readonly threadId: ThreadId;
   readonly generation: number;
   readonly sequence: number;
+  /** A combined dispatch clears exactly these sequences in one journal write. */
+  readonly sequences?: ReadonlyArray<number>;
   readonly durable?: boolean;
   /** A job that looks stuck: delivered at once, like its end. */
   readonly urgent?: boolean;
@@ -142,7 +144,13 @@ const MonitorJournalEntry = Schema.Struct({
   errors: Schema.optional(Schema.Array(ErrorLoop.ErrorLoopEntry)),
   recoveryFailure: Schema.optional(Schema.Boolean),
   pendingMatches: Schema.optional(
-    Schema.Array(Schema.Struct({ sequence: Schema.Number, detail: Schema.String })),
+    Schema.Array(
+      Schema.Struct({
+        sequence: Schema.Number,
+        detail: Schema.String,
+        omitted: Schema.optional(Schema.Number),
+      }),
+    ),
   ),
   completion: Schema.optional(
     Schema.Struct({
@@ -153,6 +161,39 @@ const MonitorJournalEntry = Schema.Struct({
   ),
 });
 type MonitorJournalEntry = typeof MonitorJournalEntry.Type;
+type PendingMatch = NonNullable<MonitorJournalEntry["pendingMatches"]>[number];
+
+// Bound even the encoded journal, including per-event metadata and JSON escaping.
+// Leave room for the count when the oldest complete batches no longer fit.
+function recentMatches(matches: ReadonlyArray<PendingMatch>): ReadonlyArray<PendingMatch> {
+  let size = Buffer.byteLength(JSON.stringify(matches));
+  if (size <= MAX_TEXT) return matches;
+  let start = 0;
+  let omitted = 0;
+  while (start < matches.length - 1 && size + 32 > MAX_TEXT) {
+    const match = matches[start++]!;
+    size -= Buffer.byteLength(JSON.stringify(match)) + 1;
+    omitted += 1 + (match.omitted ?? 0);
+  }
+  const newest = matches.slice(start);
+  const first = newest[0]!;
+  omitted += first.omitted ?? 0;
+  const kept = { ...first, ...(omitted ? { omitted } : {}) };
+  if (newest.length === 1 && Buffer.byteLength(JSON.stringify([kept])) > MAX_TEXT) {
+    const chars = Array.from(kept.detail);
+    let remaining = MAX_TEXT - Buffer.byteLength(JSON.stringify([{ ...kept, detail: "…" }]));
+    let i = chars.length;
+    while (i > 0) {
+      remaining -= Buffer.byteLength(JSON.stringify(chars[i - 1])) - 2;
+      if (remaining < 0) break;
+      i--;
+    }
+    kept.detail = "…" + chars.slice(i).join("");
+  }
+  newest[0] = kept;
+  return newest;
+}
+
 const MonitorJournalFile = Schema.fromJsonString(
   Schema.Struct({ version: Schema.Literal(1), monitors: Schema.Array(MonitorJournalEntry) }),
 );
@@ -231,6 +272,7 @@ const make = Effect.gen(function* () {
     detail: string,
     outcome: OrchestrationV2Notification["outcome"],
     urgent = false,
+    sequences?: ReadonlyArray<number>,
   ) =>
     Effect.gen(function* () {
       const { monitorId, threadId, description, generation = 0, sequence } = entry;
@@ -239,6 +281,7 @@ const make = Effect.gen(function* () {
         threadId,
         generation,
         sequence,
+        ...(sequences ? { sequences } : {}),
         ...(urgent ? { urgent } : {}),
         text: `Monitor "${description}" (${monitorId}): ${summary}${detail ? `\n${detail}` : ""}`,
         notification: {
@@ -251,6 +294,23 @@ const make = Effect.gen(function* () {
       pending.set(eventKey(event), threadId);
       yield* Queue.offer(events, event);
     });
+  const replayMatches = (entry: MonitorJournalEntry) => {
+    const matches = entry.pendingMatches ?? [];
+    const last = matches.at(-1);
+    if (!last) return Effect.void;
+    // Even a busy thread must see one message with the original batch's last ID.
+    const omitted = matches[0]?.omitted;
+    const detail =
+      (omitted ? `[${omitted} omitted]\n` : "") + matches.map((m) => m.detail).join("\n");
+    return publishWatcherEvent(
+      { ...entry, sequence: last.sequence },
+      "output",
+      detail,
+      "updated",
+      true,
+      matches.length > 1 ? matches.map((m) => m.sequence) : undefined,
+    );
+  };
   // A monitor that outlived a restart counts until `recover` relaunches it or
   // reports it, so a delegated task waiting on it is not settled in between.
   const hasOpenWork = (threadId: ThreadId) =>
@@ -346,7 +406,11 @@ const make = Effect.gen(function* () {
     );
     if (Option.isSome(saved)) {
       for (const savedEntry of saved.value.monitors) {
-        const entry = restoreReceipt(savedEntry);
+        const entry = restoreReceipt(
+          savedEntry.restartable && !savedEntry.job && savedEntry.pendingMatches
+            ? { ...savedEntry, pendingMatches: recentMatches(savedEntry.pendingMatches) }
+            : savedEntry,
+        );
         recoverable.set(entry.monitorId, entry);
         journal.set(entry.monitorId, entry);
         if (entry.generation !== undefined)
@@ -1006,6 +1070,7 @@ const make = Effect.gen(function* () {
             ...(info.restartable === true ? receipt : undefined),
             sequence,
             delivered,
+            ...(info.restartable ? { pendingMatches: journal.get(monitorId)?.pendingMatches } : {}),
             generation: generations.get(info.threadId) ?? 0,
             ...(expectMinutes === undefined ? {} : { expectMinutes }),
             ...(silenceReported ? { silenceReported } : {}),
@@ -1033,6 +1098,7 @@ const make = Effect.gen(function* () {
             journalEntry(input.resume?.sequence ?? 0, input.resume?.delivered ?? []),
           );
 
+          if (input.resume) yield* replayMatches(input.resume);
           const watch = Effect.gen(function* () {
             const outputReady = yield* Queue.dropping<void>(1);
             let sequence = input.resume?.sequence ?? 0;
@@ -1060,6 +1126,7 @@ const make = Effect.gen(function* () {
             let output = "";
             let publishedOutput = "";
             let matchedOutput = "";
+            let savingOutput = false;
             let lastOutput = info.startedAt;
             let batchStartedAt = info.startedAt;
             let lastFlush = info.startedAt;
@@ -1072,15 +1139,34 @@ const make = Effect.gen(function* () {
               detail: string,
               outcome: OrchestrationV2Notification["outcome"],
               urgent = false,
+              outputHashes?: ReadonlyArray<string>,
             ) =>
               Effect.gen(function* () {
                 // Taken before saving: another fiber's notice may take the next one meanwhile.
                 if (outcome === "updated")
                   lastEvent = yield* progressEvent(info.description, summary, detail);
                 const eventSequence = ++sequence;
+                // Save unmatched lines with notices, but never get ahead of an
+                // unflushed match or a batch whose journal write is in flight.
+                const previous = journal.get(monitorId);
+                const pendingOutput =
+                  savingOutput ||
+                  (input.wakeOn === undefined ? lineCount > 0 : matchedOutput !== "");
                 const saved = {
-                  ...journalEntry(eventSequence, delivered),
+                  ...journalEntry(
+                    eventSequence,
+                    outputHashes ?? (pendingOutput ? (previous?.delivered ?? []) : [...delivered]),
+                  ),
+                  ...(outputHashes === undefined
+                    ? {}
+                    : {
+                        pendingMatches: recentMatches([
+                          ...(previous?.pendingMatches ?? []),
+                          { sequence: eventSequence, detail },
+                        ]),
+                      }),
                   generation: entry.generation,
+                  ...(outcome === "cancelled" ? { stopRequested: true } : {}),
                   ...(outcome === "completed" || outcome === "failed"
                     ? { completion: { summary, detail, outcome } }
                     : {}),
@@ -1119,22 +1205,31 @@ const make = Effect.gen(function* () {
                   )
                 : undefined;
             const matchLock = yield* Semaphore.make(1);
-            const matchLines = (lines: ReadonlyArray<string>) =>
+            const fingerprint = (line: string, stream: "stdout" | "stderr") =>
+              stream === "stdout" ? lineHash(line) : `stderr:${lineHash(line)}`;
+            const remember = (hash: string) => {
+              delivered.push(hash);
+              if (delivered.length > MAX_DELIVERED_HASHES) delivered.shift();
+            };
+            const matchLines = (lines: ReadonlyArray<string>, stream: "stdout" | "stderr") =>
               Effect.gen(function* () {
-                if (match === undefined || lines.length === 0) return;
-                const matched = yield* match(lines).pipe(
-                  Effect.catch(() =>
-                    Effect.gen(function* () {
-                      match = undefined;
-                      yield* emit(
-                        "wakeOn disabled",
-                        "Output matching failed or took too long. The monitor is still running; output is available in monitor_list and exit always wakes you.",
-                        "updated",
-                      );
-                      return [];
-                    }),
-                  ),
-                );
+                // Unfiltered output is hashed directly by isNewLine.
+                if (input.wakeOn === undefined || lines.length === 0) return;
+                const matched =
+                  match === undefined
+                    ? []
+                    : yield* match(lines).pipe(Effect.orElseSucceed(() => undefined));
+                // Hash only after the asynchronous matcher has made its result
+                // available to the same flush as the hashes.
+                if (info.restartable) for (const line of lines) remember(fingerprint(line, stream));
+                if (matched === undefined) {
+                  match = undefined;
+                  return yield* emit(
+                    "wakeOn disabled",
+                    "Output matching failed or took too long. The monitor is still running; output is available in monitor_list and exit always wakes you.",
+                    "updated",
+                  );
+                }
                 if (matched.length > 0)
                   matchedOutput = [matchedOutput, ...matched]
                     .filter((line) => line.length > 0)
@@ -1164,6 +1259,8 @@ const make = Effect.gen(function* () {
               const detail = input.wakeOn === undefined ? batch : matchedOutput;
               matchedOutput = "";
               if (detail.length === 0) return;
+              const hashes = info.restartable ? [...delivered] : undefined;
+              savingOutput = true;
               const now = yield* Clock.currentTimeMillis;
               resetWindow(now);
               if (++windowWakes > 30 || (yield* Queue.size(events)) >= 128) {
@@ -1171,20 +1268,21 @@ const make = Effect.gen(function* () {
                 return;
               }
               lastFlush = now;
-              yield* emit("output", detail, "updated");
+              yield* emit("output", detail, "updated", false, hashes);
+              savingOutput = false;
             });
             const isNewLine = (line: string, stream: "stdout" | "stderr") => {
               if (info.restartable !== true) return true;
+              if (input.wakeOn !== undefined && replayed.size === 0) return true;
               // Existing journals store unprefixed stdout hashes.
-              const hash = stream === "stdout" ? lineHash(line) : `stderr:${lineHash(line)}`;
+              const hash = fingerprint(line, stream);
               const prior = replayed.get(hash);
               if (prior !== undefined) {
                 if (prior === 1) replayed.delete(hash);
                 else replayed.set(hash, prior - 1);
                 return false;
               }
-              delivered.push(hash);
-              if (delivered.length > MAX_DELIVERED_HASHES) delivered.shift();
+              if (input.wakeOn === undefined) remember(hash);
               return true;
             };
             const addLine = (line: string) => {
@@ -1226,7 +1324,7 @@ const make = Effect.gen(function* () {
                   }
                   if (completeLines.length > 0 || (partial && replayed.size === 0))
                     yield* recordActivity(now);
-                  yield* matchLines(completeLines);
+                  yield* matchLines(completeLines, "stdout");
                   yield* checkErrors(completeLines, now, "stdout");
                   yield* Queue.offer(outputReady, undefined);
                   if (windowBytes > 1_048_576 || windowLines > 10_000)
@@ -1252,7 +1350,7 @@ const make = Effect.gen(function* () {
                   const fresh = complete.filter((line) => isNewLine(line, "stderr"));
                   if (fresh.length > 0 || (stderrPartial && replayed.size === 0))
                     yield* recordActivity(now);
-                  yield* matchLines(fresh);
+                  yield* matchLines(fresh, "stderr");
                   yield* checkErrors(fresh, now, "stderr");
                   yield* Queue.offer(outputReady, undefined);
                   if (windowBytes > 1_048_576) yield* Deferred.succeed(stop, "runaway");
@@ -1570,7 +1668,7 @@ const make = Effect.gen(function* () {
             );
             return;
           }
-          if (allowed === "gone") {
+          if (allowed === "gone" || saved.stopRequested === true) {
             recoverable.delete(saved.monitorId);
             yield* publishRoster();
             yield* journalRemove(saved.monitorId);
@@ -1580,6 +1678,7 @@ const make = Effect.gen(function* () {
           if (saved.completion !== undefined && (allowed === "ok" || saved.recoveryFailure)) {
             recoverable.delete(saved.monitorId);
             const { summary, detail, outcome } = saved.completion;
+            if (saved.restartable && allowed === "ok") yield* replayMatches(saved);
             yield* publishWatcherEvent(saved, summary, detail, outcome);
             return;
           }
@@ -1637,6 +1736,7 @@ const make = Effect.gen(function* () {
               recoverable.delete(saved.monitorId);
               yield* publishRoster();
               yield* recordDied(saved);
+              if (saved.restartable && allowed === "ok") yield* replayMatches(saved);
               yield* publishWatcherEvent(terminal, summary, detail, "failed");
             }),
           );
@@ -1772,7 +1872,11 @@ const make = Effect.gen(function* () {
     },
     acknowledge: (event) =>
       Effect.gen(function* () {
-        if (!pending.delete(eventKey(event))) return;
+        const sequences = new Set(event.sequences ?? [event.sequence]);
+        let removed = false;
+        for (const sequence of sequences)
+          if (pending.delete(eventKey({ monitorId: event.monitorId, sequence }))) removed = true;
+        if (!removed) return;
         const saved = journal.get(event.monitorId);
         if (saved?.completion !== undefined && saved.sequence === event.sequence) {
           if (saved.job !== undefined) {
@@ -1784,12 +1888,10 @@ const make = Effect.gen(function* () {
             );
           }
           yield* journalRemove(event.monitorId);
-        } else if (saved?.pendingMatches?.some((match) => match.sequence === event.sequence)) {
+        } else if (saved?.pendingMatches?.some((match) => sequences.has(match.sequence))) {
           journal.set(event.monitorId, {
             ...saved,
-            pendingMatches: saved.pendingMatches.filter(
-              (match) => match.sequence !== event.sequence,
-            ),
+            pendingMatches: saved.pendingMatches.filter((match) => !sequences.has(match.sequence)),
           });
           yield* writeJournal;
         }

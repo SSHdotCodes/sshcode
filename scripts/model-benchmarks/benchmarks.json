@@ -1010,6 +1010,67 @@
       }
     },
     {
+      "id": "gpt-6.3-astra",
+      "label": "GPT-6.3 Astra",
+      "vendor": "OpenAI",
+      "efforts": {
+        "persistent": {
+          "outputTokensPerTask": {
+            "value": 83469.00880126821,
+            "variant": "GPT-6.3 Astra (Persistent); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-persistent",
+            "asOf": "2026-12-12"
+          }
+        },
+        "max": {
+          "outputTokensPerTask": {
+            "value": 44632.85899155213,
+            "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+            "asOf": "2026-12-12"
+          }
+        },
+        "xhigh": {
+          "outputTokensPerTask": {
+            "value": 20163.50012833574,
+            "variant": "GPT-6.3 Astra (Xhigh); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-xhigh",
+            "asOf": "2026-12-12"
+          }
+        },
+        "high": {
+          "outputTokensPerTask": {
+            "value": 13992.226557578495,
+            "variant": "GPT-6.3 Astra (High); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-high",
+            "asOf": "2026-12-12"
+          }
+        },
+        "medium": {
+          "outputTokensPerTask": {
+            "value": 7939.07099327803,
+            "variant": "GPT-6.3 Astra (Medium); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-medium",
+            "asOf": "2026-12-12"
+          }
+        },
+        "low": {
+          "outputTokensPerTask": {
+            "value": 3127.6619647326793,
+            "variant": "GPT-6.3 Astra (Low); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+            "url": "https://artificialanalysis.ai/models/gpt-6-3-astra-low",
+            "asOf": "2026-12-12"
+          }
+        }
+      },
+      "outputTokensPerTask": {
+        "value": 44632.85899155213,
+        "variant": "GPT-6.3 Astra (Max); AA Intelligence Index v5.0.2 weighted output tokens per task, including reasoning",
+        "url": "https://artificialanalysis.ai/models/gpt-6-3-astra",
+        "asOf": "2026-12-12"
+      }
+    },
+    {
       "id": "gpt-6.2-sol",
       "label": "GPT-6.2 Sol",
       "vendor": "OpenAI",

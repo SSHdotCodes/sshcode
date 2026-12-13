@@ -18,6 +18,9 @@ const isJsonRpcId = Schema.is(JsonRpcId);
 const isJsonRpcResponseEnvelope = Schema.is(JsonRpcResponseEnvelope);
 const isCodexAppServerError = Schema.is(CodexError.CodexAppServerError);
 const MAX_BUFFERED_RAW_MESSAGES = 32;
+// Bound JSONL lines before joining and parsing; the LF delimiter is excluded.
+const MAX_INCOMING_MESSAGE_BYTES = 128 * 1024 * 1024;
+const MAX_CONSECUTIVE_STRAY_LINES = 100;
 const EXIT_STATUS_GRACE = "250 millis";
 
 export interface CodexAppServerProtocolLogEvent {
@@ -42,6 +45,8 @@ export interface CodexAppServerPatchedProtocolOptions {
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
+  // Test override; production uses MAX_INCOMING_MESSAGE_BYTES.
+  readonly maxIncomingMessageBytes?: number;
   readonly logger?: (event: CodexAppServerProtocolLogEvent) => Effect.Effect<void, never>;
   readonly onNotification?: (
     notification: CodexAppServerIncomingNotification,
@@ -173,7 +178,9 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       yield* Queue.sliding<CodexAppServerIncomingRequest>(MAX_BUFFERED_RAW_MESSAGES);
     const pending = yield* Ref.make(new Map<string, CodexAppServerPendingRequest>());
     const nextRequestId = yield* Ref.make(1);
+    const maxIncomingMessageBytes = options.maxIncomingMessageBytes ?? MAX_INCOMING_MESSAGE_BYTES;
     const remainder: Array<string> = [];
+    let remainderBytes = 0;
     const terminationHandled = yield* Ref.make(false);
     const terminationFailure = yield* Ref.make(Option.none<CodexError.CodexAppServerError>());
     const terminationSignal = yield* Deferred.make<void>();
@@ -405,12 +412,29 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         Effect.asVoid,
       );
 
+    // A wrapper may write warnings to the shared stream. A broken RPC frame must still
+    // fail its pending requests instead of leaving a caller waiting for a lost reply.
+    let strayLines = 0;
+    const skipStrayLine = (error: CodexError.CodexAppServerProtocolParseError) =>
+      ++strayLines > MAX_CONSECUTIVE_STRAY_LINES ? Effect.fail(error) : Effect.void;
+
     const routeMessage = Effect.fnUntraced(function* (message: unknown) {
       if (Option.isSome(yield* Ref.get(terminationFailure))) return;
-      if (isIncomingRequest(message)) return yield* handleRequest(message);
-      if (isIncomingNotification(message)) return yield* handleNotification(message);
-      if (isIncomingResponse(message)) return yield* handleResponse(message);
-      return yield* CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
+      if (isIncomingRequest(message)) {
+        strayLines = 0;
+        return yield* handleRequest(message);
+      }
+      if (isIncomingNotification(message)) {
+        strayLines = 0;
+        return yield* handleNotification(message);
+      }
+      if (isIncomingResponse(message)) {
+        strayLines = 0;
+        return yield* handleResponse(message);
+      }
+      const error = CodexError.CodexAppServerProtocolParseError.fromUnroutableMessage(message);
+      if (error.presentFields?.length) return yield* error;
+      return yield* skipStrayLine(error);
     });
 
     const handleLine = (line: string): Effect.Effect<void, CodexError.CodexAppServerError> => {
@@ -446,33 +470,41 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
             },
           }),
         ),
-        Effect.flatMap(routeMessage),
+        Effect.matchEffect({
+          onFailure: (error) =>
+            line.trimStart().startsWith("{") ? Effect.fail(error) : skipStrayLine(error),
+          onSuccess: routeMessage,
+        }),
       );
     };
 
     yield* options.stdio.stdin.pipe(
       Stream.interruptWhen(Deferred.await(terminationSignal)),
       Stream.decodeText(),
-      Stream.runForEach((chunk) =>
-        Effect.sync(() => {
-          const lines: Array<string> = [];
+      Stream.runForEach(
+        Effect.fnUntraced(function* (chunk) {
           let start = 0;
-          for (
-            let newline = chunk.indexOf("\n");
-            newline !== -1;
-            newline = chunk.indexOf("\n", start)
-          ) {
-            remainder.push(chunk.slice(start, newline));
-            lines.push(remainder.join("").replace(/\r$/, ""));
+          while (start < chunk.length) {
+            const newline = chunk.indexOf("\n", start);
+            const fragment = chunk.slice(start, newline === -1 ? chunk.length : newline);
+            // decodeText holds back split UTF-8 sequences, so fragment byte sums are exact.
+            remainderBytes += Buffer.byteLength(fragment, "utf8");
+            if (remainderBytes > maxIncomingMessageBytes) {
+              remainder.length = 0;
+              return yield* new CodexError.CodexAppServerTransportError({
+                operation: "read-input-stream",
+                cause: new Error(`Incoming message exceeded ${maxIncomingMessageBytes} bytes.`),
+              });
+            }
+            remainder.push(fragment);
+            if (newline === -1) break;
+            const line = remainder.join("").replace(/\r$/, "");
             remainder.length = 0;
+            remainderBytes = 0;
+            yield* handleLine(line);
             start = newline + 1;
           }
-          // Keep unfinished lines in fragments so each chunk is scanned only once.
-          if (start < chunk.length) {
-            remainder.push(chunk.slice(start));
-          }
-          return lines;
-        }).pipe(Effect.flatMap((lines) => Effect.forEach(lines, handleLine, { discard: true }))),
+        }),
       ),
       Effect.matchEffect({
         onFailure: (error) =>

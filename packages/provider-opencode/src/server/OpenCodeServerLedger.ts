@@ -21,12 +21,13 @@ const OpenCodeServerEntry = Schema.Struct({
   pgid: Schema.Int,
   /**
    * A group member seen at spawn: the spawned process, or a process it left in
-   * the group if it had already exited. Its pid, start time, and command line
-   * must all still match before the group is signalled.
+   * the group if it had already exited. Match its pid, start time, group
+   * and invocation before signalling the group.
    */
   pid: Schema.Int,
   /** Linux `/proc/<pid>/stat` start ticks, or macOS `ps` lstart (whole seconds). */
   startTime: Schema.String,
+  args: Schema.optionalKey(Schema.Array(Schema.String)),
   command: Schema.String,
   port: Schema.Int,
   /** Entries copied along with a state directory are dropped, never acted on. */
@@ -241,6 +242,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
         pgid,
         pid: member.pid,
         startTime: member.startTime,
+        args: server.args,
         command: member.command,
         port: server.port,
         stateDir: input.stateDir,
@@ -268,8 +270,23 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
       ),
     );
 
-  // Signals only a group whose recorded member still has the same pid, start
-  // time, group, and full command line, so a recycled pid is never touched.
+  // A wrapper's child inherits its command line until exec. Only allow the
+  // executable to change when both commands carry the recorded serve arguments.
+  const matchesInvocation = (entry: OpenCodeServerEntry, command: string) => {
+    const args = entry.args;
+    if (args === undefined) return command === entry.command;
+    if (
+      args.length !== 3 ||
+      args[0] !== "serve" ||
+      !args[1]?.startsWith("--hostname=") ||
+      args[2] !== `--port=${entry.port}`
+    )
+      return false;
+    if (command === entry.command) return true;
+    const suffix = ` ${args.join(" ")}`;
+    return entry.command.endsWith(suffix) && command.endsWith(suffix);
+  };
+
   const stopOrphan = (entry: OpenCodeServerEntry) =>
     Effect.gen(function* () {
       const observed = yield* observe(entry.pid);
@@ -278,7 +295,7 @@ export const make = Effect.fn("OpenCodeServerLedger.make")(function* (input: {
         observed.zombie ||
         observed.startTime !== entry.startTime ||
         observed.pgid !== entry.pgid ||
-        observed.command !== entry.command
+        !matchesInvocation(entry, observed.command)
       ) {
         return;
       }

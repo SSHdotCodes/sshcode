@@ -81,7 +81,15 @@ vi.mock("../../components/AppText", () => ({
 }));
 vi.mock("../../components/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 vi.mock("../../components/AppSymbol", () => ({ SymbolView: () => null }));
-vi.mock("../../components/ControlPill", () => ({ ControlPill: () => null }));
+vi.mock("../../components/ControlPill", () => ({
+  ControlPill: ({
+    accessibilityLabel,
+    disabled,
+  }: {
+    accessibilityLabel: string;
+    disabled: boolean;
+  }) => (disabled ? null : <button>{accessibilityLabel}</button>),
+}));
 vi.mock("../browser/browser-preview-button", () => ({ BrowserPreviewButton: () => null }));
 vi.mock("../devices/device-preview-button", () => ({ DevicePreviewButton: () => null }));
 vi.mock("./HeldBackgroundWork", () => ({
@@ -183,6 +191,34 @@ const render = (
       </HarnessMascotDriver>,
     ),
   );
+
+it("hides scroll to end while the composer menu is open and restores it on close", () => {
+  const showMenu = (open: boolean) =>
+    act(() =>
+      root.render(
+        <FloatingWorkingControl
+          colorScheme="light"
+          reaction={null}
+          status={null}
+          devicePreview={null}
+          browserPreview={null}
+          showScrollToEnd
+          composerMenuOpen={open}
+          onScrollToEnd={() => {}}
+          agents={null}
+          onOpenAgents={() => {}}
+          queuedCount={0}
+          onOpenQueue={() => {}}
+        />,
+      ),
+    );
+  showMenu(false);
+  expect(host.textContent).toContain("Scroll to end");
+  showMenu(true);
+  expect(host.textContent).toBe("");
+  showMenu(false);
+  expect(host.textContent).toContain("Scroll to end");
+});
 
 it.each(["done", "failed"] as const)(
   "does not flash a %s capsule for a missing or unsupported provider",

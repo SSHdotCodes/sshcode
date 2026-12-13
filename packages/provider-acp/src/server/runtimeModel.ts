@@ -1334,6 +1334,7 @@ export function extractMcpToolCallIdentity(
     return tool ? { server: metaServerId, tool } : undefined;
   }
   const candidates = [
+    toolCall.data.name,
     meta?.toolName,
     claudeCode?.toolName,
     gooseToolCall?.toolName,
@@ -1440,8 +1441,23 @@ export function parsePermissionRequest(
     { fallbackStatus: "pending" },
   );
   const kind = normalizeToolKind(params.toolCall.kind) ?? "unknown";
+  const paths =
+    kind === "edit" || kind === "delete" || kind === "move"
+      ? locationsFromToolCallInput({
+          ...params.toolCall,
+          locations: params.toolCall.locations?.length ? params.toolCall.locations : undefined,
+        })
+          ?.map(({ path }) => path)
+          .join("\n")
+      : undefined;
+  const input = params.toolCall.rawInput;
+  const command =
+    isRecord(input) && typeof input.command === "string" && input.command.trim()
+      ? input.command
+      : toolCall?.command;
   const detail =
-    toolCall?.command ??
+    paths ??
+    command ??
     toolCall?.title ??
     toolCall?.detail ??
     (typeof params.sessionId === "string" ? `Session ${params.sessionId}` : undefined);

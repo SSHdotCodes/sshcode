@@ -6,6 +6,7 @@ import {
   type EnvironmentId,
   type NeedsYouItem,
   type OrchestrationV2ProviderFailureClass,
+  type OrchestrationV2ThreadShell,
   type OutsideAgentSignIn,
   type ProviderApprovalDecision,
   type ProviderInstanceId,
@@ -509,7 +510,7 @@ export function needsYouEnvironmentRows(
           chatRow(shell, {
             key,
             kind: "restart-stopped",
-            text: "Stopped by a restart",
+            text: item.reason === "limit" ? "Restarted too often in a row" : "Stopped by a restart",
             since,
             item,
             actions:
@@ -739,17 +740,28 @@ export function needsYouAnswers(
 /** Continue or Retry from the list sends what the chat's Resume sends. */
 export const NEEDS_YOU_CONTINUE_TEXT = "Continue where you left off.";
 
-/**
- * The run Continue or Retry resumes, as the chat's Resume would: the server
- * resumes only the chat's latest run, and only one that was interrupted or
- * stopped by a usage limit. `null` means Continue sends a plain message.
- */
-export function needsYouResumeRunId(row: NeedsYouRow) {
+/** Only a usage-limit failure supports Resume. Other retries send a fresh prompt for the same work. */
+export function failedRunContinuation(
+  shell: Pick<OrchestrationV2ThreadShell, "latestRunId" | "lastErrorClass">,
+) {
+  if (shell.latestRunId === null) return null;
+  return shell.lastErrorClass === "usage_limit"
+    ? { manualContinuationOfRunId: shell.latestRunId }
+    : { continueWorkOfRunId: shell.latestRunId };
+}
+
+/** Restart recovery can cancel a run. Continue then sends a new prompt but keeps its clock. */
+export function needsYouContinuation(row: NeedsYouRow) {
   const latest = row.shell?.latestRun ?? null;
   if (latest === null) return null;
-  if (row.kind === "restart-stopped")
-    return latest.runId === row.item?.runId && latest.status === "interrupted"
-      ? latest.runId
-      : null;
-  return row.kind === "failed" && latest.status === "failed" ? latest.runId : null;
+  if (row.kind === "restart-stopped" && latest.runId === row.item?.runId)
+    return latest.status === "interrupted"
+      ? { manualContinuationOfRunId: latest.runId }
+      : { continueWorkOfRunId: latest.runId };
+  return row.kind === "failed" && latest.status === "failed"
+    ? failedRunContinuation({
+        latestRunId: latest.runId,
+        lastErrorClass: row.shell?.runtime?.lastErrorClass ?? null,
+      })
+    : null;
 }

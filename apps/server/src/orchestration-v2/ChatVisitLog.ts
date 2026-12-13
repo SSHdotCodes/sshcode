@@ -130,7 +130,7 @@ export const layer = Layer.effectDiscard(
     yield* forkParked(
       Effect.gen(function* () {
         remember(
-          yield* snapshot.pipe(
+          yield* projections.getChatVisitSnapshot({ readMarksOnly: true }).pipe(
             Effect.map(({ readMarks: marks }) => marks),
             Effect.orElseSucceed(() => []),
           ),

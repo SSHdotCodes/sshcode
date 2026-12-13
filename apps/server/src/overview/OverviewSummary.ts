@@ -149,7 +149,7 @@ const make = Effect.gen(function* () {
   return yield* makeCache({
     read: (now) =>
       Effect.gen(function* () {
-        const { threads } = yield* projections.getShellSnapshot();
+        const { threads } = yield* projections.getShellSnapshot({ location: "active" });
         const { items } = yield* needsYou.list({
           planThreadIds: threads
             .filter((shell) => shell.hasActionableProposedPlan)

@@ -15,7 +15,7 @@ import {
 } from "./composer-editor-mentions";
 
 import { resolveShortcutCommand, type ShortcutEventLike } from "./keybindings";
-import { detectChatMentionTrigger } from "@t3tools/shared/composerTrigger";
+import { detectChatMentionTrigger, isComposerWhitespace } from "@t3tools/shared/composerTrigger";
 
 export type ComposerTriggerKind = "path" | "chat" | "pull-request" | "slash-command" | "skill";
 export type ComposerSlashCommand = "model" | "plan" | "default" | "debug" | "workflow";
@@ -106,13 +106,9 @@ function clampCursor(text: string, cursor: number): number {
   return Math.max(0, Math.min(text.length, Math.floor(cursor)));
 }
 
-function isWhitespace(char: string): boolean {
-  return char === " " || char === "\n" || char === "\t" || char === "\r";
-}
-
 function tokenStartForCursor(text: string, cursor: number): number {
   let index = cursor - 1;
-  while (index >= 0 && !isWhitespace(text[index] ?? "")) {
+  while (index >= 0 && !isComposerWhitespace(text[index] ?? "")) {
     index -= 1;
   }
   return index + 1;
@@ -290,7 +286,7 @@ export function isCollapsedCursorAdjacentToInlineToken(
 export function detectComposerTrigger(text: string, cursorInput: number): ComposerTrigger | null {
   const cursor = clampCursor(text, cursorInput);
   // `@[words with spaces]` describes a chat; its brackets outrank the word-sized tokens below.
-  const chat = detectChatMentionTrigger(text, cursor, isWhitespace);
+  const chat = detectChatMentionTrigger(text, cursor);
   if (chat) return { ...chat, kind: "chat" };
   const tokenStart = tokenStartForCursor(text, cursor);
   const token = text.slice(tokenStart, cursor);

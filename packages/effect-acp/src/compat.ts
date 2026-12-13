@@ -312,11 +312,13 @@ export type SessionUpdate =
   | {
       readonly sessionUpdate: "state_update";
       readonly state: "running";
+      readonly background?: ReadonlyArray<Schema.Json> | null;
       readonly _meta?: Meta;
     }
   | {
       readonly sessionUpdate: "state_update";
       readonly state: "idle";
+      readonly background?: ReadonlyArray<Schema.Json> | null;
       readonly stopReason?: StopReason | null;
       readonly usage?: Usage | null;
       readonly error?: V2.Error | null;
@@ -325,6 +327,7 @@ export type SessionUpdate =
   | {
       readonly sessionUpdate: "state_update";
       readonly state: "requires_action";
+      readonly background?: ReadonlyArray<Schema.Json> | null;
       readonly _meta?: Meta;
     }
   | Extract<V2.SessionUpdate, { readonly sessionUpdate: "terminal_update" }>

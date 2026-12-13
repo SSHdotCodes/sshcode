@@ -111,6 +111,14 @@ function boundedId(value: unknown): string | undefined {
 
 /** Keeps only IDs and failure metadata used by T3's grouped tool summaries. */
 export function compactDynamicToolOutput(value: unknown): CompactToolOutput | undefined {
+  // Only a JSON object, array or quoted envelope can carry metadata. Keep
+  // nested strings on the shared budget even when their text is not JSON.
+  if (
+    typeof value === "string" &&
+    (value.length > MAX_PARSED_BYTES || !/^[ \t\r\n]*(?:\{|\[|")/.test(value))
+  ) {
+    return undefined;
+  }
   const budget: ResultReadBudget = {
     remainingBytes: MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,

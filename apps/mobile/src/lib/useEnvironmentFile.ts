@@ -1,11 +1,22 @@
 import type { AssetResource } from "@t3tools/contracts";
 import { pseudoOriginTarget } from "@t3tools/shared/e2e/client/pseudoOrigin";
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
-import { environmentFileIdentity, loadEnvironmentFile } from "./environmentFileCache";
+import {
+  environmentFileIdentity,
+  loadEnvironmentFile,
+  type FileProgress,
+} from "./environmentFileCache";
 
 /** Resolves a pseudo-origin media source to the file cache before a native consumer sees it. */
-export function useEnvironmentFile(uri: string | null, resource?: AssetResource | null) {
+export function useEnvironmentFile(
+  uri: string | null,
+  resource?: AssetResource | null,
+  onBytes?: FileProgress,
+) {
+  const report = useEffectEvent((written: number, total: number | undefined) =>
+    onBytes?.(written, total),
+  );
   const encryptedUri = uri !== null && pseudoOriginTarget(uri) !== null ? uri : null;
   const identity = encryptedUri === null ? undefined : environmentFileIdentity(resource);
   const [local, setLocal] = useState<{
@@ -17,7 +28,10 @@ export function useEnvironmentFile(uri: string | null, resource?: AssetResource 
   useEffect(() => {
     if (encryptedUri === null) return;
     const abort = new AbortController();
-    void loadEnvironmentFile(encryptedUri, identity, { signal: abort.signal }).then(
+    void loadEnvironmentFile(encryptedUri, identity, {
+      signal: abort.signal,
+      onBytes: report,
+    }).then(
       (uri) => {
         if (!abort.signal.aborted) setLocal({ source: encryptedUri, identity, uri, error: null });
       },

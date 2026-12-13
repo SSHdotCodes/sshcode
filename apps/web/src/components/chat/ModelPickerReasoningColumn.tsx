@@ -1,7 +1,7 @@
 import type { ProviderOptionDescriptor } from "@t3tools/contracts";
 import { Slider } from "@base-ui/react/slider";
 import { effortChoiceLabel, effortChoices } from "@t3tools/client-runtime/composer-model-display";
-import { isReasoningSelectDescriptor } from "@t3tools/shared/model";
+import { getProviderOptionCurrentValue, isReasoningSelectDescriptor } from "@t3tools/shared/model";
 import { CheckIcon } from "lucide-react";
 import { createContext, use, useState, type CSSProperties, type KeyboardEvent } from "react";
 
@@ -124,16 +124,17 @@ function effortTone(level: { readonly accent?: string | undefined }) {
  */
 function EffortSlider(props: {
   readonly levels: ReturnType<typeof effortChoices>["levels"];
-  readonly value: string;
+  readonly selectedIndex: number;
+  readonly fallbackLabel: string | undefined;
+  readonly isDefault: boolean;
   readonly disabled: boolean;
   readonly onPick: (id: string, close: boolean) => void;
 }) {
-  const { levels, value } = props;
+  const { levels, selectedIndex } = props;
   const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const selectedIndex = levels.findIndex((level) => level.id === value);
   const activeIndex = dragIndex ?? selectedIndex;
   const active = levels[activeIndex];
-  const currentLabel = active ? effortChoiceLabel(active) : null;
+  const currentLabel = active ? effortChoiceLabel(active) : props.fallbackLabel;
   const last = levels.length - 1;
   const onlyLevel = levels[0];
   const percent = last > 0 && activeIndex >= 0 ? (100 * activeIndex) / last : 0;
@@ -142,10 +143,25 @@ function EffortSlider(props: {
   const tone = active ? effortTone(active) : "var(--effort-accent)";
   return (
     <div className={cn("shrink-0 px-1 pt-1 pb-1.5", props.disabled && "opacity-64")}>
-      {currentLabel ? (
-        <div className="px-1 text-sm font-medium text-foreground">{currentLabel}</div>
-      ) : null}
-      {last === 0 && onlyLevel ? (
+      <div className="flex items-center gap-2 px-1 text-sm">
+        <span className="truncate font-medium text-foreground">
+          {currentLabel ?? "Default"}
+          {currentLabel && props.isDefault && activeIndex === selectedIndex ? (
+            <span className="font-normal text-muted-foreground"> · Default</span>
+          ) : null}
+        </span>
+        {!props.isDefault ? (
+          <button
+            type="button"
+            className="ms-auto shrink-0 cursor-pointer rounded-sm text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:cursor-default"
+            disabled={props.disabled}
+            onClick={() => props.onPick("", false)}
+          >
+            Reset
+          </button>
+        ) : null}
+      </div>
+      {selectedIndex < 0 ? null : last === 0 && onlyLevel ? (
         <button
           type="button"
           disabled={props.disabled}
@@ -337,12 +353,14 @@ export function ModelPickerReasoningColumn(
     effort !== null && effort.id === traits.primarySelectDescriptor?.id
       ? traits.ultrathinkInBodyText
       : false;
-  const value = effort ? traits.selectValue(effort) : "";
-  const { levels, otherChoices } = effortChoices(effort?.options ?? []);
-  // A range always has a numeric value. Show choices until a ranked effort is selected,
-  // so both keyboard and pointer users can pick the first level from an unset state.
-  const showSlider = levels.some((level) => level.id === value);
-  const rows = showSlider ? otherChoices : [...levels, ...otherChoices];
+  const override = effort ? traits.selectValue(effort) : "";
+  const value = override || (effort?.nativeValue ?? getProviderOptionCurrentValue(effort));
+  const choices =
+    effort?.options.filter((choice) => choice.label.toLowerCase() !== "default") ?? [];
+  const { levels, otherChoices } = effortChoices(choices);
+  // A range needs a numeric value. Keep every choice reachable for unknown or unranked defaults.
+  const selectedIndex = levels.findIndex((level) => level.id === value);
+  const rows = selectedIndex < 0 ? [...levels, ...otherChoices] : otherChoices;
   const activeRowIndex = Math.max(
     0,
     rows.findIndex((choice) => choice.id === value),
@@ -364,18 +382,18 @@ export function ModelPickerReasoningColumn(
                 option.
               </div>
             ) : null}
-            {showSlider ? (
-              <EffortSlider
-                key={`${traitsInput.model}:${effort.id}`}
-                levels={levels}
-                value={value}
-                disabled={locked}
-                onPick={(id, close) => {
-                  traits.handleSelectChange(effort, id);
-                  if (close) onPicked?.();
-                }}
-              />
-            ) : null}
+            <EffortSlider
+              key={`${traitsInput.model}:${effort.id}`}
+              levels={levels}
+              selectedIndex={selectedIndex}
+              fallbackLabel={choices.find((choice) => choice.id === value)?.label}
+              isDefault={!override}
+              disabled={locked}
+              onPick={(id, close) => {
+                traits.handleSelectChange(effort, id);
+                if (close) onPicked?.();
+              }}
+            />
             {rows.length > 0 ? (
               <div
                 role="radiogroup"
@@ -389,7 +407,6 @@ export function ModelPickerReasoningColumn(
                     label={option.label}
                     description={option.description}
                     selected={option.id === value}
-                    isDefault={option.isDefault}
                     disabled={locked}
                     tabIndex={index === activeRowIndex ? 0 : -1}
                     onPick={() => {

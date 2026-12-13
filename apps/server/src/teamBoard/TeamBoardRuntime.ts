@@ -414,7 +414,10 @@ export const layer = Layer.effectDiscard(
     );
     yield* Effect.addFinalizer(() => Effect.sync(() => board.registerFinalScan(() => Effect.void)));
     const crossChat = Effect.fnUntraced(function* (teams: ReadonlyArray<BoardTeam>) {
-      const snapshot = yield* projection.getShellSnapshot({ location: "active" });
+      const snapshot = yield* projection.getShellSnapshot({
+        location: "active",
+        interruptibleRunsOnly: true,
+      });
       const live = snapshot.threads.filter((thread) => thread.activeRunId !== null);
       const activeIds = new Set(live.map((thread) => thread.id));
       for (const id of chatBaseline.keys()) if (!activeIds.has(id)) chatBaseline.delete(id);
@@ -730,7 +733,10 @@ export const layer = Layer.effectDiscard(
       handled(
         "restore",
         Effect.gen(function* () {
-          const snapshot = yield* projection.getShellSnapshot({ location: "active" });
+          const snapshot = yield* projection.getShellSnapshot({
+            location: "active",
+            interruptibleRunsOnly: true,
+          });
           const grouped = new Map<ThreadId, number>();
           for (const thread of snapshot.threads) {
             const parent =

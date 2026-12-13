@@ -36,10 +36,12 @@ async function mountEditor(
   value: string,
   richTextEnabled = true,
   onChange: ComponentProps<typeof ComposerPromptEditor>["onChange"] = () => {},
+  historyKey?: string,
 ) {
   await act(async () =>
     root.render(
       <ComposerPromptEditor
+        historyKey={historyKey}
         editorRef={createRef<ComposerPromptEditorHandle>()}
         value={value}
         cursor={0}
@@ -206,4 +208,58 @@ it("moves the caret without publishing a draft and still saves the following edi
     unsubscribe();
     store.clearComposerContent(ref);
   }
+});
+
+it("restores undo and redo after a chat is evicted, never borrowing another chat's draft", async () => {
+  const show = (key: string, value: string) => mountEditor(value, true, undefined, key);
+  const leave = () => act(async () => root.render(null));
+  const editor = await show("local/one", "hello");
+  await act(async () => {
+    editor.commands.insertContentAt(6, " there");
+    editor.commands.deleteRange({ from: 6, to: 12 });
+    editor.commands.undo();
+  });
+  expect(editor.getText()).toBe("hello there");
+  await leave();
+  const other = await show("remote/one", "hello there");
+  expect(other.can().undo()).toBe(false);
+  await leave();
+  const restored = await show("local/one", "hello there");
+  await act(async () => {
+    restored.commands.undo();
+  });
+  expect(restored.getText()).toBe("hello");
+  await act(async () => {
+    restored.commands.redo();
+    expect(restored.getText()).toBe("hello there");
+    restored.commands.redo();
+  });
+  expect(restored.getText()).toBe("hello");
+  await leave();
+  const changed = await show("local/one", "remote update");
+  expect(changed.can().undo()).toBe(false);
+});
+
+it("bounds retained undo entries and skips oversized deleted text", async () => {
+  const show = (key: string, value: string) => mountEditor(value, false, undefined, key);
+  const editor = await show("limit", "a");
+  await act(async () => {
+    for (let i = 0; i < 50; i++) editor.commands.setContent("a" + i);
+  });
+  await act(async () => root.render(null));
+  const restored = await show("limit", "a49");
+  let count = 0;
+  await act(async () => {
+    while (count < 51 && restored.commands.undo()) count++;
+  });
+  expect(count).toBe(32);
+  expect(restored.getText()).toBe("a17");
+  await act(async () => root.render(null));
+  const large = await show("big", "界".repeat(90_000));
+  await act(async () => {
+    large.commands.clearContent();
+  });
+  await act(async () => root.render(null));
+  const empty = await show("big", "");
+  expect(empty.can().undo()).toBe(false);
 });

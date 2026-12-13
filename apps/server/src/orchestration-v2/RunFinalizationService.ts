@@ -42,10 +42,11 @@ export class RunFinalizationService extends Context.Service<
   RunFinalizationService,
   {
     readonly finalize: (input: {
+      readonly willRetry?: boolean;
       readonly threadId: ThreadId;
       readonly runId: RunId;
       readonly scopeId: CheckpointScopeId;
-    }) => Effect.Effect<void, RunFinalizationError>;
+    }) => Effect.Effect<void | "already-captured", RunFinalizationError>;
   }
 >()("t3/orchestration-v2/RunFinalizationService") {}
 
@@ -58,7 +59,7 @@ const make = Effect.gen(function* () {
   const finalize: RunFinalizationService["Service"]["finalize"] = Effect.fn(
     "RunFinalizationService.finalize",
   )(function* (input) {
-    yield* checkpointCapture
+    const result = yield* checkpointCapture
       .execute(input)
       .pipe(
         Effect.mapError(
@@ -88,6 +89,7 @@ const make = Effect.gen(function* () {
         FiberSet.run(refreshes),
       );
     }
+    return result;
   });
   return RunFinalizationService.of({ finalize });
 });

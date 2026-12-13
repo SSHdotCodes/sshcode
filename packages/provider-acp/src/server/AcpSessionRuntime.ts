@@ -87,6 +87,8 @@ export type AcpSessionRuntimeEvent =
       readonly error: EffectAcpErrors.AcpError;
     };
 
+// A live agent can read the startup request without ever answering it.
+const startupRequestTimeout = Duration.seconds(90);
 const defaultSessionLoadTimeout = Duration.seconds(90);
 const defaultSessionLoadReplayIdleGap = Duration.seconds(2);
 const defaultCancelTimeout = Duration.seconds(15);
@@ -1564,12 +1566,38 @@ export const make = (
       method: string,
       payload: unknown,
       effect: Effect.Effect<A, EffectAcpErrors.AcpError>,
-    ): Effect.Effect<A, EffectAcpErrors.AcpError> =>
-      logRequest({ method, payload, status: "started" }).pipe(
+    ): Effect.Effect<A, EffectAcpErrors.AcpError> => {
+      // Session load has its own replay deadline. Interactive auth may wait on the user.
+      const request =
+        method === "initialize" || method === "session/new" || method === "session/resume"
+          ? effect.pipe(
+              Effect.timeoutOrElse({
+                duration: startupRequestTimeout,
+                orElse: () =>
+                  Effect.fail(
+                    new EffectAcpErrors.AcpTransportError({
+                      operation: "call-rpc",
+                      method,
+                      detail: `${method} timed out waiting for RPC response`,
+                      cause: undefined,
+                    }),
+                  ),
+              }),
+              // Closing a dead client can interrupt its handshake before the RPC failure arrives.
+              Effect.catchCauseIf(Cause.hasInterruptsOnly, (cause) =>
+                Ref.get(terminationErrorRef).pipe(
+                  Effect.flatMap(
+                    Option.match({ onNone: () => Effect.failCause(cause), onSome: Effect.fail }),
+                  ),
+                ),
+              ),
+            )
+          : effect;
+      return logRequest({ method, payload, status: "started" }).pipe(
         Effect.flatMap(() =>
           (options.onStderr
-            ? Effect.raceFirst(effect, Deferred.await(stderrFailure))
-            : effect
+            ? Effect.raceFirst(request, Deferred.await(stderrFailure))
+            : request
           ).pipe(
             Effect.catch((error) =>
               enrichProcessExitWithStderr(error).pipe(Effect.flatMap(Effect.fail)),
@@ -1593,6 +1621,7 @@ export const make = (
           ),
         ),
       );
+    };
 
     const spawnCommand =
       options.spawn.shell === false
@@ -1689,6 +1718,8 @@ export const make = (
             ? {}
             : { detached: options.ownDetachedProcessGroup }),
           shell: containedSpawnCommand.shell,
+          // A retired agent can ignore SIGTERM, keeping its scope open indefinitely.
+          forceKillAfter: "5 seconds",
         }),
       )
       .pipe(
@@ -2442,6 +2473,21 @@ export const make = (
         ? { additionalDirectories: options.additionalDirectories }
         : {};
 
+      // An exit or EOF can arrive without an RPC method. Only a disconnect during
+      // activation should trigger the adapter's fresh-session fallback.
+      const activationFailure = (method: "session/resume" | "session/load") =>
+        Effect.mapError((error: EffectAcpErrors.AcpError) =>
+          error._tag === "AcpProcessExitedError" ||
+          error._tag === "AcpInputStreamEndedError" ||
+          (error._tag === "AcpTransportError" && error.method === undefined)
+            ? new EffectAcpErrors.AcpTransportError({
+                method,
+                operation: "call-rpc",
+                cause: error,
+              })
+            : error,
+        );
+
       const setupSession = Effect.gen(function* () {
         let sessionId: string;
         let sessionSetupResult:
@@ -2463,7 +2509,7 @@ export const make = (
               "session/resume",
               resumePayload,
               acp.agent.resumeSession(resumePayload),
-            );
+            ).pipe(activationFailure("session/resume"));
           } else if (canLoad) {
             const loadPayload = {
               sessionId,
@@ -2471,7 +2517,10 @@ export const make = (
               ...additionalDirectories,
               mcpServers: sessionMcpServers(initializeResult),
             } satisfies EffectAcpSchema.LoadSessionRequest;
-            sessionSetupResult = yield* runLoadSessionWithReplayIdle(loadPayload, initializeResult);
+            sessionSetupResult = yield* runLoadSessionWithReplayIdle(
+              loadPayload,
+              initializeResult,
+            ).pipe(activationFailure("session/load"));
           } else if (canResume) {
             const resumePayload = {
               sessionId,
@@ -2483,7 +2532,7 @@ export const make = (
               "session/resume",
               resumePayload,
               acp.agent.resumeSession(resumePayload),
-            );
+            ).pipe(activationFailure("session/resume"));
           } else {
             return yield* new EffectAcpErrors.AcpRequestError({
               code: -32601,

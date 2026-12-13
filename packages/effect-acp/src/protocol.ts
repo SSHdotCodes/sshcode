@@ -161,26 +161,29 @@ interface AcpOutgoingWriterState {
   readonly terminalError?: AcpError.AcpError;
 }
 
-const isIdleSessionUpdate = Schema.is(
-  Schema.Struct({
-    update: Schema.Struct({
-      sessionUpdate: Schema.Literal("state_update"),
-      state: Schema.Literal("idle"),
-    }),
-  }),
+const isStateUpdate = Schema.is(
+  Schema.Struct({ update: Schema.Struct({ sessionUpdate: Schema.Literal("state_update") }) }),
 );
-// alpha.3 omits the optional error details sent by ACP v2 agents.
-const decodeIdleSessionUpdate = Schema.decodeUnknownEffect(
+// alpha.3 predates background work and idle error details. Unknown work must
+// not invalidate the idle message that completes the prompt.
+const stateFields = {
+  sessionUpdate: Schema.Literal("state_update"),
+  background: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Json))),
+  _meta: AcpSchema.UpdateSessionNotification.fields._meta,
+};
+const decodeStateUpdate = Schema.decodeUnknownEffect(
   Schema.Struct({
     ...AcpSchema.UpdateSessionNotification.fields,
-    update: Schema.Struct({
-      sessionUpdate: Schema.Literal("state_update"),
-      state: Schema.Literal("idle"),
-      stopReason: Schema.optionalKey(Schema.NullOr(AcpSchema.StopReason)),
-      usage: Schema.optionalKey(Schema.NullOr(AcpSchema.Usage)),
-      error: Schema.optionalKey(Schema.NullOr(AcpSchema.Error)),
-      _meta: AcpSchema.UpdateSessionNotification.fields._meta,
-    }),
+    update: Schema.Union([
+      Schema.Struct({ ...stateFields, state: Schema.Literals(["running", "requires_action"]) }),
+      Schema.Struct({
+        ...stateFields,
+        state: Schema.Literal("idle"),
+        stopReason: Schema.optionalKey(Schema.NullOr(AcpSchema.StopReason)),
+        usage: Schema.optionalKey(Schema.NullOr(AcpSchema.Usage)),
+        error: Schema.optionalKey(Schema.NullOr(AcpSchema.Error)),
+      }),
+    ]),
   }),
 );
 const decodeStandardSessionUpdate = Schema.decodeUnknownEffect(
@@ -195,11 +198,16 @@ const isNoticeSessionUpdate = Schema.is(
 );
 const decodeNoticeSessionUpdate = (input: unknown) =>
   Effect.succeed(input as AcpSchemaV1.SessionNotification);
-const decodeSessionUpdate = (input: unknown) =>
+const decodeSessionUpdate = (
+  input: unknown,
+): Effect.Effect<
+  AcpSchema.UpdateSessionNotification | AcpSchemaV1.SessionNotification,
+  Schema.SchemaError
+> =>
   isNoticeSessionUpdate(input)
     ? decodeNoticeSessionUpdate(input)
-    : isIdleSessionUpdate(input)
-      ? decodeIdleSessionUpdate(input)
+    : isStateUpdate(input)
+      ? decodeStateUpdate(input)
       : decodeStandardSessionUpdate(input);
 const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,

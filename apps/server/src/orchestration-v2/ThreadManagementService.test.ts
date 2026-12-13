@@ -47,6 +47,10 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  ThreadWorktreeRestore,
+  WorktreeRecreateError,
+} from "../workspace/restoreMissingWorktree.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, type DispatchModeRefusal } from "./DispatchModeLimit.ts";
@@ -553,6 +557,137 @@ it.effect("uses thread-not-found only after a projection loads outside the proje
   }).pipe(Effect.provide(layerTest));
 });
 
+it.effect.each([
+  { label: "fails a send that starts a turn", running: false },
+  { label: "still steers a running turn", running: true },
+  { label: "checks a disabled account before restoration", running: false, disabled: true },
+  { label: "replays an accepted receipt", running: false, replay: true },
+])(
+  "sendToThread with a missing worktree that cannot be recreated $label",
+  ({ running, replay = false, disabled = false }) => {
+    const projectId = ProjectId.make("project:thread-management:worktree-gone");
+    const threadId = ThreadId.make("thread:thread-management:worktree-gone");
+    const dispatched: Array<string> = [];
+    const commandId = CommandId.make("command:thread-management:worktree-gone");
+    let restores = 0;
+    const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
+      Layer.provide(
+        Layer.succeed(ThreadWorktreeRestore, {
+          restore: () =>
+            Effect.suspend(() => {
+              restores++;
+              return Effect.fail(
+                new WorktreeRecreateError({
+                  worktreePath: "/worktrees/gone",
+                  branch: "t3/gone",
+                  cause: new Error("branch_checked_out_in_worktree"),
+                }),
+              );
+            }),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+          ensureTranscript: () =>
+            Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+        }),
+      ),
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: {
+                id: threadId,
+                projectId,
+                deletedAt: null,
+                archivedAt: null,
+                worktreePath: "/worktrees/gone",
+                branch: "t3/gone",
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+              },
+              runs: running
+                ? [
+                    {
+                      id: RunId.make("run:thread-management:worktree-gone"),
+                      status: "running",
+                      activeAttemptId: "attempt:thread-management:worktree-gone",
+                    },
+                  ]
+                : [],
+              providerTurns: running
+                ? [
+                    {
+                      runAttemptId: "attempt:thread-management:worktree-gone",
+                      status: "running",
+                    },
+                  ]
+                : [],
+              messages: [],
+              turnItems: [],
+            } as unknown as OrchestrationV2ThreadProjection),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command.type);
+              return { sequence: 1, storedEvents: [] } as never;
+            }),
+        }),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest(
+          disabled
+            ? {
+                providerInstances: {
+                  [ProviderInstanceId.make("codex")]: { driver: "codex", enabled: false },
+                },
+              }
+            : {},
+        ),
+      ),
+      Layer.provideMerge(layerReceiptsTest),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      if (replay) {
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        yield* receipts.insertIfAbsent({
+          commandId,
+          threadId,
+          commandType: "message.dispatch",
+          acceptedAt: yield* DateTime.now,
+          resultSequence: 1,
+          status: "accepted",
+          error: null,
+        });
+      }
+      const error = yield* Effect.flip(
+        threads.sendToThread({
+          projectId,
+          threadId,
+          commandId,
+          messageId: MessageId.make("message:thread-management:worktree-gone"),
+          text: "Reply with ok.",
+          attachments: [],
+          mode: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      );
+      // The mock records no message, so a dispatched send ends in the projection read.
+      expect(error._tag).toBe(
+        disabled
+          ? "ThreadManagementProviderInstanceDisabledError"
+          : running || replay
+            ? "ThreadManagementDurableRunProjectionError"
+            : "ThreadManagementWorktreeRestoreError",
+      );
+      expect(restores).toBe(disabled || running || replay ? 0 : 1);
+      expect(dispatched).toEqual(running || replay ? ["message.dispatch"] : []);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
 it.effect("preserves failed legacy materialization when reading checkpoint context", () => {
   const threadId = ThreadId.make("thread:thread-management:checkpoint-import-failure");
   const importError = new LegacyV1ThreadImporter.LegacyV1ThreadImportError({
@@ -561,6 +696,7 @@ it.effect("preserves failed legacy materialization when reading checkpoint conte
     cause: new Error("checkpoint import failed"),
   });
   const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
+    Layer.provide(Layer.mock(ThreadWorktreeRestore)({})),
     Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
     Layer.provide(
       Layer.mergeAll(
@@ -584,56 +720,71 @@ it.effect("preserves failed legacy materialization when reading checkpoint conte
   }).pipe(Effect.provide(layerTest));
 });
 
-it.effect("an interrupt replay identifies the run in its receipt after a new turn starts", () =>
-  Effect.gen(function* () {
-    const threadId = ThreadId.make("thread:interrupt-replay");
-    const projectId = ProjectId.make("project:interrupt-replay");
-    const first = RunId.make("run:interrupted");
-    const next = RunId.make("run:still-running");
-    const layer = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, projectId, deletedAt: null },
-              runs: [
-                { id: first, status: "interrupted", ordinal: 1 },
-                { id: next, status: "running", ordinal: 2 },
-              ],
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: () =>
-            Effect.succeed({
-              sequence: 1,
-              storedEvents: [
-                {
-                  event: {
-                    threadId,
-                    runId: first,
-                    type: "turn-item.updated",
-                    payload: { type: "run_interrupt_request", runId: first },
+it.effect.each([false, true])(
+  "interrupt keeps the original target and identifies a live continuation (superseded=%s)",
+  (superseded) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:interrupt-replay");
+      const projectId = ProjectId.make("project:interrupt-replay");
+      const first = RunId.make("run:interrupted");
+      const next = RunId.make("run:still-running");
+      let dispatched = false;
+      const layer = ThreadManagementService.layer.pipe(
+        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+        Layer.provide(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs: [
+                  { id: first, status: "interrupted", ordinal: 1 },
+                  {
+                    id: next,
+                    status: "running",
+                    ordinal: 2,
+                    ...(superseded ? { restartContinuationOfRunId: first } : {}),
                   },
-                },
-              ],
-            } as never),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
-    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
-      Effect.provide(layer),
-    );
-    const result = yield* service.interruptThread({
-      projectId,
-      threadId,
-      commandId: CommandId.make("same-interrupt"),
-    });
-    expect(result).toMatchObject({
-      type: "already_terminal",
-      run: { id: first, status: "interrupted" },
-    });
-  }),
+                ],
+              } as unknown as OrchestrationV2ThreadProjection),
+            dispatch: () => {
+              dispatched = true;
+              return Effect.succeed({
+                sequence: 1,
+                storedEvents: [
+                  {
+                    event: {
+                      threadId,
+                      runId: first,
+                      type: "turn-item.updated",
+                      payload: { type: "run_interrupt_request", runId: first },
+                    },
+                  },
+                ],
+              } as never);
+            },
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerReceiptsTest),
+      );
+      const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+        Effect.provide(layer),
+      );
+      const result = yield* service.interruptThread({
+        ...(superseded ? { runId: first } : {}),
+        projectId,
+        threadId,
+        commandId: CommandId.make("same-interrupt"),
+      });
+      expect(dispatched).toBe(!superseded);
+      expect(result.type === "already_terminal" && result.continuationRunId).toBe(
+        superseded ? next : undefined,
+      );
+      expect(result).toMatchObject({
+        type: "already_terminal",
+        run: { id: first, status: "interrupted" },
+      });
+    }),
 );
 
 it.effect.each([

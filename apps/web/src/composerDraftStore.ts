@@ -959,9 +959,7 @@ function modelSelectionByProviderToOptions(
   if (!map) return null;
   const result: ProviderOptionSelectionsByProvider = {};
   for (const [provider, selection] of Object.entries(map)) {
-    if (selection?.options && selection.options.length > 0) {
-      result[provider] = selection.options;
-    }
+    if (selection?.options) result[provider] = selection.options;
   }
   return Object.keys(result).length > 0 ? result : null;
 }
@@ -1716,6 +1714,34 @@ type ComposerThreadLookupState = Pick<
   "draftsByThreadKey" | "draftThreadsByThreadKey"
 >;
 
+// Every mounted sidebar row checks for unsent text on each keystroke. Text
+// edits keep the session table; moving or removing a draft replaces it.
+const draftIdsBySessionTable = new WeakMap<
+  ComposerThreadLookupState["draftThreadsByThreadKey"],
+  Map<EnvironmentId, Map<ThreadId, string>>
+>();
+
+function draftIdForThread(
+  sessions: ComposerThreadLookupState["draftThreadsByThreadKey"],
+  ref: ScopedThreadRef,
+) {
+  let byEnvironment = draftIdsBySessionTable.get(sessions);
+  if (!byEnvironment) {
+    byEnvironment = new Map();
+    for (const [draftId, { environmentId, threadId }] of Object.entries(sessions)) {
+      let byThread = byEnvironment.get(environmentId);
+      if (!byThread) {
+        byThread = new Map();
+        byEnvironment.set(environmentId, byThread);
+      }
+      // Preserve the first match while a draft is being promoted.
+      if (!byThread.has(threadId)) byThread.set(threadId, draftId);
+    }
+    draftIdsBySessionTable.set(sessions, byEnvironment);
+  }
+  return byEnvironment.get(ref.environmentId)?.get(ref.threadId);
+}
+
 function normalizeComposerTarget(
   state: ComposerThreadLookupState,
   target: ComposerThreadTarget,
@@ -1740,15 +1766,7 @@ export function resolveComposerDraftKey(
     if (state.draftsByThreadKey[scopedKey]) {
       return scopedKey;
     }
-    for (const [draftId, draftSession] of Object.entries(state.draftThreadsByThreadKey)) {
-      if (
-        draftSession.environmentId === normalizedTarget.environmentId &&
-        draftSession.threadId === normalizedTarget.threadId
-      ) {
-        return draftId;
-      }
-    }
-    return scopedKey;
+    return draftIdForThread(state.draftThreadsByThreadKey, normalizedTarget) ?? scopedKey;
   }
   const threadKey = composerTargetKey(normalizedTarget);
   return threadKey.length > 0 ? threadKey : null;
@@ -2960,26 +2978,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         },
         getDraftSession: (draftId) => get().draftThreadsByThreadKey[draftId] ?? null,
         getDraftSessionByRef: (threadRef) => {
-          for (const draftSession of Object.values(get().draftThreadsByThreadKey)) {
-            if (
-              draftSession.environmentId === threadRef.environmentId &&
-              draftSession.threadId === threadRef.threadId
-            ) {
-              return draftSession;
-            }
-          }
-          return null;
+          const sessions = get().draftThreadsByThreadKey;
+          const id = draftIdForThread(sessions, threadRef);
+          return id === undefined ? null : (sessions[id] ?? null);
         },
         getDraftIdByRef: (threadRef) => {
-          for (const [draftId, draftSession] of Object.entries(get().draftThreadsByThreadKey)) {
-            if (
-              draftSession.environmentId === threadRef.environmentId &&
-              draftSession.threadId === threadRef.threadId
-            ) {
-              return DraftId.make(draftId);
-            }
-          }
-          return null;
+          const id = draftIdForThread(get().draftThreadsByThreadKey, threadRef);
+          return id === undefined ? null : DraftId.make(id);
         },
         getDraftThread: (threadRef) => {
           if (typeof threadRef === "string") {
@@ -3592,6 +3597,13 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 currentForProvider?.model ?? fallbackModel,
                 providerOpts,
               );
+            } else if (nextProviderOptions) {
+              // An explicit reset must not fall through to a project or draft seed.
+              nextMap[instanceKey] = {
+                instanceId: instanceKey,
+                model: currentForProvider?.model ?? fallbackModel,
+                options: [],
+              };
             } else if (currentForProvider && (currentForProvider.options?.length ?? 0) > 0) {
               const { options: _, ...rest } = currentForProvider;
               nextMap[instanceKey] = rest as ModelSelection;

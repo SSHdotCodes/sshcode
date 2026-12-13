@@ -11,6 +11,8 @@ import {
   type OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
@@ -194,7 +196,8 @@ it.effect("keeps one queued recurring occurrence, while manual and one-time runs
         interactionMode: "default",
       });
       const { task } = yield* service.upsert(input);
-      const tick = Ref.get(poll).pipe(Effect.flatten);
+
+      const tick = ScheduledTaskStateTest.runTick(Ref.get(poll).pipe(Effect.flatten));
       const count = (id: typeof task.id) =>
         runs.filter(
           (r) =>
@@ -234,6 +237,129 @@ it.effect("keeps one queued recurring occurrence, while manual and one-time runs
         "2026-07-01T09:13:03.000Z",
       );
     }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(dependencies))));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
+  ),
+);
+
+it.effect("a dispatch that never returns does not stop other due tasks", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00.000Z"));
+    const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+    const layerDependencies = Layer.mergeAll(
+      NodeCrypto.layer,
+      Scheduler.layer,
+      Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+        launch: (input) =>
+          Ref.update(launched, (titles) => [...titles, input.title]).pipe(
+            Effect.andThen(
+              input.title === "Hangs"
+                ? Effect.never
+                : Effect.succeed({ threadId: `thread-${input.title}`, resumed: false } as never),
+            ),
+          ),
+        isNonGitProject: () => Effect.succeed(false),
+      }),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const upsert = (title: string) =>
+        decodeUpsertInput({
+          title,
+          prompt: "Review the open pull requests.",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: "project-hung-dispatch",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.flatMap(service.upsert));
+      yield* upsert("Hangs");
+      yield* TestClock.adjust("1 second");
+      yield* upsert("Healthy");
+      // Both are due within one tick; the first one's launch never returns.
+      for (let minute = 0; minute < 5; minute++) yield* TestClock.adjust("61 seconds");
+      const seen = yield* Ref.get(launched);
+      expect(seen).toContain("Healthy");
+      expect(seen.filter((name) => name === "Hangs")).toHaveLength(1);
+    }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+  }).pipe(
+    Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
+  ),
+);
+
+it.effect("a task paused while the scheduler checks for a queued run does not start", () =>
+  Effect.gen(function* () {
+    const dueWork = yield* Ref.make<Effect.Effect<void> | null>(null);
+    const lookupStarted = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+    const releaseLookup = yield* Deferred.make<void>();
+    const sends = yield* Ref.make(0);
+    const threadId = "thread:paused-during-lookup";
+    const layer = ScheduledTaskService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(E2eDeviceStore.E2eDeviceStore)({ requireState: Effect.succeed("off") }),
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: () =>
+              Effect.fiber.pipe(
+                Effect.flatMap((fiber) => Deferred.succeed(lookupStarted, fiber)),
+                Effect.andThen(Deferred.await(releaseLookup)),
+                Effect.as({ runs: [], providerThreads: [], messages: [] } as never),
+              ),
+            sendToThread: () => Ref.update(sends, (n) => n + 1).pipe(Effect.as({} as never)),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          NodeCrypto.layer,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+              name === "scheduled-tasks"
+                ? Effect.context<R>().pipe(
+                    Effect.flatMap((context) =>
+                      Ref.set(dueWork, work.pipe(Effect.orDie, Effect.provideContext(context))),
+                    ),
+                  )
+                : Effect.void,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* decodeUpsertInput({
+        id: ScheduledTaskId.make("task:paused-during-lookup"),
+        title: "Check progress",
+        prompt: "Check progress",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId: "project:test",
+        threadId,
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }).pipe(Effect.flatMap(service.upsert));
+      yield* TestClock.adjust("61 seconds");
+      const work = yield* Ref.get(dueWork);
+      expect(work).not.toBeNull();
+      yield* work!;
+      const checking = yield* Deferred.await(lookupStarted);
+
+      const paused = yield* service.setEnabled({ id: task.id, enabled: false });
+      expect(paused.task.enabled).toBe(false);
+      expect(paused.task.lastRunStatus).toBe("never");
+
+      yield* Deferred.succeed(releaseLookup, undefined);
+      yield* Fiber.await(checking);
+      expect(yield* Ref.get(sends)).toBe(0);
+      const after = (yield* service.list()).tasks.find((candidate) => candidate.id === task.id);
+      expect(after?.enabled).toBe(false);
+      expect(after?.lastRunStatus).toBe("never");
+    }).pipe(Effect.provide(layer));
   }).pipe(
     Effect.provide(Layer.mergeAll(SqlitePersistence.layerMemory, ScheduledTaskStateTest.layer)),
   ),

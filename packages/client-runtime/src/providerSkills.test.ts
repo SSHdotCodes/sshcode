@@ -10,6 +10,7 @@ import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  dedupeSlashMenuItems,
   dedupeProviderSkillsByName,
   getProviderSlashCommandsForSlashMenu,
   getProviderSkillsForSlashMenu,
@@ -184,15 +185,36 @@ describe("getProviderSlashCommandsForSlashMenu", () => {
 
   it("lets the skill alias win when a provider command has the same name", () => {
     expect(
-      getProviderSlashCommandsForSlashMenu(commands, skills).map((command) => command.name),
+      getProviderSlashCommandsForSlashMenu(
+        commands,
+        skills,
+        ProviderDriverKind.make("claudeAgent"),
+      ).map((command) => command.name),
     ).toEqual(["compact"]);
+  });
+
+  it("keeps Antigravity commands and falls back to a skill outside the command position", () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const skill = { name: "review", path: "/review/SKILL.md", enabled: true };
+    const command = { name: "Review" };
+    const skillItem = { type: "skill", skill };
+    const commandItem = { type: "provider-slash-command", command };
+
+    expect(getProviderSlashCommandsForSlashMenu([command], [skill], driver)).toEqual([command]);
+    expect(dedupeSlashMenuItems([skillItem, commandItem], driver)).toEqual([commandItem]);
+    expect(dedupeSlashMenuItems([skillItem], driver)).toEqual([skillItem]);
+    expect(getProviderSlashCommandsForSlashMenu([command], [], driver)).toEqual([command]);
   });
 
   it("keeps the provider command when the matching skill alias is hidden", () => {
     const visibleSkills = getProviderSkillsForSlashMenu(skills, false);
 
     expect(
-      getProviderSlashCommandsForSlashMenu(commands, visibleSkills).map((command) => command.name),
+      getProviderSlashCommandsForSlashMenu(
+        commands,
+        visibleSkills,
+        ProviderDriverKind.make("claudeAgent"),
+      ).map((command) => command.name),
     ).toEqual(["ask-matt", "compact"]);
   });
 });

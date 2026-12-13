@@ -123,11 +123,14 @@ export const make = Effect.gen(function* () {
    * A sweep reads only the PR metadata it needs, with a coherent event sequence.
    * Finished runs and checkpoints queue one of these each. A sweep over all
    * threads reads only active, unsettled ones, since discovery skips the rest;
-   * backfill looks up settled threads, so its passes read every active thread.
+   * backfill includes settled threads. Unvisited delegated children refresh on
+   * their own events. Keep checking chats the user opened and any known PRs.
    */
   const readThreadSnapshot = ({ threadId, backfill }: RefreshRequest) =>
     orchestrator.getPullRequestSnapshot(
-      threadId === null ? { unsettledOnly: !(backfill || pendingBackfill.size > 0) } : { threadId },
+      threadId === null
+        ? { excludeUnlinkedSubagents: true, unsettledOnly: !(backfill || pendingBackfill.size > 0) }
+        : { threadId },
     );
 
   const synchronize = Effect.fn("ThreadPullRequestServiceV2.synchronize")(function* (

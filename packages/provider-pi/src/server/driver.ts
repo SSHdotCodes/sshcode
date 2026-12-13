@@ -22,7 +22,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { findStepCodeBinary, PI_FLAVOR, STEP_CODE_FLAVOR, type PiFlavor } from "./flavor.ts";
 import { makeStepCodeAuth, readStepCodeAccount } from "./stepCodeAccount.ts";
-import { piUsageReader } from "./usage.ts";
+import { piUsageReader, type PiUsageReaderEnv } from "./usage.ts";
 import { makePiTextGeneration } from "./textGeneration.ts";
 import { makePiAdapterDriver, type PiAdapterV2DriverEnv } from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -89,7 +89,7 @@ const withInstanceIdentity =
 function makePiDriver(
   flavor: PiFlavor,
   configSchema: typeof PiSettings,
-): ProviderDriver<PiSettings, PiDriverEnv, Path.Path> {
+): ProviderDriver<PiSettings, PiDriverEnv, PiUsageReaderEnv> {
   const driverKind = flavor.kind;
   const adapterDriver = makePiAdapterDriver(flavor, configSchema);
   const decodeSettings = Schema.decodeSync(configSchema);
@@ -201,7 +201,8 @@ function makePiDriver(
           : undefined;
         const home =
           processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory);
-        const agentDir = processEnv.PI_CODING_AGENT_DIR?.trim();
+        // Pi reads models.json on every start: a model added there shows up within one poll.
+        const agentDir = processEnv.PI_CODING_AGENT_DIR;
         const modelsPath = stepCode
           ? undefined
           : pathService.resolve(

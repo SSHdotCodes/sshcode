@@ -137,6 +137,39 @@ describe("chat usage attribution", () => {
     expect(result.allTime.tokens.uncachedInputTokens).toBe(250);
     expect(result.allTime.costUsd).toBe(250);
   });
+  it("keeps the first copy across weekly windows without merging providers or unkeyed events", () => {
+    const alternate = ProviderInstanceId.make("second-home");
+    const unkeyed = { ...record("main", 10), dedupeKey: null };
+    const result = aggregateThreadUsage({
+      ...options,
+      accountInstanceIds: [instance, alternate],
+      bindings: [binding("chat", "main")],
+      sources: [
+        {
+          instanceId: instance,
+          files: [{ path: "/old", records: [record("main", 100, now - 8 * 86400000, "a:b")] }],
+        },
+        {
+          instanceId: alternate,
+          files: [
+            {
+              path: "/new",
+              records: [
+                record("main", 100, now, "a:b"),
+                { ...record("main", 30, now, "a:b"), provider: "claude" },
+                unkeyed,
+                unkeyed,
+                record("elsewhere", 50, now, "a:b"),
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    expect(result.allTime.costUsd).toBe(150);
+    expect(result.today.costUsd).toBe(50);
+    expect(result.weeklyShare?.percent).toBe(50);
+  });
   it("uses exact weekly boundaries and keeps unmapped sessions in others", () => {
     const result = aggregateThreadUsage({
       ...options,

@@ -404,6 +404,51 @@ it.effect("surfaces the agent error message when authenticate fails with AcpRequ
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("explains Qwen's missing sign-in key without forwarding native error data", () =>
+  Effect.gen(function* () {
+    const error = new AcpRequestError({
+      method: "authenticate",
+      code: -32603,
+      errorMessage: "Internal error",
+      data: {
+        details:
+          "Missing API key for openai auth. Provide an API key via settings " +
+          "(security.auth.apiKey), or set the environment variable 'OPENAI_API_KEY'. Private suffix",
+      },
+    });
+    const h = yield* makeHarness(
+      browserMethod,
+      false,
+      decodeSettings({ agentId: "test-agent" }),
+      instanceId,
+      error,
+    );
+    yield* h.controller.start("owner", Effect.void, "browser");
+    const failed = yield* h.phase("failed");
+    assert.include(failed.message, "OPENAI_API_KEY");
+    assert.notInclude(failed.message, "Private suffix");
+    assert.deepEqual(h.changed, []);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it("only turns recognized sign-in diagnostics into hints", () => {
+  const format = (data: unknown) =>
+    formatFailureDetail(
+      "Could not sign in.",
+      new AcpRequestError({
+        method: "authenticate",
+        code: -32603,
+        errorMessage: "Internal error",
+        data,
+      }),
+    );
+  assert.include(format("Missing API key for openai auth."), "API key");
+  assert.equal(
+    format({ details: "opaque server diagnostic" }),
+    "Could not sign in. Internal error",
+  );
+});
+
 it.effect(
   "surfaces the agent error message when post-sign-in verification fails for agent auth",
   () =>

@@ -14,6 +14,7 @@ import { acpSpeedChoices, findAcpApprovalModes } from "@t3tools/shared/acpCompos
 import { getProviderModelCapabilities } from "../../providerModels";
 import { formatModelLink } from "@t3tools/shared/modelLinks";
 import { useEnvironmentModelPreferences, useSubagentsOffInSettings } from "../../hooks/useSettings";
+import { detectComposerModelPlanTrigger } from "@t3tools/client-runtime/composerModelMentions";
 import { matchComposerModelItems } from "./composerModelMentions";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import type { CommandId } from "@t3tools/contracts";
@@ -90,7 +91,7 @@ import {
   pastedTextDisposition,
   wouldTextPasteExceedLimit,
 } from "@t3tools/client-runtime/text-paste";
-import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { isTriggerAtPromptStart, serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import { folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
 import {
   createModelSelection,
@@ -123,7 +124,7 @@ import {
   composerSubmissionIntentForKey,
   isPathSuggestionCurrent,
   composerStateAtPromptEnd,
-  detectComposerTrigger,
+  detectComposerTrigger as detectTokenTrigger,
   expandCollapsedComposerCursor,
   formatAssistantCitationForComposer,
   replaceTextRange,
@@ -514,6 +515,10 @@ function SnapShotAttachmentFrame({
       {...props}
     />
   );
+}
+
+function detectComposerTrigger(text: string, cursor: number) {
+  return detectTokenTrigger(text, cursor) ?? detectComposerModelPlanTrigger(text, cursor);
 }
 
 const COMPOSER_PULL_REQUEST_LIST_LIMIT = 99;
@@ -1241,6 +1246,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { ContextWindowSnapshot } from "../../lib/contextWindow";
 import {
+  dedupeSlashMenuItems,
   getProviderSlashCommandsForSlashMenu,
   getProviderSkillsForSlashMenu,
   hasCompleteProviderWorkspaceSnapshot,
@@ -2766,9 +2772,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   } = useComposerTriggerState(() =>
     isLiteralPendingAnswer ? null : detectComposerTrigger(prompt, prompt.length),
   );
+  const modelPlanQuery = composerTrigger?.kind === "path" && composerTrigger.query.includes(" ");
   // Workflows load only while an `@` query is typed, so idle composers stay off the stream.
   const workflowMentionQuery =
-    workflowsBeta && composerTrigger?.kind === "path" ? composerTrigger.query.trim() : "";
+    workflowsBeta && !modelPlanQuery && composerTrigger?.kind === "path"
+      ? composerTrigger.query.trim()
+      : "";
   const mentionWorkflows = useWorkflowsState(workflowMentionQuery ? environmentId : null).state
     .workflows;
   const [composerHighlightedItemId, setComposerHighlightedItemId] = useState<string | null>(null);
@@ -2951,7 +2960,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const debouncedPullRequestTextQuery = useDebouncedValue(pullRequestTextQuery, 180);
   const settledPullRequestTextQuery =
     pullRequestTextQuery === debouncedPullRequestTextQuery ? pullRequestTextQuery : null;
-  const isPathTrigger = composerTriggerKind === "path";
+  const isPathTrigger = composerTriggerKind === "path" && !modelPlanQuery;
   // `@[words with spaces]` describes a chat: the server's search by meaning finds it, and
   // the chat's title and model settle which one is meant.
   const chatMentionQuery = composerTrigger?.kind === "chat" ? composerTrigger.query : null;
@@ -2991,9 +3000,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     cwd: isPathTrigger ? gitCwd : null,
     query: isPathTrigger ? pathTriggerQuery : null,
   });
-  const compactSlashCommandAvailable =
+  const slashCommandAtPromptStart =
     composerTrigger?.kind === "slash-command" &&
-    prompt.slice(0, composerTrigger.rangeStart).trim() === "" &&
+    isTriggerAtPromptStart(activePendingProgress?.customAnswer ?? prompt, composerTrigger);
+  const compactSlashCommandAvailable =
+    slashCommandAtPromptStart &&
     !compactThreadUnavailable &&
     prompt.slice(composerTrigger.rangeEnd).trim() === "" &&
     composerImages.length + composerFiles.length === 0 &&
@@ -3088,23 +3099,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (composerTrigger.kind === "path") {
       // Threads only surface for a typed query so `@` alone stays a file picker. A title match
       // is far more specific than a fuzzy path hit, so the few threads lead the list.
+      const modelItems = !providerCatalogPending
+        ? matchComposerModelItems({
+            instanceEntries: providerInstanceEntries,
+            modelOptionsByInstance,
+            query: composerTrigger.query,
+            modelPreferences: settings.providerModelPreferences,
+            catalogInput: {
+              providerInstances: settings.providerInstances,
+              balanceAccounts: settings.balanceAccounts,
+              favorites: mentionModelPreferences.favorites.map((favorite) => ({
+                instanceId: favorite.provider,
+                slug: favorite.model,
+              })),
+            },
+          })
+        : [];
+      if (modelPlanQuery) return modelItems;
       return [
-        ...(!providerCatalogPending
-          ? matchComposerModelItems({
-              instanceEntries: providerInstanceEntries,
-              modelOptionsByInstance,
-              query: composerTrigger.query,
-              modelPreferences: settings.providerModelPreferences,
-              catalogInput: {
-                providerInstances: settings.providerInstances,
-                favorites: mentionModelPreferences.favorites.map((favorite) => ({
-                  instanceId: favorite.provider,
-                  slug: favorite.model,
-                })),
-              },
-            })
-          : []),
-
+        ...modelItems,
         ...matchComposerThreadItems({
           shells: environmentThreadShells,
           environmentId,
@@ -3194,6 +3207,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const providerSlashCommandItems = getProviderSlashCommandsForSlashMenu(
         selectedProviderSlashCommands,
         slashMenuSkills,
+        selectedProvider,
       )
         .filter((command) => !builtInCommandNames.has(command.name))
         .map((command) => ({
@@ -3221,9 +3235,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       );
       const slashCommandItems = slashCommandItemsForPromptPosition(
         [...builtInSlashCommandItems, ...visibleProviderSlashCommandItems, ...skillItems],
-        composerTrigger.rangeStart === 0,
+        slashCommandAtPromptStart,
       );
-      return searchSlashCommandItems(slashCommandItems, query, recentComposerCommands);
+      const items = searchSlashCommandItems(slashCommandItems, query, recentComposerCommands);
+      return dedupeSlashMenuItems(items, selectedProvider);
     }
     if (composerTrigger.kind === "skill") {
       return searchProviderSkills(
@@ -3302,6 +3317,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   }, [
     activeThreadId,
     chatMentionMatches,
+    slashCommandAtPromptStart,
     compactSlashCommandAvailable,
     composerTrigger,
     environmentId,
@@ -3325,7 +3341,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     providerCatalogPending,
     providerInstanceEntries,
     modelOptionsByInstance,
+    modelPlanQuery,
     mentionModelPreferences.favorites,
+    settings.balanceAccounts,
     settings.providerInstances,
     settings.providerModelPreferences,
     workspaceEntries.entries,
@@ -3335,7 +3353,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     workflowMentionQuery,
   ]);
 
-  const composerMenuOpen = Boolean(composerTrigger);
+  const composerMenuOpen =
+    Boolean(composerTrigger) && (!modelPlanQuery || composerMenuItems.length > 0);
   const composerMenuSearchKey = composerTrigger
     ? `${composerSuggestionListId}:${composerTrigger.kind}:${composerTrigger.query.trim().toLowerCase()}`
     : null;
@@ -8861,6 +8880,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 ) : null}
                 <ComposerContextActionsContext value={composerContextActions}>
                   <ComposerPromptEditor
+                    historyKey={
+                      isComposerApprovalBlocked ||
+                      (activePendingProgress && !isChoiceOnlyPendingQuestion)
+                        ? undefined
+                        : composerDraftTargetKey
+                    }
                     ariaLabel="Message"
                     suggestionListId={composerSuggestionListId}
                     activeSuggestionId={

@@ -151,6 +151,7 @@ export function ContinueOnModelButton(props: {
       environmentId: props.environmentId,
       input: {
         threadId: props.threadId,
+        continueWorkOfRunId: props.runId,
         message: {
           messageId: MessageId.make(uuidv4()),
           role: "user",

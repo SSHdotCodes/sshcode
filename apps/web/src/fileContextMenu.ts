@@ -10,6 +10,7 @@ import {
   type ContextMenuItem,
   type EditorId,
   type EnvironmentId,
+  type RunId,
 } from "@t3tools/contracts";
 import { useCallback, useMemo } from "react";
 
@@ -29,6 +30,7 @@ import { useAtomValue } from "@effect/atom-react";
 export type FileContextMenuAction =
   | "reveal-in-folder"
   | "open"
+  | "open-diff"
   /** Submenu parent; never the activated id. */
   | "open-with"
   | `editor:${EditorId}`;
@@ -39,9 +41,36 @@ export interface FileContextMenuTarget {
   readonly filePath: string;
   readonly workspaceRoot: string | undefined;
   readonly repositoryRoot?: string | undefined;
+  readonly openDiff?: (() => void) | undefined;
 }
 
-/** Absolute path on the environment host, or null when it cannot be resolved. */
+export type WorkspaceDiffAction = (relativePath: string) => (() => void) | undefined;
+
+/** Resolve only on right-click. Git and checkpoints use repository-relative paths. */
+export function workspaceFileDiff(
+  relativePath: string,
+  workspaceRoot: string,
+  workingTree:
+    | { readonly rootPath?: string | undefined; readonly files: ReadonlyArray<{ path: string }> }
+    | undefined,
+  turns: ReadonlyArray<{ runId: RunId; status: string; files: ReadonlyArray<{ path: string }> }>,
+) {
+  const matches = ({ path }: { path: string }) =>
+    resolveDiffPathForWorkspace({
+      filePath: path,
+      workspaceRoot,
+      repositoryRoot: workingTree?.rootPath,
+    }) === relativePath;
+  const file = workingTree?.files.find(matches);
+  if (file) return { kind: "unstaged" as const, path: file.path };
+  for (let index = turns.length - 1; index >= 0; index--) {
+    const turn = turns[index]!;
+    if (turn.status !== "ready") continue;
+    const changed = turn.files.find(matches);
+    if (changed) return { kind: "turn" as const, runId: turn.runId, path: changed.path };
+  }
+}
+
 /**
  * Absolute path on the environment host for a diff-style target, resolving
  * repo-relative paths through the workspace root like every other diff
@@ -78,11 +107,12 @@ export interface FileContextMenuCapabilities {
  */
 export function buildFileContextMenuItems(input: {
   readonly hasAbsolutePath: boolean;
+  readonly canOpenDiff?: boolean;
   readonly capabilities: FileContextMenuCapabilities;
 }): readonly ContextMenuItem<FileContextMenuAction>[] {
-  // Without a resolvable absolute path nothing here can act on the file.
-  if (!input.hasAbsolutePath) return [];
   const items: ContextMenuItem<FileContextMenuAction>[] = [];
+  if (input.canOpenDiff) items.push({ id: "open-diff", label: "Open diff" });
+  if (!input.hasAbsolutePath) return items;
   if (input.capabilities.canOpenDefault) {
     items.push({ id: "open", label: "Open", icon: "pencil" });
   }
@@ -138,6 +168,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
       action: FileContextMenuAction,
       target: FileContextMenuTarget,
     ): Promise<void> => {
+      if (action === "open-diff") return target.openDiff?.();
       const absolutePath = resolveFileContextMenuAbsolutePath(target);
       if (absolutePath === null || environmentId === null) return;
 
@@ -165,15 +196,18 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
       });
     };
 
+    const buildItems = (target: FileContextMenuTarget) =>
+      buildFileContextMenuItems({
+        hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
+        canOpenDiff: target.openDiff !== undefined,
+        capabilities,
+      });
     const show = async (
       target: FileContextMenuTarget,
       position?: { x: number; y: number },
     ): Promise<void> => {
       const api = readLocalApi();
-      const items = buildFileContextMenuItems({
-        hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
-        capabilities,
-      });
+      const items = buildItems(target);
       if (items.length === 0 || api === undefined) return;
       const clicked = await api.contextMenu.show(items, position);
       if (clicked === null) return;
@@ -181,11 +215,7 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
     };
 
     return {
-      buildItems: (target: FileContextMenuTarget) =>
-        buildFileContextMenuItems({
-          hasAbsolutePath: resolveFileContextMenuAbsolutePath(target) !== null,
-          capabilities,
-        }),
+      buildItems,
       capabilities,
       activate,
       show,

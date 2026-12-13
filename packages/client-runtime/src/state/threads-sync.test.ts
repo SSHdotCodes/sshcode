@@ -13,6 +13,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -139,6 +140,7 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
   /** Answers in order; the last one repeats. Overrides httpSnapshot. */
   readonly httpSnapshots?: ReadonlyArray<ThreadSnapshotLoadResult>;
   readonly completionMarker?: boolean;
+  readonly eventBatchMs?: number;
   readonly resumeCache?: NonNullable<Parameters<typeof makeEnvironmentThreadState>[1]>;
   readonly loadCached?: ReturnType<Persistence.EnvironmentCacheStore["Service"]["loadThread"]>;
   readonly saveThread?: Persistence.EnvironmentCacheStore["Service"]["saveThread"];
@@ -272,7 +274,11 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
     clearVcsRefs: () => Effect.void,
     clear: () => Effect.void,
   });
-  let makeThreadState = makeEnvironmentThreadState(THREAD_ID, options?.resumeCache).pipe(
+  let makeThreadState = makeEnvironmentThreadState(
+    THREAD_ID,
+    options?.resumeCache,
+    options?.eventBatchMs,
+  ).pipe(
     Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
     Effect.provideService(Persistence.EnvironmentCacheStore, cache),
     Effect.provideService(ThreadSnapshotLoader.ThreadSnapshotLoader, snapshotLoader),
@@ -557,6 +563,49 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
+  it.effect.each(["snapshot", "synchronized"] as const)(
+    "publishes %s without waiting for the 16 ms event batch",
+    (kind) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          eventBatchMs: 16,
+          completionMarker: true,
+          httpSnapshot: kind === "snapshot" ? { _tag: "unavailable" } : PRESENT_SNAPSHOT,
+        });
+        const started = yield* Clock.currentTimeMillis;
+        const visible = yield* awaitThreadState(h.observed, (state) =>
+          kind === "snapshot" ? Option.isSome(state.data) : state.status === "live",
+        ).pipe(Effect.andThen(Clock.currentTimeMillis), Effect.forkScoped);
+        yield* Queue.offer(
+          h.inputs,
+          kind === "snapshot" ? snapshot(BASE_PROJECTION) : synchronized(),
+        );
+        yield* settle;
+        yield* TestClock.adjust(16);
+        expect((yield* Fiber.join(visible)) - started).toBe(0);
+      }),
+  );
+
+  it.effect("flushes replay before synchronization and still batches subsequent updates", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness({ completionMarker: true, eventBatchMs: 16 });
+      yield* Queue.offerAll(h.inputs, [
+        snapshot(BASE_PROJECTION),
+        titleUpdated("At marker", 2),
+        synchronized(),
+        titleUpdated("Later", 3),
+      ]);
+      yield* settle;
+      yield* TestClock.adjust(1);
+      const live = yield* SubscriptionRef.get(h.threadState);
+      expect(live.status).toBe("live");
+      expect(Option.getOrThrow(live.data).thread.title).toBe("At marker");
+      yield* TestClock.adjust(15);
+      const after = yield* SubscriptionRef.get(h.threadState);
+      expect(Option.getOrThrow(after.data).thread.title).toBe("Later");
+    }),
+  );
+
   it.effect("keeps an HTTP snapshot synchronizing until the completion marker", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({
@@ -570,6 +619,54 @@ describe("EnvironmentThreads", () => {
       expect(cached.status).toBe("synchronizing");
       yield* Queue.offer(h.inputs, synchronized());
       yield* awaitThreadState(h.observed, (state) => state.status === "live");
+    }),
+  );
+
+  it.effect("marks an inbound mobile message once and does not record its contents", () =>
+    Effect.gen(function* () {
+      const echoes: Array<LoadMarkDetail | undefined> = [];
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          setLoadMarkSink((name, _at, detail) => {
+            if (name === "send.echo") echoes.push(detail);
+          }),
+        ),
+        () => Effect.sync(() => setLoadMarkSink(null)),
+      );
+      const h = yield* makeHarness({ completionMarker: true, httpSnapshot: PRESENT_SNAPSHOT });
+      yield* Queue.offer(h.inputs, synchronized());
+      yield* awaitThreadState(h.observed, (state) => state.status === "live");
+      const id = MessageId.make("mobile-message-0123456789abcdef");
+      const at = BASE_PROJECTION.thread.createdAt;
+      const message = (sequence: number): OrchestrationV2ThreadStreamItem => ({
+        kind: "event",
+        sequence,
+        event: {
+          id: EventId.make(`event-${sequence}`),
+          threadId: THREAD_ID,
+          type: "message.updated",
+          occurredAt: at,
+          payload: {
+            id,
+            threadId: THREAD_ID,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            text: `private text ${sequence}`,
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "mobile",
+            createdAt: at,
+            updatedAt: at,
+          },
+        },
+      });
+      yield* Queue.offerAll(h.inputs, [message(8), message(8), message(9)]);
+      yield* awaitThreadState(h.observed, (state) => state.appliedSequence === 9);
+      expect(echoes).toHaveLength(1);
+      expect(echoes[0]).toMatchObject({ message: id.slice(-24), replay: false });
+      expect(JSON.stringify(echoes)).not.toContain("private text");
     }),
   );
 

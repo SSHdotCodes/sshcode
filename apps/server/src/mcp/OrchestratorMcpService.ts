@@ -127,6 +127,7 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
+  backgroundWorkHoldsCompletion,
   hasPendingBackgroundSubagent,
   threadSendMessageId,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -253,6 +254,8 @@ const decodeTaskGrade = Schema.decodeUnknownOption(
 
 // How long startup waits for the settings that shape agent rules.
 const SETTINGS_SNAPSHOT_WAIT = Duration.seconds(5);
+const HELD_NOTICE =
+  "Delivery within 2m unless out of quota, then on the next turn. Restart loses held notes.";
 const DEFAULT_WAIT_TIMEOUT_MS = 10 * 60 * 1_000;
 // Nothing is written while a task wait blocks, and Node fetch drops a silent call at 300 s.
 const DEFAULT_TASK_WAIT_TIMEOUT_MS = 4 * 60 * 1_000;
@@ -260,7 +263,9 @@ const DEFAULT_TASK_WAIT_TIMEOUT_MS = 4 * 60 * 1_000;
 const ANTIGRAVITY_MAX_WAIT_TIMEOUT_MS = 150 * 1_000;
 const COUNCIL_DEFAULT_TIMEOUT_MS = 15 * 60 * 1_000;
 const agentWaitLimitNotice = (timeoutMs: number) =>
-  `Waited ${Math.round(timeoutMs / 1000)} s (this agent's limit); the task is still running. Wait again.`;
+  `Wait limit ${Math.round(timeoutMs / 1000)}s. Still running.`;
+const delegateWaitLimitNotice = (timeoutMs: number) =>
+  `${agentWaitLimitNotice(timeoutMs)} Completion wakes you.`;
 const councilAgentWaitLimitNotice = (timeoutMs: number, pendingTaskIds: ReadonlyArray<string>) =>
   `Waited ${Math.round(timeoutMs / 1000)} s (this agent's limit); some council members are still running${pendingTaskIds.length > 0 ? ` (${pendingTaskIds.join(", ")})` : ""}. Wait on their taskIds with t3_thread_wait or wait for their completion wakes.`;
 
@@ -334,6 +339,7 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     taskId: NodeId,
     waitForChangeMs?: number,
+    options?: { readonly acknowledge: boolean },
   ) => Effect.Effect<DelegateTaskDetails, OrchestratorMcpFailure>;
   /** Saves grades for the caller's finished tasks; one that can't be saved is skipped, never failed. */
   readonly gradeTasks: (
@@ -424,6 +430,7 @@ function threadManagementFailure(error: unknown): OrchestratorMcpFailure {
       return failure("thread_not_found", error.message);
     case "ThreadManagementRunNotFoundError":
       return failure("run_not_found", error.message);
+    case "ThreadManagementWorktreeRestoreError":
     case "ThreadManagementThreadArchivedError":
       return failure("thread_not_sendable", error.message);
     case "ThreadManagementNoSteerableRunError":
@@ -1021,6 +1028,25 @@ function threadBackgroundWork(
   };
 }
 
+// The last prompt can be complete while a monitor or native child still owes a result.
+function threadStatus(
+  active: OrchestratorMcpThreadListItem["status"] | null | undefined,
+  latest: OrchestratorMcpThreadListItem["status"],
+  shell: OrchestrationV2ThreadShell,
+) {
+  if (active != null) return active;
+  if (latest === "failed") return latest;
+  return backgroundWorkHoldsCompletion(shell.pendingBackgroundTasks ?? []) ? "waiting" : latest;
+}
+
+function listedThreadStatus(shell: OrchestrationV2ThreadShell) {
+  return threadStatus(
+    shell.activityRunStatus ?? (shell.activeRunId ? shell.status : null),
+    shell.status,
+    shell,
+  );
+}
+
 function listItemFromShell(
   shell: OrchestrationV2ThreadShell,
   nowMs: number,
@@ -1034,7 +1060,7 @@ function listItemFromShell(
     threadId: shell.id,
     title: shell.title,
     createdBy: shell.createdBy,
-    status: shell.activityRunStatus ?? shell.status,
+    status: listedThreadStatus(shell),
     providerInstanceId: shell.modelSelection.instanceId,
     model: shell.modelSelection.model,
     ...(includeDetails
@@ -1084,7 +1110,7 @@ function threadDetail(
       projection.thread.creationSource === "workflows"
         ? "server"
         : projection.thread.creationSource,
-    status: active?.status ?? latest?.status ?? "idle",
+    status: threadStatus(active?.status, latest?.status ?? "idle", shell),
     ...(latest === undefined ? {} : { latestRunId: latest.id }),
     ...(active === undefined ? {} : { activeRunId: active.id }),
     providerInstanceId: projection.thread.modelSelection.instanceId,
@@ -1480,7 +1506,7 @@ const make = Effect.gen(function* () {
           Effect.provideService(Crypto.Crypto, crypto),
         );
         if (delivery === null) return;
-        yield* Effect.suspend(() =>
+        const send = (mode: "auto" | "queue") =>
           threadManagement.sendToThread({
             projectId: delivery.projectId,
             commandId: delivery.commandId,
@@ -1491,11 +1517,14 @@ const make = Effect.gen(function* () {
             messageId: delivery.messageId,
             text: delivery.text,
             attachments: [],
-            mode: "auto",
+            mode,
             createdBy: "agent",
             creationSource: "mcp",
-          }),
-        ).pipe(
+          });
+        // A held note was already accepted. Queue it if the parent opened a
+        // question before delivery so it survives a long wait for the answer.
+        yield* Effect.suspend(() => send("auto")).pipe(
+          Effect.catchTags({ OrchestratorSteerBlockedByQuestionError: () => send("queue") }),
           Effect.tapError((error) =>
             isPermanentHeldParentError(error)
               ? Effect.void
@@ -1520,11 +1549,22 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  /**
-   * Waits for the parent's next running turn, or at most the held-update wait,
-   * then sends everything held: steered into the running turn, or waking a
-   * parent that is still idle.
-   */
+  // Check at the deadline: a parent can exhaust its quota while updates are held.
+  // Only the next live turn should then flush the batch. A reset alone is not consent to resume.
+  const idleWake = (parentThreadId: ThreadId) =>
+    Effect.gen(function* () {
+      yield* Effect.sleep(HELD_PARENT_MESSAGE_MAX_WAIT);
+      const parent = yield* threadManagement.getThreadShell(parentThreadId);
+      if (
+        parent?.status === "failed" &&
+        parent.lastErrorClass === "usage_limit" &&
+        parent.usageLimitResetAt &&
+        Date.parse(parent.usageLimitResetAt) > (yield* Clock.currentTimeMillis)
+      ) {
+        return yield* Effect.never;
+      }
+    });
+
   const watchParent = (parentThreadId: ThreadId) =>
     Effect.gen(function* () {
       const afterSequence = yield* threadManagement.getThreadEventSequence(parentThreadId);
@@ -1548,7 +1588,7 @@ const make = Effect.gen(function* () {
             ),
             Stream.take(1),
             Stream.runDrain,
-            Effect.timeoutOption(HELD_PARENT_MESSAGE_MAX_WAIT),
+            Effect.raceFirst(idleWake(parentThreadId)),
           );
       }
     }).pipe(
@@ -1754,12 +1794,15 @@ const make = Effect.gen(function* () {
       } as const;
     });
 
-  /** The caller's own thread, for operations that act as the caller. */
-  const loadThreadCaller = (scope: McpInvocationScope, operation: string) =>
+  const requireThreadCaller = (scope: McpInvocationScope, operation: string) =>
+    requireCapability(scope).pipe(Effect.andThen(requireThreadScope(scope, operation)));
+
+  const loadActiveCaller = (scope: McpInvocationScope, operation: "move_chat" | "request_secret") =>
     Effect.gen(function* () {
-      yield* requireCapability(scope);
-      const threadScope = yield* requireThreadScope(scope, operation);
-      const parent = yield* loadProjection(threadScope.thread.threadId);
+      const threadScope = yield* requireThreadCaller(scope, operation);
+      const parent = yield* threadManagement
+        .getThreadRecords(threadScope.thread.threadId, ["runs"], { activeRunsOnly: true })
+        .pipe(Effect.mapError(threadManagementFailure));
       return { scope: threadScope, parent } as const;
     });
 
@@ -2523,11 +2566,13 @@ const make = Effect.gen(function* () {
     );
   };
 
+  type TaskAcknowledgement = Effect.Effect<void, OrchestratorMcpFailure>;
+  type DeferAcknowledgement = (ack: TaskAcknowledgement) => void;
   const readTaskDetails = (
     scope: McpThreadInvocationScope,
     taskId: NodeId,
     waitTimedOut = false,
-    acknowledgeTerminal = false,
+    acknowledgeTerminal: boolean | DeferAcknowledgement = false,
     acknowledgementOperation = "task-status-acknowledge",
   ): Effect.Effect<
     {
@@ -2844,27 +2889,33 @@ const make = Effect.gen(function* () {
             (run) => run.providerInstanceId === scope.thread.providerInstanceId,
           ),
         });
-        const acknowledgementRequestKey = yield* requestKey(undefined);
-        yield* threadManagement
-          .dispatch({
-            type: "delegated_task.completion-delivery.acknowledge",
-            commandId: stableCommandId({
-              scope,
-              requestKey: acknowledgementRequestKey,
-              operation: acknowledgementOperation,
-            }),
-            parentThreadId: scope.thread.threadId,
-            taskId: task.id,
-            observedByRunId: observingRun?.id ?? null,
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              failure(
-                "orchestration_error",
-                `Unable to acknowledge delegated task ${task.id}: ${errorMessage(error)}`,
+        const observedTaskId = task.id;
+        const observedByRunId = observingRun?.id ?? null;
+        const acknowledge = Effect.gen(function* () {
+          const acknowledgementRequestKey = yield* requestKey(undefined);
+          yield* threadManagement
+            .dispatch({
+              type: "delegated_task.completion-delivery.acknowledge",
+              commandId: stableCommandId({
+                scope,
+                requestKey: acknowledgementRequestKey,
+                operation: acknowledgementOperation,
+              }),
+              parentThreadId: scope.thread.threadId,
+              taskId: observedTaskId,
+              observedByRunId,
+            })
+            .pipe(
+              Effect.mapError((error) =>
+                failure(
+                  "orchestration_error",
+                  `Unable to acknowledge delegated task ${observedTaskId}: ${errorMessage(error)}`,
+                ),
               ),
-            ),
-          );
+            );
+        });
+        if (acknowledgeTerminal === true) yield* acknowledge;
+        else acknowledgeTerminal(acknowledge);
       }
       const taskRunIds = new Set(progress.runs.map((run) => run.id));
       return {
@@ -3440,7 +3491,7 @@ const make = Effect.gen(function* () {
     askUser: (scope, input) =>
       Effect.gen(function* () {
         // The card is shown in, and answered from, the caller's own thread.
-        const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "ask_user");
+        const threadScope = yield* requireThreadCaller(scope, "ask_user");
         if (input.questions.some((_, index) => !userInputWhenIsValid(input.questions, index))) {
           return yield* failure(
             "invalid_request",
@@ -3448,6 +3499,16 @@ const make = Effect.gen(function* () {
           );
         }
         const threadId = threadScope.thread.threadId;
+        const key = yield* requestKey(input.clientRequestId);
+        const legacyId = RuntimeRequestId.make(
+          `runtime-request:ask-user:${encodeRequestPart(threadId)}:${encodeRequestPart(key)}`,
+        );
+        const parent = yield* threadManagement
+          .getThreadRecords(threadId, ["runs", "runtimeRequests"], {
+            activeRunsOnly: true,
+            runtimeRequestId: legacyId,
+          })
+          .pipe(Effect.mapError(threadManagementFailure));
         const run = ThreadManagementService.latestActiveRun(parent);
         if (
           run === undefined ||
@@ -3459,8 +3520,6 @@ const make = Effect.gen(function* () {
             "Asking the user requires an active run owned by this MCP provider session.",
           );
         }
-        const key = yield* requestKey(input.clientRequestId);
-        const legacyId = `runtime-request:ask-user:${encodeRequestPart(threadId)}:${encodeRequestPart(key)}`;
         // A lead copies this id into its answer. Keep an existing card's identity across an
         // upgrade, including when its original accepted ask is retried after resolution.
         const requestId =
@@ -3512,13 +3571,13 @@ const make = Effect.gen(function* () {
         return {
           status: "asked" as const,
           requestId,
-          note: "The user sees the question now. Keep working on what you can; their answer arrives as a new user message, possibly while you work. Unless a question is important, if they haven't answered within 10 minutes your recommended option is chosen for them and arrives as their answer.",
+          note: "Card sent. Keep working. Replies arrive as messages, even mid-turn. Recommendations apply after 10 min unless any question is important or the card is over 70 min old at restart.",
         };
       }),
     requestSecret: (scope, input) =>
       Effect.gen(function* () {
         // The card is shown in, and answered from, the caller's own thread.
-        const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "request_secret");
+        const { scope: threadScope, parent } = yield* loadActiveCaller(scope, "request_secret");
         const threadId = threadScope.thread.threadId;
         const run = ThreadManagementService.latestActiveRun(parent);
         if (
@@ -3845,6 +3904,7 @@ const make = Effect.gen(function* () {
       input,
       callerSteer?: Effect.Effect<void, OrchestratorMcpFailure>,
       callDeadlineMs?: number,
+      deferAcknowledgement?: DeferAcknowledgement,
     ) =>
       Effect.gen(function* () {
         const callStartedAtMs = yield* Clock.currentTimeMillis;
@@ -3858,7 +3918,8 @@ const make = Effect.gen(function* () {
                 ),
               )))
             : Effect.never;
-        const { scope, parent } = yield* loadThreadCaller(callerScope, "delegate_task");
+        const scope = yield* requireThreadCaller(callerScope, "delegate_task");
+        const parent = yield* loadProjection(scope.thread.threadId);
         const parentRun =
           ThreadManagementService.latestActiveRun(parent) ??
           (yield* backgroundSubagentRun(scope, parent));
@@ -4148,7 +4209,7 @@ const make = Effect.gen(function* () {
               notice === undefined && target.notice === undefined
                 ? result
                 : { ...result, notice: [target.notice, notice].filter(Boolean).join(" ") };
-            return withNotice(yield* readTask(scope, taskId, false, true));
+            return withNotice(yield* readTask(scope, taskId, false, deferAcknowledgement ?? true));
           }).pipe(Effect.scoped);
         // `loadProjection` uses `unorderedMessages: true` to skip whole-thread ordinal
         // sorts on every MCP call. Only when multiple workflow-bearing user messages share
@@ -4224,8 +4285,12 @@ const make = Effect.gen(function* () {
         const delivered = (waited: Option.Option<DelegateTaskDetails>) =>
           Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
         // The finalizer runs uninterruptibly, so a cancel right after the wait returns still upgrades.
+        const readMember = (timedOut = false) =>
+          readTask(scope, taskId, timedOut, deferAcknowledgement ?? true);
         const waitEffect =
-          timeoutMs === 0 ? Effect.succeed(Option.none()) : waitForTask(scope, taskId, timeoutMs);
+          timeoutMs === 0
+            ? Effect.succeed(Option.none())
+            : waitForTask(scope, taskId, timeoutMs, readMember());
         const outcome = yield* raceWithSteer(waitEffect, steer).pipe(
           Effect.onExit((exit) =>
             Exit.isSuccess(exit) && Option.isSome(exit.value) && delivered(exit.value.value)
@@ -4236,7 +4301,7 @@ const make = Effect.gen(function* () {
         const waited = Option.flatten(outcome);
         if (Option.isSome(waited) && delivered(waited)) return withNotice(waited.value);
         const result = withNotice(
-          yield* readTask(scope, taskId, Option.isSome(outcome) && Option.isNone(waited), true),
+          yield* readMember(Option.isSome(outcome) && Option.isNone(waited)),
         );
         if (Option.isNone(outcome)) {
           return { ...result, notice: [result.notice, STEER_NOTICE].filter(Boolean).join(" ") };
@@ -4244,7 +4309,7 @@ const make = Effect.gen(function* () {
         return result.waitTimedOut === true && cappedByAgentLimit
           ? {
               ...result,
-              notice: [result.notice, agentWaitLimitNotice(budget.limitMs)]
+              notice: [result.notice, delegateWaitLimitNotice(budget.limitMs)]
                 .filter(Boolean)
                 .join(" "),
             }
@@ -4257,7 +4322,7 @@ const make = Effect.gen(function* () {
         if (!Array.isArray(grades)) return { saved: 0, skipped: [{ reason: "invalid grades" }] };
         const accepted: Array<RecordedGrade & { taskId: NodeId; runTaskId?: NodeId }> = [];
         const acceptedReferences: NodeId[] = [];
-        let grader: RecordedGrade["grader"];
+        let grader: RecordedGrade["grader"] | null;
         for (const raw of grades) {
           const checked = decodeTaskGrade(raw);
           const taskId =
@@ -4303,26 +4368,37 @@ const make = Effect.gen(function* () {
               const parent = yield* threadManagement
                 .getThreadRecords(scope.thread.threadId, ["runs"])
                 .pipe(Effect.mapError(threadManagementFailure));
-              const graderRun = parent.runs
-                .filter((run) => run.providerInstanceId === scope.thread.providerInstanceId)
-                .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-              const model = (graderRun?.modelSelection ?? parent.thread.modelSelection).model;
-              const provider = (yield* loadProviders).find(
-                (candidate) => candidate.instanceId === scope.thread.providerInstanceId,
+              const callerRunId = yield* activeCallerRunId(scope);
+              const candidates = parent.runs.filter(
+                (run) =>
+                  run.providerInstanceId === scope.thread.providerInstanceId &&
+                  (callerRunId === undefined
+                    ? ThreadManagementService.isActiveRun(run)
+                    : run.id === callerRunId),
               );
-              grader = {
-                instanceId: scope.thread.providerInstanceId,
-                family: modelRankingFamily(
-                  provider?.models.find((candidate) => candidate.slug === model) ?? { slug: model },
-                  provider ?? { driver: scope.thread.providerInstanceId },
-                ),
-              };
+              // A later queued model is not the one making this tool call.
+              grader = null;
+              if (candidates.length === 1) {
+                const model = candidates[0]!.modelSelection.model;
+                const provider = (yield* loadProviders).find(
+                  (candidate) => candidate.instanceId === scope.thread.providerInstanceId,
+                );
+                grader = {
+                  instanceId: scope.thread.providerInstanceId,
+                  family: modelRankingFamily(
+                    provider?.models.find((candidate) => candidate.slug === model) ?? {
+                      slug: model,
+                    },
+                    provider ?? { driver: scope.thread.providerInstanceId },
+                  ),
+                };
+              }
             }
             accepted.push({
               ...grade,
               taskId: task.taskId,
               ...(original === undefined ? {} : { runTaskId: original }),
-              grader,
+              ...(grader ? { grader } : {}),
             });
             acceptedReferences.push(id);
             return undefined;
@@ -4348,10 +4424,11 @@ const make = Effect.gen(function* () {
         });
         return { saved: accepted.length - outcome.unmatched.length, skipped };
       }),
-    taskStatus: (callerScope, taskId, waitForChangeMs) =>
+    taskStatus: (callerScope, taskId, waitForChangeMs, options) =>
       Effect.gen(function* () {
+        const acknowledge = options?.acknowledge ?? true;
         const scope = yield* requireThreadScope(callerScope, "task_status");
-        const read = readTaskDetails(scope, taskId, false, true);
+        const read = readTaskDetails(scope, taskId, false, acknowledge);
         if (waitForChangeMs !== undefined) {
           const task = read.pipe(Effect.map((details) => details.task));
           const waited = yield* waitForTask(
@@ -4927,8 +5004,7 @@ const make = Effect.gen(function* () {
           : projectThreads;
         const filtered = visibleThreads
           .filter(
-            (thread) =>
-              statuses === null || statuses.has(thread.activityRunStatus ?? thread.status),
+            (thread) => statuses === null || statuses.has(listedThreadStatus(thread)),
           )
           .filter(
             (thread) =>
@@ -5373,6 +5449,7 @@ const make = Effect.gen(function* () {
           runId: null,
           status: null,
           delivery: "held",
+          notice: `${HELD_NOTICE} Queue mode sends now.`,
         } satisfies OrchestratorMcpThreadSendResult;
         const targetId = target.thread.id;
         const localSubagentParentNote =
@@ -5473,10 +5550,12 @@ const make = Effect.gen(function* () {
                 Effect.mapError((error) =>
                   isThreadManagementError(error)
                     ? threadManagementFailure(error)
-                    : failure(
-                        "orchestration_error",
-                        `Unable to send to thread ${target.thread.id}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                      ),
+                    : error._tag === "OrchestratorSteerBlockedByQuestionError"
+                      ? failure("thread_not_sendable", error.message)
+                      : failure(
+                          "orchestration_error",
+                          `Unable to send to thread ${target.thread.id}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                        ),
                 ),
               );
           },
@@ -5484,14 +5563,20 @@ const make = Effect.gen(function* () {
         if (input.clientRequestId !== undefined && localSubagentParentNote) {
           recordAcceptedHeldReceipt(scope.requestNamespace, messageId, targetId);
         }
+        const notice = [
+          result.queueNotice,
+          result.message.linkedPeer !== undefined
+            ? LINK_PEER_REPLY_NOTICE
+            : result.message.notifySenderOnCompletion
+              ? "You’ll wake when this run ends."
+              : undefined,
+        ]
+          .filter(Boolean)
+          .join(" ");
         return {
           threadId: target.thread.id,
           messageId,
-          ...(result.message.linkedPeer !== undefined
-            ? { notice: LINK_PEER_REPLY_NOTICE }
-            : result.message.notifySenderOnCompletion
-              ? { notice: "You’ll wake when this run ends." }
-              : {}),
+          ...(notice ? { notice } : {}),
           ...(result.run.delegatedTaskId === undefined
             ? { runId: result.run.id }
             : { taskId: taskReference(result.run.delegatedTaskId) }),
@@ -5683,6 +5768,9 @@ const make = Effect.gen(function* () {
           const current = key.slice(0, 225) + taskReference(encodeRequestPart(key)) + suffix;
           return (yield* hasMember(legacy)) && !(yield* hasMember(current)) ? legacy : current;
         });
+        // A cancelled council has not returned any of its early answers.
+        // Retain the exact observations, without re-reading a later follow-up.
+        const acknowledgements: Array<TaskAcknowledgement | undefined> = [];
         const answers = yield* Effect.forEach(
           input.members,
           (member, index) =>
@@ -5700,6 +5788,9 @@ const make = Effect.gen(function* () {
                 },
                 steer,
                 councilDeadlineMs,
+                (acknowledge) => {
+                  acknowledgements[index] = acknowledge;
+                },
               );
             }).pipe(
               Effect.map((result) => {
@@ -5756,10 +5847,28 @@ const make = Effect.gen(function* () {
           councilDeadlineMs !== undefined &&
           answers.some((answer) => answer.waitTimedOut) &&
           (yield* Clock.currentTimeMillis) >= councilDeadlineMs;
-        return {
+        const response = {
           answers,
           note: `${steered ? `${STEER_NOTICE} ` : ""}${timedOutByAgentLimit ? `${councilAgentWaitLimitNotice(maxWaitMs, pendingTaskIds)} ` : ""}Compare the answers yourself: where they agree, where they differ and why. Then decide and tell the user which way you went and why; don't just count votes.${pending > 0 ? ` ${pending} member${pending === 1 ? " is" : "s are"} still answering and will wake you when done.` : ""}${silent > 0 ? ` ${silent} member${silent === 1 ? "" : "s"} gave no answer; tell the user which.` : ""}`,
         };
+        yield* Effect.forEach(
+          response.answers,
+          (answer, index) => {
+            const ack = acknowledgements[index];
+            if (!ack || answer.taskId === null || pendingAnswers.includes(answer))
+              return Effect.void;
+            return ack.pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Council result acknowledgement failed", {
+                  taskId: answer.taskId,
+                  cause,
+                }),
+              ),
+            );
+          },
+          { concurrency: "unbounded", discard: true },
+        );
+        return response;
       }).pipe(Effect.withSpan("OrchestratorMcpService.council")),
   } satisfies OrchestratorMcpService["Service"];
   registerWorkflowsDelegate((scope, key) => {

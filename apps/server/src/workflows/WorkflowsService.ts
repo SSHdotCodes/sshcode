@@ -766,6 +766,16 @@ const make = Effect.gen(function* () {
         reason: "notFound",
         message: "Workflow agent not found.",
       });
+    // Preparation may wait on a scratch folder, project or attachment. Respect
+    // cancellation before dispatch as well as checking after an in-flight launch.
+    const checkAdmission = lock.withPermits(1)(
+      Effect.suspend(() => {
+        const current = admissions.get(admission.key);
+        return current?.runId === admission.runId && !current.stopped
+          ? Effect.void
+          : Effect.fail(new WorkflowsError({ reason: "invalid", message: "Agent was stopped." }));
+      }),
+    );
     const context = childContext(owner, agent);
     if (!admission.parentThreadId) {
       if (!input.target?.providerInstanceId || !input.target.model)
@@ -780,7 +790,8 @@ const make = Effect.gen(function* () {
         attachments: [],
         context: { version: 1 as const, records: [context] },
       };
-      if (admission.reuseThread)
+      if (admission.reuseThread) {
+        yield* checkAdmission;
         yield* threads.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(admission.key),
@@ -793,11 +804,13 @@ const make = Effect.gen(function* () {
           createdBy: "user",
           creationSource: "server",
         });
-      else
+      } else {
+        const projectId = admission.projectId ?? (yield* folders.ensureScratchProject).projectId;
+        yield* checkAdmission;
         yield* launch.launch({
           commandId: CommandId.make(admission.key),
           threadId: admission.threadId,
-          projectId: admission.projectId ?? (yield* folders.ensureScratchProject).projectId,
+          projectId,
           title: runTitleSeed(input.task, context.label),
           generateTitle: true,
           modelSelection,
@@ -814,6 +827,7 @@ const make = Effect.gen(function* () {
           createdBy: "user",
           creationSource: "workflows",
         });
+      }
       return { childThreadId: admission.threadId, status: "pending" };
     }
     const parent = yield* threads.getThreadRecords(admission.parentThreadId, ["runs"]);
@@ -911,6 +925,7 @@ const make = Effect.gen(function* () {
       yield* resolveRuntimeMode(parent.thread.runtimeMode, details.runtimeMode);
       yield* resolveInteractionMode(parent.thread.interactionMode, details.interactionMode);
     }
+    yield* checkAdmission.pipe(Effect.onError(() => discard));
     const result = yield* threads.dispatch({
       ...details,
       type: "delegated_task.request",

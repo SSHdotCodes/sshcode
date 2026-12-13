@@ -209,12 +209,13 @@ import {
 } from "../../native/SelectableMarkdownText";
 
 import { AppText as Text } from "../../components/AppText";
-import { VideoPreviewModal, type VideoPreviewSource } from "../../components/VideoPreviewModal";
+import { VideoPreviewModal } from "../../components/VideoPreviewModal";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { resolveMarkdownMediaPreview } from "../../lib/markdownMedia";
 import {
   attachmentVideoPreviewSource,
+  requestVideoPreview,
   mediaVideoPreviewUri,
   mediaVideoThumbnailKey,
   type MediaVideoPreviewSource,
@@ -300,6 +301,7 @@ import {
   threadFeedFailedRunIds,
   threadFeedFinalAssistantMessageIds,
 } from "../../lib/threadFeedProjection";
+import { interactionTimings } from "../../lib/interaction-timings";
 import { htmlRenderFrameHeight } from "@t3tools/shared/htmlRender";
 import { cardReplyUserBubbleText } from "@t3tools/shared/cards";
 import { AgentCard, AgentCardSkeleton, CardReplyGlyph } from "./AgentCard";
@@ -3009,6 +3011,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   // momentum; scroll events only break follow inside that session, so MVCP
   // compensations and programmatic scrolls never strand a follower.
   const userScrollSessionRef = useRef(false);
+  const lastUserScrollAt = useRef<number | undefined>(undefined);
   const setEndFollow = useCallback(
     (enabled: boolean) => {
       if (endFollowEnabledRef.current === enabled) {
@@ -3093,7 +3096,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const [expandedFile, setExpandedFile] = useState<FilePreviewSource | null>(null);
   // Link presses read the latest thread gallery without re-creating every link handler.
   const threadGalleryRef = useRef<ReturnType<typeof threadImageGallery>>([]);
-  const [expandedVideo, setExpandedVideo] = useState<VideoPreviewSource | null>(null);
+  const [expandedVideo, setExpandedVideo] = useState<MediaVideoPreviewSource | null>(null);
   const fileShareSourceIdentifier = useId();
   const shareFileChip = useFileChipShare(
     props.environmentId,
@@ -3166,7 +3169,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       if (media) {
         void Haptics.selectionAsync();
         if (media.kind === "video") {
-          setExpandedVideo((current) => current ?? media.source);
+          setExpandedVideo((current) => requestVideoPreview(current, media.source));
         } else {
           // Natively drawn images page through the same thread gallery as the rest.
           const gallery = media.kind === "image" ? threadGalleryRef.current : undefined;
@@ -3433,6 +3436,12 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   }, [props.listRef, usesNativeAutomaticInsets]);
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      if (userScrollSessionRef.current) {
+        // JS delivery intervals include touch pauses and event coalescing.
+        const now = performance.now();
+        interactionTimings.scroll(lastUserScrollAt.current, now);
+        lastUserScrollAt.current = now;
+      }
       // anchorTopInset, not topContentInset: under automatic insets the list
       // rests at contentOffset.y = -headerHeight (the inset lives only in
       // UIKit's adjustedContentInset, so topContentInset is 0 here). Add the
@@ -3464,6 +3473,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const handleScrollBeginDrag = useCallback(() => {
     clearUserScrollSettle();
     endOpeningPin();
+    lastUserScrollAt.current = undefined;
     userScrollSessionRef.current = true;
     cancelReflow();
     // Pause before the first scroll event. Otherwise a stream update can run
@@ -4047,10 +4057,11 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   }, []);
   const onPressVideo = useCallback(
     (attachment: ChatFileAttachment, sourceIdentifier: string) => {
-      setExpandedVideo(
-        (current) =>
-          current ??
+      setExpandedVideo((current) =>
+        requestVideoPreview(
+          current,
           attachmentVideoPreviewSource(props.environmentId, attachment, sourceIdentifier),
+        ),
       );
     },
     [props.environmentId],

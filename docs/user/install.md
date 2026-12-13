@@ -18,6 +18,10 @@ time, open it, then choose **Open Anyway** in System Settings → Privacy & Secu
 Each update comes as a new disk image. Drag the new SSHCode onto Applications and
 choose Replace; chats and settings are kept in `~/.sshcode`.
 
+After an update, macOS may ask once for your Mac login password so SSHCode can
+use its "sshcode-shared Safe Storage" keychain item. Choose **Always Allow**. macOS
+treats each ad hoc signed build as a new app, so it asks again after the next update.
+
 When you install a downloaded update while an agent is working, the app waits
 for working chats to finish, up to 30 minutes, then restarts. Chats only
 waiting on background work count as finished. To restart sooner, click the

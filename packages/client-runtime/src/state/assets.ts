@@ -44,14 +44,15 @@ export class InvalidAssetCollectionKeyError extends Schema.TaggedError<InvalidAs
 }
 
 const decodeAssetCollectionKey = Schema.decodeUnknownSync(
-  Schema.Tuple([EnvironmentId, Schema.Array(AssetResource)]),
+  Schema.Tuple([EnvironmentId, Schema.Array(Schema.Unknown)]),
 );
+const decodeAssetResource = Schema.decodeUnknownResult(AssetResource);
 
-export function parseAssetCollectionKey(
-  key: string,
-): readonly [EnvironmentId, ReadonlyArray<AssetResource>] {
+export function parseAssetCollectionKey(key: string) {
   try {
-    return decodeAssetCollectionKey(JSON.parse(key));
+    const [environmentId, resources] = decodeAssetCollectionKey(JSON.parse(key));
+    // A malformed link can come from chat text. Fail its preview, not the whole transcript.
+    return [environmentId, resources.map((resource) => decodeAssetResource(resource))] as const;
   } catch (cause) {
     throw new InvalidAssetCollectionKeyError({ key, cause });
   }
@@ -84,6 +85,7 @@ export type AssetUrlState =
       /** The host path the server chose to serve, when it differs from what was asked for. */
       readonly sourcePath?: string;
       /** Pixel size from the image header, when the server could read one. */
+      readonly fileRevision?: string;
       readonly imageDimensions?: AssetImageDimensions;
     };
 
@@ -134,6 +136,7 @@ export function assetUrlStateFromResult(
     url,
     expiresAt: result.value.expiresAt,
     ...(result.value.sourcePath !== undefined ? { sourcePath: result.value.sourcePath } : {}),
+    ...(result.value.fileRevision !== undefined ? { fileRevision: result.value.fileRevision } : {}),
     ...(result.value.imageDimensions !== undefined
       ? { imageDimensions: result.value.imageDimensions }
       : {}),
@@ -199,12 +202,9 @@ export function createAssetEnvironmentAtoms<R, E>(
     const [environmentId, resources] = parseAssetCollectionKey(key);
     return Atom.make((get) =>
       resources.map((resource) =>
-        get(
-          createUrl({
-            environmentId,
-            input: { resource },
-          }),
-        ),
+        Result.isFailure(resource)
+          ? AsyncResult.fail(resource.failure)
+          : get(createUrl({ environmentId, input: { resource: resource.success } })),
       ),
     ).pipe(
       Atom.setIdleTTL(ASSET_URL_IDLE_TTL_MS),

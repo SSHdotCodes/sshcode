@@ -1,7 +1,11 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
-import { AssetCreateUrlInput, AttachmentCreateUploadUrlInput } from "./assets.ts";
+import {
+  AssetCreateUrlInput,
+  AssetCreateUrlResult,
+  AttachmentCreateUploadUrlInput,
+} from "./assets.ts";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -60,6 +64,18 @@ describe("AttachmentCreateUploadUrlInput", () => {
 });
 
 describe("AssetCreateUrlInput", () => {
+  it("allows deep workspace paths and the signed URL carrying the path and root", () => {
+    const isInput = Schema.is(AssetCreateUrlInput);
+    const isOutput = Schema.is(AssetCreateUrlResult);
+    const path = "/dir".repeat(1023) + ".png";
+    const resource = { _tag: "workspace-file", threadId: "thread-1", path };
+    expect(isInput({ resource })).toBe(true);
+    expect(isInput({ resource: { ...resource, path: path + "a" } })).toBe(false);
+    const relativeUrl = "/api/assets/" + "s".repeat(16_384 - "/api/assets/".length);
+    expect(isOutput({ relativeUrl, sourcePath: path, expiresAt: 1 })).toBe(true);
+    expect(isOutput({ relativeUrl: relativeUrl + "s", expiresAt: 1 })).toBe(false);
+  });
+
   it("accepts a media file with or without a cache scope", () => {
     const isCreateUrlInput = Schema.is(AssetCreateUrlInput);
     const resource = { _tag: "media-file", threadId: "thread-1", path: "/tmp/banner.png" } as const;

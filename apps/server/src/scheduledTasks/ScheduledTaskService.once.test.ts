@@ -114,7 +114,8 @@ const makeHarness = (
       }),
     );
     const layer = ScheduledTasks.layer.pipe(Layer.provide(dependencies));
-    const tick = Ref.get(poll).pipe(Effect.flatten);
+
+    const tick = ScheduledTaskStateTest.runTick(Ref.get(poll).pipe(Effect.flatten));
     return { layer, tick, sends, launches, acceptedMessages };
   });
 

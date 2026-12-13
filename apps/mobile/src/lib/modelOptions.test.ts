@@ -1100,14 +1100,11 @@ describe("mobile displayed defaults on the first turn", () => {
       },
     ],
   } as unknown as ServerConfig;
-  it("materializes in-app effort and service tier even when the composer was untouched", () => {
+  it("keeps the service tier and leaves omitted effort to the provider", () => {
     expect(modelSelectionForDispatch(config, { instanceId, model: "gpt" })).toEqual({
       instanceId,
       model: "gpt",
-      options: [
-        { id: "reasoningEffort", value: "xhigh" },
-        { id: "serviceTier", value: "fast" },
-      ],
+      options: [{ id: "serviceTier", value: "fast" }],
     });
   });
   it("keeps the user's explicit effort above the default", () => {
@@ -1127,7 +1124,6 @@ describe("mobile displayed defaults on the first turn", () => {
     const selection = { instanceId, model: "gpt", options: [{ id: "serviceTier", value }] };
     expect(modelSelectionForDispatch(config, selection).options).toEqual([
       { id: "serviceTier", value },
-      { id: "reasoningEffort", value: "xhigh" },
     ]);
   });
 

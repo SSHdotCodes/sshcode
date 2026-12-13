@@ -79,6 +79,28 @@ describe("inflate adapters over the bounded fflate code", () => {
     ).toThrow();
   });
 
+  it("bounds highly compressible bodies and validates their end across read boundaries", () => {
+    const body = encoder.encode("0123456789".repeat(300_000));
+    const input = deflateSync(body);
+    const inflate = createBodyInflater(body.length);
+    const parts: Uint8Array[] = [];
+    for (let offset = 0; offset < input.length; offset += 1024) {
+      parts.push(...inflate.push(input.subarray(offset, offset + 1024)));
+    }
+    parts.push(...inflate.finish());
+    expect(parts.every((part) => part.length <= 64 * 1024)).toBe(true);
+    expect(decoder.decode(concat(parts))).toBe(decoder.decode(body));
+
+    const trailing = createBodyInflater(body.length);
+    trailing.push(input);
+    expect(() => trailing.push(Uint8Array.of(1))).toThrow();
+    const short = createBodyInflater(body.length);
+    short.push(input.subarray(0, input.length - 1));
+    expect(() => short.finish()).toThrow();
+    const tooLong = createBodyInflater(body.length - 1);
+    expect(() => tooLong.push(input)).toThrow();
+  });
+
   it("z bodies (a 150 KB body): output in steps of at most 64 KiB; over ul, under ul, corrupt and trailing bytes fail; ul above 32 MiB is refused (A-E6.3)", () => {
     const body = Uint8Array.from({ length: 150_000 }, (_, i) => (i * 7) % 251);
     const compressed = deflateSync(body);
@@ -486,6 +508,78 @@ describe("environmentFetch (§8.3, §6.6)", () => {
       f.close();
     }
   });
+
+  // ENCRYPTED_BODY_BENCH=1 pnpm exec vp test run src/e2e/entryPoints.test.ts -t "encrypted body timings"
+  // Client-runtime has no ambient Node types. Only the opt-in benchmark uses Node.
+  const benchProcess = (
+    globalThis as {
+      process?: {
+        env: { ENCRYPTED_BODY_BENCH?: string };
+        stdout: { write(text: string): void };
+      };
+    }
+  ).process;
+  it.runIf(benchProcess?.env.ENCRYPTED_BODY_BENCH === "1")(
+    "encrypted body timings",
+    async () => {
+      const text = Array.from({ length: 14_000 }, (_, index) =>
+        JSON.stringify({
+          id: index,
+          tag: Math.imul(index, 16807).toString(36),
+          text: "The tests completed successfully. Review the changes before continuing.",
+        }),
+      ).join("\n");
+      const payload = deflateSync(encoder.encode(text));
+      const f = await connectedFetch((request) => {
+        void (async () => {
+          await request.stream.respond({
+            s: 200,
+            h: [["content-type", "text/plain"]],
+            z: true,
+            ul: text.length,
+          });
+          for (let offset = 0; offset < payload.length; offset += 16384) {
+            const end = offset + 16384;
+            await request.stream.writeBody(payload.subarray(offset, end), end >= payload.length);
+          }
+        })();
+      });
+      try {
+        f.connect();
+        const first: number[] = [];
+        const total: number[] = [];
+        for (let run = -2; run < 15; run++) {
+          const start = performance.now();
+          const response = await f.environmentFetch(`${origin}/a.txt`);
+          const reader = response.body!.getReader();
+          const parts: Uint8Array[] = [];
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (run >= 0 && !parts.length) first.push(performance.now() - start);
+            parts.push(value);
+          }
+          if (run >= 0) total.push(performance.now() - start);
+          expect(decoder.decode(concat(parts))).toBe(text);
+        }
+        for (const [name, samples] of Object.entries({ first, total })) {
+          samples.sort((a, b) => a - b);
+          benchProcess!.stdout.write(
+            JSON.stringify({
+              name,
+              bytes: text.length,
+              compressed: payload.length,
+              p50Ms: samples[7],
+              p90Ms: samples[13],
+            }) + "\n",
+          );
+        }
+      } finally {
+        f.close();
+      }
+    },
+    30_000,
+  );
 
   it("inflates a z body and fails, never truncates, when it is short", async () => {
     const text = "y".repeat(5000);

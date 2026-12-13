@@ -11,6 +11,13 @@ describe("imageMimeType", () => {
     );
   });
 
+  it("infers JPEG for a .jfif photo with missing or generic metadata", () => {
+    expect(imageMimeType({ name: "photo.JFIF", mimeType: "" })).toBe("image/jpeg");
+    expect(imageMimeType({ name: "photo.jfif", mimeType: "application/octet-stream" })).toBe(
+      "image/jpeg",
+    );
+  });
+
   it("trusts a declared supported type", () => {
     expect(imageMimeType({ name: "no-extension", mimeType: "image/webp" })).toBe("image/webp");
     expect(imageMimeType({ name: "x.png", mimeType: "image/png; charset=binary" })).toBe(

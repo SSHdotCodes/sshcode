@@ -457,6 +457,7 @@ export function layerWithRegistry<Error>(
       Layer.mergeAll(
         layerCheckpointServiceProvided,
         layerEventSinkProvided,
+        ThreadCommandExecutor.layer,
         IdAllocator.layer,
         layerStores,
       ),
@@ -501,6 +502,7 @@ export function layerWithRegistry<Error>(
           ? {}
           : { getThreadLineageNode: orchestrator.getThreadLineageNode }),
         getThreadProjection: orchestrator.getThreadProjection,
+        recoverCheckpointDelegation: orchestrator.recoverCheckpointDelegation,
         recoverDelegatedTask: orchestrator.recoverDelegatedTask,
         delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
       });

@@ -727,6 +727,106 @@ describe("owner-selected storage maintenance", () => {
 });
 
 describe("subagent worktree ownership", () => {
+  it.live.each(["deleted", "idle", "preview"] as const)(
+    "protects a checkout containing another chat's folder (%s)",
+    (scenario) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture();
+          const { fs, worktree, service } = fixture;
+          const folder = worktree + "/packages/app";
+          yield* fs.makeDirectory(folder, { recursive: true });
+          const owner = shell({ branch: "feature", worktreePath: worktree });
+          const nested = shell({
+            id: ThreadId.make("nested-chat"),
+            worktreePath: folder,
+            updatedAt: at(0),
+          });
+          if (scenario === "deleted") {
+            fixture.setDeletedThreads([{ ...owner, deletedAt: at(0) }]);
+            fixture.setThreads([nested]);
+          } else fixture.setThreads([owner, nested]);
+          if (scenario === "preview") {
+            const preview = yield* service.maintain({ action: "preview" });
+            expect(preview.entries.find((entry) => entry.path === worktree)).toMatchObject({
+              removable: false,
+              reason: expect.stringContaining("another thread"),
+            });
+          } else {
+            const report = yield* service.runNow;
+            expect(yield* fs.exists(worktree)).toBe(true);
+            expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringContaining("another thread"),
+            });
+          }
+        }),
+      ),
+  );
+
+  it.live.each(["checkout", "nested", "missing leaf", "retargeted"] as const)(
+    "rechecks chats attached through an alias while measuring a checkout (%s)",
+    (location) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* pausedMeasurementFixture();
+          const { fs, worktree, service } = fixture;
+          const alias = fixture.repo + "/linked";
+          const moved = location === "retargeted";
+          yield* fs.symlink(moved ? fixture.repo : worktree, alias);
+          if (location === "nested") yield* fs.makeDirectory(worktree + "/pkg");
+          const owner = shell({ branch: "feature", worktreePath: worktree });
+          const other = shell({
+            id: ThreadId.make("alias-chat"),
+            worktreePath: location === "checkout" ? alias : alias + "/pkg",
+          });
+          fixture.setThreads(moved ? [owner, other] : [owner]);
+          const sweep = yield* service.runNow.pipe(Effect.forkChild);
+          yield* Deferred.await(fixture.measuring);
+          if (moved) {
+            yield* fs.remove(alias);
+            yield* fs.symlink(worktree, alias);
+          } else fixture.setThreads([owner, other]);
+          yield* Deferred.succeed(fixture.resume, undefined);
+          const report = yield* Fiber.join(sweep);
+          expect(yield* fs.exists(worktree)).toBe(true);
+          expect(report.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: expect.stringContaining("another thread"),
+          });
+          if (location !== "checkout") {
+            const preview = yield* service.maintain({ action: "preview" });
+            expect(preview.entries.find((entry) => entry.path === worktree)).toMatchObject({
+              removable: false,
+              reason: expect.stringContaining("another thread"),
+            });
+          }
+        }),
+      ),
+  );
+
+  it.live("protects a linked project under a checkout whose parent has an alias", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const { fs, worktree, service } = fixture;
+        const path = yield* Path.Path;
+        const alias = fixture.repo + "/linked-root";
+        yield* fs.symlink(path.dirname(worktree), alias);
+        const stored = path.join(alias, path.basename(worktree));
+        yield* fs.makeDirectory(worktree + "/project");
+        fixture.setThreads([shell({ branch: "feature", worktreePath: stored })]);
+        fixture.setProjectRoots([fixture.repo, worktree + "/project"]);
+        const report = yield* service.runNow;
+        expect(yield* fs.exists(worktree)).toBe(true);
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Contains a project checkout",
+        });
+      }),
+    ),
+  );
+
   it.live(
     "releases a deleted chat's checkout to the pool without claiming the retained bytes",
     () =>
@@ -1678,6 +1778,19 @@ describe("storage cleanup reports and local file policies", () => {
         expect(report.bytesFreed).toBe(0);
         expect(yield* fs.exists(worktree)).toBe(true);
         expect(yield* fs.readFileString(`${worktree}/notes.txt`)).toBe("untracked\n");
+      }),
+    ),
+  );
+  it.live("keeps a thread's worktree folder that lost its .git link", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { fs, service, worktree } = yield* cleanupFixture();
+        yield* fs.remove(`${worktree}/.git`);
+        yield* fs.makeDirectory(`${worktree}/node_modules`);
+        expect((yield* service.runNow).entries).toEqual([
+          expect.objectContaining({ path: worktree, outcome: "kept" }),
+        ]);
+        expect(yield* fs.exists(`${worktree}/node_modules`)).toBe(true);
       }),
     ),
   );

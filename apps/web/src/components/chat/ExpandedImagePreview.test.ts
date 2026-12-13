@@ -46,6 +46,37 @@ describe("resolveMarkdownMediaPreview", () => {
 });
 
 describe("buildExpandedImagePreview", () => {
+  it("expands a legacy photo beside an image without treating other files as photos", () => {
+    const file = {
+      type: "file" as const,
+      id: "photo",
+      name: "photo.jfif",
+      mimeType: "application/octet-stream",
+      sizeBytes: 1200,
+      previewUrl: "blob:photo",
+    };
+    const preview = buildExpandedImagePreview(
+      [
+        {
+          ...file,
+          type: "image",
+          id: "diagram",
+          name: "chart.png",
+          mimeType: "image/png",
+          previewUrl: "blob:chart",
+        },
+        { ...file, id: "document", mimeType: "application/pdf" },
+        file,
+      ],
+      file.id,
+      EnvironmentId.make("env-test"),
+    );
+    expect(preview).toMatchObject({
+      images: [{ src: "blob:chart" }, { src: "blob:photo", name: "photo.jfif" }],
+      index: 1,
+    });
+  });
+
   it("builds a signed-asset preview for a persisted video attachment", () => {
     const preview = buildAttachmentVideoPreview(EnvironmentId.make("environment-1"), {
       type: "file",

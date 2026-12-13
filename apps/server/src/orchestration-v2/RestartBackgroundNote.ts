@@ -7,7 +7,8 @@ import type {
   OrchestrationV2RunAttempt,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { truncateWorkLabel } from "@t3tools/provider-core/server/notification";
+import { latestExecutedRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 
 export const restartContinuationMessageId = (sourceRunId: RunId) =>
   MessageId.make(`message:restart-continuation:${sourceRunId}`);
@@ -15,24 +16,43 @@ export const restartContinuationMessageId = (sourceRunId: RunId) =>
 type Work = OrchestrationV2RestartCancelledBackgroundWork;
 type Attempt = Pick<OrchestrationV2RunAttempt, "id" | "runId">;
 
+export const onlyProviderExitLoss = (work: ReadonlyArray<Work>) =>
+  work.length > 0 && work.every((entry) => entry.providerExited);
+
 const MAX_LABEL_LENGTH = 160;
 
-function compactLabel(value: unknown): string | undefined {
+function compactLabel(value: unknown, maxLength = MAX_LABEL_LENGTH): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.replaceAll(/\s+/g, " ").trim();
   if (text.length === 0) return undefined;
-  return text.length > MAX_LABEL_LENGTH ? `${text.slice(0, MAX_LABEL_LENGTH - 1)}…` : text;
+  return truncateWorkLabel(text, maxLength);
+}
+
+function labelWithId(name: unknown, fallback: string, suffix: string): string {
+  const budget = MAX_LABEL_LENGTH - suffix.length;
+  if (budget < 2) return compactLabel(`${fallback}${suffix}`) ?? fallback;
+  return `${compactLabel(name, budget) ?? truncateWorkLabel(fallback, budget)}${suffix}`;
 }
 
 /** Describes a background-capable turn item that restart recovery cancels. */
-export function cancelledTurnItemWork(item: OrchestrationV2TurnItem): Work | undefined {
+export function cancelledTurnItemWork(
+  item: OrchestrationV2TurnItem,
+  resumeId?: string,
+): Work | undefined {
   switch (item.type) {
-    case "subagent":
+    case "subagent": {
+      const nativeId =
+        item.origin === "provider_native" ? (resumeId ?? item.nativeItemRef?.nativeId) : undefined;
       return {
         kind: "subagent",
-        label: compactLabel(item.title) ?? compactLabel(item.prompt) ?? "subagent",
+        label: labelWithId(
+          compactLabel(item.title) === undefined ? item.prompt : item.title,
+          "subagent",
+          nativeId === undefined ? "" : ` (id ${nativeId})`,
+        ),
         id: item.id,
       };
+    }
     case "command_execution":
       return {
         kind: item.monitor === true ? "monitor" : "shell",
@@ -55,6 +75,23 @@ export function cancelledTurnItemWork(item: OrchestrationV2TurnItem): Work | und
   }
 }
 
+/**
+ * The provider thread waiting on an item's work. A native subagent can run on
+ * its own child provider thread (Codex), but the turn that started it awaits it.
+ */
+export function awaitingProviderThreadId(
+  item: OrchestrationV2TurnItem,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "providerThreadId">>,
+): OrchestrationV2Run["providerThreadId"] | undefined {
+  if (
+    item.providerThreadId != null &&
+    !(item.type === "subagent" && item.origin === "provider_native")
+  ) {
+    return item.providerThreadId;
+  }
+  return runs.find((run) => run.id === item.runId)?.providerThreadId ?? item.providerThreadId;
+}
+
 function restartWorkKind(task: OrchestrationV2PendingBackgroundTask): Work["kind"] {
   switch (task.kind) {
     case "command":
@@ -73,14 +110,20 @@ function restartWorkKind(task: OrchestrationV2PendingBackgroundTask): Work["kind
 
 /** Describes a provider-reported background task (the provider-thread roster). */
 export function cancelledRosterTaskWork(task: OrchestrationV2PendingBackgroundTask): Work {
+  if (task.parentTaskId !== undefined) {
+    return {
+      kind: "subagent",
+      label: labelWithId(task.description, "background task", ` (subagent ${task.parentTaskId})`),
+      id: task.parentTaskId,
+    };
+  }
   const kind = restartWorkKind(task);
-  const description = compactLabel(task.description);
+  const description = task.description?.trim();
   return {
     kind,
     label:
-      compactLabel(
-        description === undefined ? task.taskId : `${description} (id ${task.taskId})`,
-      ) ?? "background task",
+      compactLabel(description ? `${description} (id ${task.taskId})` : task.taskId) ??
+      "background task",
     id: task.taskId,
   };
 }
@@ -99,7 +142,9 @@ export function restartCancelledBackgroundWorkNote(
   return [
     accountMove
       ? "The account changed and this background work was interrupted before it finished. It will not report back:"
-      : "Note: the SSHCode server restarted, and this background work was cancelled before it finished. It will not report back:",
+      : onlyProviderExitLoss(work)
+        ? "The provider exited. This work stopped and won't report back."
+        : "SSHCode restarted and stopped this work. Resume or restart what you need and wait for results.",
     ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
     ...(omitted > 0 ? [`- and ${omitted} more`] : []),
     "Durable jobs survive: check monitor_list and logPath before relaunching.",
@@ -110,6 +155,20 @@ type ProviderTurnState = Pick<
   OrchestrationV2ProviderTurn,
   "runAttemptId" | "providerThreadId" | "status"
 >;
+
+/**
+ * A provider thread's latest started run: the last turn that provider saw.
+ * Restart recovery records the thread's cancelled background work on it, and
+ * the next run on the same provider thread delivers it with its input.
+ */
+export function latestStartedRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  providerThreadId: OrchestrationV2Run["providerThreadId"],
+) {
+  return latestExecutedRun(
+    runs.filter((run) => run.providerThreadId === providerThreadId && run.status !== "rolled_back"),
+  );
+}
 
 /**
  * A run whose turn had settled before the restart cancelled its background
@@ -287,14 +346,7 @@ export function pendingRestartCancelledBackgroundWork(input: {
   readonly attempts: ReadonlyArray<Attempt>;
 }): ReadonlyArray<Work> {
   const isCompaction = (run: typeof input.run) => input.compactionMessageIds.has(run.userMessageId);
-  // The current run prepends the note unless it is a compaction or a
-  // continuation (whose own prompt is the note, or which resumes natively).
-  if (
-    input.run.providerThreadId === null ||
-    input.run.restartContinuationOfRunId !== undefined ||
-    isCompaction(input.run)
-  )
-    return [];
+  if (input.run.providerThreadId === null || isCompaction(input.run)) return [];
   const providerThreadId = input.run.providerThreadId;
   const deliveredAttemptIds = new Set(
     input.providerTurns
@@ -324,6 +376,14 @@ export function pendingRestartCancelledBackgroundWork(input: {
       deliveredAttemptIds.has(attempt.id),
   );
   if (alreadyDelivered) return [];
+  if (input.run.restartContinuationOfRunId !== undefined) {
+    // Ordinary continuations already carry the note. Before provider startup
+    // SSHCode replays the original message, so add the lost work alongside it.
+    const source = sameThread.find((run) => run.id === input.run.restartContinuationOfRunId);
+    return source && restartStartsOver(source, input.runs, input.attempts, input.providerTurns)
+      ? restartContinuationNote(source, input.runs, input.providerTurns, input.attempts).work
+      : [];
+  }
   return sameThread
     .filter(
       (source) =>

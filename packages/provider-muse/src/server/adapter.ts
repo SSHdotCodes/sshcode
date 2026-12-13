@@ -452,7 +452,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let standingEffort: string | undefined;
       // A turn Muse started on its own, held until the continuation run T3 opens for it takes it.
       let wake:
-        | { readonly nativeId: string; readonly events: Array<[string, unknown]> }
+        | {
+            readonly nativeId: string;
+            readonly startedAt: DateTime.Utc;
+            readonly events: Array<[string, unknown]>;
+          }
         | undefined;
       const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
         Queue.offer(events, event).pipe(Effect.asVoid);
@@ -1522,7 +1526,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         ) {
           if (active && !active.compact) active.joined.add(params.turnId);
           else if (!active && !wake) {
-            const held = { nativeId: params.turnId, events: [] };
+            const held = { nativeId: params.turnId, startedAt: yield* DateTime.now, events: [] };
             wake = held;
             const notification = backgroundWorkNotification(finishedBackground.splice(0));
             if (thread?.appThreadId && options.continuationRequests)
@@ -2545,6 +2549,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         events: Stream.fromQueue(events),
         // Workflows and subagents run in this session's own `muse` host.
         backgroundTasksEndWithProcess: true,
+        backgroundJobs: Effect.sync(() => {
+          const jobs = Array.from(observedChildren, ([id, owner]) => {
+            const start = owner.started.get(id);
+            return { startedAtMs: start ? DateTime.toEpochMillis(start) : null };
+          });
+          if (wake) jobs.push({ startedAtMs: DateTime.toEpochMillis(wake.startedAt) });
+          return jobs;
+        }),
         // A running workflow or a held Muse turn keeps the host: idle release must wait.
         hasPendingBackgroundWork: Effect.sync(
           () => observedChildren.size > 0 || wake !== undefined,

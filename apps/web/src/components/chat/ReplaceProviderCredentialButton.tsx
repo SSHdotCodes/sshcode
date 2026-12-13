@@ -133,6 +133,7 @@ function ReplaceCredentialDialog(props: {
         environmentId: props.threadRef.environmentId,
         input: {
           threadId: props.threadRef.threadId,
+          continueWorkOfRunId: props.run.id,
           message: {
             messageId: newMessageId(),
             role: "user",

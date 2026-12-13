@@ -228,7 +228,7 @@ function isVitePlusGlobalCommandPath(commandPath: string): boolean {
 }
 
 function isBunGlobalCommandPath(commandPath: string): boolean {
-  return normalizeCommandPath(commandPath).includes("/.bun/bin/");
+  return /\/\.bun\/bin\/[^/]+$/.test(normalizeCommandPath(commandPath));
 }
 
 function isYarnGlobalCommandPath(commandPath: string): boolean {
@@ -430,12 +430,16 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
       updateLockKey: "vite-plus-global",
     });
   }
-  if (packageName && commandPaths.some(isBunGlobalCommandPath)) {
+  const bunCommand = commandPaths.find(isBunGlobalCommandPath);
+  if (packageName && bunCommand) {
+    const path = yield* Path.Path;
     return makeProviderMaintenanceCapabilities({
       provider: definition.provider,
       packageName,
       updateExecutable: "bun",
       updateArgs: ["i", "-g", `${packageName}@latest`],
+      // The service's default prefix may point at a different Bun installation.
+      env: { BUN_INSTALL: path.dirname(path.dirname(bunCommand)) },
       updateLockKey: "bun-global",
     });
   }
@@ -506,27 +510,27 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
     }
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    // The keg's own brew works even when a GUI-launched server has no
-    // Homebrew on PATH; the prefix check below still applies to it.
+    // Workbrew and similar wrappers can require using the PATH command.
+    // A GUI-launched server can still find brew under the keg's own prefix.
     const kegBrewPath = path.join(homebrew.prefix, "bin", "brew");
-    const brewPath = (yield* fileSystem.exists(kegBrewPath).pipe(Effect.orElseSucceed(() => false)))
-      ? kegBrewPath
-      : yield* resolveCommandPath("brew", { env: context.env });
-    if (!brewPath) {
-      return fallback;
+    const candidates = new Set([
+      yield* resolveCommandPath("brew", { env: context.env }),
+      (yield* fileSystem.exists(kegBrewPath).pipe(Effect.orElseSucceed(() => false)))
+        ? kegBrewPath
+        : null,
+    ]);
+    let brewPath: string | undefined;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const prefix = nonEmptyString(yield* runHomebrew(candidate, ["--prefix"], context.env));
+      if (!prefix) continue;
+      const canonical = yield* fileSystem.realPath(prefix).pipe(Effect.orElseSucceed(() => prefix));
+      if (normalizeCommandPath(canonical) === normalizeCommandPath(homebrew.prefix)) {
+        brewPath = candidate;
+        break;
+      }
     }
-    // A keg-shaped path is only Homebrew's if it sits under the prefix of the
-    // `brew` that would upgrade it; `brew --prefix` is a cheap shell script.
-    const brewPrefix = nonEmptyString(yield* runHomebrew(brewPath, ["--prefix"], context.env));
-    const realBrewPrefix = brewPrefix
-      ? yield* fileSystem.realPath(brewPrefix).pipe(Effect.orElseSucceed(() => brewPrefix))
-      : null;
-    if (
-      !realBrewPrefix ||
-      normalizeCommandPath(realBrewPrefix) !== normalizeCommandPath(homebrew.prefix)
-    ) {
-      return fallback;
-    }
+    if (!brewPath) return fallback;
     const args =
       homebrew.kind === "cask" ? ["upgrade", "--cask", homebrew.name] : ["upgrade", homebrew.name];
     // Homebrew lags npm by hours on every release, so compare against what

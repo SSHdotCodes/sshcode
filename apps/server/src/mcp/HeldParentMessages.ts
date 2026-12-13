@@ -17,7 +17,8 @@ import * as Hex from "effect/encoding/Hex";
  * so the message waits and goes in with the parent's next turn, which a
  * finished task, a question or the user's message starts anyway. If none
  * starts within {@link HELD_PARENT_MESSAGE_MAX_WAIT}, everything held wakes
- * the parent as one message.
+ * the parent as one message unless it is waiting for a usage reset. In that
+ * case, progress stays batched for the next running turn.
  */
 export interface HeldParentMessage {
   readonly projectId: ProjectId;

@@ -100,6 +100,7 @@ export function FloatingWorkingControl(props: {
   readonly devicePreview: { readonly count: number; readonly onPress: () => void } | null;
   readonly browserPreview: { readonly count: number; readonly onPress: () => void } | null;
   readonly showScrollToEnd: boolean;
+  readonly composerMenuOpen?: boolean;
   readonly onScrollToEnd: () => void;
   readonly agents: SubagentPillSegment | null;
   readonly onOpenAgents: () => void;
@@ -142,11 +143,12 @@ export function FloatingWorkingControl(props: {
       (hasBoard ? boardWidth : 0) -
       (hasPreview ? previewWidth : 0),
   );
-  const separationProgress = useSharedValue(props.showScrollToEnd ? 1 : 0);
+  const showScrollToEnd = props.showScrollToEnd && !props.composerMenuOpen;
+  const separationProgress = useSharedValue(showScrollToEnd ? 1 : 0);
 
   useEffect(() => {
-    separationProgress.value = withTiming(props.showScrollToEnd ? 1 : 0, CONTROL_TIMING);
-  }, [props.showScrollToEnd, separationProgress]);
+    separationProgress.value = withTiming(showScrollToEnd ? 1 : 0, CONTROL_TIMING);
+  }, [showScrollToEnd, separationProgress]);
 
   const lift = props.lift;
   const liftStyle = useAnimatedStyle(() => ({
@@ -195,7 +197,7 @@ export function FloatingWorkingControl(props: {
     width: capsuleWidth.value ?? 0,
   }));
 
-  if (!hasCapsule && !props.showScrollToEnd) {
+  if (!hasCapsule && !showScrollToEnd) {
     return null;
   }
 
@@ -425,16 +427,16 @@ export function FloatingWorkingControl(props: {
           <AnimatedGlassView
             colorScheme={props.colorScheme}
             fallbackColorClassName="accent-glass-fallback"
-            glassEffectStyle={{ style: props.showScrollToEnd ? "regular" : "none", animate: true }}
+            glassEffectStyle={{ style: showScrollToEnd ? "regular" : "none", animate: true }}
             isInteractive
-            pointerEvents={props.showScrollToEnd ? "auto" : "none"}
-            accessibilityElementsHidden={!props.showScrollToEnd}
-            importantForAccessibility={props.showScrollToEnd ? "auto" : "no-hide-descendants"}
+            pointerEvents={showScrollToEnd ? "auto" : "none"}
+            accessibilityElementsHidden={!showScrollToEnd}
+            importantForAccessibility={showScrollToEnd ? "auto" : "no-hide-descendants"}
             className="h-11 w-11 items-center justify-center overflow-hidden rounded-full"
             style={arrowTransformStyle}
           >
             <Animated.View style={arrowContentStyle}>
-              <ScrollToEndButton disabled={!props.showScrollToEnd} onPress={props.onScrollToEnd} />
+              <ScrollToEndButton disabled={!showScrollToEnd} onPress={props.onScrollToEnd} />
             </Animated.View>
           </AnimatedGlassView>
         </UniwindGlassContainer>
@@ -449,16 +451,16 @@ export function FloatingWorkingControl(props: {
           </Animated.View>
 
           <Animated.View
-            pointerEvents={props.showScrollToEnd ? "auto" : "none"}
-            accessibilityElementsHidden={!props.showScrollToEnd}
-            importantForAccessibility={props.showScrollToEnd ? "auto" : "no-hide-descendants"}
+            pointerEvents={showScrollToEnd ? "auto" : "none"}
+            accessibilityElementsHidden={!showScrollToEnd}
+            importantForAccessibility={showScrollToEnd ? "auto" : "no-hide-descendants"}
             style={[arrowTransformStyle, arrowContentStyle]}
           >
             <ControlPill
               accessibilityLabel="Scroll to end"
               activateOnPressIn
               className="h-11 w-11 border border-border bg-glass-fallback shadow-md shadow-black/10"
-              disabled={!props.showScrollToEnd}
+              disabled={!showScrollToEnd}
               icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
               onPress={props.onScrollToEnd}
             />

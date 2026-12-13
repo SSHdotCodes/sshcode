@@ -22,6 +22,7 @@ import {
 } from "@t3tools/shared/sessionBoxes";
 import * as DateTime from "effect/DateTime";
 
+import { arrayElementsEqual } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 
 /**
@@ -337,18 +338,35 @@ export function compareSessionBoxes(
   return (epoch(right.updatedAt) ?? 0) - (epoch(left.updatedAt) ?? 0);
 }
 
-let lastShare: { readonly titles: string; readonly share: ReadonlyMap<string, number> } | null =
-  null;
+let lastShare: {
+  readonly titles: readonly string[];
+  readonly share: ReadonlyMap<string, number>;
+} | null = null;
 
 /** `siblingWordShare` for the titles on screen, reused while they don't change. */
 export function sessionBoxSiblingShare(titles: ReadonlyArray<string>): ReadonlyMap<string, number> {
-  const key = titles.join("\n");
-  if (lastShare?.titles !== key) lastShare = { titles: key, share: siblingWordShare(titles) };
-  return lastShare.share;
+  if (lastShare && arrayElementsEqual(lastShare.titles, titles)) return lastShare.share;
+  // A chat moving to the top changes no word counts. Preserve the share
+  // object so the other rows keep their labels, including duplicate titles.
+  const share =
+    lastShare &&
+    lastShare.titles.length === titles.length &&
+    arrayElementsEqual(lastShare.titles.slice().sort(), titles.slice().sort())
+      ? lastShare.share
+      : siblingWordShare(titles);
+  lastShare = { titles: titles.slice(), share };
+  return share;
 }
 
+// Retain only the values that affect the paintings, without retaining shell rows.
+interface FaceInput {
+  readonly id: string;
+  readonly title: string;
+  readonly createdAt: string;
+  readonly preferred: string | null | undefined;
+}
 let lastFaces: {
-  readonly key: string;
+  readonly inputs: readonly FaceInput[];
   readonly faces: ReadonlyMap<string, SessionBoxIconId>;
 } | null = null;
 const topicByTitle = new Map<string, SessionBoxTopic>();
@@ -356,7 +374,6 @@ const topicByTitle = new Map<string, SessionBoxTopic>();
 function topicOf(title: string): SessionBoxTopic {
   let topic = topicByTitle.get(title);
   if (topic === undefined) {
-    if (topicByTitle.size >= 4096) topicByTitle.clear();
     topic = sessionBoxName(title).topic;
     topicByTitle.set(title, topic);
   }
@@ -365,26 +382,43 @@ function topicOf(title: string): SessionBoxTopic {
 
 /**
  * Paintings for the chats on screen, keyed by thread id: chats on the same topic get
- * different ones (`sessionBoxFaces`). Reused while the chats and their titles don't change.
+ * different ones (`sessionBoxFaces`). Activity alone leaves their paintings unchanged.
  */
 export function sessionBoxFacesFor(
   threads: ReadonlyArray<Pick<EnvironmentThreadShell, "id" | "title" | "createdAt" | "source">>,
 ): ReadonlyMap<string, SessionBoxIconId> {
-  const key = threads
-    .map((thread) => `${thread.id}\u0000${thread.title}\u0000${thread.source.boxFace ?? ""}`)
-    .join("\n");
-  if (lastFaces?.key !== key)
-    lastFaces = {
-      key,
-      faces: sessionBoxFaces(
-        threads.map((thread) => ({
-          id: thread.id,
-          topic: topicOf(thread.title),
-          createdAt: thread.createdAt,
-          preferred: thread.source.boxFace,
-        })),
-      ),
-    };
+  const previous = lastFaces;
+  if (
+    previous &&
+    previous.inputs.length === threads.length &&
+    threads.every((thread, index) => {
+      const row = previous.inputs[index]!;
+      return (
+        row.id === thread.id &&
+        row.title === thread.title &&
+        row.createdAt === thread.createdAt &&
+        row.preferred === thread.source.boxFace
+      );
+    })
+  )
+    return previous.faces;
+  const previousSize = topicByTitle.size;
+  const inputs = threads.map((thread) => ({
+    id: thread.id,
+    title: thread.title,
+    topic: topicOf(thread.title),
+    createdAt: thread.createdAt,
+    preferred: thread.source.boxFace,
+  }));
+  lastFaces = { inputs, faces: sessionBoxFaces(inputs) };
+  // Prune after a miss. Clearing mid-list makes every reorder of a long
+  // list rerun topic classification. Filtering alone can reuse the titles.
+  if (topicByTitle.size > 4096 && topicByTitle.size > previousSize) {
+    const shown = new Set(threads.map((thread) => thread.title));
+    for (const title of topicByTitle.keys()) {
+      if (!shown.has(title)) topicByTitle.delete(title);
+    }
+  }
   return lastFaces.faces;
 }
 

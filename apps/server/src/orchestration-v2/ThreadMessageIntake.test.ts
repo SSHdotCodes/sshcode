@@ -956,7 +956,7 @@ it.effect("applies the image budget across all questions before dispatch", () =>
   }).pipe(Effect.provide(layerIntakeTest)),
 );
 
-it.effect.each(["disabled provider", "terminal handoff"] as const)(
+it.effect.each(["disabled provider", "terminal handoff", "missing worktree"] as const)(
   "releases claimed copies after a %s refusal",
   (refusal) =>
     Effect.gen(function* () {
@@ -990,12 +990,17 @@ it.effect.each(["disabled provider", "terminal handoff"] as const)(
             getThreadRecords: questionRecords(),
             sendToThread: (input) =>
               Effect.fail(
-                refusal === "terminal handoff"
-                  ? new TerminalHandoffError({ message: "Open in Terminal" })
-                  : new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
-                      projectId: input.projectId,
-                      instanceId: ProviderInstanceId.make("codex"),
-                    }),
+                refusal === "missing worktree"
+                  ? new ThreadManagementService.ThreadManagementWorktreeRestoreError({
+                      threadId: input.threadId,
+                      cause: new Error("checkout missing"),
+                    })
+                  : refusal === "terminal handoff"
+                    ? new TerminalHandoffError({ message: "Open in Terminal" })
+                    : new ThreadManagementService.ThreadManagementProviderInstanceDisabledError({
+                        projectId: input.projectId,
+                        instanceId: ProviderInstanceId.make("codex"),
+                      }),
               ),
           }),
         ),

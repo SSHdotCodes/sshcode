@@ -202,10 +202,20 @@ function serializeAnchor(anchor: Element): string {
   return `[${label}](${href})`;
 }
 
+// A compact HTML list or quote may put a block directly after text.
+const LINE_START_TAGS = new Set(["BLOCKQUOTE", "HR", "OL", "P", "PRE", "TABLE", "UL"]);
+function startsLine(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const tag = (node as Element).tagName;
+  return LINE_START_TAGS.has(tag) || /^H[1-6]$/.test(tag);
+}
+
 function serializeChildren(node: Node): string {
   let out = "";
   for (const child of node.childNodes) {
-    out += serializeNode(child);
+    const next = serializeNode(child);
+    if (next && out && !out.endsWith("\n") && startsLine(child)) out += "\n\n";
+    out += next;
   }
   return out;
 }

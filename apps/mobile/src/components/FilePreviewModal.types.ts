@@ -27,6 +27,7 @@ export type FilePreviewSource = FilePreviewItem & {
 };
 
 export interface ResolvedFilePreviewSource extends FilePreviewMetadata {
+  readonly previewStartedAtMs?: number;
   readonly encrypted?: boolean;
   readonly uri: string;
   /** Items still being resolved carry an empty `uri`; the viewer shows them as loading. */

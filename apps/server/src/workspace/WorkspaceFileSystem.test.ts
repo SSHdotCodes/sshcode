@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - FileSystem cannot create a FIFO.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 
+import { vi } from "vite-plus/test";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -16,6 +20,8 @@ import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const layerProject = WorkspaceFileSystem.layer.pipe(
   Layer.provide(WorkspacePaths.layer),
@@ -55,6 +61,53 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
     .pipe(Effect.orDie);
   yield* fileSystem.writeFileString(absolutePath, contents).pipe(Effect.orDie);
 });
+
+it.effect("stalled previews time out but keep their OS read slots until the calls finish", () =>
+  Effect.gen(function* () {
+    const workspace = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* makeTempDir;
+    const file = path.join(cwd, "photo");
+    yield* writeTextFile(cwd, "photo", "bytes");
+    const bothStarted = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const resolved = Promise.withResolvers<void>();
+    let opens = 0;
+    const open = vi.mocked(NodeFSP.open).mockImplementation(async () => {
+      if (++opens === 2) bothStarted.resolve();
+      await finish.promise;
+      throw new Error("offline");
+    });
+    const read = workspace.readFile({ cwd, relativePath: file }).pipe(Effect.flip);
+    const first = yield* read.pipe(Effect.forkScoped);
+    const header = yield* workspace.getMetadata({ paths: [file] }).pipe(Effect.forkScoped);
+    yield* Effect.promise(() => bothStarted.promise);
+    yield* TestClock.adjust("10 seconds");
+
+    // Both callers have timed out. A third preview still cannot occupy a third worker.
+    const realpath = vi.mocked(NodeFSP.realpath).mockImplementationOnce(async () => {
+      resolved.resolve();
+      return file;
+    });
+    const third = yield* read.pipe(Effect.forkScoped);
+    yield* Effect.promise(() => resolved.promise);
+    yield* TestClock.adjust("10 seconds");
+    const returned = [first.pollUnsafe(), header.pollUnsafe(), third.pollUnsafe()];
+    finish.resolve();
+    realpath.mockReset();
+    open.mockReset();
+    expect(returned.every((result) => result !== undefined)).toBe(true);
+    expect(opens).toBe(2);
+    for (const request of [first, third]) {
+      expect(yield* Fiber.join(request)).toMatchObject({
+        _tag: "WorkspaceFileSystemOperationError",
+        operation: "read",
+      });
+    }
+    expect((yield* Fiber.join(header)).entries).toEqual([{ kind: "file", byteLength: 5 }]);
+    expect((yield* workspace.readFile({ cwd, relativePath: file })).contents).toBe("bytes");
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
   describe("getMetadata", () => {

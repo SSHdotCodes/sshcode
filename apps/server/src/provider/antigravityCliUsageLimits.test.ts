@@ -352,6 +352,37 @@ describe("agy /usage command on real processes", () => {
 });
 
 describe("agy /usage probe", () => {
+  it.effect("a manual quota read bypasses the interval and joins a read already running", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const reads = yield* Ref.make(0);
+      const { probe, fresh } = yield* makeAgyUsageProbe({
+        read: Effect.gen(function* () {
+          const n = yield* Ref.updateAndGet(reads, (n) => n + 1);
+          if (n > 1) {
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(release);
+          }
+          return buckets;
+        }),
+        mayRunInBackground: Effect.succeed(false),
+      });
+      yield* probe;
+      yield* probe;
+      expect(yield* Ref.get(reads)).toBe(1);
+      const first = yield* fresh.pipe(Effect.forkChild);
+      yield* Deferred.await(started);
+      const second = yield* fresh.pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(release, undefined);
+      expect(yield* Fiber.join(first)).toEqual(yield* Fiber.join(second));
+      yield* probe;
+      expect(yield* Ref.get(reads)).toBe(2);
+      yield* fresh;
+      expect(yield* Ref.get(reads)).toBe(3);
+    }),
+  );
+
   it.effect("reuses a good reading for fifteen minutes and runs one read at a time", () =>
     Effect.gen(function* () {
       const probe = yield* makeProbe([buckets]);

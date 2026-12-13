@@ -455,7 +455,7 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
           packageToolUpdate,
           {
             binaryPath: "package-tool",
-            env: { PATH: bunBinDir },
+            env: { PATH: bunBinDir, BUN_INSTALL: "/other" },
           },
         ).pipe(
           Effect.provideService(HostProcess.Platform, "darwin"),
@@ -465,7 +465,19 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
         expect(capabilities.update).toMatchObject({
           command: "bun i -g @example/package-tool@latest",
           lockKey: "bun-global",
+          env: { PATH: bunBinDir, BUN_INSTALL: NodePath.join(tempDir, ".bun") },
         });
+
+        const nested = NodePath.join(bunBinDir, "local", "bin");
+        writeExecutable(NodePath.join(nested, "package-tool"));
+        const local = yield* resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
+          binaryPath: "package-tool",
+          env: { PATH: nested },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
+        expect(local.update?.lockKey).not.toBe("bun-global");
       }),
   );
 
@@ -953,6 +965,42 @@ it.layer(NodeServices.layer)("providerMaintenance", (it) => {
       expect(yield* Fiber.join(fresh)).toEqual(manualPackageTool);
       yield* Fiber.join(advisory);
     }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "prefers a brew wrapper on PATH only when it owns the keg's prefix",
+    () =>
+      Effect.gen(function* () {
+        const tempDir = yield* makeTempDir("t3-homebrew-wrapper-brew");
+        const kegBrewPath = NodePath.join(tempDir, "bin", "brew");
+        writeExecutable(kegBrewPath);
+        const wrapperDir = NodePath.join(tempDir, "wrapper");
+        const wrapperBrewPath = NodePath.join(wrapperDir, "brew");
+        writeExecutable(wrapperBrewPath);
+        const kegBinary = NodePath.join(tempDir, "Cellar", "package-tool", "1.0.0", "bin", "tool");
+        writeExecutable(kegBinary);
+
+        const resolveWithWrapperPrefix = (wrapperPrefix: string) =>
+          resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
+            binaryPath: kegBinary,
+            env: { PATH: wrapperDir },
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              stdoutSpawner((command, args) =>
+                args[0] === "--prefix"
+                  ? `${command === wrapperBrewPath ? wrapperPrefix : tempDir}\n`
+                  : "{}",
+              ),
+            ),
+          );
+
+        expect((yield* resolveWithWrapperPrefix(tempDir)).update?.executable).toBe(wrapperBrewPath);
+        expect((yield* resolveWithWrapperPrefix("/elsewhere")).update?.executable).toBe(
+          kegBrewPath,
+        );
+      }),
   );
 
   it.effect("resolves again after the first read is interrupted", () =>

@@ -215,7 +215,7 @@ describe("mergeUsage", () => {
   });
 
   it.each(["codex", "kimi"] as const)(
-    "keeps identical %s instance ids separate across independent environments",
+    "keeps distinct %s accounts with the same name separate across environments",
     (provider) => {
       const environments = [
         environment(
@@ -227,8 +227,8 @@ describe("mergeUsage", () => {
                 provider,
                 hostId: "host-a",
                 homePath: "/same-home",
-                instanceId: "work",
-                displayName: "Work laptop",
+                instanceId: "work-a",
+                displayName: "Work",
                 distinctSessions: 2,
               },
             ],
@@ -243,8 +243,8 @@ describe("mergeUsage", () => {
                 provider,
                 hostId: "host-b",
                 homePath: "/same-home",
-                instanceId: "work",
-                displayName: "Work server",
+                instanceId: "work-b",
+                displayName: "Work",
                 distinctSessions: 4,
               },
             ],
@@ -262,15 +262,15 @@ describe("mergeUsage", () => {
       expect(merged.instances).toMatchObject([
         {
           environmentId: "env-b",
-          instanceId: "work",
-          displayName: "Work server",
+          instanceId: "work-b",
+          displayName: "Work",
           costUsd: 5,
           sessions: 4,
         },
         {
           environmentId: "env-a",
-          instanceId: "work",
-          displayName: "Work laptop",
+          instanceId: "work-a",
+          displayName: "Work",
           costUsd: 3,
           sessions: 2,
         },
@@ -279,15 +279,15 @@ describe("mergeUsage", () => {
       expect(merged.models).toMatchObject([
         {
           environmentId: "env-b",
-          instanceId: "work",
-          displayName: "Work server",
+          instanceId: "work-b",
+          displayName: "Work",
           model: "shared-model",
           costUsd: 5,
         },
         {
           environmentId: "env-a",
-          instanceId: "work",
-          displayName: "Work laptop",
+          instanceId: "work-a",
+          displayName: "Work",
           model: "shared-model",
           costUsd: 3,
         },
@@ -306,6 +306,52 @@ describe("mergeUsage", () => {
       }
     },
   );
+
+  const machine = (id: string, costUsd: number, sessions: number, displayName = "Max 2") =>
+    environment(
+      id,
+      summary(
+        [bucket({ provider: "codex", sourcePath: "/codex-work", model: "shared-model", costUsd })],
+        [
+          {
+            provider: "codex",
+            hostId: id,
+            homePath: "/codex-work",
+            instanceId: "codex_work",
+            displayName,
+            distinctSessions: sessions,
+          },
+        ],
+      ),
+    );
+
+  it("shows one account signed in on two machines as one row", () => {
+    const merged = mergeUsage(
+      [machine("mac", 3, 2), machine("tower", 5, 4)],
+      USAGE_CONTRACT_VERSION,
+    );
+
+    expect(merged.instances).toHaveLength(1);
+    expect(merged.instances[0]).toMatchObject({
+      displayName: "Max 2",
+      costUsd: 8,
+      sessions: 6,
+    });
+    expect(merged.models).toHaveLength(1);
+    expect(merged.models[0]).toMatchObject({ model: "shared-model", costUsd: 8 });
+  });
+
+  it("combines one account and its models even when the machines use different names", () => {
+    const merged = mergeUsage(
+      [machine("mac", 3, 2), machine("tower", 5, 4, "Work")],
+      USAGE_CONTRACT_VERSION,
+    );
+
+    expect(merged.instances).toMatchObject([{ instanceId: "codex_work", costUsd: 8, sessions: 6 }]);
+    expect(merged.models).toMatchObject([
+      { instanceId: "codex_work", model: "shared-model", costUsd: 8 },
+    ]);
+  });
 
   it("keeps each named instance's models and distinct session count separate", () => {
     const merged = mergeUsage(

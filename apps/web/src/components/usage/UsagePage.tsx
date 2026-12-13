@@ -327,24 +327,6 @@ export function UsagePage() {
   );
   const smallRowsShare = smallRows.reduce((sum, row) => sum + (rowShare(row) ?? 0), 0);
   const soleUsageRow = summaryRows.filter((row) => row.kind === "usage").length === 1;
-  // Two machines can each have an instance called "Claude": name the machine on those rows.
-  const labelOf = (row: (typeof summaryRows)[number]) =>
-    row.kind !== "usage"
-      ? null
-      : (row.totals?.displayName ?? row.totals?.instanceId ?? providerLabel(row.provider));
-  const repeatedLabels = new Set<string>();
-  {
-    const seen = new Set<string>();
-    for (const row of summaryRows) {
-      const label = labelOf(row);
-      if (label === null) continue;
-      if (seen.has(label)) repeatedLabels.add(label);
-      seen.add(label);
-    }
-  }
-  const environmentLabels = new Map(
-    selectedEnvironments.map((environment) => [environment.environmentId, environment.label]),
-  );
   const timeValueColumnWidth = `${60 / (activeProviders.length + 2)}%`;
 
   const updatePreferences = (patch: Partial<UsagePagePreferences>) => {
@@ -372,7 +354,7 @@ export function UsagePage() {
           if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
             return refreshUsageLimits(
               environmentId,
-              () => refreshProviders({ environmentId, input: {} }),
+              () => refreshProviders({ environmentId, input: automatic ? {} : { fresh: true } }),
               automatic,
               afterPending,
             );
@@ -749,10 +731,6 @@ export function UsagePage() {
                         const totals = row.totals;
                         const label =
                           totals?.displayName ?? totals?.instanceId ?? providerLabel(provider);
-                        const machine =
-                          repeatedLabels.has(label) && totals?.environmentId !== undefined
-                            ? environmentLabels.get(totals.environmentId)
-                            : undefined;
                         const share =
                           metric === "cost" ? (totals?.costShare ?? 0) : (totals?.tokenShare ?? 0);
                         const providerSessions = totals?.sessions ?? 0;
@@ -779,12 +757,7 @@ export function UsagePage() {
                                 />
                                 <ProviderMark provider={provider} className="size-4" />
                                 <span className="flex min-w-0 items-baseline gap-1.5">
-                                  <span className="truncate">
-                                    {label}
-                                    {machine ? (
-                                      <span className="text-muted-foreground"> · {machine}</span>
-                                    ) : null}
-                                  </span>
+                                  <span className="truncate">{label}</span>
                                   <span
                                     className={cn(
                                       "shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums",

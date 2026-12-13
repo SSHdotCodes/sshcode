@@ -4,6 +4,7 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { createOpencodeClient } from "@opencode-ai/sdk/v2";
 import { ProviderInstanceId, ProviderThreadId, ThreadId } from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -79,6 +80,92 @@ const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient) 
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
+
+const createOpenCode1WorkspaceDriver = (client: ReturnType<typeof createOpencodeClient>) =>
+  create(
+    { serverUrl: "http://127.0.0.1:4096" },
+    replayOpenCodeServer(OPENCODE_1_RESPONSES, ""),
+  ).pipe(
+    Effect.provide(
+      Layer.mock(OpenCodeRuntime.OpenCodeRuntime)({
+        connectToOpenCodeServer: () =>
+          Effect.succeed({
+            url: "http://127.0.0.1:4096",
+            version: "1.18.32",
+            exitCode: null,
+            external: true,
+          }),
+        createOpenCodeSdkClient: () => client,
+        loadOpenCodeSkills: () =>
+          Effect.succeed([
+            {
+              name: "workspace-skill",
+              location: "/work/.opencode/skills/workspace-skill/SKILL.md",
+            },
+          ]),
+      }),
+    ),
+  );
+
+it.layer(layer)("OpenCodeDriver 1.x workspace commands", (it) => {
+  it.effect("keeps skills and marks commands pending on a timed-out probe, then loads them", () =>
+    Effect.gen(function* () {
+      const requested = Promise.withResolvers<void>();
+      let ready = false;
+      const client = createOpencodeClient({
+        baseUrl: "http://127.0.0.1:4096",
+        throwOnError: true,
+        fetch: () => {
+          requested.resolve();
+          return ready
+            ? Promise.resolve(Response.json([{ name: "hello", hints: [] }]))
+            : new Promise<Response>(() => {});
+        },
+      });
+      const instance = yield* createOpenCode1WorkspaceDriver(client);
+      const probe = yield* instance.snapshotForCwd!("/work").pipe(Effect.forkChild);
+      yield* Effect.promise(() => requested.promise);
+      yield* TestClock.adjust("10 seconds");
+
+      const pending = yield* Fiber.join(probe);
+      assert.deepStrictEqual(
+        pending.skills.map((skill) => skill.name),
+        ["workspace-skill"],
+      );
+      assert.strictEqual(pending.slashCommandsPending, true);
+
+      ready = true;
+      const workspace = yield* instance.snapshotForCwd!("/work");
+      assert.deepStrictEqual(
+        workspace.slashCommands.map((command) => command.name),
+        ["compact", "hello"],
+      );
+      assert.strictEqual(workspace.slashCommandsPending, false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps skills and defers command fallback to provider health on an SDK error", () =>
+    Effect.gen(function* () {
+      const client = createOpencodeClient({
+        baseUrl: "http://127.0.0.1:4096",
+        throwOnError: true,
+        fetch: () => Promise.resolve(Response.json({ message: "unavailable" }, { status: 500 })),
+      });
+      const instance = yield* createOpenCode1WorkspaceDriver(client);
+      const workspace = yield* instance.snapshotForCwd!("/work");
+
+      assert.deepStrictEqual(
+        workspace.slashCommands.map((command) => command.name),
+        ["compact"],
+      );
+      assert.deepStrictEqual(
+        workspace.skills.map((skill) => skill.name),
+        ["workspace-skill"],
+      );
+      assert.strictEqual(workspace.slashCommandsPending, undefined);
+    }).pipe(Effect.scoped),
+  );
+});
 
 const sideChatInput = Effect.gen(function* () {
   const now = yield* DateTime.now;
@@ -331,6 +418,56 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       assert.include(requested, "/api/skill");
       assert.deepStrictEqual(serverStarts, []);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "reads project skills after both scan events, then reuses the directory on the same server",
+    () =>
+      Effect.gen(function* () {
+        let skillReads = 0;
+        const http = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const path = new URL(request.url).pathname;
+            const json = (body: string) =>
+              HttpClientResponse.fromWeb(request, Response.json(JSON.parse(body)));
+            if (path === "/api/info") return json(OPENCODE_2_RESPONSES[path].body);
+            if (path === "/api/command") return json(OPENCODE_2_WORKSPACE_RESPONSES[path].body);
+            if (path === "/api/skill") {
+              return json(
+                ++skillReads === 1
+                  ? '{"location":{"directory":"/work"},"data":[]}'
+                  : OPENCODE_2_WORKSPACE_RESPONSES[path].body,
+              );
+            }
+            if (path !== "/api/event") throw new Error(`Unexpected request: ${path}`);
+            const frames = ["command.updated", "skill.updated"].map(
+              (type, index) =>
+                `data: ${JSON.stringify({
+                  type,
+                  id: `evt_2166d464c001SsOdwlKFp696k${index}`,
+                  created: 1795672589900 + index,
+                  location: { directory: "/work" },
+                  data: {},
+                })}\n\n`,
+            );
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(frames.join(""), {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            );
+          }),
+        );
+        const instance = yield* create({ serverUrl: "http://127.0.0.1:4096" }, http);
+        const first = yield* instance.snapshotForCwd!("/work/.");
+        assert.include(
+          first.skills.map((skill) => skill.name),
+          "plum",
+        );
+        const next = yield* instance.snapshotForCwd!("/work");
+        assert.deepStrictEqual(next.skills, first.skills);
+        assert.strictEqual(skillReads, 3);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect("answers capability reads without waiting on an unreachable server", () =>

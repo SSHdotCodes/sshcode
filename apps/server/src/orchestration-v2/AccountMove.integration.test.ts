@@ -4,6 +4,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  orchestrationV2RunWorkStartedAt,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -668,6 +669,7 @@ it.live.each(cases)("moves an account through the replay harness · %s", (scenar
       assert.isEmpty(after.turnItems.filter((i) => i.runId === run.id && i.type === "error"));
       const continued = after.runs.find((r) => r.restartContinuationOfRunId === run.id)!;
       assert.equal(continued.providerInstanceId, target.instanceId);
+      assert.deepEqual(continued.workStartedAt, orchestrationV2RunWorkStartedAt(run));
       assert.equal(
         after.messages.find((m) => m.runId === continued.id)?.notification?.summary,
         "Continued on Work",

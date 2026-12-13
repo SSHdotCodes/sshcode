@@ -1,4 +1,4 @@
-// Opt-in Node benchmark. From apps/mobile, set PHONE_SPEED to shell, 3000, 20000 or 60000
+// Opt-in Node benchmark. From apps/mobile, set PHONE_SPEED to shell, media, append, 3000, 20000 or 60000
 // and run pnpm exec vp test run scripts/phone-speed.test.ts. The SQLite sample deletes its temporary database.
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -31,6 +31,7 @@ import {
   EMPTY_SHELL_STATE,
   type EnvironmentShellState,
   decodeShellSnapshotDeferringPullRequests,
+  sameThreadPullRequests,
 } from "@t3tools/client-runtime/state/shell";
 import {
   createThreadFamilyAtoms,
@@ -78,7 +79,7 @@ import {
 
 // Pending drafts have no native images in this fixture.
 vi.mock("../src/lib/composerImageGallery", () => ({ composerImageGallery: () => [] }));
-import { threadHasMedia } from "@t3tools/client-runtime/thread-media";
+import { threadHasMedia, threadMediaIndex } from "@t3tools/client-runtime/thread-media";
 import { threadImageGallery } from "../src/features/threads/messageImageGallery";
 import { createTimelineDecorationsProjector } from "../src/features/discord/timelinePresentation";
 
@@ -317,6 +318,15 @@ it.effect.skipIf(selection !== "shell")(
           let rows = timed(t, "storeAndList", () => reader.put(snapshot));
           t.ready = t.parse! + t.decode! + t.storeAndList!;
           t.readyCpu = t.parseCpu! + t.decodeCpu! + t.storeAndListCpu!;
+          // Every fixture chat has an explicit empty list. Count any rows
+          // that still need replacing after the initial Home render.
+          t.linkFillRows = 0;
+          if (snapshot.loadPullRequests) {
+            const links = yield* snapshot.loadPullRequests;
+            t.linkFillRows = snapshot.threads.filter(
+              (thread) => !sameThreadPullRequests(thread.pullRequests, links.get(thread.id)),
+            ).length;
+          }
           // A foreground status transition republishes the retained snapshot.
           const beforeResume = reader.builds();
           timed(t, "resumePublish", () => reader.put(snapshot));
@@ -531,6 +541,39 @@ function chatFixture(size: number): OrchestrationV2ThreadProjection {
   };
 }
 
+it.skipIf(selection !== "media")(
+  "measures media discovery and opening the gallery in a long chat",
+  () => {
+    const size = 20_000;
+    const { visibleTurnItems, messages } = chatFixture(size);
+    for (const at of [-1, 1, messages.length - 1]) {
+      measure(
+        size,
+        () => {
+          const times = { mediaMessage: at };
+          const projection = {
+            visibleTurnItems: visibleTurnItems.map((row) => ({ ...row })),
+            messages: messages.map((message, i) => ({
+              ...message,
+              text:
+                i === at
+                  ? "![picture](https://example.test/shot.png) [video](https://example.test/clip.mp4)"
+                  : message.text,
+            })),
+          };
+          const present = timed(times, "presence", () => threadHasMedia(projection));
+          const items = timed(times, "gallery", () => threadMediaIndex(projection));
+          expect(present).toBe(at !== -1);
+          expect(items.map((item) => item.kind)).toEqual(at === -1 ? [] : ["image", "video"]);
+          return times;
+        },
+        9,
+      );
+    }
+  },
+  30_000,
+);
+
 function feedReader() {
   const questions = createQuestionHistoryProjector();
   const build = createThreadFeedProjector();
@@ -574,6 +617,58 @@ function feedReader() {
     registry,
   };
 }
+
+it.skipIf(selection !== "append")(
+  "measures a new activity, assistant reply, and next token in expanded chats",
+  () => {
+    for (const size of [2000, 20000, 60000]) {
+      let projection = chatFixture(size);
+      const reply = projection.turnItems.at(-1)!;
+      const tool = projection.turnItems.at(-2)!;
+      if (reply.type !== "assistant_message" || tool.type !== "command_execution") {
+        throw new Error("Expected command and assistant reply");
+      }
+      const reader = feedReader();
+      let ordinal = reply.ordinal;
+      const samples: Record<string, number>[] = [];
+      try {
+        reader.put(projection);
+        for (let i = -2; i < 15; i++) {
+          const times: Record<string, number> = {};
+          const put = (key: string, payload: OrchestrationV2TurnItem) => {
+            projection = applyOrchestrationV2ProjectionEvent(projection, {
+              id: EventId.make(`${key}-${i}`),
+              type: "turn-item.updated",
+              threadId: projection.thread.id,
+              occurredAt: v2Now,
+              payload,
+            })!;
+            timed(times, key, () => reader.put(projection));
+            const stages = reader.stages();
+            times[key + "Feed"] = stages.feed!;
+            times[key + "Folds"] = stages.folds!;
+            times[key + "Media"] = stages.media!;
+          };
+          put("tool", { ...tool, id: TurnItemId.make(`tool-${i}`), ordinal: ++ordinal });
+          const answer = {
+            ...reply,
+            id: TurnItemId.make(`answer-${i}`),
+            messageId: MessageId.make(`message-${i}`),
+            ordinal: ++ordinal,
+          };
+          put("reply", answer);
+          put("token", { ...answer, text: answer.text + " next" });
+          if (i >= 0) samples.push(times);
+        }
+        expect(projection.visibleTurnItems.length).toBe(size + 34);
+        reportSamples(size, samples);
+      } finally {
+        reader.registry.dispose();
+      }
+    }
+  },
+  30_000,
+);
 
 const decodeFull = Schema.decodeUnknownSync(
   Schema.toCodecJson(OrchestrationV2ThreadDetailSnapshot),

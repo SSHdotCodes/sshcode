@@ -303,6 +303,7 @@ import { isElectron } from "../env";
 import { readLocalApi } from "../localApi";
 import { requestConfirmDialog } from "../confirmDialog";
 import { rerouteStickyModel } from "../modelRouteMemory";
+import { workspaceFileDiff } from "../fileContextMenu";
 import { useDiffPanelStore } from "../diffPanelStore";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import {
@@ -2848,16 +2849,6 @@ export default function ChatView(props: ChatViewProps) {
     selectActiveRightPanel(state.byThreadKey, activeThreadRef),
   );
   const diffOpen = activeRightPanelKind === "diff";
-  const explicitDiffOpenRef = useRef<ScopedThreadRef | null>(null);
-  useLayoutEffect(() => {
-    const explicitThreadRef = explicitDiffOpenRef.current;
-    explicitDiffOpenRef.current = null;
-    // Generic openings always show Changes, including tab fallbacks and thread changes.
-    // A timeline click instead opens the specific turn/file the user requested.
-    if (diffOpen && activeThreadRef && explicitThreadRef !== activeThreadRef) {
-      useDiffPanelStore.getState().selectGitScope(activeThreadRef, "branch");
-    }
-  }, [activeThreadRef, diffOpen]);
   const rightPanelState = useRightPanelStore((state) =>
     selectThreadRightPanelState(state.byThreadKey, activeThreadRef),
   );
@@ -5596,10 +5587,20 @@ export default function ChatView(props: ChatViewProps) {
     scheduleComposerFocus();
   };
   const useArtifactTemplateStable = useStableCallback(useArtifactTemplate);
+  const continueOnModelRunId =
+    isServerThread && activeThreadShell?.latestRun?.status === "failed"
+      ? activeThreadShell.latestRun.runId
+      : null;
   // The provider refused or hit its limit: the same chat goes on with another model, which
   // receives the conversation through the usual cross-provider handoff.
   const continueOnModel = async (candidate: ContinueCandidate) => {
-    if (!isServerThread || activeThreadId === null || !activeThread || continuingOnModel) return;
+    if (
+      continueOnModelRunId === null ||
+      activeThreadId === null ||
+      !activeThread ||
+      continuingOnModel
+    )
+      return;
     const remembered =
       useComposerDraftStore.getState().stickyOptionsByModelByProvider[candidate.instanceId]?.[
         candidate.model
@@ -5622,6 +5623,7 @@ export default function ChatView(props: ChatViewProps) {
       environmentId,
       input: {
         threadId: activeThreadId,
+        continueWorkOfRunId: continueOnModelRunId,
         message: { messageId: newMessageId(), role: "user", text: "Continue.", attachments: [] },
         modelSelection,
         runtimeMode,
@@ -5642,10 +5644,6 @@ export default function ChatView(props: ChatViewProps) {
     setThreadError(activeThread.id, null);
   };
   const continueOnModelStable = useStableCallback(continueOnModel);
-  const continueOnModelRunId =
-    isServerThread && activeThreadShell?.latestRun?.status === "failed"
-      ? activeThreadShell.latestRun.runId
-      : null;
   const continueOnModelTarget = useMemo<TimelineContinueOnModel | null>(() => {
     if (continueOnModelRunId === null || !activeThread) return null;
     const candidates = continueOnModelCandidates({
@@ -6561,7 +6559,6 @@ export default function ChatView(props: ChatViewProps) {
   const createBrowserSurfaceStable = useStableCallback(createBrowserSurface);
   const addDiffSurface = () => {
     if (!activeThreadRef || !isServerThread || !isGitRepo) return;
-    useDiffPanelStore.getState().selectGitScope(activeThreadRef, "branch");
     useRightPanelStore.getState().open(activeThreadRef, "diff");
     onDiffPanelOpen?.();
   };
@@ -6976,7 +6973,6 @@ export default function ChatView(props: ChatViewProps) {
     if (!panels.openProactive(activeThreadRef, { id: "diff", kind: "diff" }, userActionRevision)) {
       return;
     }
-    useDiffPanelStore.getState().selectGitScope(activeThreadRef, "branch");
     onDiffPanelOpen?.();
   }, [
     turnDiffSummaries,
@@ -13273,12 +13269,11 @@ export default function ChatView(props: ChatViewProps) {
     }
   };
 
-  const onOpenTurnDiff = (runId: RunId, filePath?: string) => {
+  const onOpenTurnDiff = (runId: RunId | null, filePath?: string) => {
     if (!isServerThread || !activeThreadRef) return;
-    const diffOpen =
-      selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, activeThreadRef) === "diff";
-    explicitDiffOpenRef.current = diffOpen ? null : activeThreadRef;
-    useDiffPanelStore.getState().selectTurn(activeThreadRef, runId, filePath);
+    if (runId === null)
+      useDiffPanelStore.getState().selectGitScope(activeThreadRef, "unstaged", filePath);
+    else useDiffPanelStore.getState().selectTurn(activeThreadRef, runId, filePath);
     useRightPanelStore.getState().open(activeThreadRef, "diff");
     onDiffPanelOpen?.();
   };
@@ -13471,6 +13466,18 @@ export default function ChatView(props: ChatViewProps) {
         }
       >
         <FilePreviewPanel
+          diffForFile={(path) => {
+            if (!isServerThread || !activeWorkspaceRoot) return undefined;
+            const target = workspaceFileDiff(
+              path,
+              activeWorkspaceRoot,
+              gitStatusQuery.data?.workingTree,
+              turnDiffSummaries,
+            );
+            return target
+              ? () => onOpenTurnDiff(target.kind === "turn" ? target.runId : null, target.path)
+              : undefined;
+          }}
           key={`${activeThread.environmentId}:${
             renderedRightPanelSurface.kind === "file" && renderedRightPanelSurface.attachment
               ? `attachment:${renderedRightPanelSurface.attachment.id}`

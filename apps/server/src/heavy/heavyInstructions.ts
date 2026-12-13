@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 
 const cwdByThreadId = new Map<string, string>();
@@ -53,15 +54,16 @@ const rememberThread = (
 
 const trackProjects = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
   const initial = yield* Effect.option(
-    Effect.all({ projectSnapshot: projects.snapshot, shell: orchestrator.getShellSnapshot() }),
+    Effect.all({ projectSnapshot: projects.snapshot, threads: projections.getThreadWorkspaces() }),
   );
   if (Option.isSome(initial)) {
     const workspaceRootByProject = new Map(
       initial.value.projectSnapshot.projects.map((project) => [project.id, project.workspaceRoot]),
     );
-    for (const thread of [...initial.value.shell.threads, ...initial.value.shell.archivedThreads]) {
+    for (const thread of initial.value.threads) {
       rememberThread(thread, workspaceRootByProject);
     }
   }

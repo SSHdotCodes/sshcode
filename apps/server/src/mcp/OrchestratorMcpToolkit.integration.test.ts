@@ -2335,7 +2335,16 @@ describe("orchestrator MCP toolkit", () => {
             });
             expect(suffix.structuredContent).toMatchObject({ summary: delegatedResult.slice(5) });
 
-            // Grading the task it reads means the result was already read: no repeat.
+            const invalidGrade = yield* invoke("task_status", {
+              taskId: delegated.taskId,
+              grades: [{ taskId: delegated.taskId, score: 0 }],
+            });
+            expect(invalidGrade.structuredContent).toMatchObject({
+              summary: delegatedResult,
+              grades: { saved: 0 },
+            });
+
+            // Only a saved grade means the result was already read.
             const gradedStatusCall = yield* invoke("task_status", {
               taskId: delegated.taskId,
               grades: [{ taskId: delegated.taskId, score: 5 }],
@@ -2344,7 +2353,9 @@ describe("orchestrator MCP toolkit", () => {
               gradedStatusCall.structuredContent,
             ).pipe(Effect.orDie);
             expect(gradedStatus).toMatchObject({ status: "completed" });
-            expect(gradedStatus.summary).toBeUndefined();
+            expect(gradedStatus.summary).toBe(
+              gradedStatus.grades?.skipped.length ? delegatedResult : undefined,
+            );
 
             // Wait-mode completion already returned its result while the parent was live.
             yield* expectOffersToStay(0);
@@ -3421,6 +3432,8 @@ describe("orchestrator MCP toolkit", () => {
               "queue",
             );
             expect(queuedPeerSend.delivery).toBe("queued");
+            expect(queuedPeerSend.notice).toContain("1 active, 0 queued ahead.");
+            expect(queuedPeerSend.notice).toContain("wake when this run ends");
             expect(queuedPeerSend.runId).not.toBe(firstPeerSteer.runId);
             yield* worker.drain();
             const peerResults = () =>

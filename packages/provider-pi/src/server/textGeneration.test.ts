@@ -18,7 +18,7 @@ const encodeJsonLine = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
  * In-process `pi --mode rpc` that answers one prompt with `reply`. Every
  * record written to its stdin lands in `received`.
  */
-const makeFakePi = (reply: string) =>
+const makeFakePi = (reply: string, models?: ReadonlyArray<Record<string, unknown>>) =>
   Effect.gen(function* () {
     const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
     const received: Array<Record<string, unknown>> = [];
@@ -37,6 +37,8 @@ const makeFakePi = (reply: string) =>
           if (record["type"] === "prompt") {
             yield* emit({ ...response, success: true });
             yield* emit({ type: "agent_settled" });
+          } else if (record["type"] === "get_available_models" && models !== undefined) {
+            yield* emit({ ...response, success: true, data: { models } });
           } else if (record["type"] === "get_last_assistant_text") {
             yield* emit({ ...response, success: true, data: { text: reply } });
           } else {
@@ -64,6 +66,33 @@ const makeFakePi = (reply: string) =>
     );
     return { spawner, received };
   });
+
+it.effect("selects the provider and id Pi reported when the provider contains a slash", () =>
+  Effect.gen(function* () {
+    const provider = "llama-server=http://127.0.0.1:8080";
+    const pi = yield* makeFakePi(JSON.stringify({ subject: "Update README", body: "" }), [
+      { provider, id: "qwen3" },
+    ]);
+    const textGeneration = yield* makePiTextGeneration(
+      { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+      {},
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, pi.spawner));
+
+    yield* textGeneration.generateCommitMessage({
+      cwd: process.cwd(),
+      branch: "main",
+      stagedSummary: "M README.md",
+      stagedPatch: "diff --git a/README.md b/README.md",
+      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), `${provider}/qwen3`),
+    });
+
+    const setModel = pi.received.find((record) => record["type"] === "set_model");
+    assert.deepEqual(
+      { provider: setModel?.["provider"], modelId: setModel?.["modelId"] },
+      { provider, modelId: "qwen3" },
+    );
+  }),
+);
 
 it.effect("puts linked source control context in the Pi thread title prompt", () =>
   Effect.gen(function* () {

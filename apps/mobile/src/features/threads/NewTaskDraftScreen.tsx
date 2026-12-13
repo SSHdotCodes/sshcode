@@ -321,6 +321,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
     releaseShareReservation,
     reserveShare,
   } = useIncomingShare();
+  const screenRef = useRef<ViewInstance>(null);
   const insets = useSafeAreaInsets();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const { fontScale, height: windowHeight } = useWindowDimensions();
@@ -2411,15 +2412,16 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
       style={{ paddingBottom: showsDashboard ? 6 : controlsBottomPadding }}
     >
       {!voiceInput.isBusy && composerMenu.trigger ? (
-        <View className="mb-2">
-          <ComposerCommandPopover
-            items={composerMenu.items}
-            triggerKind={composerMenu.trigger.kind}
-            isLoading={composerMenu.isLoading}
-            error={composerMenu.error}
-            onSelect={composerMenu.onSelect}
-          />
-        </View>
+        <ComposerCommandPopover
+          screenRef={screenRef}
+          draftDock={{ keyboardOpenedOffset }}
+          query={composerMenu.trigger.query}
+          items={composerMenu.items}
+          triggerKind={composerMenu.trigger.kind}
+          isLoading={composerMenu.isLoading}
+          error={composerMenu.error}
+          onSelect={composerMenu.onSelect}
+        />
       ) : null}
       {/* Above the workspace controls so they keep their place relative to
           the composer when the banner goes away once the clone lands. */}
@@ -2762,7 +2764,7 @@ function NewTaskDraftContent(props: NewTaskDraftScreenProps) {
   }
 
   return (
-    <View className="flex-1 bg-sheet" collapsable={false}>
+    <View ref={screenRef} className="flex-1 bg-sheet" collapsable={false}>
       <SideStripBackground className="bg-sheet" />
       {showsBackdrop ? (
         <NewChatBackdrop

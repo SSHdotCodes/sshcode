@@ -11,7 +11,7 @@ import * as Schema from "effect/Schema";
  * A shell snapshot whose threads may arrive before their pull request links are decoded. Those
  * links are most of a large shell's decode cost and only feed PR badges, so the thread list
  * can paint first. `loadPullRequests` then decodes the links by thread id; until it runs,
- * those threads carry no `pullRequests`.
+ * those threads carry no `pullRequests`. Empty lists can be applied immediately.
  */
 export interface DeferredShellSnapshot extends OrchestrationV2ShellSnapshot {
   readonly loadPullRequests?: Effect.Effect<
@@ -30,8 +30,8 @@ const decodeThreadLinks = Schema.decodeUnknownEffect(
 const LINKS_PER_BATCH = 400;
 
 /**
- * Removes each parsed thread row's pull request links from `snapshot` in place and returns
- * them in row order, for `deferPullRequests` once the rows are decoded.
+ * Detach links in row order. Keep explicit empty lists on the row so a
+ * deferred fill doesn't replace every unlinked chat after the first paint.
  */
 export function detachPullRequests(snapshot: unknown): ReadonlyArray<unknown> {
   if (!Predicate.isObject(snapshot)) return [];
@@ -40,7 +40,7 @@ export function detachPullRequests(snapshot: unknown): ReadonlyArray<unknown> {
   return rows.map((row: unknown) => {
     if (!Predicate.isObject(row)) return undefined;
     const links = row.pullRequests;
-    delete row.pullRequests;
+    if (!Array.isArray(links) || links.length !== 0) delete row.pullRequests;
     return links;
   });
 }
@@ -52,7 +52,18 @@ export function detachPullRequests(snapshot: unknown): ReadonlyArray<unknown> {
 export function deferPullRequests<S extends OrchestrationV2ShellSnapshot>(
   snapshot: S,
   rawLinks: ReadonlyArray<unknown>,
-): S & Required<Pick<DeferredShellSnapshot, "loadPullRequests">> {
+): S & Pick<DeferredShellSnapshot, "loadPullRequests"> {
+  // An omitted list still needs the fill to clear links on a reused row.
+  if (
+    rawLinks.length === snapshot.threads.length &&
+    rawLinks.every(
+      (links, index) =>
+        Array.isArray(links) &&
+        links.length === 0 &&
+        snapshot.threads[index]?.pullRequests?.length === 0,
+    )
+  )
+    return snapshot;
   const threadIds = snapshot.threads.map((thread) => thread.id);
   // Schema decoding runs when called, so each thread's decode is built after a yield.
   const loadPullRequests = Effect.gen(function* () {
@@ -61,6 +72,10 @@ export function deferPullRequests<S extends OrchestrationV2ShellSnapshot>(
     for (const [index, threadId] of threadIds.entries()) {
       const raw = rawLinks[index];
       if (raw === undefined) continue;
+      if (Array.isArray(raw) && raw.length === 0) {
+        linksByThreadId.set(threadId, []);
+        continue;
+      }
       const size = Array.isArray(raw) ? raw.length : 1;
       if (batchSize + size > LINKS_PER_BATCH) {
         yield* yieldToHost;

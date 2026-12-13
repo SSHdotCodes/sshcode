@@ -135,6 +135,7 @@ import {
   type ProviderDriverKind,
   type ProviderInstanceId,
   ThreadId,
+  type TerminalAttachInput,
   type TerminalAttachStreamEvent,
   type TerminalError,
   type TerminalEvent,
@@ -247,6 +248,7 @@ import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { makePrepareTerminalLaunch } from "./terminal/prepareTerminalLaunch.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { withTerminalOutputWindow } from "./terminal/OutputProtocol.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
@@ -1977,6 +1979,21 @@ export const layerWsRpc = (
       const vcsProvisioning = yield* VcsProvisioningService.VcsProvisioningService;
       const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
       const terminalManager = yield* TerminalManager.TerminalManager;
+      const prepareTerminalLaunch = yield* makePrepareTerminalLaunch(
+        threadManagement.getThreadShell,
+        currentSession.scopes,
+      );
+      const launchTerminal = <Input extends TerminalAttachInput, A, E>(
+        input: Input,
+        run: (input: Input) => Effect.Effect<A, E>,
+      ) =>
+        prepareTerminalLaunch(input).pipe(
+          Effect.flatMap((launch) =>
+            run(launch.input).pipe(
+              Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover),
+            ),
+          ),
+        );
       const previewManager = yield* PreviewManager.PreviewManager;
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
@@ -2998,7 +3015,9 @@ export const layerWsRpc = (
                 ? providerRegistry.refreshInstance(input.instanceId, {
                     clearOutOfCredit: input.clearOutOfCredit === true,
                   })
-                : providerRegistry.refresh();
+                : providerRegistry.refresh(undefined, {
+                    freshUsage: input.fresh === true && !input.refreshModels,
+                  });
             if (input.refreshModels) {
               const instances = yield* providerInstances.listInstances;
               for (const instance of instances) {
@@ -3681,18 +3700,20 @@ export const layerWsRpc = (
           vcsProvisioning.initRepository(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
-        [WS_METHODS.terminalOpen]: (input) => terminalManager.open(input),
+        [WS_METHODS.terminalOpen]: (input) => launchTerminal(input, terminalManager.open),
         [WS_METHODS.terminalAttach]: (input) =>
           Stream.callback<TerminalAttachStreamEvent, TerminalError>((queue) =>
             Effect.acquireRelease(
-              terminalManager.attachStream(input, (event) => Queue.offer(queue, event)),
+              launchTerminal(input, (prepared) =>
+                terminalManager.attachStream(prepared, (event) => Queue.offer(queue, event)),
+              ),
               (unsubscribe) => Effect.sync(unsubscribe),
             ).pipe(Effect.catchCause((cause) => Queue.failCause(queue, cause))),
           ),
         [WS_METHODS.terminalWrite]: (input) => terminalManager.write(input),
         [WS_METHODS.terminalResize]: (input) => terminalManager.resize(input),
         [WS_METHODS.terminalClear]: (input) => terminalManager.clear(input),
-        [WS_METHODS.terminalRestart]: (input) => terminalManager.restart(input),
+        [WS_METHODS.terminalRestart]: (input) => launchTerminal(input, terminalManager.restart),
         [WS_METHODS.terminalClose]: (input) => terminalManager.close(input),
         [WS_METHODS.terminalObserve]: (input) =>
           Stream.callback<TerminalAttachStreamEvent, TerminalError>((queue) =>

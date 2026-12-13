@@ -1,3 +1,4 @@
+import { markLoad } from "@t3tools/client-runtime/load-marks";
 import { useEnvironmentFile } from "../lib/useEnvironmentFile";
 import { requireNativePresentationUri } from "../lib/nativePresentationUri";
 import { usePreparedConnection } from "../state/session";
@@ -7,6 +8,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   useSyncExternalStore,
   useMemo,
@@ -140,20 +142,36 @@ function ResolvedFilePreview(props: {
   readonly onRequestOlder?: (() => Promise<unknown>) | undefined;
   readonly historyStatus?: string | null | undefined;
 }) {
+  const group = useContext(FilePreviewGallery);
   // Only the explicit chat collection grows while open. Other preview groups remain frozen.
-  const collectItems = (source: FilePreviewSource) =>
-    isSvgPreview(source)
+  const [opening] = useState(() => ({
+    source: props.source,
+    group,
+    atMs: Math.round(performance.now()),
+  }));
+  const source = props.source.occurrenceId ? props.source : opening.source;
+  const collection = props.source.occurrenceId ? group : opening.group;
+  const items = useMemo(() => {
+    const pages = isSvgPreview(source)
       ? [source]
-      : filePreviewGallery(source, []).filter((item) => item === source || !isSvgPreview(item));
-  const [fixedItems] = useState(() => collectItems(props.source));
-  const items = useMemo(
-    () => (props.source.occurrenceId ? collectItems(props.source) : fixedItems),
-    [props.source, fixedItems],
-  );
+      : filePreviewGallery(source, collection).filter(
+          (item) => item === source || !isSvgPreview(item),
+        );
+    // Resolving one neighbour changes the gallery repeatedly. Keep the keys and
+    // loading metadata for all other pages until the collection itself changes.
+    return pages.map((item) => {
+      const { gallery: _gallery, ...metadata } = item as FilePreviewSource;
+      return {
+        item,
+        key: filePreviewKey(item),
+        placeholder: { ...metadata, name: filePreviewName(item), uri: "" },
+      };
+    });
+  }, [source, collection]);
   const selectedKey = filePreviewKey(props.source);
   const selectedIndex = Math.max(
     0,
-    items.findIndex((item) => filePreviewKey(item) === selectedKey),
+    items.findIndex(({ key }) => key === selectedKey),
   );
   // A thread-wide gallery can hold many images: resolve the visible one and its
   // neighbours, then widen as the viewer pages. Resolved items stay mounted because
@@ -164,14 +182,14 @@ function ResolvedFilePreview(props: {
         (FILE_PREVIEW_RESOLVES_LAZILY
           ? filePreviewResolutionWindow(selectedIndex, items.length).map((index) => items[index]!)
           : items
-        ).map(filePreviewKey),
+        ).map(({ key }) => key),
       ),
   );
   const onIndexChange = useCallback(
     (index: number) => {
       setRequestedKeys((current) => {
-        const window = filePreviewResolutionWindow(index, items.length).map((position) =>
-          filePreviewKey(items[position]!),
+        const window = filePreviewResolutionWindow(index, items.length).map(
+          (position) => items[position]!.key,
         );
         return window.every((key) => current.has(key)) ? current : new Set([...current, ...window]);
       });
@@ -189,40 +207,58 @@ function ResolvedFilePreview(props: {
   const selected = resolved[selectedKey];
   const gallery = useMemo(
     () =>
-      items.map((item) => {
-        const key = filePreviewKey(item);
-        const value = resolved[key];
-        if (value) return value;
-        const { gallery: _gallery, ...metadata } = item as FilePreviewSource;
-        return {
-          ...metadata,
-          name: filePreviewName(item),
-          uri: "",
-          ...(unavailableKeys.has(key) ? { unavailable: true } : {}),
-        };
-      }),
+      items.map(
+        ({ key, placeholder }) =>
+          resolved[key] ??
+          (unavailableKeys.has(key) ? { ...placeholder, unavailable: true } : placeholder),
+      ),
     [items, resolved, unavailableKeys],
   );
+  const requested = useMemo(() => {
+    const pages = items.filter(({ key }) => requestedKeys.has(key));
+    // Resolver effects start in mount order. Give the tapped page the first
+    // available request slot while leaving the displayed gallery in order.
+    if (FILE_PREVIEW_RESOLVES_LAZILY) {
+      const index = pages.findIndex(({ key }) => key === selectedKey);
+      if (index > 0) pages.unshift(...pages.splice(index, 1));
+    }
+    return pages;
+  }, [items, requestedKeys, selectedKey]);
+  const ready =
+    selected &&
+    (FILE_PREVIEW_RESOLVES_LAZILY ||
+      gallery.every((item) => item.uri !== "" || "unavailable" in item));
+  const recorded = useRef(false);
+  useEffect(() => {
+    if (!ready || recorded.current || (selected.kind !== "image" && selected.kind !== "video"))
+      return;
+    recorded.current = true;
+    markLoad("media.preview.prepared", {
+      kind: selected.kind,
+      encrypted: selected.encrypted === true,
+      startMs: opening.atMs,
+    });
+  }, [ready, selected, opening.atMs]);
   return (
     <>
-      {items.map((item) => {
-        const key = filePreviewKey(item);
-        return requestedKeys.has(key) ? (
-          <PreviewItemResolver
-            key={key}
-            source={item}
-            onResolved={(value) => onResolved(value, key)}
-            onRequestClose={props.onRequestClose}
-            onOpenError={props.onOpenError}
-            {...(key === selectedKey ? {} : { onUnavailable: () => onUnavailable(key) })}
-          />
-        ) : null;
-      })}
-      {selected &&
-      (FILE_PREVIEW_RESOLVES_LAZILY ||
-        gallery.every((item) => item.uri !== "" || "unavailable" in item)) ? (
+      {requested.map(({ item, key }) => (
+        <PreviewItemResolver
+          key={key}
+          source={item}
+          onResolved={(value) => onResolved(value, key)}
+          onRequestClose={props.onRequestClose}
+          onOpenError={props.onOpenError}
+          {...(key === selectedKey ? {} : { onUnavailable: () => onUnavailable(key) })}
+        />
+      ))}
+      {ready ? (
         <FilePreview
-          source={{ ...selected, gallery, galleryIndex: selectedIndex }}
+          source={{
+            ...selected,
+            gallery,
+            galleryIndex: selectedIndex,
+            previewStartedAtMs: opening.atMs,
+          }}
           onIndexChange={onIndexChange}
           onRequestOlder={props.onRequestOlder}
           historyStatus={props.historyStatus}
@@ -242,17 +278,7 @@ export function FilePreviewModal(props: {
   /** Replaces the default alert when the platform cannot open the document. */
   readonly onOpenError?: (error: unknown) => void;
 }) {
-  const group = useContext(FilePreviewGallery);
-  const source = useMemo(
-    () =>
-      props.source === null
-        ? null
-        : {
-            ...props.source,
-            gallery: filePreviewGallery(props.source, group),
-          },
-    [props.source, group],
-  );
+  const source = props.source;
   const navigation = useNavigation();
   const subscribeToFocus = useCallback(
     (listener: () => void) => {

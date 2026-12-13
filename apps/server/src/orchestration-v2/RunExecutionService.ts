@@ -143,6 +143,12 @@ type OpenRunOwnedSubagentProjection = {
   readonly linkedChildThreadIds: ReadonlySet<ThreadId>;
 };
 
+export type UnsettledWork = {
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly nodes: ReadonlyArray<OrchestrationV2ExecutionNode>;
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+};
+
 type RunOwnedSubagentTerminalStatus = Extract<
   OrchestrationV2Subagent["status"],
   "interrupted" | "failed" | "cancelled"
@@ -309,6 +315,38 @@ export function cascadeTerminalizeRunOwnedSubagents(input: {
   });
 }
 
+const interruptLostToolCalls = Effect.fn("RunExecutionService.interruptLostToolCalls")(
+  function* (input: {
+    readonly run: OrchestrationV2Run;
+    readonly toolCalls: Iterable<OrchestrationV2TurnItem>;
+    readonly completedAt: DateTime.Utc;
+    readonly allocateEventId: () => Effect.Effect<
+      EventId,
+      IdAllocator.IdAllocatorV2AllocationError
+    >;
+  }) {
+    const events: Array<OrchestrationV2DomainEvent> = [];
+    for (const toolCall of input.toolCalls) {
+      events.push({
+        id: yield* input.allocateEventId(),
+        type: "turn-item.updated",
+        threadId: toolCall.threadId,
+        runId: toolCall.runId ?? input.run.id,
+        ...(toolCall.nodeId === null ? {} : { nodeId: toolCall.nodeId }),
+        providerInstanceId: input.run.providerInstanceId,
+        occurredAt: input.completedAt,
+        payload: {
+          ...toolCall,
+          status: "interrupted",
+          completedAt: input.completedAt,
+          updatedAt: input.completedAt,
+        },
+      });
+    }
+    return events;
+  },
+);
+
 export function finalProviderThreadStatus(
   disposition: ProviderTerminalEvent["threadDisposition"],
 ): OrchestrationV2ProviderThread["status"] {
@@ -459,6 +497,8 @@ export function routeProviderEvent(
       }
       return [true, { ...adopted, workflowMemberParents }];
     }
+    case "steer.updated":
+      return [event.threadId === input.threadId && ownsRun(event.runId), state];
     case "message.updated":
       return [ownsRun(event.message.runId) || ownsChildThread(event.message.threadId), state];
     case "turn_item.updated": {
@@ -502,8 +542,9 @@ export function routeProviderEvent(
             state.ownedProviderTurnIds.has(event.runtimeRequest.providerTurnId)),
         state,
       ];
+    case "background_work.lost":
     case "command_output.delta":
-      // The session manager hands live output to the command output hub; runs never see it.
+      // The session manager handles these before ingestion.
       return [false, state];
     case "turn.terminal":
       return event.providerTurnId === state.rootProviderTurnId
@@ -565,6 +606,12 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly attemptId: RunAttemptId;
   readonly providerTurnOrdinal: number;
   readonly nativeThreadHasTurns?: boolean;
+  /** Re-read only tracked rows. Stop can settle them after the last provider event. */
+  readonly loadUnsettledWork?: (
+    threadId: ThreadId,
+    nodeIds: ReadonlyArray<NodeId>,
+    turnItemIds: ReadonlyArray<TurnItemId>,
+  ) => Effect.Effect<UnsettledWork, ProjectionStoreV2Error>;
   readonly loadInheritedBackgroundTurnItems?: () => Effect.Effect<
     ReadonlyArray<InheritedBackgroundTurnItemRoute>,
     unknown
@@ -578,6 +625,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly readLatestProviderTurnOrdinal?: ProviderAdapter.ProviderAdapterV2TurnInput["readLatestProviderTurnOrdinal"];
   readonly recoveryHistory?: ProviderAdapter.ProviderAdapterV2TurnInput["recoveryHistory"];
 }
 
@@ -705,24 +753,12 @@ export const layer: Layer.Layer<
                 allocateEventId,
               })
             : [];
-        const lostToolCallEvents: Array<OrchestrationV2DomainEvent> = [];
-        for (const toolCall of input.lostToolCalls ?? []) {
-          lostToolCallEvents.push({
-            id: yield* allocateEventId(),
-            type: "turn-item.updated",
-            threadId: toolCall.threadId,
-            runId: input.run.id,
-            ...(toolCall.nodeId === null ? {} : { nodeId: toolCall.nodeId }),
-            providerInstanceId: input.run.providerInstanceId,
-            occurredAt: completedAt,
-            payload: {
-              ...toolCall,
-              status: "interrupted",
-              completedAt,
-              updatedAt: completedAt,
-            },
-          });
-        }
+        const lostToolCallEvents = yield* interruptLostToolCalls({
+          run: input.run,
+          toolCalls: input.lostToolCalls ?? [],
+          completedAt,
+          allocateEventId,
+        });
         const persistedStatus =
           input.terminal.status === "completed" ? "waiting" : input.terminal.status;
         // Completion cohorts are advanced by Orchestrator while a provider
@@ -773,27 +809,20 @@ export const layer: Layer.Layer<
         const checkpointCaptureCommandId = CommandId.make(
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
-        // Stopped runs capture too: their checkpoint is the rollback point for
-        // the next message. The capture is enqueued with these terminal events,
-        // ahead of any later run's start on this thread's effect lane.
+        // Even a failed turn can have edited files. Capture its rollback point
+        // before the next turn starts on this thread's effect lane.
         const finalization = {
           effects: [
-            ...(input.terminal.status === "completed" ||
-            input.terminal.status === "interrupted" ||
-            input.terminal.status === "cancelled"
-              ? [
-                  {
-                    id: `effect:checkpoint.capture:${input.run.id}`,
-                    commandId: checkpointCaptureCommandId,
-                    threadId: input.run.threadId,
-                    request: {
-                      type: "checkpoint.capture" as const,
-                      runId: input.run.id,
-                      scopeId: input.checkpointScope.id,
-                    },
-                  },
-                ]
-              : []),
+            {
+              id: `effect:checkpoint.capture:${input.run.id}`,
+              commandId: checkpointCaptureCommandId,
+              threadId: input.run.threadId,
+              request: {
+                type: "checkpoint.capture" as const,
+                runId: input.run.id,
+                scopeId: input.checkpointScope.id,
+              },
+            },
             ...(input.terminal.status === "completed" &&
             input.terminal.continuationExpected === true
               ? [
@@ -1117,7 +1146,7 @@ export const layer: Layer.Layer<
             ReadonlySet<OrchestrationV2TurnItem["id"]>
           >(new Set(inheritedBackgroundTurnItemsById.keys()));
           const openRunOwnedSubagents = yield* Ref.make(emptyOpenRunOwnedSubagentProjection());
-          const openRootToolCalls = new Map<TurnItemId, OrchestrationV2TurnItem>();
+          const openRootToolCalls = new Set<TurnItemId>();
           const finalizeRootRun = (terminal: ProviderTerminalEvent) =>
             Effect.gen(function* () {
               if (yield* Ref.get(rootRunFinalized)) {
@@ -1169,6 +1198,128 @@ export const layer: Layer.Layer<
               }
               yield* Ref.set(rootRunFinalized, true);
             });
+          // The stored rows of the work this run still tracks as open on the given threads.
+          const loadTrackedWork = Effect.fn("RunExecutionService.loadTrackedWork")(function* (
+            threadIds: Iterable<ThreadId>,
+          ) {
+            const open = yield* Ref.get(openRunOwnedSubagents);
+            const subagents = new Map<NodeId, OrchestrationV2Subagent>();
+            const nodes = new Map<NodeId, OrchestrationV2ExecutionNode>();
+            const turnItems = new Map<TurnItemId, OrchestrationV2TurnItem>();
+            if (input.loadUnsettledWork === undefined) return { subagents, nodes, turnItems };
+            const trackedItemIds = new Set<TurnItemId>([
+              ...openRootToolCalls.keys(),
+              ...open.childTurnItems.keys(),
+              ...[...open.turnItems.values()].map((item) => item.id),
+            ]);
+            if (trackedItemIds.size === 0 && open.subagents.size === 0)
+              return { subagents, nodes, turnItems };
+            for (const threadId of new Set(threadIds)) {
+              const stored = yield* input.loadUnsettledWork(
+                threadId,
+                [...open.nodes.values(), ...open.subagents.values()]
+                  .filter((record) => record.threadId === threadId)
+                  .map((record) => record.id),
+                [...trackedItemIds],
+              );
+              for (const subagent of stored.subagents) {
+                if (open.subagents.has(subagent.id) && !isSettledSubagentStatus(subagent.status)) {
+                  subagents.set(subagent.id, subagent);
+                }
+              }
+              for (const node of stored.nodes) {
+                if (open.nodes.has(node.id) && isOpenExecutionNodeStatus(node.status)) {
+                  nodes.set(node.id, node);
+                }
+              }
+              for (const item of stored.turnItems) {
+                if (trackedItemIds.has(item.id) && !isSettledTurnItemStatus(item.status)) {
+                  turnItems.set(item.id, item);
+                }
+              }
+            }
+            return { subagents, nodes, turnItems };
+          });
+          const loadLostRootToolCalls = loadTrackedWork([input.run.threadId]).pipe(
+            Effect.map(({ turnItems }) =>
+              [...turnItems.values()].filter((item) => openRootToolCalls.has(item.id)),
+            ),
+          );
+          // Subagents and tool calls that outlived the root run die with the provider runtime. Stop
+          // can settle them meanwhile, so each write holds only while its stored row is unchanged.
+          const endWorkLostAfterRootRun = Effect.fn("RunExecutionService.endWorkLostAfterRootRun")(
+            function* (completedAt: DateTime.Utc) {
+              const allocateEventId = () =>
+                idAllocator.allocate.event({ threadId: input.run.threadId });
+              const open = yield* Ref.get(openRunOwnedSubagents);
+              const stored = yield* loadTrackedWork([
+                input.run.threadId,
+                ...[
+                  ...open.subagents.values(),
+                  ...open.nodes.values(),
+                  ...open.childTurnItems.values(),
+                ].map((record) => record.threadId),
+              ]);
+              for (const subagent of stored.subagents.values()) {
+                const subagentItemId = open.turnItems.get(subagent.id)?.id;
+                const subagentItem =
+                  subagentItemId === undefined ? undefined : stored.turnItems.get(subagentItemId);
+                const events = yield* cascadeTerminalizeRunOwnedSubagents({
+                  run: input.run,
+                  open: {
+                    subagents: new Map([[subagent.id, subagent]]),
+                    turnItems: new Map(
+                      subagentItem?.type === "subagent" ? [[subagent.id, subagentItem]] : [],
+                    ),
+                    childTurnItems: new Map(
+                      [...stored.turnItems].filter(
+                        ([id, item]) =>
+                          open.childTurnItems.has(id) && item.threadId === subagent.childThreadId,
+                      ),
+                    ),
+                    nodes: new Map(
+                      [...stored.nodes].filter(
+                        ([id, node]) =>
+                          id === subagent.id || node.threadId === subagent.childThreadId,
+                      ),
+                    ),
+                    linkedChildThreadIds: new Set(
+                      subagent.childThreadId === null ? [] : [subagent.childThreadId],
+                    ),
+                  },
+                  status: "failed",
+                  completedAt,
+                  allocateEventId,
+                });
+                yield* eventSink.writeIfSubagentUnchanged({ expected: subagent, events });
+              }
+              for (const toolCall of stored.turnItems.values()) {
+                if (!openRootToolCalls.has(toolCall.id)) continue;
+                yield* eventSink.writeIfTurnItemUnchanged({
+                  expected: toolCall,
+                  events: yield* interruptLostToolCalls({
+                    run: input.run,
+                    toolCalls: [toolCall],
+                    completedAt,
+                    allocateEventId,
+                  }),
+                });
+              }
+              yield* Ref.set(openRunOwnedSubagents, emptyOpenRunOwnedSubagentProjection());
+              openRootToolCalls.clear();
+            },
+            (effect) =>
+              effect.pipe(
+                Effect.catchCauseIf(
+                  (cause) => !Cause.hasInterruptsOnly(cause),
+                  (cause) =>
+                    Effect.logWarning(
+                      "orchestration V2 failed to end work lost with the provider runtime",
+                      { runId: input.run.id, cause },
+                    ),
+                ),
+              ),
+          );
           const trackChildLifecycle = (
             event: ProviderAdapter.ProviderAdapterV2Event,
             deliverable: boolean,
@@ -1266,7 +1417,7 @@ export const layer: Layer.Layer<
                   if (isSettledTurnItemStatus(event.turnItem.status)) {
                     openRootToolCalls.delete(event.turnItem.id);
                   } else {
-                    openRootToolCalls.set(event.turnItem.id, event.turnItem);
+                    openRootToolCalls.add(event.turnItem.id);
                   }
                 }
                 const belongsToOwnedChildThread =
@@ -1511,6 +1662,7 @@ export const layer: Layer.Layer<
                   return yield* new RunExecutionIngestError({
                     runId: input.run.id,
                     cause: new ProviderAdapter.ProviderAdapterEventStreamError({
+                      raisedByT3: true,
                       driver: input.providerThread.driver,
                       providerSessionId: input.providerSessionId,
                       cause: "Provider event stream ended without a root terminal.",
@@ -1530,7 +1682,18 @@ export const layer: Layer.Layer<
                     runId: input.run.id,
                     cause,
                   });
-                  if (yield* Ref.get(rootRunFinalized)) return;
+                  const squashed = Cause.squash(cause);
+                  const streamError =
+                    isRunExecutionIngestError(squashed) &&
+                    isProviderEventStreamError(squashed.cause)
+                      ? squashed.cause
+                      : undefined;
+                  if (yield* Ref.get(rootRunFinalized)) {
+                    // After settlement only the provider can confirm a runtime loss.
+                    if (streamError && !streamError.raisedByT3)
+                      yield* endWorkLostAfterRootRun(yield* DateTime.now);
+                    return;
+                  }
                   const providerThread = yield* Ref.get(latestProviderThread);
                   const providerTurn = yield* Ref.get(latestRootProviderTurn);
                   const rootEnded = yield* Ref.get(rootTerminalSeen);
@@ -1556,13 +1719,20 @@ export const layer: Layer.Layer<
                   }
                   const latestItemOrdinal = yield* Ref.get(latestTurnItemOrdinal);
                   const openSubagents = yield* Ref.get(openRunOwnedSubagents);
-                  // A failed or ended event stream means the provider runtime is gone for this
-                  // run (a released session, a workspace handoff, a crash): its tool calls died
-                  // with it and can never report.
-                  const squashed = Cause.squash(cause);
-                  const runtimeGone =
-                    isRunExecutionIngestError(squashed) &&
-                    isProviderEventStreamError(squashed.cause);
+                  // An active turn loses its calls even on a server-side release, e.g.
+                  // a workspace handoff closing its own session. A failed write alone does not.
+                  const lostToolCalls = streamError
+                    ? yield* loadLostRootToolCalls.pipe(
+                        Effect.catchCauseIf(
+                          (loadCause) => !Cause.hasInterruptsOnly(loadCause),
+                          (loadCause) =>
+                            Effect.logWarning(
+                              "orchestration V2 failed to read tool calls lost with the provider runtime",
+                              { runId: input.run.id, cause: loadCause },
+                            ).pipe(Effect.as([])),
+                        ),
+                      )
+                    : [];
                   const settle = writeFinalRunEvents({
                     run: input.run,
                     rootNode: input.rootNode,
@@ -1577,7 +1747,7 @@ export const layer: Layer.Layer<
                       expectedStatus: "running",
                     },
                     openRunOwnedSubagents: openSubagents,
-                    ...(runtimeGone ? { lostToolCalls: openRootToolCalls.values() } : {}),
+                    lostToolCalls,
                     terminal: makeFailedTerminalEvent(
                       makeProviderFailure({
                         cause: Cause.squash(cause),
@@ -1680,6 +1850,9 @@ export const layer: Layer.Layer<
                 : input.message,
             modelSelection: input.modelSelection,
             runtimePolicy: input.runtimePolicy,
+            ...(input.readLatestProviderTurnOrdinal === undefined
+              ? {}
+              : { readLatestProviderTurnOrdinal: input.readLatestProviderTurnOrdinal }),
             ...(input.recoveryHistory === undefined
               ? {}
               : { recoveryHistory: input.recoveryHistory }),

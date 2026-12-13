@@ -6,7 +6,7 @@ import {
   type OverviewScopedRow,
   type OverviewScopedStuckRow,
 } from "@t3tools/client-runtime/overview-digest";
-import { NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
+import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "@t3tools/client-runtime/needsYou";
 import { useState } from "react";
 
 import { newMessageId } from "../../lib/utils";
@@ -90,9 +90,7 @@ export function OverviewStuckChat({ row }: { readonly row: OverviewScopedStuckRo
           environmentId,
           input: {
             threadId: shell.id,
-            ...(shell.lastErrorClass === "usage_limit" && shell.latestRunId
-              ? { manualContinuationOfRunId: shell.latestRunId }
-              : {}),
+            ...failedRunContinuation(shell),
             message: {
               messageId: newMessageId(),
               role: "user",

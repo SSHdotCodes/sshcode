@@ -723,6 +723,7 @@ export const OrchestratorMcpThreadInterruptInput = Schema.Struct({
 export type OrchestratorMcpThreadInterruptInput = typeof OrchestratorMcpThreadInterruptInput.Type;
 
 export const OrchestratorMcpThreadInterruptResult = Schema.Struct({
+  notice: Schema.optional(Schema.String),
   threadId: ThreadId,
   runId: Schema.NullOr(RunId),
   status: Schema.Union([
@@ -1024,7 +1025,7 @@ const OrchestratorMcpAskUserQuestion = Schema.Struct({
   }),
   important: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Set when the decision is important enough that the user should make it themselves, such as spending beyond approval, one hard to undo, or one only they can make. It waits for their answer however long it takes; otherwise an unanswered question takes the recommended option after 10 minutes.",
+      "Set for spending beyond approval or decisions only the user can make or that are hard to undo. Recommendations apply after 10 minutes unless any question on the card is important or the card is over 70 min old at restart.",
   }),
 });
 

@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -273,6 +274,34 @@ export const layerChildProcess = (
 const makeChildProcessClient = Effect.fn(
   "effect-codex-app-server/CodexAppServerClient.makeChildProcessClient",
 )(function* (handle: ChildProcessSpawner.ChildProcessHandle, options: CodexAppServerClientOptions) {
-  yield* Stream.runDrain(handle.stderr).pipe(Effect.ignore, Effect.forkScoped);
-  return yield* make(makeChildStdio(handle), options, makeTerminationError(handle));
+  // Keep only a short tail in this fiber. Neither diagnostics nor paths leave it.
+  const stderr = yield* handle.stderr.pipe(
+    Stream.decodeText(),
+    Stream.runFold(
+      () => "",
+      (tail, chunk) => (tail + chunk).slice(-4096),
+    ),
+    Effect.map((tail) => {
+      if (
+        /\b(?:out of memory|memory allocation of \d+ bytes failed|cannot allocate memory)\b/iu.test(
+          tail,
+        )
+      )
+        return "out_of_memory" as const;
+      if (
+        /\b(?:sign[- ]in expired|(?:access|refresh|auth) token (?:has )?expired|refresh_token_expired)\b/iu.test(
+          tail,
+        )
+      )
+        return "sign_in_expired" as const;
+      return undefined;
+    }),
+    Effect.catch(() => Effect.succeed(undefined)),
+    Effect.forkScoped,
+  );
+  // Descendants can inherit stderr. Don't spend the protocol's entire exit grace waiting on them.
+  const diagnosis = Fiber.join(stderr).pipe(
+    Effect.timeoutOrElse({ duration: "50 millis", orElse: () => Effect.succeed(undefined) }),
+  );
+  return yield* make(makeChildStdio(handle), options, makeTerminationError(handle, diagnosis));
 });

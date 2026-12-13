@@ -320,6 +320,7 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
           !layout.usesSplitView &&
           (metrics?.verticalBarEdge ?? "none") === "none"
         }
+        listShowing={projection.detail.length === 0 && !layout.usesSplitView}
         onSelect={() => {
           if (props.state.index > 0)
             props.navigation.dispatch({ type: "POP_TO_TOP", target: props.state.key });

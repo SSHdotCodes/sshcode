@@ -1,6 +1,8 @@
 import {
+  devinAnswerablePermissionOptions,
   devinStepUsage,
   normalizeDevinSessionUpdate,
+  rewriteDevinSkillMentions,
   steerDevinTurn,
   normalizeDevinToolCall,
   extractDevinSubagentUpdate,
@@ -360,6 +362,7 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
             "cognition.ai/subagentSupport": true,
             "cognition.ai/messageGrouping": true,
           },
+          answerablePermissionOptions: devinAnswerablePermissionOptions,
           extractStepUsage: devinStepUsage,
           normalizeSessionUpdate: normalizeDevinSessionUpdate,
           normalizeToolCall: normalizeDevinToolCall,
@@ -369,6 +372,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(copilotRouting === undefined
       ? {}
       : {
+          // Copilot wakes the root when a background agent finishes after assistant.idle.
+          enablePostSettleContinuation: true,
           clientCapabilitiesMeta: copilotClientCapabilitiesMeta,
           registerExtensions: copilotRouting.registerExtensions,
           normalizeSessionUpdate: copilotRouting.normalizeSessionUpdate,
@@ -387,6 +392,25 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     ...(runtimeCoordinator === undefined
       ? {}
       : {
+          ...(isDevin
+            ? {
+                rewriteUserText: (text) =>
+                  text.includes("$")
+                    ? runtimeCoordinator
+                        .getAvailableCommands(options.instanceId)
+                        .pipe(
+                          Effect.map((commands) =>
+                            Option.isNone(commands)
+                              ? text
+                              : rewriteDevinSkillMentions(
+                                  text,
+                                  new Set(commands.value.skills.map((skill) => skill.name)),
+                                ),
+                          ),
+                        )
+                    : Effect.succeed(text),
+              }
+            : {}),
           onAvailableCommandsUpdate: (commands, meta) =>
             runtimeCoordinator.publishAvailableCommands(
               options.instanceId,

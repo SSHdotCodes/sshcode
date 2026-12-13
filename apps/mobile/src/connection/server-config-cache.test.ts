@@ -11,6 +11,41 @@ import {
 const legacyDecode = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredServerConfig));
 const encodeLegacy = Schema.encodeEffect(StoredServerConfig);
 
+it.effect("keeps canonical provider bytes across replacements, omissions and reordering", () =>
+  Effect.gen(function* () {
+    const config = cachedConfigFixture(3, 2);
+    const [a, b, c] = config.providers;
+    const changed = { ...b!, displayName: "Changed", skills: [] };
+    const invalid = { ...c!, displayName: "" };
+    const sparse = config.providers.slice();
+    delete sparse[1];
+    const full = Schema.encodeEffect(Schema.fromJsonString(StoredServerConfig));
+    for (const providers of [
+      config.providers,
+      [c!, b!, a!],
+      [a!, changed, c!],
+      [invalid, a!, b!],
+      [c!, b!],
+      [],
+      config.providers,
+    ]) {
+      const stored = {
+        schemaVersion: 1 as const,
+        environmentId: "cache-fixture",
+        config: { ...config, providers },
+      };
+      expect(yield* encodeStoredServerConfig(stored)).toBe(yield* full(stored));
+    }
+    const incomplete = {
+      schemaVersion: 1 as const,
+      environmentId: "cache-fixture",
+      config: { ...config, providers: sparse },
+    };
+    expect(yield* Effect.isFailure(full(incomplete))).toBe(true);
+    expect(yield* Effect.isFailure(encodeStoredServerConfig(incomplete))).toBe(true);
+  }),
+);
+
 it.effect("keeps the canonical cache format and restores complete workspace catalogs", () =>
   Effect.gen(function* () {
     const config = cachedConfigFixture(3, 10);

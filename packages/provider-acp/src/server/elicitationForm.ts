@@ -180,7 +180,7 @@ function typedAnswer(
 export function parseElicitationForm(
   requestedSchema: unknown,
   message: string,
-  options?: { readonly useFieldTitleAsQuestion?: boolean },
+  options?: { readonly useFieldTitleAsQuestion?: boolean; readonly allowOther?: boolean },
 ): ElicitationForm | undefined {
   const schema = unknownRecord(requestedSchema);
   const required = new Set(
@@ -228,7 +228,10 @@ export function parseElicitationForm(
       header: (titleAsQuestion ? undefined : title) ?? `Question ${questions.length + 1}`,
       question: description ?? (titleAsQuestion ? title : undefined) ?? message,
       options: questionOptions,
-      ...(kind === "text" || kind === "number" || companions.has(id)
+      ...(kind === "text" ||
+      kind === "number" ||
+      companions.has(id) ||
+      (options?.allowOther && kind === "choice")
         ? {}
         : { allowCustomAnswer: false }),
       ...(kind === "multiChoice" ? { multiSelect: true } : {}),
@@ -247,6 +250,13 @@ export function parseElicitationForm(
         if (typed !== undefined) entries.push([id, typed]);
         else if (companionId !== undefined && typeof answer === "string") {
           entries.push([companionId, answer]);
+        } else if (
+          options?.allowOther &&
+          field.kind === "choice" &&
+          typeof answer === "string" &&
+          answer.trim()
+        ) {
+          entries.push([id, answer]);
         } else if (required.has(id)) return undefined;
       }
       // Own properties for every field, `__proto__` included; assigning to

@@ -22,6 +22,7 @@ import {
   listAcpRegistrySessions,
   logoutAcpRegistry,
   normalizeAcpRegistryAuthMethods,
+  rewriteDevinSkillMentions,
   normalizeAcpRegistryCommands,
   probeAcpRegistryConfiguration,
 } from "@t3tools/provider-acp-registry/testing";
@@ -504,6 +505,27 @@ describe("ACP Registry probe", () => {
         },
       ],
     });
+  });
+
+  it("recognizes Devin skill commands and rewrites only their inline mentions", () => {
+    const commands = normalizeAcpRegistryCommands([
+      { name: "full-send", description: "Ship it", _meta: { "cognition.ai/category": "Skills" } },
+      { name: "plan", description: "Plan first", _meta: { "cognition.ai/category": "Session" } },
+    ]);
+    expect(commands.slashCommands).toEqual([{ name: "plan", description: "Plan first" }]);
+    expect(commands.skills).toEqual([
+      {
+        name: "full-send",
+        description: "Ship it",
+        path: "acp://skill/full-send",
+        scope: "agent",
+        enabled: true,
+      },
+    ]);
+    const names = new Set(commands.skills.map((skill) => skill.name));
+    expect(
+      rewriteDevinSkillMentions("Please $full-send from $HOME, keep $plan and /usr", names),
+    ).toBe("Please /full-send from $HOME, keep $plan and /usr");
   });
 
   it("routes dollar-prefixed ACP commands to the provider skill menu", () => {

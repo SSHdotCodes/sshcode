@@ -53,7 +53,10 @@ export function presentApprovalCard(approval: {
 }): ApprovalCardPresentation {
   const title = approvalTitle(approval.requestKind);
   const appName = distinctLine(approval.appName, [title]);
-  const detail = distinctLine(approval.detail, appName === null ? [title] : [title, appName]);
+  const detail =
+    approval.requestKind === "command" || approval.requestKind === "file-change"
+      ? (approval.detail ?? null)
+      : distinctLine(approval.detail, appName === null ? [title] : [title, appName]);
   const options = approval.options ?? DEFAULT_APPROVAL_OPTIONS;
   return {
     title,

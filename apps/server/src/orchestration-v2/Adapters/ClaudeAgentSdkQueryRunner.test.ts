@@ -366,7 +366,12 @@ it.effect("delivers a resumed prompt only after the claude.ai connectors answere
   ),
 );
 
-it.effect.each([true, false])("only retries after confirmed process exit: %s", (exits) =>
+it.effect.each([
+  { exits: true, fresh: true },
+  { exits: false, fresh: true },
+  { exits: true, fresh: false },
+  { exits: false, fresh: false },
+])("only retries after confirmed process exit: %j", ({ exits, fresh }) =>
   Effect.scoped(
     Effect.gen(function* () {
       const registrationStarted = Promise.withResolvers<void>();
@@ -416,10 +421,15 @@ it.effect.each([true, false])("only retries after confirmed process exit: %s", (
         }),
       );
       const runner = yield* ClaudeAgentSdkQueryRunner;
+      const { resume, ...options } = resumedMcpQueryInput.options;
       const opening = yield* runner
         .open({
           ...resumedMcpQueryInput,
-          options: { ...resumedMcpQueryInput.options, spawnClaudeCodeProcess: () => child },
+          options: {
+            ...options,
+            ...(fresh ? { sessionId: resume } : { resume }),
+            spawnClaudeCodeProcess: () => child,
+          },
         })
         .pipe(Effect.exit, Effect.forkChild);
       yield* Effect.promise(() => registrationStarted.promise);
@@ -439,22 +449,25 @@ it.effect.each([true, false])("only retries after confirmed process exit: %s", (
   ),
 );
 
-it.effect("does not reuse a fresh session ID after MCP registration times out", () =>
+it.effect("retries a fresh session once after MCP registration times out", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const registrationStarted = Promise.withResolvers<void>();
       const disposed = vi.fn(async () => {});
-      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
-        () =>
-          ({
-            initializationResult: async () => ({}),
-            setMcpServers: () => {
-              registrationStarted.resolve();
-              return new Promise<ClaudeSdk.McpSetServersResult>(() => {});
-            },
-            [Symbol.asyncDispose]: disposed,
-          }) as unknown as ClaudeSdk.Query,
-      );
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(() => {
+        const first = querySpy.mock.calls.length === 1;
+        return {
+          initializationResult: async () => ({}),
+          setMcpServers: () => {
+            registrationStarted.resolve();
+            return first
+              ? new Promise<ClaudeSdk.McpSetServersResult>(() => {})
+              : Promise.resolve({ added: ["t3-code"], removed: [], errors: {} });
+          },
+          close: vi.fn(),
+          [Symbol.asyncDispose]: disposed,
+        } as unknown as ClaudeSdk.Query;
+      });
       yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
       const runner = yield* ClaudeAgentSdkQueryRunner;
       const { resume, ...options } = resumedMcpQueryInput.options;
@@ -468,9 +481,15 @@ it.effect("does not reuse a fresh session ID after MCP registration times out", 
       yield* TestClock.adjust("90 seconds");
       const result = yield* Fiber.join(opening);
 
-      assert.equal(result._tag, "Failure");
-      assert.equal(querySpy.mock.calls.length, 1);
+      assert.equal(result._tag, "Success");
+      if (result._tag === "Success") yield* result.success.close;
+      assert.equal(querySpy.mock.calls.length, 2);
       assert.equal(disposed.mock.calls.length, 1);
+      // A fresh ID may already have a transcript, so the retry must not open it as fresh again.
+      const retry = querySpy.mock.calls[1]![0].options;
+      assert.isUndefined(retry?.resume);
+      assert.isString(retry?.sessionId);
+      assert.notEqual(retry?.sessionId, resume);
     }).pipe(Effect.provide(realQueryRunner)),
   ),
 );
@@ -481,37 +500,45 @@ it.effect.each([
 ] as const)("%s", ([, bootWait, boots]) =>
   Effect.scoped(
     Effect.gen(function* () {
-      const waiting = Promise.withResolvers<void>();
+      const attempts = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
       const booted = Promise.withResolvers<void>();
-      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(
-        () =>
-          ({
-            initializationResult: () => {
-              waiting.resolve();
-              return booted.promise;
-            },
-            // The CLI answers control requests only after it has booted.
-            setMcpServers: async () => {
-              waiting.resolve();
-              await booted.promise;
-              return { added: ["t3-code"], removed: [], errors: {} };
-            },
-            close: vi.fn(),
-            [Symbol.asyncDispose]: async () => {},
-          }) as unknown as ClaudeSdk.Query,
-      );
+      const querySpy = vi.spyOn(ClaudeSdk, "query").mockImplementation(() => {
+        const waiting = attempts[querySpy.mock.calls.length - 1]!;
+        return {
+          initializationResult: () => {
+            waiting.resolve();
+            return booted.promise;
+          },
+          // The CLI answers control requests only after it has booted.
+          setMcpServers: async () => {
+            waiting.resolve();
+            await booted.promise;
+            return { added: ["t3-code"], removed: [], errors: {} };
+          },
+          close: vi.fn(),
+          [Symbol.asyncDispose]: async () => {},
+        } as unknown as ClaudeSdk.Query;
+      });
       yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
       const runner = yield* ClaudeAgentSdkQueryRunner;
       const { resume, ...options } = resumedMcpQueryInput.options;
       const opening = yield* runner
         .open({ ...resumedMcpQueryInput, options: { ...options, sessionId: resume } })
         .pipe(Effect.result, Effect.forkChild);
-      yield* Effect.promise(() => waiting.promise);
+      yield* Effect.promise(() => attempts[0]!.promise);
       yield* TestClock.adjust(bootWait);
       if (boots) booted.resolve();
+      else {
+        yield* Effect.raceFirst(
+          Effect.promise(() => attempts[1]!.promise),
+          Fiber.await(opening),
+        );
+        yield* TestClock.adjust(bootWait);
+      }
       const result = yield* Fiber.join(opening);
 
       assert.equal(result._tag, boots ? "Success" : "Failure");
+      assert.equal(querySpy.mock.calls.length, boots ? 1 : 2);
       if (result._tag === "Success") yield* result.success.close;
       else
         assert.equal(

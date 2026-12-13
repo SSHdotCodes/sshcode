@@ -438,3 +438,50 @@ it.live("recovers pending delegated questions beyond the first page", () =>
     assert.equal(ids.size, 101);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.live("relays a live question when a cancelled wait upgraded its wake policy", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const engine = yield* Orchestrator.OrchestratorV2;
+    const { question, notices, parentCompleted, task, parentThreadId } = yield* setup(
+      "cancelled-wait",
+      "settled_only",
+    );
+    const { reactor } = yield* makeReactor();
+    const asked = question("cancelled-wait", "user_input", "live");
+    yield* sink.write({ events: [asked] });
+    yield* reactor.handle(asked);
+    assert.lengthOf(yield* notices, 0);
+    // The caller was steered away before its tool result reached the model.
+    const changed = yield* engine.dispatch({
+      type: "delegated_task.wake-policy",
+      commandId: CommandId.make("cancelled-wait-upgrade"),
+      parentThreadId,
+      taskId: task.id,
+      completionWake: "always",
+    });
+    for (const stored of changed.storedEvents) yield* reactor.handle(stored.event);
+    yield* sink.write({ events: [parentCompleted] });
+    yield* reactor.handle(parentCompleted);
+    yield* reactor.handle(parentCompleted);
+    const [notice] = yield* notices;
+    assert.include(notice?.text, `requestId:"${asked.payload.id}"`);
+    assert.include(notice?.text, `threadId:"${taskReference(task.id)}"`);
+    assert.lengthOf(yield* notices, 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.live("rechecking an always-wake child never repeats an already delivered live question", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const { question, notices, parentCompleted } = yield* setup("delivered-live", "always");
+    const { reactor } = yield* makeReactor();
+    const asked = question("delivered-live", "user_input", "live");
+    yield* sink.write({ events: [asked] });
+    yield* reactor.handle(asked);
+    assert.lengthOf(yield* notices, 1);
+    yield* sink.write({ events: [parentCompleted] });
+    yield* reactor.handle(parentCompleted);
+    assert.lengthOf(yield* notices, 1);
+  }).pipe(Effect.provide(layerTest)),
+);

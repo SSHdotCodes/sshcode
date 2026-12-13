@@ -1118,6 +1118,76 @@ describe("handoff delivery", () => {
     }),
   );
 
+  it.effect("protects Antigravity from slash commands in quoted history and legacy summaries", () =>
+    Effect.gen(function* () {
+      const line = "Goals /goal Swarms /swarm Teams /teamwork from /tmp/repo";
+      const paths = "cd /tmp and ls /etc /Applications /Users /private /usr /home /custom-volume";
+      const history = {
+        ...handoff.history!,
+        messages: [
+          message("item:ask", "user", `Reply with exactly: ${line}`),
+          message("item:reply", "assistant", line),
+          message("item:paths", "user", paths),
+          message("item:commands", "assistant", "/clear /help /custom-skill /other"),
+        ],
+      };
+      const { history: _omitted, ...legacy } = handoff;
+      const deliver = (driver: string, commands?: ReadonlySet<string>) =>
+        deliverContextHandoffs({
+          advertisedCommandNames: commands,
+          handoffs: [
+            { ...handoff, history },
+            {
+              ...legacy,
+              id: ContextHandoffId.make("handoff:legacy"),
+              summaryText: "Previously /compact done",
+            },
+          ],
+          providerThread: { ...providerThread, driver: ProviderDriverKind.make(driver) },
+          budget: 16_000,
+          alreadyDeliveredItemIds: new Set(),
+          persist: () => Effect.void,
+        });
+      const result = yield* deliver("antigravity");
+      assert.include(result.context, paths);
+      assert.include(result.context, "/\u2060clear /\u2060help /custom-skill /other");
+      const advertised = yield* deliver("antigravity", new Set(["custom-skill"]));
+      assert.include(advertised.context, paths);
+      assert.include(advertised.context, "/\u2060clear /\u2060help /\u2060custom-skill /other");
+      assert.include(result.context, "Teams /\u2060teamwork from /tmp/repo");
+      assert.include(result.context, "Previously /\u2060compact done");
+      assert.notMatch(result.context, /(?:^|\s)\/(?:goal|swarm|teamwork|compact)\b/u);
+      assert.include((yield* deliver("codex")).context, line);
+      assert.equal(history.messages[1]!.text, line);
+    }),
+  );
+
+  it.effect("fits a short retry handoff into a large window that has not reached compaction", () =>
+    Effect.gen(function* () {
+      const resumed: OrchestrationV2ProviderThread = {
+        ...providerThread,
+        contextUsage: { usedTokens: 789_161, maxTokens: 1_000_000 },
+      };
+      const input = {
+        tokenCap: 16_000,
+        userText: "Continue",
+        attachments: [],
+        nativeContextEstimate: 789_161,
+        modelContextWindow: 1_000_000,
+      };
+      assert.equal(handoffBudget({ ...input, providerThread }), 0);
+      const budget = handoffBudget({ ...input, providerThread: resumed });
+      const result = yield* deliverContextHandoffs({
+        handoffs: [handoff],
+        providerThread: resumed,
+        budget,
+        alreadyDeliveredItemIds: new Set(),
+        persist: () => Effect.void,
+      }).pipe(Effect.result);
+      assert.equal(result._tag, "Success");
+    }),
+  );
+
   it.effect("fails before delivery when even the coverage marker cannot fit", () =>
     Effect.gen(function* () {
       let calls = 0;

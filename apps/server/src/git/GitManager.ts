@@ -2222,10 +2222,65 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  // A restricted fetch refspec may leave a successful push without a tracking
+  // ref. Verify that push on the named remote before using it as a PR head.
+  const publishedPrHead = Effect.fn("GitManager.publishedPrHead")(function* (
+    cwd: string,
+    branch: string,
+    push: GitRunStackedActionResult["push"],
+  ) {
+    if (push.status !== "pushed" || push.branch !== branch || !push.upstreamBranch) return null;
+    const [remoteName, remoteRef] = yield* Effect.all(
+      [
+        readConfigValueNullable(cwd, `branch.${branch}.remote`),
+        readConfigValueNullable(cwd, `branch.${branch}.merge`),
+      ],
+      { concurrency: "unbounded" },
+    );
+    if (
+      !remoteName ||
+      remoteName.startsWith("-") ||
+      !remoteRef?.startsWith("refs/heads/") ||
+      `${remoteName}/${remoteRef.slice("refs/heads/".length)}` !== push.upstreamBranch ||
+      !(yield* gitCore.remoteExists({ cwd, remoteName }))
+    )
+      return null;
+    const result = yield* gitCore.execute({
+      operation: "GitManager.verifyPublishedPrHead",
+      cwd,
+      args: ["ls-remote", "--refs", "--exit-code", "--", remoteName, remoteRef],
+      allowNonZeroExit: true,
+      timeoutMs: 20_000,
+    });
+    if (result.stdoutTruncated || (result.exitCode !== 0 && result.exitCode !== 2)) {
+      return yield* new GitManagerError({
+        operation: "runPrStep",
+        cwd,
+        detail: "Could not verify the remote branch for the pull request.",
+      });
+    }
+    // ls-remote also returns refs matching only the suffix.
+    const published = result.stdout
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .find(([, ref]) => ref === remoteRef)?.[0];
+    if (!published) return null;
+    const { commitSha } = yield* gitCore.resolveCommit({ cwd, revision: `refs/heads/${branch}` });
+    if (published !== commitSha) {
+      return yield* new GitManagerError({
+        operation: "runPrStep",
+        cwd,
+        detail: "The remote has a different commit. Push before opening the pull request.",
+      });
+    }
+    return { remoteName, upstreamRef: push.upstreamBranch };
+  });
+
   const runPrStep = Effect.fn("runPrStep")(function* (
     settings: SourceControlTextGenerationSettings,
     cwd: string,
     fallbackBranch: string | null,
+    push: GitRunStackedActionResult["push"],
     emit: GitActionProgressEmitter,
   ) {
     const provider = yield* sourceControlProvider(cwd);
@@ -2239,7 +2294,10 @@ export const make = Effect.gen(function* () {
         detail: "Cannot create a pull request from detached HEAD.",
       });
     }
-    if (!details.hasUpstream) {
+    const head = details.hasUpstream
+      ? { upstreamRef: details.upstreamRef }
+      : yield* publishedPrHead(cwd, branch, push);
+    if (head === null) {
       return yield* new GitManagerError({
         operation: "runPrStep",
         cwd,
@@ -2247,10 +2305,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const headContext = yield* resolveBranchHeadContext(cwd, {
-      branch,
-      upstreamRef: details.upstreamRef,
-    });
+    const headContext = yield* resolveBranchHeadContext(cwd, { branch, ...head });
 
     const existing = yield* findOpenPr(cwd, headContext);
     if (existing) {
@@ -3255,7 +3310,7 @@ export const make = Effect.gen(function* () {
               .pipe(
                 Effect.tap(() => Ref.set(currentPhase, Option.some("pr"))),
                 Effect.flatMap(() =>
-                  runPrStep(textGenerationSettings, input.cwd, currentBranch, progress.emit),
+                  runPrStep(textGenerationSettings, input.cwd, currentBranch, push, progress.emit),
                 ),
               )
           : { status: "skipped_not_requested" as const };

@@ -36,8 +36,28 @@ export const T3_PI_TOKENS_LOW_ENV = "T3_PI_TOKENS_LOW";
  */
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 
+const TOOL_PREVIEW_LENGTH = 4_000;
+
+// The confirmation travels over Pi's string-only UI channel. Keep the digest
+// in the session approval key and show only the exact target or preview.
+export function piApprovalPrompt(title: string, message: string | undefined): string {
+  if (message === undefined) return title;
+  if (/^Allow (?:bash|powershell|edit|write)\?$/u.test(title)) {
+    const marker = /^\[t3:sha256:[0-9a-f]{64}\]\n/u.exec(message);
+    if (marker) return message.slice(marker[0].length);
+  }
+  if (
+    /^Allow \S+\?$/.test(title) &&
+    /^\n\[t3:sha256:[0-9a-f]{64}\]$/.test(message.slice(TOOL_PREVIEW_LENGTH))
+  ) {
+    return message.slice(0, TOOL_PREVIEW_LENGTH);
+  }
+  return message;
+}
+
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
 import { stripFrontmatter, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { Type } from "typebox";
@@ -53,6 +73,7 @@ const TOKENS_LOW_ENV = ${JSON.stringify(T3_PI_TOKENS_LOW_ENV)};
 const SUBAGENT_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SUBAGENT.trim())};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const ORCHESTRATION_INSTRUCTIONS_SOLO = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS_SOLO.trim())};
+const TOOL_PREVIEW_LENGTH = ${TOOL_PREVIEW_LENGTH};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -90,12 +111,21 @@ function runtimeMode(): RuntimeMode {
     : "full-access";
 }
 
-function toolInputSummary(input: unknown): string {
+function toolInputSummary(name: string, input: unknown): string {
+  let text: string;
   try {
-    return JSON.stringify(input, null, 2).slice(0, 4_000);
+    text = JSON.stringify(input, null, 2) ?? String(input);
   } catch {
-    return String(input).slice(0, 4_000);
+    text = String(input);
   }
+  const fields = typeof input === "object" && input !== null ? input as Record<string, unknown> : undefined;
+  const target = name === "bash" || name === "powershell" ? fields?.command
+    : FILE_CHANGE_TOOLS.has(name) ? fields?.path ?? fields?.file_path : undefined;
+  const exact = typeof target === "string" && target.length > 0;
+  if (!exact && text.length <= TOOL_PREVIEW_LENGTH) return text;
+  const hash = NodeCrypto.createHash("sha256").update(text, "utf16le").digest("hex");
+  if (exact) return "[t3:sha256:" + hash + "]\\n" + target;
+  return text.slice(0, TOOL_PREVIEW_LENGTH) + "\\n[t3:sha256:" + hash + "]";
 }
 
 function parseSseOrJson(body: string, contentType: string): JsonRpcResponse {
@@ -370,7 +400,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
     const approved = await ctx.ui.confirm(
       \`Allow \${event.toolName}?\`,
-      toolInputSummary(event.input),
+      toolInputSummary(event.toolName, event.input),
       { signal: ctx.signal },
     );
     if (!approved) {

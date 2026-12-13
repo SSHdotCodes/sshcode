@@ -48,7 +48,10 @@ export function cursorKeychainAccessEnvironments<
 }
 
 const limitsRefreshAfter = new Map<EnvironmentId, number>();
-const limitsRefreshes = new Map<EnvironmentId, Promise<unknown>>();
+const limitsRefreshes = new Map<
+  EnvironmentId,
+  { readonly done: Promise<unknown>; readonly automatic: boolean }
+>();
 
 export async function refreshUsageLimits<A>(
   environmentId: EnvironmentId,
@@ -57,30 +60,26 @@ export async function refreshUsageLimits<A>(
   afterPending = false,
 ): Promise<A | undefined> {
   const pending = limitsRefreshes.get(environmentId);
-  if (pending !== undefined) {
-    if (afterPending) {
-      try {
-        await pending;
-      } catch {
-        // The new check still needs to run if the earlier one failed.
-      }
-      return refreshUsageLimits(environmentId, refresh, false, true);
-    }
-    // Manual refresh waits for the current check; automatic refresh does not repeat it.
-    return automatic ? undefined : ((await pending) as A);
+  if (pending !== undefined && !afterPending && (automatic || !pending.automatic)) {
+    return automatic ? undefined : ((await pending.done) as A);
   }
   const refreshAfter = limitsRefreshAfter.get(environmentId) ?? 0;
   // @effect-diagnostics-next-line globalDate:off
   if (automatic && Date.now() < refreshAfter) return;
-  const current = Promise.resolve()
-    .then(refresh)
-    .finally(() => {
-      limitsRefreshes.delete(environmentId);
-      // @effect-diagnostics-next-line globalDate:off
-      limitsRefreshAfter.set(environmentId, Date.now() + 5 * 60_000);
-    });
-  limitsRefreshes.set(environmentId, current);
-  return await current;
+  // A manual refresh needs a fresh read after an automatic check. Settings
+  // changes also need a new check if a manual one was already in flight.
+  const entry = {
+    done: (pending?.done.catch(() => undefined) ?? Promise.resolve()).then(refresh),
+    automatic,
+  };
+  limitsRefreshes.set(environmentId, entry);
+  try {
+    return await entry.done;
+  } finally {
+    if (limitsRefreshes.get(environmentId) === entry) limitsRefreshes.delete(environmentId);
+    // @effect-diagnostics-next-line globalDate:off
+    limitsRefreshAfter.set(environmentId, Date.now() + 5 * 60_000);
+  }
 }
 
 /** Refresh pricing, then await each selected environment's rescan while it remains connected. */

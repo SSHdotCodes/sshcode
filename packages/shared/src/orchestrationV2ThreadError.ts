@@ -143,15 +143,19 @@ const RETRY_CLOCK = new Intl.DateTimeFormat(undefined, {
   second: "2-digit",
 });
 
+/** A late interrupt is stale on the next request. A second one needs user attention. */
+export function automaticProviderRetryLimit(code: string | null) {
+  return code === "codex_late_interrupt" ? 1 : MAX_AUTOMATIC_PROVIDER_RETRIES;
+}
+
 /** Shared copy for the web and mobile error rows, including persisted retry progress. */
 export function automaticProviderRetryPresentation(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
 ): { readonly label: string; readonly detail: string } | null {
   const retry = item.automaticProviderRetry;
   if (retry === undefined) return null;
-  const progress = retry.networkDeadline
-    ? `attempt ${retry.attempt}`
-    : `${retry.attempt}/${MAX_AUTOMATIC_PROVIDER_RETRIES}`;
+  const limit = automaticProviderRetryLimit(item.failure.code);
+  const progress = retry.networkDeadline ? `attempt ${retry.attempt}` : `${retry.attempt}/${limit}`;
   const retryTime =
     retry.scheduledAt === null
       ? "shortly"
@@ -165,7 +169,7 @@ export function automaticProviderRetryPresentation(
         };
       return {
         label: `Automatic provider retry (${progress})`,
-        detail: `${item.failure.message} Retrying the same model ${retryTime}. ${MAX_AUTOMATIC_PROVIDER_RETRIES - retry.attempt} automatic retries remain after this attempt. Send a message to retry now, or Stop to cancel.`,
+        detail: `${item.failure.message} Retrying the same model ${retryTime}. ${limit - retry.attempt} automatic retries remain after this attempt. Send a message to retry now, or Stop to cancel.`,
       };
     case "started":
       return { label: `Provider retry started (${progress})`, detail: item.failure.message };

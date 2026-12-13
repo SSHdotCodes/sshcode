@@ -97,15 +97,18 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
     }).pipe(provideHost),
   );
 
-  it.live("records a group whose spawned wrapper already exited", () =>
+  it.live("tracks a wrapper child recorded before it execs the OpenCode server", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
-      // The wrapper starts the serve process in its group and exits.
+      const gate = path.join(stateDir, "gate");
+      const ready = path.join(stateDir, "ready");
+      NodeChildProcess.execFileSync("mkfifo", [gate, ready]);
+      // Hold the child on the original command line until its group is recorded.
       const wrapper = yield* spawnGroup(
         SERVE_ARGS,
-        '/bin/sh -c "sleep 600 & wait" "$0" "$@" & exit 0',
+        `(read _ < '${gate}'; exec /bin/sh -c 'echo > "${ready}"; sleep 60 & wait' "$0" "$@") & exit 0`,
       );
       yield* wrapper.exited;
       expect(groupExists(wrapper.pid)).toBe(true);
@@ -113,11 +116,48 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
       yield* recordFromDeadServer(stateDir, wrapper);
       expect(yield* fs.readDirectory(path.join(stateDir, "opencode-servers"))).toHaveLength(1);
 
+      yield* fs.writeFileString(gate, "\n");
+      yield* fs.readFileString(ready);
       const restarted = yield* OpenCodeServerLedger.make({ stateDir });
       yield* restarted.reapOrphans;
 
       expect(groupExists(wrapper.pid)).toBe(false);
       expect(yield* fs.readDirectory(path.join(stateDir, "opencode-servers"))).toEqual([]);
+    }).pipe(provideHost),
+  );
+
+  it.live("stops a group recorded by an older server without serve arguments", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
+      const orphan = yield* spawnGroup(SERVE_ARGS);
+      yield* recordFromDeadServer(stateDir, orphan);
+      const entryPath = path.join(stateDir, "opencode-servers", `${orphan.pid}.json`);
+      const { args: _args, ...legacy } = JSON.parse(yield* fs.readFileString(entryPath)) as Record<
+        string,
+        unknown
+      >;
+      yield* fs.writeFileString(entryPath, JSON.stringify(legacy));
+
+      const restarted = yield* OpenCodeServerLedger.make({ stateDir });
+      yield* restarted.reapOrphans;
+
+      expect(groupExists(orphan.pid)).toBe(false);
+    }).pipe(provideHost),
+  );
+
+  it.live("stops a group whose wrapper appends its own options", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
+      const orphan = yield* spawnGroup([...SERVE_ARGS, "--log-level=ERROR"]);
+      yield* recordFromDeadServer(stateDir, orphan);
+
+      const restarted = yield* OpenCodeServerLedger.make({ stateDir });
+      yield* restarted.reapOrphans;
+
+      expect(groupExists(orphan.pid)).toBe(false);
     }).pipe(provideHost),
   );
 
@@ -141,24 +181,32 @@ describe.each(observedPlatforms)("OpenCodeServerLedger observing as %s", (platfo
     }).pipe(provideHost),
   );
 
-  it.live("leaves a serve process on another port alone", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
-      const unrelated = yield* spawnGroup(SERVE_ARGS);
-      yield* recordFromDeadServer(stateDir, unrelated);
-      const entryPath = path.join(stateDir, "opencode-servers", `${unrelated.pid}.json`);
-      // Same pid and start second, but not the server T3 started.
-      const entry = yield* fs.readFileString(entryPath);
-      yield* fs.writeFileString(entryPath, entry.replace("--port=4096", "--port=4097"));
+  it.live.each(["different port", "stale serve arguments"] as const)(
+    "leaves an unrelated serve process alone (%s)",
+    (mismatch) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-opencode-ledger-" });
+        const unrelated = yield* spawnGroup(SERVE_ARGS);
+        yield* recordFromDeadServer(stateDir, unrelated);
+        const entryPath = path.join(stateDir, "opencode-servers", `${unrelated.pid}.json`);
+        // Same pid and start second, but not the server T3 started.
+        const entry = yield* fs.readFileString(entryPath);
+        const recorded = JSON.parse(entry) as { args: string[]; port: number; command: string };
+        recorded.args = ["serve", "--hostname=127.0.0.1", "--port=4097"];
+        if (mismatch === "different port") {
+          recorded.command = recorded.command.replace("--port=4096", "--port=4097");
+          recorded.port = 4097;
+        }
+        yield* fs.writeFileString(entryPath, JSON.stringify(recorded));
 
-      const restarted = yield* OpenCodeServerLedger.make({ stateDir });
-      yield* restarted.reapOrphans;
+        const restarted = yield* OpenCodeServerLedger.make({ stateDir });
+        yield* restarted.reapOrphans;
 
-      expect(groupExists(unrelated.pid)).toBe(true);
-      expect(yield* fs.exists(entryPath)).toBe(false);
-    }).pipe(provideHost),
+        expect(groupExists(unrelated.pid)).toBe(true);
+        expect(yield* fs.exists(entryPath)).toBe(false);
+      }).pipe(provideHost),
   );
 
   it.live("leaves the servers of a running SSHCode server alone", () =>

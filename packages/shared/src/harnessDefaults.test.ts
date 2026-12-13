@@ -78,11 +78,9 @@ describe("shared Mac and iPhone defaults controls", () => {
     expect(controls.warnings).toHaveLength(3);
     expect(controls.warnings[0]).toContain("retired");
   });
-  it("sends displayed select defaults, preserving explicit choices and leaving booleans alone", () => {
+  it("does not reapply omitted effort, preserving explicit choices and leaving booleans alone", () => {
     const descriptors = provider.models[0]!.capabilities!.optionDescriptors!;
-    expect(withDefaultSelectOptions(descriptors, undefined)).toEqual([
-      { id: "reasoningEffort", value: "xhigh" },
-    ]);
+    expect(withDefaultSelectOptions(descriptors, undefined)).toEqual([]);
     expect(
       withDefaultSelectOptions(descriptors, [{ id: "reasoningEffort", value: "high" }]),
     ).toEqual([{ id: "reasoningEffort", value: "high" }]);

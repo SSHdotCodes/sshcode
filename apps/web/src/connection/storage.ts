@@ -14,6 +14,7 @@ import {
   setRoutesInCatalog,
   replaceCatalogValue,
   Persistence,
+  makeStoredServerConfigEncoder,
   makeStoredShellSnapshotEncoder,
 } from "@t3tools/client-runtime/platform";
 import { TokenStore } from "@t3tools/client-runtime/authorization";
@@ -38,7 +39,10 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
-import { decodeStoredThreadSnapshot, encodeStoredThreadSnapshot } from "./thread-cache-encoding";
+import {
+  decodeStoredThreadSnapshot,
+  makeStoredThreadSnapshotEncoder,
+} from "./thread-cache-encoding";
 import { makeThreadCacheRetention, type ThreadCacheBackend } from "./thread-cache-retention";
 
 const DATABASE_NAME = "t3code:connection-runtime";
@@ -69,7 +73,7 @@ const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCat
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
 const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(StoredShellSnapshotJson);
 const decodeStoredServerConfig = Schema.decodeUnknownEffect(StoredServerConfigJson);
-const encodeStoredServerConfig = Schema.encodeEffect(StoredServerConfigJson);
+const encodeStoredServerConfig = makeStoredServerConfigEncoder(StoredServerConfig);
 const decodeStoredVcsRefs = Schema.decodeUnknownEffect(StoredVcsRefsJson);
 const encodeStoredVcsRefs = Schema.encodeEffect(StoredVcsRefsJson);
 
@@ -984,10 +988,21 @@ export const layer = Layer.effectContext(
           ),
         })),
     });
+    const threadEncoders = new Map<string, ReturnType<typeof makeStoredThreadSnapshotEncoder>>();
     const cacheStore = Persistence.EnvironmentCacheStore.of({
       retainThread: (environmentId, threadId) =>
         Effect.acquireRelease(
-          Effect.promise(() => threadCache.retain(environmentId, threadId)),
+          Effect.promise(async () => {
+            const release = await threadCache.retain(environmentId, threadId);
+            const key = threadCacheKey(environmentId, threadId);
+            const encode = makeStoredThreadSnapshotEncoder();
+            threadEncoders.set(key, encode);
+            return () => {
+              // A reconnect can retain a new scope before its predecessor closes.
+              if (threadEncoders.get(key) === encode) threadEncoders.delete(key);
+              release();
+            };
+          }),
           (release) => Effect.sync(release),
         ).pipe(Effect.asVoid),
       loadShell: (environmentId) =>
@@ -1129,16 +1144,21 @@ export const layer = Layer.effectContext(
         }).pipe(Effect.mapError((cause) => persistenceError("load-thread-preview", cause))),
       saveThread: (environmentId, snapshot) =>
         Effect.gen(function* () {
-          const encoded = yield* encodeStoredThreadSnapshot({
+          const key = threadCacheKey(environmentId, snapshot.projection.thread.id);
+          const encode = threadEncoders.get(key) ?? makeStoredThreadSnapshotEncoder();
+          const encoded = yield* encode({
             schemaVersion: ORCHESTRATION_THREAD_CACHE_SCHEMA_VERSION,
             environmentId,
             threadId: snapshot.projection.thread.id,
             snapshot,
-          }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
+          }).pipe(
+            Effect.withSpan("web.connectionStorage.encodeThreadSnapshot"),
+            Effect.mapError((cause) => persistenceError("save-thread", cause)),
+          );
           yield* Effect.tryPromise({
             try: () =>
               threadCache.save(environmentId, {
-                key: threadCacheKey(environmentId, snapshot.projection.thread.id),
+                key,
                 snapshot: encoded,
                 preview: {
                   version: 1,
@@ -1146,7 +1166,7 @@ export const layer = Layer.effectContext(
                 } satisfies StoredThreadPreview,
               }),
             catch: (cause) => persistenceError("save-thread", cause),
-          });
+          }).pipe(Effect.withSpan("web.connectionStorage.storeThreadSnapshot"));
         }).pipe(
           Effect.mapError((cause) =>
             cause._tag === "ConnectionPersistenceError"

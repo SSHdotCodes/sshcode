@@ -143,12 +143,14 @@ const make = Effect.gen(function* () {
         if (!["completed", "failed", "waiting"].includes(event.payload.status)) return;
         const parent = yield* projections.getThreadRecords(event.threadId, ["subagents"]);
         if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
+        // A cancelled wait can switch to "always" after a live question
+        // was suppressed. Recheck the pending request, not the current policy.
+        // Its stable command ID also covers an earlier successful notice.
         for (const task of parent.subagents) {
           if (
             task.origin !== "app_owned" ||
             task.remote !== undefined ||
             task.runId !== event.payload.id ||
-            task.completionWake !== "settled_only" ||
             task.completionDelivery?.state === "disposed" ||
             task.childThreadId === null ||
             ["completed", "failed", "cancelled", "interrupted"].includes(task.status)

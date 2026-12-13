@@ -72,6 +72,9 @@ export const hotReads = {
   "shell.active": projectionRead((store) =>
     store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" }),
   ),
+  "shell.team-board": projectionRead((store) =>
+    store.getShellSnapshot({ location: "active", interruptibleRunsOnly: true }),
+  ),
   "shell.archive": projectionRead((store) => store.getShellSnapshot({ location: "archive" })),
   "shell.family": projectionRead((store, { threadId }) =>
     store.getShellSnapshot({ location: "active", subagentFamilyOf: threadId }),

@@ -1,4 +1,5 @@
 import { imageAttachmentOriginalCaption } from "@t3tools/client-runtime/image-attachment-size";
+import { markLoad } from "@t3tools/client-runtime/load-marks";
 import { imageMimeType } from "@t3tools/shared/image";
 import {
   createContext,
@@ -243,7 +244,9 @@ export function MediaImagePreview(props: {
       ? -1
       : items.findIndex((item) => item.occurrenceId === activeOccurrence);
   const index = occurrenceIndex >= 0 ? occurrenceIndex : fallbackIndex;
+  const pendingImage = useRef(props.source.previewStartedAtMs);
   const setIndex = (next: number) => {
+    if (next !== index) pendingImage.current = undefined;
     setFallbackIndex(next);
     setActiveOccurrence(items[next]?.occurrenceId ?? null);
     props.onIndexChange?.(next);
@@ -299,6 +302,12 @@ export function MediaImagePreview(props: {
           items={items}
           initialIndex={index}
           index={index}
+          onImageLoad={(id) => {
+            const startMs = pendingImage.current;
+            if (startMs === undefined || !id || id !== props.source.occurrenceId) return;
+            pendingImage.current = undefined;
+            markLoad("media.image.loaded", { startMs, encrypted: props.source.encrypted === true });
+          }}
           onIndexChange={(next) => {
             setIndex(next);
           }}
@@ -335,6 +344,7 @@ function MixedMediaPager(props: {
   readonly items: readonly GalleryItem[];
   readonly initialIndex: number;
   readonly index: number;
+  readonly onImageLoad: (id: string | undefined) => void;
   readonly onIndexChange: (index: number) => void;
   readonly onRequestClose: () => void;
 }) {
@@ -392,7 +402,12 @@ function MixedMediaPager(props: {
                   />
                 ) : null
               ) : (
-                <MixedImagePage item={item} width={width} height={height} />
+                <MixedImagePage
+                  item={item}
+                  width={width}
+                  height={height}
+                  onLoad={index === props.index ? props.onImageLoad : undefined}
+                />
               )}
             </SafeAreaView>
           )}
@@ -412,6 +427,7 @@ function MixedImagePage(props: {
   readonly item: GalleryItem;
   readonly width: number;
   readonly height: number;
+  readonly onLoad: ((id: string | undefined) => void) | undefined;
 }) {
   const scroll = useRef<ScrollViewInstance>(null);
   const lastTap = useRef<{ time: number; x: number; y: number } | null>(null);
@@ -453,6 +469,7 @@ function MixedImagePage(props: {
       {props.item.uri ? (
         <Image
           source={{ uri: props.item.uri }}
+          onLoad={props.onLoad ? () => props.onLoad?.(props.item.occurrenceId) : undefined}
           resizeMode="contain"
           style={{ width: props.width, height: props.height }}
         />

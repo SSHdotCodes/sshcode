@@ -126,6 +126,29 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       ]);
     }),
   );
+  it.effect.each([
+    ["memory allocation of 65536 bytes failed", "out_of_memory"],
+    ["thread panicked: sign-in expired", "sign_in_expired"],
+    ["thread panicked", undefined],
+  ] as const)("only reports a safe classification for %s", ([line, diagnosis]) =>
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const handle = yield* spawner.spawn(
+        ChildProcess.make(process.execPath, [
+          "-e",
+          `console.error("/private/fixture", ${JSON.stringify(line)}, "provider text");process.exitCode=101`,
+        ]),
+      );
+      const context = yield* Layer.build(CodexClient.layerChildProcess(handle));
+      const client = yield* CodexClient.CodexAppServerClient.pipe(Effect.provide(context));
+      const error = yield* client.awaitTermination!;
+      assert.instanceOf(error, CodexError.CodexAppServerProcessExitedError);
+      assert.equal(error.diagnosis, diagnosis);
+      assert.notInclude(JSON.stringify(error), "fixture");
+      assert.notInclude(JSON.stringify(error), "provider text");
+    }),
+  );
+
   it.effect("drains child stderr so large diagnostics cannot block protocol responses", () =>
     Effect.gen(function* () {
       const handle = yield* makeHandle({

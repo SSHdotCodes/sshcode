@@ -23,7 +23,6 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { ClaudeBackgroundWorkBlocksQueryReplacementError } from "../Adapters/ClaudeAdapterV2.ts";
 
 export interface CapturedTurn {
   readonly driver: ProviderDriverKind;
@@ -51,8 +50,13 @@ export function makeTestAdapter(input: {
   readonly capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>;
   readonly injectedHistory?: Ref.Ref<ReadonlyArray<unknown>>;
   readonly failStartOnce?: Ref.Ref<boolean>;
-  /** Starts left to refuse the way Claude does while background work runs. */
-  readonly refuseStarts?: Ref.Ref<number>;
+  readonly refuseStarts?: {
+    readonly remaining: Ref.Ref<number>;
+    readonly reason: Pick<
+      ProviderAdapter.ProviderAdapterTurnStartError,
+      "cause" | "refusedBeforePrompt"
+    >;
+  };
   readonly failInjectionOnce?: Ref.Ref<boolean>;
   readonly nativeThreadGeneration?: Ref.Ref<number>;
   readonly failResume?: boolean;
@@ -63,6 +67,9 @@ export function makeTestAdapter(input: {
   readonly tokenUsageByRunOrdinal?: Readonly<
     Record<number, Omit<OrchestrationV2ProviderTurnTokenUsage, "updatedAt">>
   >;
+  readonly invalidated?: boolean;
+  readonly brokenRunOrdinals?: ReadonlySet<number>;
+  readonly runtimeStarts?: Ref.Ref<ReadonlyArray<string>>;
   readonly failedRunOrdinals?: ReadonlySet<number>;
   readonly limitedRunOrdinals?: ReadonlySet<number>;
   readonly capturedCompactions?: Ref.Ref<ReadonlyArray<ModelSelection>>;
@@ -70,6 +77,9 @@ export function makeTestAdapter(input: {
   readonly interruptedRunOrdinals?: ReadonlySet<number>;
   readonly droppedPromptRunOrdinals?: ReadonlySet<number>;
   readonly holdRunOrdinal?: number;
+  readonly backgroundWork?: Ref.Ref<boolean>;
+  readonly onInterrupt?: Effect.Effect<void>;
+  readonly backgroundWorkForThread?: Ref.Ref<boolean>;
   readonly holdFirstTurn?: Deferred.Deferred<void>;
   readonly releaseFirstTurn?: Deferred.Deferred<void>;
   /** Answers side questions (Claude's `/btw`) with this text, recording each question. */
@@ -83,6 +93,12 @@ export function makeTestAdapter(input: {
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (sessionInput) =>
       Effect.gen(function* () {
+        if (input.runtimeStarts !== undefined) {
+          yield* Ref.update(input.runtimeStarts, (starts) => [
+            ...starts,
+            sessionInput.initialNativeThreadId ?? "new",
+          ]);
+        }
         const events = yield* PubSub.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const now = yield* DateTime.now;
         const providerSession: OrchestrationV2ProviderSession = {
@@ -104,6 +120,12 @@ export function makeTestAdapter(input: {
           driver: input.driver,
           providerSessionId: sessionInput.providerSessionId,
           providerSession,
+          ...(input.backgroundWork
+            ? { hasPendingBackgroundWork: Ref.get(input.backgroundWork) }
+            : {}),
+          ...(input.backgroundWorkForThread
+            ? { hasPendingBackgroundWorkForThread: () => Ref.get(input.backgroundWorkForThread!) }
+            : {}),
           events: Stream.fromPubSub(events),
           ...(input.getModelContextWindow === undefined
             ? {}
@@ -157,9 +179,12 @@ export function makeTestAdapter(input: {
               } satisfies OrchestrationV2ProviderThread;
               return registeredThread;
             }),
+          canReuseLoadedThread: (thread) =>
+            thread.nativeMetadata?.invalidatedAcpSessionId === undefined,
           resumeThread: ({ providerThread }) =>
             Effect.gen(function* () {
               if (
+                providerThread.nativeMetadata?.invalidatedAcpSessionId !== undefined ||
                 input.failResume ||
                 (input.failResumeOnce !== undefined &&
                   (yield* Ref.getAndSet(input.failResumeOnce, false)))
@@ -209,14 +234,16 @@ export function makeTestAdapter(input: {
                 return yield* unimplemented(input.driver, "turn start failed after injection");
               if (
                 input.refuseStarts !== undefined &&
-                (yield* Ref.getAndUpdate(input.refuseStarts, (left) => Math.max(0, left - 1))) > 0
+                (yield* Ref.getAndUpdate(input.refuseStarts.remaining, (left) =>
+                  Math.max(0, left - 1),
+                )) > 0
               )
                 return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
                   driver: input.driver,
                   threadId: turnInput.threadId,
                   providerThreadId: turnInput.providerThread.id,
                   runId: turnInput.runId,
-                  cause: new ClaudeBackgroundWorkBlocksQueryReplacementError(),
+                  ...input.refuseStarts.reason,
                 });
               yield* Effect.yieldNow;
               yield* Ref.update(input.capturedTurns, (turns) => [
@@ -329,9 +356,24 @@ export function makeTestAdapter(input: {
                         }),
                       }
                     : { status: terminalStatus, failure: null }),
-                  threadDisposition: "reusable",
+                  threadDisposition: input.brokenRunOrdinals?.has(turnInput.runOrdinal)
+                    ? "broken"
+                    : "reusable",
                 },
               ];
+              if (input.invalidated && input.brokenRunOrdinals?.has(turnInput.runOrdinal)) {
+                yield* PubSub.publish(events, {
+                  type: "provider_thread.updated",
+                  driver: input.driver,
+                  providerThread: {
+                    ...turnInput.providerThread,
+                    nativeMetadata: {
+                      invalidatedAcpSessionId: turnInput.providerThread.nativeThreadRef!.nativeId!,
+                    },
+                    status: "error",
+                  },
+                });
+              }
               const reportedUsage = input.tokenUsageByRunOrdinal?.[turnInput.runOrdinal];
               const turnEvent = providerEvents[0];
               if (reportedUsage && turnEvent?.type === "provider_turn.updated") {
@@ -351,7 +393,7 @@ export function makeTestAdapter(input: {
               }
             }),
           steerTurn: () => Effect.void,
-          interruptTurn: () => Effect.void,
+          interruptTurn: () => input.onInterrupt ?? Effect.void,
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () =>
             unimplemented(input.driver, "readThreadSnapshot unused in provider switch test"),

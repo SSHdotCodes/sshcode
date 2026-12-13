@@ -80,7 +80,7 @@ describe("getComposerProviderState", () => {
     );
   });
 
-  it("dispatches the displayed defaults on an untouched first turn", () => {
+  it("leaves reasoning to the provider without an override", () => {
     const state = getComposerProviderState({
       provider: PROVIDER,
       model: MODEL,
@@ -97,7 +97,7 @@ describe("getComposerProviderState", () => {
     expect(state).toEqual({
       provider: PROVIDER,
       promptEffort: "high",
-      modelOptionsForDispatch: selections(["effort", "high"]),
+      modelOptionsForDispatch: undefined,
     });
   });
 
@@ -177,7 +177,7 @@ describe("getComposerProviderState", () => {
 
     expect(state.promptEffort).toBe("high");
     expect(state.modelOptionsForDispatch).toEqual(
-      selections(["effort", "high"], ["contextWindow", "200k"], ["agent", "plan"]),
+      selections(["contextWindow", "200k"], ["agent", "plan"]),
     );
   });
 

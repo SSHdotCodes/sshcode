@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Executes the shipped Pi extension at its native JavaScript boundary.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
@@ -98,6 +99,7 @@ export async function loadMcpBridge(
       },
     },
     AbortSignal,
+    NodeCrypto,
     NodePath,
     NodeFSP,
     Type: { Unsafe: (schema: unknown) => schema },

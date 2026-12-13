@@ -31,11 +31,28 @@ import type { RpcSession } from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { createProjectFaviconCache } from "../projectFaviconCache.ts";
 import {
+  assetUrlStateFromResult,
   createAssetEnvironmentAtoms,
   createProjectFaviconUrlAtomFamily,
   InvalidAssetCollectionKeyError,
   parseAssetCollectionKey,
 } from "./assets.ts";
+
+it("forwards a host media revision and still accepts an older host without one", () => {
+  const asset = { relativeUrl: "/clip.mp4", expiresAt: 100 };
+  const host = "http://localhost";
+  expect(
+    assetUrlStateFromResult(AsyncResult.success({ ...asset, fileRevision: "v1" }), host),
+  ).toMatchObject({
+    _tag: "Success",
+    fileRevision: "v1",
+  });
+  expect(assetUrlStateFromResult(AsyncResult.success(asset), host)).toEqual({
+    _tag: "Success",
+    url: "http://localhost/clip.mp4",
+    expiresAt: 100,
+  });
+});
 
 describe("asset collection keys", () => {
   it("preserves malformed JSON and its native cause", () => {
@@ -53,9 +70,19 @@ describe("asset collection keys", () => {
   });
 
   it("rejects invalid asset collection shapes", () => {
-    const key = JSON.stringify(["environment-1", [{ _tag: "unknown" }]]);
-
+    const key = JSON.stringify(["environment-1", { _tag: "unknown" }]);
     expect(() => parseAssetCollectionKey(key)).toThrowError(InvalidAssetCollectionKeyError);
+  });
+
+  it("rejects unknown resources independently of valid deep paths", () => {
+    const path = "/" + "dir/".repeat(800) + "x.png";
+    const key = JSON.stringify([
+      "environment-1",
+      [{ _tag: "unknown" }, { _tag: "workspace-file", threadId: "thread-1", path }],
+    ]);
+    const [, items] = parseAssetCollectionKey(key);
+    expect(items[0]?._tag).toBe("Failure");
+    expect(items[1]).toMatchObject({ _tag: "Success", success: { path } });
   });
 });
 
@@ -66,6 +93,12 @@ describe("createAssetEnvironmentAtoms", () => {
     { name: "windows path", path: "C:\\Users\\demo\\clip.mp4", fallback: true },
     { name: "inspection failure", path: "/tmp/clip.mp4", error: "inspection", fallback: true },
     { name: "foreign thread", path: "/tmp/clip.mp4", error: "context", fallback: true },
+    {
+      name: "valid image beside an oversized path",
+      path: "/tmp/x.png",
+      success: true,
+      collection: true,
+    },
     { name: "remote success", path: "/tmp/clip.mp4", success: true },
     { name: "relative path", path: "clip.mp4" },
     // A relative Markdown path, resolved against the remote workspace, means only that host's file.
@@ -163,6 +196,16 @@ describe("createAssetEnvironmentAtoms", () => {
         localEnvironment,
       );
       const query = assets.createUrl({ environmentId: remoteId, input: { resource } });
+      const collection = scenario.collection
+        ? assets.createUrls({
+            environmentId: remoteId,
+            resources: [{ ...resource, path: "/" + "dir/".repeat(1100) + "x.png" }, resource],
+          })
+        : null;
+      if (collection) {
+        const unmount = registry.mount(collection);
+        yield* Effect.addFinalizer(() => Effect.sync(unmount));
+      }
       const result = AtomRegistry.getResult(registry, query, { suspendOnWaiting: true });
       if (scenario.fallback || scenario.success) {
         expect((yield* result).relativeUrl).toBe(
@@ -172,6 +215,14 @@ describe("createAssetEnvironmentAtoms", () => {
         );
       } else {
         expect(yield* Effect.flip(result)).toEqual(error);
+      }
+      if (collection) {
+        const [invalid, valid] = registry.get(collection);
+        expect(invalid?._tag).toBe("Failure");
+        expect(valid).toMatchObject({
+          _tag: "Success",
+          value: { relativeUrl: "/api/assets/remote/media" },
+        });
       }
       expect(calls).toEqual(scenario.fallback ? [remoteId, localId] : [remoteId]);
       if (scenario.primary === "reconnecting") {

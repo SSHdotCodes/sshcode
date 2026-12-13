@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
@@ -37,9 +38,11 @@ import {
   type ThreadPullRequestKey,
 } from "@t3tools/contracts";
 import type { ReviewGuideStackLayer } from "@t3tools/provider-core/server/textGeneration";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { sourceControlRepositorySelector } from "@t3tools/shared/sourceControl";
 
+import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as ServerConfig from "../config.ts";
 import * as PullRequestReviewGuides from "../persistence/PullRequestReviewGuides.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -92,6 +95,7 @@ const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration.TextGeneration;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
+  const paths = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   // Runs outlive the request that started them and end with the server.
   const serviceScope = yield* Effect.scope;
@@ -181,7 +185,7 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A detached checkout of the head beside the project, removed when the run ends. Pinned to
+   * A detached checkout under the configured worktree folder, removed when the run ends. Pinned to
    * the reported commit, so a branch checked out elsewhere works and the checkout is exactly
    * what the host reported.
    */
@@ -191,6 +195,7 @@ const make = Effect.gen(function* () {
     headSha: string,
     stack: PullRequestStack | null,
     runId: string,
+    checkoutParent: string,
   ) {
     const remote = yield* git.resolvePrimaryRemoteName(workspaceRoot);
     const fetch = (args: ReadonlyArray<string>) =>
@@ -311,11 +316,23 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
-    const directory = yield* fileSystem.makeTempDirectoryScoped({
-      directory: config.worktreesDir,
-      prefix: "review-guide-",
-    });
-    const path = `${directory}/checkout`;
+    const directory = yield* fileSystem.makeDirectory(checkoutParent, { recursive: true }).pipe(
+      Effect.andThen(
+        fileSystem.makeTempDirectoryScoped({
+          directory: checkoutParent,
+          prefix: "review-guide-",
+        }),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new PullRequestOperationError({
+            operation: "generateReviewGuide",
+            detail: "Check that the worktree folder in Settings → Storage is writable.",
+            cause,
+          }),
+      ),
+    );
+    const path = paths.join(directory, "checkout");
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",
       cwd: workspaceRoot,
@@ -376,6 +393,7 @@ const make = Effect.gen(function* () {
     detail: PullRequestDetail,
     headSha: string,
     runId: string,
+    checkoutParent: string,
     owns: Effect.Effect<boolean>,
   ) {
     const [activity, settings, providers, stack] = yield* Effect.all(
@@ -402,6 +420,7 @@ const make = Effect.gen(function* () {
       headSha,
       stack,
       runId,
+      checkoutParent,
     ).pipe(
       Effect.flatMap((checkout) =>
         Effect.all(
@@ -473,6 +492,18 @@ const make = Effect.gen(function* () {
       });
     }
     yield* requireOwnRepository(key, identity);
+    const checkoutParent = resolveWorktreesDirectory(
+      settings.worktreesDirectory,
+      config.worktreesDir,
+      paths,
+      yield* HostProcess.HomeDirectory,
+    );
+    if (checkoutParent === null) {
+      return yield* new PullRequestOperationError({
+        operation: "generateReviewGuide",
+        detail: "Choose an absolute worktree folder below the drive root in Settings → Storage.",
+      });
+    }
     const runKey = keyString(key);
     // A press asks for the head as it is now, not a read shared from the last minute, so a guide
     // is never started for a commit the pull request has already moved past.
@@ -536,6 +567,7 @@ const make = Effect.gen(function* () {
       detail,
       currentHeadSha,
       runId,
+      checkoutParent,
       owns,
     ).pipe(
       Effect.andThen(finish(null)),

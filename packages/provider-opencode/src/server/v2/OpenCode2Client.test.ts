@@ -1,5 +1,11 @@
 import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Effect from "effect/Effect";
+import * as Scope from "effect/Scope";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as HttpClient from "effect/http/HttpClient";
@@ -47,6 +53,67 @@ describe("OpenCode2Client authorization", () => {
     }),
   );
 });
+
+describe("OpenCode2Client event subscription", () => {
+  it.effect("times out and cancels a subscription with no response headers", () =>
+    Effect.gen(function* () {
+      const cancelled = yield* Deferred.make<void>();
+      const transport = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) => {
+          assert.strictEqual(request.url, "http://127.0.0.1:4096/api/event");
+          return Effect.never.pipe(Effect.ensuring(Deferred.succeed(cancelled, undefined)));
+        }),
+      );
+      const opencode = yield* OpenCode2Client.OpenCode2Client.pipe(
+        Effect.provide(OpenCode2Client.layer.pipe(Layer.provide(transport))),
+      );
+      const { events } = yield* opencode.connect({
+        baseUrl: "http://127.0.0.1:4096",
+        password: "test-password",
+      });
+      const opening = yield* events.pipe(Effect.flip, Effect.forkScoped);
+
+      yield* TestClock.adjust("10 seconds");
+      assert.isTrue(yield* Deferred.isDone(cancelled));
+      const error = yield* Fiber.join(opening);
+      assert.strictEqual(error._tag, "HttpClientError");
+      assert.strictEqual(error.reason._tag, "TransportError");
+      assert.isTrue(Cause.isTimeoutError(error.cause));
+    }).pipe(Effect.scoped),
+  );
+});
+
+it.effect("closes an event subscription that recovery has not started reading", () =>
+  Effect.gen(function* () {
+    const signals: Array<AbortSignal> = [];
+    const http = HttpClient.make((request, _url, signal) =>
+      Effect.sync(() => {
+        signals.push(signal);
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(": connected\n\n", {
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      }),
+    );
+    const opencode = yield* OpenCode2Client.make.pipe(
+      Effect.provideService(HttpClient.HttpClient, http),
+    );
+    const connection = yield* opencode.connect({
+      baseUrl: "http://127.0.0.1:4096",
+      password: "test",
+    });
+    const scope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+      Scope.close(scope, Exit.void),
+    );
+    yield* connection.events.pipe(Effect.provideService(Scope.Scope, scope), Effect.asVoid);
+    assert.isFalse(signals[0]!.aborted);
+    yield* Scope.close(scope, Exit.void);
+    assert.isTrue(signals[0]!.aborted);
+  }).pipe(Effect.scoped),
+);
 
 describe("OpenCode2Client usage limits", () => {
   it.effect("reads the connected workspace and maps Go and Console budgets", () =>

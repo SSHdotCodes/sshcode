@@ -322,6 +322,23 @@ describe("V2 environment commands", () => {
     }).pipe(Effect.provide(layerTestCrypto)),
   );
 
+  it.effect.each(["start", "auto"] as const)(
+    "keeps the source clock without requesting a manual resume on %s delivery",
+    (dispatchMode) =>
+      Effect.gen(function* () {
+        const commands: OrchestrationV2Command[] = [];
+        const supervisor = yield* makeSupervisor({ commands, projects: [] });
+        const continueWorkOfRunId = RunId.make("run-cut");
+        yield* startThreadTurn({
+          ...helloTurn("continue"),
+          dispatchMode,
+          continueWorkOfRunId,
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+        expect(commands[0]).toMatchObject({ type: "message.dispatch", continueWorkOfRunId });
+        expect(commands[0]).not.toHaveProperty("manualContinuationOfRunId");
+      }).pipe(Effect.provide(layerTestCrypto)),
+  );
+
   it.effect.each(
     (["web", "mobile"] as const).flatMap((creationSource) =>
       (["start", "auto", "queue", "steer"] as const).map((dispatchMode) => ({

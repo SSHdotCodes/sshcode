@@ -7,6 +7,8 @@ import {
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { FilmIcon } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { cancelDetachedImage } from "../media/cancelDetachedImage";
+import { mediaDownloadRef } from "../media/releaseDetachedMedia";
 import { useDesktopMedia } from "../media/useDesktopMedia";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { threadMediaPageCommand } from "../../state/threads";
@@ -95,6 +97,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
       {src && !props.item.unavailable && !failed ? (
         props.item.kind === "video" ? (
           <video
+            ref={mediaDownloadRef}
             src={src}
             muted
             playsInline
@@ -104,6 +107,7 @@ function Tile(props: { item: ThreadMediaItem; environmentId: EnvironmentId; onOp
           />
         ) : (
           <img
+            ref={cancelDetachedImage}
             src={src}
             alt=""
             loading="lazy"

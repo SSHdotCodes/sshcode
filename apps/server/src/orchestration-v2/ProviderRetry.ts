@@ -1,12 +1,12 @@
-import {
-  MAX_AUTOMATIC_PROVIDER_RETRIES,
-  type OrchestrationV2AutomaticProviderRetry,
-  type OrchestrationV2ProviderFailure,
+import type {
+  OrchestrationV2AutomaticProviderRetry,
+  OrchestrationV2ProviderFailure,
 } from "@t3tools/contracts";
 import {
   isProviderBusyMessage,
   isProviderConnectionFailure,
 } from "@t3tools/provider-core/server/failure";
+import { automaticProviderRetryLimit } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 
 const RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
@@ -61,8 +61,9 @@ export function nextAutomaticProviderRetry(
       networkDeadline,
     };
   }
-  if (completedRetries >= MAX_AUTOMATIC_PROVIDER_RETRIES) {
-    return { attempt: MAX_AUTOMATIC_PROVIDER_RETRIES, status: "exhausted", scheduledAt: null };
+  const limit = automaticProviderRetryLimit(code);
+  if (completedRetries >= limit) {
+    return { attempt: limit, status: "exhausted", scheduledAt: null };
   }
   return {
     attempt: completedRetries + 1,

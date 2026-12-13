@@ -112,7 +112,7 @@ vi.mock("../lib/modelOptions", () => ({
     state.modelUnavailable || selection.model === state.unavailableModel,
   describeUnavailableModelSelection: () => ({ title: "Disabled", detail: "Project override" }),
 }));
-vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "abcd" }));
+vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid" }));
 vi.mock("../lib/attachmentUpload", () => ({ prepareTurnAttachments: state.prepare }));
 vi.mock("./use-remote-environment-registry", () => ({
   setPendingConnectionError: vi.fn(),

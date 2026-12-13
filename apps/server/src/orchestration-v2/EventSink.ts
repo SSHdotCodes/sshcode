@@ -16,6 +16,8 @@ import {
   THREAD_LINKS_LIMIT,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  type OrchestrationV2TurnItem,
+  type OrchestrationV2Subagent,
   OrchestrationV2StoredEvent,
   ProviderThreadId,
   ProviderTurnId,
@@ -23,6 +25,7 @@ import {
   RunId,
   RuntimeRequestId,
   NodeId,
+  type TurnItemId,
   type ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -163,17 +166,22 @@ export interface EventSinkV2Shape {
   readonly write: (input: {
     readonly unlessMovedRunId?: RunId;
     readonly guardPendingUserInputCancellations?: boolean;
+    readonly moveTurnItemToEnd?: TurnItemId;
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+    /** Read the same projection snapshot the events will update. */
+    readonly prepareEvents?: Effect.Effect<ReadonlyArray<OrchestrationV2DomainEvent>, unknown>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
     readonly guardPendingUserInputCancellations?: boolean;
+    readonly moveTurnItemToEnd?: TurnItemId;
     readonly commandId?: CommandId;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeIfRunCurrent: (input: {
     readonly guardPendingUserInputCancellations?: boolean;
+    readonly moveTurnItemToEnd?: TurnItemId;
     readonly commandId?: CommandId;
     readonly threadId: ThreadId;
     readonly runId: RunId;
@@ -196,6 +204,7 @@ export interface EventSinkV2Shape {
    */
   readonly writeIfProviderThreadOwner: (input: {
     readonly guardPendingUserInputCancellations?: boolean;
+    readonly moveTurnItemToEnd?: TurnItemId;
     readonly commandId?: CommandId;
     readonly providerThreadId: ProviderThreadId;
     readonly runId: RunId;
@@ -217,6 +226,28 @@ export interface EventSinkV2Shape {
    */
   readonly writeIfProviderThreadUnchanged: (input: {
     readonly expected: OrchestrationV2ProviderThread;
+    readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+  }) => Effect.Effect<
+    {
+      readonly committed: boolean;
+      readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+    },
+    EventSinkV2Error
+  >;
+  /** Commits only if the stored turn item still equals expected. */
+  readonly writeIfTurnItemUnchanged: (input: {
+    readonly expected: OrchestrationV2TurnItem;
+    readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+  }) => Effect.Effect<
+    {
+      readonly committed: boolean;
+      readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+    },
+    EventSinkV2Error
+  >;
+  /** Commits only if the stored subagent still equals expected. */
+  readonly writeIfSubagentUnchanged: (input: {
+    readonly expected: OrchestrationV2Subagent;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<
     {
@@ -572,7 +603,7 @@ const layerBase: Layer.Layer<
         });
       });
 
-    /** Applies `providerThreadStatusWrite` tags against the rows stored now. */
+    /** Reconciles status writes and late session usage with the stored native session. */
     const keepStoredNativeState = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
       // One read per row: nothing in this write is stored until its events are normalized.
       const storedRows = new Map<string, OrchestrationV2ProviderThread | undefined>();
@@ -591,20 +622,66 @@ const layerBase: Layer.Layer<
         storedRows.set(id, stored);
         return stored;
       });
+      const rosters =
+        events.length > 1 ? new Map<ProviderThreadId, OrchestrationV2ProviderThread>() : undefined;
       return Effect.forEach(
         events,
-        (event) =>
+        (input) =>
           Effect.gen(function* () {
-            if (event.type !== "provider-thread.updated") return event;
-            const preserveBackgroundRoster = statusWrites.get(event.payload);
-            if (preserveBackgroundRoster === undefined) return event;
-            const stored = yield* readStored(event.payload.id);
+            if (input.type !== "provider-thread.updated") return input;
+            const preserveBackgroundRoster = statusWrites.get(input.payload);
+            const tasks = input.payload.pendingBackgroundTasks;
+            const needsOwner = tasks?.some((task) => task.runId === undefined);
+            const previous = rosters?.get(input.payload.id);
+            let event = input;
+            if (preserveBackgroundRoster === undefined && input.runId == null && !needsOwner) {
+              rosters?.set(input.payload.id, input.payload);
+              return input;
+            }
+            const stored = yield* readStored(input.payload.id);
+            // Adapters resend whole rosters. Keep the first run across later turns
+            // and session-only updates, including earlier events in this write.
+            const prior = previous ?? stored;
+            if (tasks && needsOwner) {
+              const sameSession =
+                prior?.providerSessionId === input.payload.providerSessionId &&
+                prior?.nativeThreadRef?.nativeId === input.payload.nativeThreadRef?.nativeId;
+              const known = new Map(
+                (sameSession ? prior?.pendingBackgroundTasks : undefined)?.map((task) => [
+                  task.taskId,
+                  task.runId,
+                ]),
+              );
+              const pendingBackgroundTasks = tasks.map((task) => {
+                const runId = known.has(task.taskId) ? known.get(task.taskId) : input.runId;
+                return task.runId !== undefined || runId == null ? task : { ...task, runId };
+              });
+              event = { ...input, payload: { ...input.payload, pendingBackgroundTasks } };
+            }
+            rosters?.set(input.payload.id, event.payload);
             if (stored === undefined) return event;
             const sessionOf = (thread: OrchestrationV2ProviderThread) =>
               thread.nativeThreadRef === null
                 ? null
                 : `${thread.nativeThreadRef.driver}:${thread.nativeThreadRef.nativeId}`;
             if (sessionOf(stored) !== sessionOf(event.payload)) return event;
+            if (preserveBackgroundRoster === undefined) {
+              // The session pump can publish usage before the run drains its
+              // older snapshots. Keep the report's time through every one.
+              if (
+                stored.providerSessionId !== event.payload.providerSessionId ||
+                !DateTime.isGreaterThan(stored.updatedAt, event.payload.updatedAt)
+              )
+                return event;
+              return {
+                ...event,
+                payload: {
+                  ...event.payload,
+                  contextUsage: stored.contextUsage ?? null,
+                  updatedAt: stored.updatedAt,
+                },
+              };
+            }
             // Whole values, never merged: the adapter may have removed a key on purpose.
             const {
               nativeMetadata: _metadata,
@@ -618,6 +695,7 @@ const layerBase: Layer.Layer<
               preserveBackgroundRoster && stored.providerSessionId === payload.providerSessionId
                 ? stored
                 : event.payload;
+            rosters?.set(payload.id, background);
             return {
               ...event,
               payload: {
@@ -642,10 +720,61 @@ const layerBase: Layer.Layer<
       );
     };
 
+    // A live provider can close the question using its original unanswered copy.
+    // Merge the response in the write transaction, before storage and publication.
+    const keepRecordedAnswer = Effect.fnUntraced(function* (
+      event: OrchestrationV2DomainEvent,
+    ): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
+      if (
+        event.type === "runtime-request.updated" &&
+        event.payload.kind === "user_input" &&
+        event.payload.status === "resolved" &&
+        event.payload.responseCapability.type === "live" &&
+        event.payload.answers === undefined
+      ) {
+        const current = yield* projectionStore.getRuntimeRequest(event.threadId, event.payload.id);
+        if (
+          current?.answers !== undefined &&
+          current.nodeId === event.payload.nodeId &&
+          current.providerTurnId === event.payload.providerTurnId
+        ) {
+          return { ...event, payload: { ...event.payload, answers: current.answers } };
+        }
+      }
+      if (
+        event.type === "turn-item.updated" &&
+        event.payload.type === "user_input_request" &&
+        event.payload.status === "completed" &&
+        event.payload.questionAnswer === undefined
+      ) {
+        const current = yield* projectionStore.getTurnItem({
+          threadId: event.threadId,
+          itemId: event.payload.id,
+        });
+        if (
+          current?.type === "user_input_request" &&
+          current.questionAnswer?.requestId === event.payload.requestId
+        ) {
+          return {
+            ...event,
+            payload: { ...event.payload, questionAnswer: current.questionAnswer },
+          };
+        }
+      }
+      return event;
+    });
+
     const normalizeEvents = Effect.fnUntraced(function* (
       input: ReadonlyArray<OrchestrationV2DomainEvent>,
-      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2> = [],
-      admittingMessage = false,
+      {
+        effects = [],
+        admittingMessage = false,
+        moveTurnItemToEnd,
+      }: {
+        readonly effects?: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
+        readonly admittingMessage?: boolean;
+        readonly moveTurnItemToEnd?: TurnItemId;
+      } = {},
     ) {
       const visible = input.some(
         (event) =>
@@ -673,6 +802,18 @@ const layerBase: Layer.Layer<
       return yield* Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
+          if (event.type === "runtime-request.updated") {
+            // A new thread can arrive with already resolved questions. There is
+            // no earlier projection to merge until this batch commits.
+            if (
+              event.payload.status === "resolved" &&
+              events.some(
+                (other) => other.type === "thread.created" && other.threadId === event.threadId,
+              )
+            )
+              return Effect.succeed(event);
+            return keepRecordedAnswer(event);
+          }
           if (event.type !== "turn-item.updated") return Effect.succeed(event);
           const item = boundToolOutputForStorage(boundCommandOutputForStorage(event.payload));
           const position =
@@ -686,8 +827,12 @@ const layerBase: Layer.Layer<
               : turnItemPositions.normalize(
                   item,
                   item.runId === null ? undefined : runOrdinals.get(item.runId),
+                  item.id === moveTurnItemToEnd,
                 );
-          return position.pipe(Effect.map((payload) => ({ ...event, payload })));
+          const normalized = position.pipe(Effect.map((payload) => ({ ...event, payload })));
+          return item.type === "user_input_request"
+            ? normalized.pipe(Effect.flatMap(keepRecordedAnswer))
+            : normalized;
         },
         { concurrency: 1 },
       );
@@ -764,6 +909,7 @@ const layerBase: Layer.Layer<
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0] & {
         readonly unlessMovedRunId?: RunId;
+        readonly prepareEvents?: Parameters<EventSinkV2Shape["write"]>[0]["prepareEvents"];
       },
     ) {
       yield* Effect.annotateCurrentSpan({
@@ -781,11 +927,13 @@ const layerBase: Layer.Layer<
             (yield* EffectOutbox.movedRun(effectOutbox, input.unlessMovedRunId))
           )
             return [];
+          const events =
+            input.prepareEvents === undefined ? input.events : yield* input.prepareEvents;
           const normalized = yield* normalizeEvents(
             input.guardPendingUserInputCancellations === true
-              ? yield* guardUserInputCancellations(input.events)
-              : input.events,
-            input.effects,
+              ? yield* guardUserInputCancellations(events)
+              : events,
+            input,
           );
           const committed = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
@@ -870,6 +1018,7 @@ const layerBase: Layer.Layer<
               input.guardPendingUserInputCancellations === true
                 ? yield* guardUserInputCancellations(events)
                 : events,
+              input,
             );
             const storedEvents = yield* eventStore.append({
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
@@ -927,6 +1076,7 @@ const layerBase: Layer.Layer<
             input.guardPendingUserInputCancellations === true
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
+            input,
           );
           const storedEvents = yield* eventStore.append({
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
@@ -939,6 +1089,30 @@ const layerBase: Layer.Layer<
       );
     });
 
+    // Appends the events only if the stored payload still matches, in one transaction.
+    const writeIfStoredPayloadMatches = <E>(
+      readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
+      expectedJson: string,
+      events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    ) =>
+      commitThenPublish(
+        Effect.gen(function* () {
+          const rows = yield* readStoredPayload;
+          if (rows[0]?.payload_json !== expectedJson) {
+            return {
+              committed: false as const,
+              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+            };
+          }
+
+          const normalized = yield* normalizeEvents(events);
+          const storedEvents = yield* eventStore.append({ events: normalized });
+          yield* applyStoredEvents(storedEvents);
+          return { committed: true as const, storedEvents };
+        }),
+        (result) => (result.committed ? publishStoredEvents(result.storedEvents) : Effect.void),
+      );
+
     const writeIfProviderThreadUnchangedEffect = Effect.fn(
       "orchestrationV2.EventSink.writeIfProviderThreadUnchanged",
     )(function* (input: Parameters<EventSinkV2Shape["writeIfProviderThreadUnchanged"]>[0]) {
@@ -947,28 +1121,47 @@ const layerBase: Layer.Layer<
         "orchestration_v2.provider_thread_id": input.expected.id,
       });
       const expectedJson = yield* ProjectionStore.encodeProviderThreadPayload(input.expected);
+      return yield* writeIfStoredPayloadMatches(
+        sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_provider_threads
+          WHERE provider_thread_id = ${input.expected.id}
+          LIMIT 1
+        `,
+        expectedJson,
+        input.events,
+      );
+    });
 
-      return yield* commitThenPublish(
-        Effect.gen(function* () {
-          const rows = yield* sql<{ readonly payload_json: string }>`
-            SELECT payload_json
-            FROM orchestration_v2_projection_provider_threads
-            WHERE provider_thread_id = ${input.expected.id}
-            LIMIT 1
-          `;
-          if (rows[0]?.payload_json !== expectedJson) {
-            return {
-              committed: false as const,
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-            };
-          }
+    const writeIfTurnItemUnchangedEffect = Effect.fn(
+      "orchestrationV2.EventSink.writeIfTurnItemUnchanged",
+    )(function* (input: Parameters<EventSinkV2Shape["writeIfTurnItemUnchanged"]>[0]) {
+      const expectedJson = yield* ProjectionStore.encodeTurnItemPayload(input.expected);
+      return yield* writeIfStoredPayloadMatches(
+        sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${input.expected.id}
+          LIMIT 1
+        `,
+        expectedJson,
+        input.events,
+      );
+    });
 
-          const normalized = yield* normalizeEvents(input.events);
-          const storedEvents = yield* eventStore.append({ events: normalized });
-          yield* applyStoredEvents(storedEvents);
-          return { committed: true as const, storedEvents };
-        }),
-        (result) => (result.committed ? publishStoredEvents(result.storedEvents) : Effect.void),
+    const writeIfSubagentUnchangedEffect = Effect.fn(
+      "orchestrationV2.EventSink.writeIfSubagentUnchanged",
+    )(function* (input: Parameters<EventSinkV2Shape["writeIfSubagentUnchanged"]>[0]) {
+      const expectedJson = yield* ProjectionStore.encodeSubagentPayload(input.expected);
+      return yield* writeIfStoredPayloadMatches(
+        sql<{ readonly payload_json: string }>`
+          SELECT payload_json
+          FROM orchestration_v2_projection_subagents
+          WHERE subagent_id = ${input.expected.id}
+          LIMIT 1
+        `,
+        expectedJson,
+        input.events,
       );
     });
 
@@ -1665,11 +1858,36 @@ const layerBase: Layer.Layer<
             input.linkCommand === undefined
               ? yield* closeArchivedLinks(input.events)
               : yield* planLinkCommand(input.linkCommand, input.acceptedAt);
-          const normalized = yield* normalizeEvents(
-            events,
-            input.effects,
-            input.commandType === "message.dispatch",
-          );
+          // A failed run can have its automatic retry cancelled or consumed while
+          // git is capturing files. Attach the checkpoint to the current row inside
+          // this transaction so a stale snapshot cannot schedule a second retry.
+          const failedCapture =
+            input.commandType === "checkpoint.capture"
+              ? events.find(
+                  (event) => event.type === "run.updated" && event.payload.status === "failed",
+                )
+              : undefined;
+          let currentEvents = events;
+          if (failedCapture?.type === "run.updated") {
+            const [row] = yield* sql<{ payload_json: string }>`
+              SELECT payload_json FROM orchestration_v2_projection_runs
+              WHERE thread_id = ${input.threadId} AND run_id = ${failedCapture.payload.id} AND status = 'failed'
+            `;
+            if (row === undefined)
+              return yield* new EventSinkWriteError({
+                commandId: input.commandId,
+                eventCount: events.length,
+              });
+            const current = yield* ProjectionStore.decodeRunPayload(row.payload_json);
+            const payload = { ...current, checkpointId: failedCapture.payload.checkpointId };
+            currentEvents = events.map((event) =>
+              event === failedCapture ? { ...failedCapture, payload } : event,
+            );
+          }
+          const normalized = yield* normalizeEvents(currentEvents, {
+            effects: input.effects,
+            admittingMessage: input.commandType === "message.dispatch",
+          });
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
             events: normalized,
@@ -1937,6 +2155,18 @@ const layerBase: Layer.Layer<
         ),
       writeIfProviderThreadUnchanged: (input) =>
         writeIfProviderThreadUnchangedEffect(input).pipe(
+          Effect.mapError(
+            (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
+          ),
+        ),
+      writeIfTurnItemUnchanged: (input) =>
+        writeIfTurnItemUnchangedEffect(input).pipe(
+          Effect.mapError(
+            (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
+          ),
+        ),
+      writeIfSubagentUnchanged: (input) =>
+        writeIfSubagentUnchangedEffect(input).pipe(
           Effect.mapError(
             (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
           ),

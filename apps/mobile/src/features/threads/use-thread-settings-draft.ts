@@ -6,11 +6,12 @@ import type {
   RuntimeMode,
 } from "@t3tools/contracts";
 import type { ModelOption } from "../../lib/modelOptions";
-import { applyClaudePromptEffortPrefix, isClaudeUltrathinkPrompt } from "@t3tools/shared/model";
 import {
   applyProviderOptionSelection,
-  resolveProviderOptionDescriptors,
-} from "../../lib/providerOptions";
+  applyClaudePromptEffortPrefix,
+  isClaudeUltrathinkPrompt,
+} from "@t3tools/shared/model";
+import { resolveProviderOptionDescriptors } from "../../lib/providerOptions";
 
 /** Existing chats publish edits on tap. New chats stage settings until Save. */
 export function useThreadSettingsDraft(props: {
@@ -104,7 +105,7 @@ export function useThreadSettingsDraft(props: {
       if (isClaudeUltrathinkPrompt(body)) return;
       if (body !== displayedPrompt) stagePrompt(body);
     }
-    const next = applyProviderOptionSelection(descriptors, { id, value });
+    const next = applyProviderOptionSelection(descriptors, { id, value }, selection?.options);
     if (!next) return;
     if (props.applyImmediately) props.onUpdateOptionSelections(next);
     else if (pendingModel)

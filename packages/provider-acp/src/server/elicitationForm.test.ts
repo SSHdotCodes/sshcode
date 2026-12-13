@@ -3,6 +3,30 @@ import { assert, describe, it } from "@effect/vitest";
 import { parseElicitationForm } from "./elicitationForm.ts";
 
 describe("parseElicitationForm", () => {
+  it("accepts Devin's typed single choice but gives a folded Other field priority", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        color: { type: "string", enum: ["red", "blue"] },
+        db: { type: "string", enum: ["Postgres", "MySQL"] },
+        db__other: { type: "string" },
+      },
+      required: ["color"],
+    };
+    const form = parseElicitationForm(schema, "Choose", { allowOther: true })!;
+    assert.notStrictEqual(form.questions[0]?.allowCustomAnswer, false);
+    assert.deepStrictEqual(form.content({ color: "ochre", db: "SQLite" }), {
+      color: "ochre",
+      db__other: "SQLite",
+    });
+    assert.deepStrictEqual(form.content({ color: "red", db: "MySQL" }), {
+      color: "red",
+      db: "MySQL",
+    });
+    assert.isUndefined(form.content({ color: "  " }));
+    assert.isUndefined(parseElicitationForm(schema, "Choose")!.content({ color: "ochre" }));
+  });
+
   for (const type of ["string", "array"] as const) {
     it.each([
       { values: [" padded ", "", "plain"], labels: ["padded", '""', "plain"] },

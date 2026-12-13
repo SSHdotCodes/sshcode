@@ -4411,13 +4411,19 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
-  it.effect("create_pr pushes committed changes while preserving a dirty worktree", () =>
+  it.effect.each([false, true])("create_pr preserves edits (narrow refspec %s)", (narrow) =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
       yield* initRepo(repoDir);
       yield* runGit(repoDir, ["checkout", "-b", "feature/create-pr-only"]);
       const remoteDir = yield* createBareRemote();
-      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, [
+        "remote",
+        "add",
+        ...(narrow ? ["-t", "main"] : []),
+        "origin",
+        remoteDir,
+      ]);
       NodeFS.writeFileSync(NodePath.join(repoDir, "create-pr-only.txt"), "create pr\n");
       yield* runGit(repoDir, ["add", "create-pr-only.txt"]);
       yield* runGit(repoDir, ["commit", "-m", "Create PR only branch"]);
@@ -4426,7 +4432,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       NodeFS.writeFileSync(NodePath.join(repoDir, "untracked.txt"), "untracked work\n");
       const statusBefore = (yield* runGit(repoDir, ["status", "--porcelain"])).stdout;
 
+      const gitCommands: string[] = [];
       const { manager, ghCalls } = yield* makeManager({
+        gitCommands,
         ghScenario: {
           prListSequence: [
             "[]",
@@ -4453,6 +4461,11 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(result.push.setUpstream).toBe(true);
       expect(result.pr.status).toBe("created");
       expect(result.pr.number).toBe(303);
+      expect(
+        gitCommands.filter((line) => line.includes("ls-remote --refs --exit-code --")),
+      ).toEqual(
+        narrow ? ["ls-remote --refs --exit-code -- origin refs/heads/feature/create-pr-only"] : [],
+      );
       expect((yield* runGit(repoDir, ["status", "--porcelain"])).stdout).toBe(statusBefore);
       expect(
         (yield* runGit(remoteDir, ["rev-parse", "feature/create-pr-only"])).stdout.trim(),
@@ -4463,6 +4476,43 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         ),
       ).toBe(true);
     }),
+  );
+
+  it.effect.each(["suffix", "stale"] as const)(
+    "refuses a restricted-fetch PR with only a %s match on the fetch remote",
+    (mismatch) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(cwd);
+        const remote = yield* createBareRemote();
+        const publish = yield* createBareRemote();
+        const branch = "feature/restricted";
+        const ref = `refs/heads/${branch}`;
+        yield* runGit(cwd, ["remote", "add", "-t", "main", "origin", remote]);
+        yield* runGit(cwd, ["remote", "set-url", "--push", "origin", publish]);
+        yield* runGit(cwd, ["checkout", "-b", branch]);
+        yield* runGit(cwd, ["commit", "--allow-empty", "-m", "Feature"]);
+        yield* runGit(remote, [
+          "fetch",
+          cwd,
+          mismatch === "suffix" ? `${ref}:refs/heads/nested/${ref}` : `refs/heads/main:${ref}`,
+        ]);
+        const gitCommands: string[] = [];
+        const { manager, ghCalls } = yield* makeManager({ gitCommands });
+        const error = yield* runStackedAction(manager, { cwd, action: "create_pr" }).pipe(
+          Effect.flip,
+        );
+        expect(error._tag).toBe("GitManagerError");
+        expect(error.message).toContain(
+          mismatch === "suffix" ? "not been pushed" : "different commit",
+        );
+        expect(
+          gitCommands.some((line) =>
+            line.includes(`ls-remote --refs --exit-code -- origin ${ref}`),
+          ),
+        ).toBe(true);
+        expect(ghCalls.some((call) => call.includes("pr create"))).toBe(false);
+      }),
   );
 
   it.effect("create_pr falls back to main when source control provider detection fails", () =>

@@ -90,6 +90,7 @@ describe("confirmOverviewAction", () => {
     expect(commands.start).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         input: expect.objectContaining({
+          continueWorkOfRunId: runId,
           message: expect.objectContaining({ text: "Continue where you left off." }),
         }),
       }),

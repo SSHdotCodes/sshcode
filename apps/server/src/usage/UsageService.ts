@@ -85,8 +85,11 @@ import {
 import {
   decodeScanCache,
   dedupeWithinFile,
+  isLaterRead,
   LEGACY_SCAN_CACHE_FILE_NAMES,
   makeScanCacheWriter,
+  mergeCachedFile,
+  missingUsageRecords,
   pruneScanCache,
   SCAN_CACHE_FILE_NAME,
   type CachedFile,
@@ -200,18 +203,6 @@ const ScanCacheJson = Schema.fromJsonString(Schema.Unknown as unknown as Schema.
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
 const encodeUsageRecordKey = Schema.encodeSync(ScanCacheJson);
 const CachedSource = Schema.Struct({ dir: Schema.String, volumeId: Schema.String });
-
-/** Whether `a` read a later state of its file than `b`. Transcripts only grow. */
-function isLaterRead(a: CachedFile, b: CachedFile): boolean {
-  return a.mtimeMs > b.mtimeMs || (a.mtimeMs === b.mtimeMs && a.size > b.size);
-}
-
-function missingUsageRecords(previous: readonly UsageRecord[], fresh: readonly UsageRecord[]) {
-  const keys = new Set(
-    fresh.flatMap((record) => (record.dedupeKey === null ? [] : [record.dedupeKey])),
-  );
-  return previous.filter((record) => record.dedupeKey !== null && !keys.has(record.dedupeKey));
-}
 
 /**
  * Cached paths by the file identity their provider's format names, keyed with
@@ -717,7 +708,9 @@ export const make = Effect.gen(function* () {
     if (raw === null) return;
     const document = yield* decodeScanCacheFile(raw).pipe(Effect.orElseSucceed(() => null));
     const heldIdentities = cachedPathsByIdentity(fileCache);
-    for (const [filePath, entry] of decodeScanCache(document, transcriptFormats)) {
+    for (const [filePath, entry] of decodeScanCache(document, transcriptFormats, {
+      mergingInto: fileCache,
+    })) {
       const current = fileCache.get(filePath);
       if (current === undefined) {
         // A transcript that moved continues under its new path here. The saved
@@ -726,21 +719,8 @@ export const make = Effect.gen(function* () {
         if (identity !== undefined && heldIdentities.has(entry.provider + "\0" + identity))
           continue;
         fileCache.set(filePath, entry);
-      } else if (current.provider === entry.provider) {
-        const [newer, older] = isLaterRead(entry, current) ? [entry, current] : [current, entry];
-        const missing = missingUsageRecords(older.records, [
-          ...newer.records,
-          ...newer.tailRecords,
-        ]);
-        fileCache.set(
-          filePath,
-          missing.length === 0
-            ? newer
-            : {
-                ...newer,
-                records: [...missing, ...newer.records],
-              },
-        );
+      } else {
+        fileCache.set(filePath, mergeCachedFile(current, entry));
       }
     }
     const sources = decodeCachedSources(document);

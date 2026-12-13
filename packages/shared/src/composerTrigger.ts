@@ -67,8 +67,8 @@ function clampCursor(text: string, cursor: number): number {
   return Math.max(0, Math.min(text.length, Math.floor(cursor)));
 }
 
-function isWhitespace(char: string): boolean {
-  return char === " " || char === "\n" || char === "\t" || char === "\r";
+export function isComposerWhitespace(char: string): boolean {
+  return char === " " || char === "\n" || char === "\t" || char === "\r" || char === "\u00a0";
 }
 
 /** As long as the server's chat search accepts. */
@@ -86,7 +86,7 @@ export function detectChatMentionTrigger(
   isWhitespaceChar?: (char: string) => boolean,
 ): ComposerTrigger | null {
   const cursor = clampCursor(text, cursorInput);
-  const boundary = isWhitespaceChar ?? isWhitespace;
+  const boundary = isWhitespaceChar ?? isComposerWhitespace;
   const lineStart = text.lastIndexOf("\n", Math.max(0, cursor - 1)) + 1;
   const inside = cursor > 0 && text[cursor - 1] === "]" ? cursor - 1 : cursor;
   if (inside < 2) return null;
@@ -163,7 +163,7 @@ export function detectComposerTrigger(
     }
   }
 
-  const wsCheck = isWhitespaceChar ?? isWhitespace;
+  const wsCheck = isWhitespaceChar ?? isComposerWhitespace;
   let tokenIdx = cursor - 1;
   while (tokenIdx >= 0 && !wsCheck(text[tokenIdx] ?? "")) {
     tokenIdx -= 1;
@@ -206,6 +206,14 @@ export function detectComposerTrigger(
     rangeStart: tokenStart,
     rangeEnd: cursor,
   };
+}
+
+/** Sending trims the message, so a trigger after only whitespace still starts it. */
+export function isTriggerAtPromptStart(
+  text: string,
+  trigger: Pick<ComposerTrigger, "rangeStart">,
+): boolean {
+  return text.slice(0, trigger.rangeStart).trim() === "";
 }
 
 export function replaceTextRange(

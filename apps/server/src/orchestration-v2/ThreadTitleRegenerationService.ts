@@ -194,6 +194,7 @@ const make = Effect.gen(function* () {
     }).pipe(
       Effect.retry({
         times: input.kind.type === "initial" ? 2 : 0,
+        while: (error) => error._tag !== "TextGenerationError" || error.reason !== "usage_limit",
         schedule: Schedule.exponential("2 seconds"),
       }),
       Effect.timeoutOrElse({

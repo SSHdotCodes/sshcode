@@ -22,10 +22,12 @@ export interface TurnItemPositionStoreV2Shape {
     readonly turnItemId: TurnItemId;
     readonly runId: RunId | null;
     readonly runOrdinal?: number;
+    readonly moveToEnd?: boolean;
   }) => Effect.Effect<number, TurnItemPositionStoreError>;
   readonly normalize: (
     item: OrchestrationV2TurnItem,
     runOrdinal?: number,
+    moveToEnd?: boolean,
   ) => Effect.Effect<OrchestrationV2TurnItem, TurnItemPositionStoreError>;
 }
 
@@ -44,6 +46,7 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
       turnItemId,
       runId,
       runOrdinal: suppliedRunOrdinal,
+      moveToEnd = false,
     }) =>
       Effect.gen(function* () {
         // A streaming item checks both its saved position and its run's range.
@@ -71,13 +74,17 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
         const current = existing?.ordinal ?? null;
         if (current !== null) {
           // A steer that missed its turn starts the next run; it moves into that run's range.
-          if (runOrdinal === null || (current >= lowerBound && current <= upperBound)) {
+          if (
+            !moveToEnd &&
+            (runOrdinal === null || (current >= lowerBound && current <= upperBound))
+          ) {
             return current;
           }
           yield* sql`
             UPDATE orchestration_v2_turn_item_positions
             SET ordinal = (
-              SELECT COALESCE(MAX(ordinal), ${lowerBound}) + 1
+              SELECT CASE WHEN MAX(ordinal) = ${current} THEN ${current}
+                ELSE COALESCE(MAX(ordinal), ${lowerBound}) + 1 END
               FROM orchestration_v2_turn_item_positions
               WHERE thread_id = ${threadId}
                 AND ordinal >= ${lowerBound}
@@ -124,9 +131,10 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
 
     return TurnItemPositionStoreV2.of({
       allocate,
-      normalize: (item, runOrdinal) =>
+      normalize: (item, runOrdinal, moveToEnd = false) =>
         allocate({
           threadId: item.threadId,
+          moveToEnd,
           turnItemId: item.id,
           runId: item.runId,
           ...(runOrdinal === undefined ? {} : { runOrdinal }),

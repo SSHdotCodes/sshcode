@@ -26,8 +26,10 @@ function dispatchWasNotAccepted(
     case "OrchestratorCommandPreviouslyRejectedError":
     case "OrchestratorCommandIdConflictError":
     case "OrchestratorSubagentThreadReadOnlyError":
+    case "OrchestratorSteerBlockedByQuestionError":
     case "OrchestratorThreadAboveModeLimitError":
     case "TerminalHandoffError":
+    case "ThreadManagementWorktreeRestoreError":
     case "ThreadManagementProviderInstanceDisabledError":
       return true;
     default:

@@ -1,44 +1,31 @@
-import { renderToStaticMarkup } from "react-dom/server";
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+// @vitest-environment jsdom
+import { RegistryContext } from "@effect/atom-react";
+import { act, useLayoutEffect } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-const fixture = vi.hoisted(() => ({
-  drafts: {} as Record<string, unknown>,
-  uploads: {} as Record<string, unknown>,
-  preparations: {} as Record<string, number>,
-  preparationAtom: Symbol("preparation"),
+const fixture = vi.hoisted(() => ({ pending: true }));
+vi.mock("./pending-sends", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    acknowledgedUserInputKeysAtom: Atom.make(new Set<string>()),
+    pendingSends: { sendsAtom: Atom.make([]), enqueue: vi.fn() },
+    pendingSendMetadata: () => ({ id: "stable-answer-id", createdAt: "2026-10-20T12:00:00.000Z" }),
+  };
+});
+vi.mock("react-native", () => ({ Alert: { alert: vi.fn() }, Platform: { OS: "ios" } }));
+vi.mock("../lib/atomic-file", () => ({ writeFileAtomically: vi.fn(async () => {}) }));
+vi.mock("./thread-outbox", () => ({
+  flushThreadOutbox: vi.fn(async () => {}),
+  threadOutboxManager: { subscribe: () => () => {} },
 }));
-vi.mock("./pending-sends", () => ({
-  acknowledgedUserInputKeysAtom: "acknowledged-inputs",
-  pendingSends: { sendsAtom: "pending-sends", enqueue: vi.fn() },
-  pendingSendMetadata: () => ({ id: "stable-answer-id", createdAt: "2026-10-20T12:00:00.000Z" }),
-}));
-vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
-vi.mock("@effect/atom-react", () => ({
-  useAtomValue: (atom: unknown) =>
-    atom === "acknowledged-inputs"
-      ? new Set()
-      : atom === "pending-sends"
-        ? []
-        : atom === "drafts"
-          ? fixture.drafts
-          : atom === "uploads"
-            ? fixture.uploads
-            : atom === fixture.preparationAtom
-              ? fixture.preparations
-              : {},
-}));
-vi.mock("./use-composer-drafts", () => ({
-  composerDraftsAtom: "drafts",
-  clearComposerDraft: vi.fn(),
-}));
-vi.mock("./composer-attachment-uploads", async () => ({
-  ...(await import("../lib/composerAttachmentUploadQueue")),
-  composerAttachmentUploadsAtom: "uploads",
-}));
-vi.mock("./question-attachments", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./question-attachments")>()),
-  questionAttachmentPreparationAtom: fixture.preparationAtom,
-}));
+vi.mock("./composer-attachment-uploads", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return {
+    ...(await import("../lib/composerAttachmentUploadQueue")),
+    composerAttachmentUploadsAtom: Atom.make({}).pipe(Atom.keepAlive),
+  };
+});
 vi.mock("./entities", () => ({
   useServerConfigs: () =>
     new Map([
@@ -59,13 +46,13 @@ vi.mock("./entities", () => ({
 vi.mock("./session", () => ({ readEnvironmentScope: () => true }));
 vi.mock("./threads", () => ({ threadEnvironment: {} }));
 vi.mock("./use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
-vi.mock("./use-thread-selection", () => ({
-  useThreadSelection: () => ({
-    selectedThread: { environmentId: "environment-1", id: "thread-1" },
-  }),
-}));
-vi.mock("./use-thread-detail", () => ({
-  useSelectedThreadPendingRequests: () => ({
+vi.mock("./use-thread-selection", () => {
+  const selectedThread = { environmentId: "environment-1", id: "thread-1" };
+  return { useThreadSelection: () => ({ selectedThread }) };
+});
+vi.mock("./use-thread-detail", () => {
+  const empty = { approvals: [], userInputs: [] };
+  const pending = {
     approvals: [],
     userInputs: [
       {
@@ -83,11 +70,24 @@ vi.mock("./use-thread-detail", () => ({
         })),
       },
     ],
-  }),
-}));
+  };
+  return { useSelectedThreadPendingRequests: () => (fixture.pending ? pending : empty) };
+});
 
-import { ApprovalRequestId, EnvironmentId, ThreadId } from "@t3tools/contracts";
-import { questionAttachmentDraftKey } from "./question-attachments";
+import { RuntimeRequestId, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import {
+  questionAttachmentDraftKey,
+  questionAttachmentPreparationAtom,
+} from "./question-attachments";
+import { appAtomRegistry } from "./atom-registry";
+import { composerAttachmentUploadsAtom } from "./composer-attachment-uploads";
+import {
+  composerDraftsAtom,
+  resetComposerDraftsLoadState,
+  setComposerDraftText,
+  useComposerDraft,
+  type ComposerDraft,
+} from "./use-composer-drafts";
 import {
   sentAnswerStillInBox,
   typedAnswerForSubmit,
@@ -99,57 +99,170 @@ const key = (question: string) =>
   questionAttachmentDraftKey(
     environmentId,
     ThreadId.make("thread-1"),
-    ApprovalRequestId.make("request-1"),
+    RuntimeRequestId.make("request-1"),
     question,
   );
-function submitButtonMarkup() {
-  function Probe() {
-    const { activePendingUserInputAnswers } = useSelectedThreadRequests();
-    return <button disabled={activePendingUserInputAnswers === null}>Submit answers</button>;
+let root: Root | undefined;
+const draftKey = "environment-1:thread-1";
+function mountRequests() {
+  let renders = 0;
+  let current: ReturnType<typeof useSelectedThreadRequests>;
+  const host = document.createElement("div");
+  function Requests() {
+    const requests = useSelectedThreadRequests();
+    useLayoutEffect(() => {
+      current = requests;
+      renders++;
+    });
+    return null;
   }
-  return renderToStaticMarkup(<Probe />);
+  function Composer() {
+    const draft = useComposerDraft(draftKey);
+    return <span>{draft.text}</span>;
+  }
+  const mounted = createRoot(host);
+  root = mounted;
+  act(() =>
+    mounted.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <Requests />
+        <Composer />
+      </RegistryContext.Provider>,
+    ),
+  );
+  return {
+    requests: () => current,
+    canSubmit: () => current.activePendingUserInputAnswers !== null,
+    renderCount: () => renders,
+    host,
+  };
+}
+function attached(id: string): ComposerDraft {
+  return {
+    text: "",
+    attachments: [
+      {
+        id,
+        type: "file",
+        name: `${id}.txt`,
+        mimeType: "text/plain",
+        sizeBytes: 4,
+        fileUri: `file:///${id}.txt`,
+      },
+    ],
+  };
 }
 beforeEach(() => {
-  fixture.preparations = {};
-  fixture.drafts = Object.fromEntries(
-    ["first", "second"].map((id) => [
-      key(id),
-      {
-        attachments: [
-          {
-            id,
-            type: "file",
-            name: `${id}.txt`,
-            mimeType: "text/plain",
-            sizeBytes: 4,
-            fileUri: `file:///${id}.txt`,
-          },
-        ],
-      },
-    ]),
-  );
-  fixture.uploads = { "environment-1:first": { status: "ready" } };
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  fixture.pending = true;
+  resetComposerDraftsLoadState();
+  appAtomRegistry.set(questionAttachmentPreparationAtom, {});
+  appAtomRegistry.set(composerDraftsAtom, {
+    [key("first")]: attached("first"),
+    [key("second")]: attached("second"),
+  });
+  appAtomRegistry.set(composerAttachmentUploadsAtom, {
+    "environment-1:first": { status: "ready" },
+  });
+});
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  vi.unstubAllGlobals();
 });
 describe("question attachment submission readiness", () => {
+  const finished = {
+    "environment-1:first": { status: "ready" },
+    "environment-1:second": { status: "ready" },
+  } as const;
   it.each([
     undefined,
     { status: "uploading", progress: 0.5 },
     { status: "failed", reason: "Offline" },
-  ])("keeps Submit disabled until all question uploads finish: %j", (state) => {
-    if (state) fixture.uploads["environment-1:second"] = state;
-    expect(submitButtonMarkup()).toContain("disabled");
-    fixture.uploads["environment-1:second"] = { status: "ready" };
-    expect(submitButtonMarkup()).not.toContain("disabled");
+  ] as const)("keeps Submit disabled until all question uploads finish: %j", (state) => {
+    if (state)
+      appAtomRegistry.set(composerAttachmentUploadsAtom, {
+        ...finished,
+        "environment-1:second": state,
+      });
+    const probe = mountRequests();
+    expect(probe.canSubmit()).toBe(false);
+    act(() => appAtomRegistry.set(composerAttachmentUploadsAtom, finished));
+    expect(probe.canSubmit()).toBe(true);
   });
   it("ignores an upload in another environment", () => {
-    fixture.uploads["environment-1:second"] = { status: "ready" };
-    fixture.uploads["environment-2:second"] = { status: "uploading", progress: 0.5 };
-    expect(submitButtonMarkup()).not.toContain("disabled");
+    appAtomRegistry.set(composerAttachmentUploadsAtom, {
+      ...finished,
+      "environment-2:second": { status: "uploading", progress: 0.5 },
+    });
+    expect(mountRequests().canSubmit()).toBe(true);
   });
   it("waits for attachment preparation even when uploads are ready", () => {
-    fixture.uploads["environment-1:second"] = { status: "ready" };
-    fixture.preparations[key("first")] = 1;
-    expect(submitButtonMarkup()).toContain("disabled");
+    appAtomRegistry.set(composerAttachmentUploadsAtom, finished);
+    appAtomRegistry.set(questionAttachmentPreparationAtom, { [key("first")]: 1 });
+    const probe = mountRequests();
+    expect(probe.canSubmit()).toBe(false);
+    act(() => appAtomRegistry.set(questionAttachmentPreparationAtom, {}));
+    expect(probe.canSubmit()).toBe(true);
+    act(() => appAtomRegistry.set(composerDraftsAtom, { [key("first")]: attached("first") }));
+    expect(probe.canSubmit()).toBe(false);
+  });
+
+  it.each([false, true])(
+    "keeps the request view idle for unrelated draft edits (pending %s)",
+    (pending) => {
+      fixture.pending = pending;
+      if (!pending) appAtomRegistry.set(composerDraftsAtom, {});
+      const probe = mountRequests();
+      act(() => setComposerDraftText(draftKey, "x"));
+      const initial = probe.renderCount();
+      const iterations = process.env.PHONE_TYPING_BENCH ? 200 : 25;
+      const elapsed: number[] = [];
+      for (let i = 1; i <= iterations; i++) {
+        const start = performance.now();
+        act(() => setComposerDraftText(draftKey, "x".repeat(i + 1)));
+        elapsed.push(performance.now() - start);
+      }
+      const renders = probe.renderCount() - initial;
+      if (process.env.PHONE_TYPING_BENCH) {
+        elapsed.sort((a, b) => a - b);
+        console.log(
+          JSON.stringify({ pending, iterations, renders, p50: elapsed[99], p90: elapsed[179] }),
+        );
+      }
+      expect(probe.host.textContent).toBe("x".repeat(iterations + 1));
+      expect(renders).toBe(0);
+    },
+  );
+
+  it("keeps a typed answer and its matching message box in sync", () => {
+    const probe = mountRequests();
+    act(() =>
+      probe
+        .requests()
+        .onChangeUserInputCustomAnswer(RuntimeRequestId.make("request-1"), "second", "Yes"),
+    );
+    expect(probe.host.textContent).toBe("Yes");
+    expect(probe.requests().activePendingUserInputDrafts.second?.customAnswer).toBe("Yes");
+  });
+
+  it("clears a late attachment draft for a closed question only in this thread", () => {
+    fixture.pending = false;
+    appAtomRegistry.set(composerDraftsAtom, {});
+    mountRequests();
+    const other = questionAttachmentDraftKey(
+      environmentId,
+      ThreadId.make("thread-2"),
+      "request-1",
+      "first",
+    );
+    act(() =>
+      appAtomRegistry.set(composerDraftsAtom, {
+        [key("first")]: { text: "pending", attachments: [] },
+        [other]: { text: "elsewhere", attachments: [] },
+      }),
+    );
+    expect(Object.keys(appAtomRegistry.get(composerDraftsAtom))).toEqual([other]);
   });
 });
 

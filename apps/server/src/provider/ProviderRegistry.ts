@@ -60,6 +60,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as HarnessDefaultsService from "../harnessDefaults/HarnessDefaultsService.ts";
 import { applyHarnessDefaults } from "./harnessDefaults.ts";
+import { parseSemver } from "@t3tools/shared/semver";
 import { markSupersededModelsLegacy } from "@t3tools/shared/modelRankings";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Schema from "effect/Schema";
@@ -133,6 +134,7 @@ export class ProviderRegistry extends Context.Service<
      */
     readonly refresh: (
       provider?: ProviderDriverKind,
+      options?: { readonly freshUsage?: boolean },
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /**
@@ -355,9 +357,18 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     isAntigravity && provider.status === "warning" && provider.auth.status === "unknown";
   const isPendingInitialProbe =
     provider.enabled && !provider.installed && provider.status === "warning";
+  // An installed OpenCode 2 server can still be loading its catalog. In v1 a
+  // warning can instead mean the last upstream provider was disconnected.
+  const isColdOpenCode =
+    provider.driver === ProviderDriverKind.make("opencode") &&
+    provider.enabled &&
+    provider.auth.status !== "unauthenticated" &&
+    (parseSemver(provider.version ?? "")?.major ?? 0) >= 2;
   const didInstalledProviderProbeFail =
     provider.installed &&
-    (provider.status === "error" || (isCodex && provider.status === "warning"));
+    (provider.status === "error" ||
+      (isAntigravity && provider.modelsIncomplete === true) ||
+      ((isCodex || isColdOpenCode) && provider.status === "warning"));
   return (
     isPendingAntigravityAuthentication || isPendingInitialProbe || didInstalledProviderProbeFail
   );
@@ -469,6 +480,13 @@ export const mergeProviderSnapshot = (
   if (!previousProvider) {
     return nextProvider;
   }
+  if (
+    nextProvider.driver === "antigravity" &&
+    (previousProvider.instanceId !== nextProvider.instanceId ||
+      previousProvider.driver !== nextProvider.driver ||
+      !canReuseCachedReadiness(previousProvider, nextProvider))
+  )
+    return nextProvider;
   if (
     keepCachedReadiness &&
     nextProvider.refreshing &&
@@ -1518,8 +1536,20 @@ export const layer = Layer.effect(
       return yield* Deferred.await(claimed.completion);
     });
 
-    const refresh = Effect.fn("refresh")(function* (provider?: ProviderDriverKind) {
+    const refresh = Effect.fn("refresh")(function* (
+      provider?: ProviderDriverKind,
+      options?: { readonly freshUsage?: boolean },
+    ) {
       if (provider === undefined) {
+        // A background pass may reuse the previous reading. Refresh the opted-in
+        // sources before the normal pass publishes their snapshots.
+        if (options?.freshUsage) {
+          yield* Effect.forEach(
+            yield* getLiveSources,
+            (source) => source.instance.snapshot.refreshUsage ?? Effect.void,
+            { concurrency: "unbounded", discard: true },
+          );
+        }
         return yield* refreshAll();
       }
       // Kind-scoped refreshes target the default instance for that driver.
@@ -1959,8 +1989,8 @@ export const layer = Layer.effect(
             }).pipe(Effect.timeoutOption("3 seconds"));
           return yield* Ref.get(providersRef).pipe(Effect.flatMap(projectDefaults));
         }),
-      refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(
+      refresh: (provider, options) =>
+        refresh(provider, options).pipe(
           Effect.catchCause(recoverRefreshFailure),
           Effect.flatMap(projectDefaults),
         ),

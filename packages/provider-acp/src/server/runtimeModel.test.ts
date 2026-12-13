@@ -790,6 +790,38 @@ describe("AcpRuntimeModel", () => {
     });
   });
 
+  it("preserves the raw command even when it ends with whitespace", () => {
+    const command = "  printf x\necho tail  ";
+    expect(
+      parsePermissionRequest({
+        sessionId: "session-1",
+        options: [],
+        toolCall: {
+          toolCallId: "shell",
+          kind: "execute",
+          title: "Run shell",
+          rawInput: { command },
+        },
+      }).detail,
+    ).toBe(command);
+  });
+
+  it("shows edit targets from locations and raw input before a generic title", () => {
+    expect(
+      parsePermissionRequest({
+        sessionId: "session-1",
+        options: [],
+        toolCall: {
+          toolCallId: "edit",
+          kind: "edit",
+          title: "Update configuration",
+          locations: [{ path: "src/config.ts" }, { path: "src/config.test.ts" }],
+          rawInput: { file_path: "src/config.ts" },
+        },
+      }).detail,
+    ).toEqual("src/config.ts\nsrc/config.test.ts");
+  });
+
   it("keeps an explicit permission request kind over the tracked tool call's kind", () => {
     const request = withTrackedPermissionToolCall(
       {
@@ -1802,6 +1834,38 @@ describe("extractMcpToolCallIdentity", () => {
     if (event === undefined) throw new Error("expected a tool call event");
     return event.toolCall;
   }
+
+  it("finds an MCP call behind an ACP display title using its wire name", () => {
+    const call = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "fx-task",
+      name: "mcp_t3-code_task_status",
+      kind: "other",
+      title: "Check helper",
+      status: "pending",
+      rawInput: { taskId: "child" },
+    });
+    expect(extractMcpToolCallIdentity(call)).toEqual({ server: "t3-code", tool: "task_status" });
+  });
+
+  it("keeps the nested T3 dispatcher input on a call identified only by name", () => {
+    const call = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "fx-dispatch",
+      name: "mcp_t3-code_t3_tool",
+      kind: "other",
+      title: "Run tool",
+      status: "completed",
+      rawInput: { name: "task_status", input: { taskId: "child" } },
+    });
+    const identity = extractMcpToolCallIdentity(call);
+    expect(identity).toEqual({ server: "t3-code", tool: "t3_tool" });
+    expect(acpMcpDispatch(identity!, call.data.rawInput)).toEqual({
+      tool: "task_status",
+      input: { taskId: "child" },
+      lookup: false,
+    });
+  });
 
   it("recognizes a namespaced dispatcher in a Devin tool event", () => {
     const call = toolCallFromUpdate({

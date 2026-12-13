@@ -1108,11 +1108,11 @@ function ThreadSettingsOptionsItem(props: {
                 key={descriptor.id}
                 label={descriptor.label}
                 options={selectableChoices(descriptor)}
-                value={getProviderOptionCurrentValue(
-                  descriptor,
-                  session.displayedModelSelection,
-                  session.reportedModelSelection,
-                )}
+                value={
+                  session.displayedModelSelection?.options?.find(
+                    (option) => option.id === descriptor.id,
+                  )?.value
+                }
                 isLast={isLast}
                 onPick={(id) => session.applyOptionChange(descriptor.id, id)}
               />

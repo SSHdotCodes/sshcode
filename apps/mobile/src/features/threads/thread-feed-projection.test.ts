@@ -233,6 +233,58 @@ function pipeline() {
 }
 
 describe("streaming feed projection", () => {
+  it("keeps command groups and the next streamed reply consistent after appending rows", () => {
+    const initial = syntheticThread(12);
+    const project = createThreadFeedProjector();
+    const previous = project(initial.visibleTurnItems);
+    const reply = lastReply(initial);
+    const command = initial.turnItems.findLast((entry) => entry.type === "command_execution");
+    if (!command) throw new Error("Expected a command");
+    let projection = initial;
+    const append = (item: OrchestrationV2TurnItem) => {
+      projection = updateItem(projection, item);
+      const feed = project(projection.visibleTurnItems);
+      expect(normalizeFunctions(feed)).toEqual(
+        normalizeFunctions(buildThreadFeed(projection.visibleTurnItems)),
+      );
+      return feed;
+    };
+    const first = append({ ...command, id: TurnItemId.make("new-tool"), ordinal: 12 });
+    expect(first[0]).toBe(previous[0]);
+    const grouped = append({ ...command, id: TurnItemId.make("next-tool"), ordinal: 13 });
+    expect(grouped.at(-1)).toMatchObject({ type: "activity-group", activities: { length: 2 } });
+    const next = {
+      ...reply,
+      id: TurnItemId.make("new-reply"),
+      ordinal: 14,
+      messageId: MessageId.make("new-reply"),
+      text: "Start",
+    };
+    append(next);
+    const changed = append({ ...next, text: "Start and continue" });
+    expect(changed.at(-1)).toMatchObject({ message: { text: "Start and continue" } });
+  });
+
+  it("rebuilds a changed prefix even when the last item is a new assistant reply", () => {
+    const initial = syntheticThread(12);
+    const project = createThreadFeedProjector();
+    project(initial.visibleTurnItems);
+    const reply = lastReply(initial);
+    const changed = updateItem(initial, { ...reply, text: "Final edit", streaming: false });
+    const appended = updateItem(changed, {
+      ...reply,
+      id: TurnItemId.make("another-reply"),
+      ordinal: 12,
+      messageId: MessageId.make("another-reply"),
+      text: "Next",
+    });
+    const feed = project(appended.visibleTurnItems);
+    expect(feed.at(-2)).toMatchObject({ message: { text: "Final edit" } });
+    expect(normalizeFunctions(feed)).toEqual(
+      normalizeFunctions(buildThreadFeed(appended.visibleTurnItems)),
+    );
+  });
+
   it.each([1, 3])(
     "does not revisit 11,000 historical items for %s coalesced text chunks",
     (chunks) => {

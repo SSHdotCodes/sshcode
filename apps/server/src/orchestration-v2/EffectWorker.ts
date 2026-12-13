@@ -1,5 +1,6 @@
 import { secretRequestAnswerCommand } from "./secretRequestAnswer.ts";
 import { deliverThreadSendCompletion } from "./ThreadSendCompletion.ts";
+import { steerRecovery } from "./MidTurnMessageReplay.ts";
 import { threadSendFields } from "./NotificationMailbox.ts";
 import { createdChatFailureCommand } from "./createdChatFailure.ts";
 import { CommandId } from "@t3tools/contracts";
@@ -204,7 +205,7 @@ export const layerExecutor: Layer.Layer<
               Effect.tapError(() =>
                 willRetry
                   ? Effect.void
-                  : threads.recoverDelegatedTask(effect.threadId, sourceRunId),
+                  : threads.recoverDelegatedTask(effect.threadId, sourceRunId, "restart"),
               ),
               Effect.mapError(
                 (cause) =>
@@ -419,12 +420,25 @@ export const layerExecutor: Layer.Layer<
                     return yield* error;
                   }
                   if (effect.request.steerExistingOnly === true) return;
+                  const messageId = effect.request.messageId;
                   const projection = yield* threads.getThreadRecords(
                     effect.threadId,
-                    ["messages", "runs"],
-                    { messageIds: [effect.request.messageId] },
+                    ["messages", "runs", "turnItems"],
+                    {
+                      messageIds: [messageId],
+                      turnItemTypes: ["user_message"],
+                      turnItemMessageIds: [messageId],
+                    },
                   );
-                  const messageId = effect.request.messageId;
+                  // Process loss can re-arm the original effect. Pending steers are owned by
+                  // restart/retry or queue recovery. A late worker must not send another copy.
+                  const item = projection.turnItems.find(
+                    (entry) => entry.type === "user_message" && entry.messageId === messageId,
+                  );
+                  if (item?.type === "user_message") {
+                    const owner = steerRecovery(item);
+                    if (owner !== "worker" && (error.turnCompleted || owner !== "queue")) return;
+                  }
                   const message = projection.messages.find((item) => item.id === messageId);
                   const run = projection.runs.find((item) => item.id === message?.runId);
                   if (message === undefined || run === undefined) return yield* error;
@@ -614,14 +628,17 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "checkpoint.capture":
+          case "checkpoint.capture": {
+            const { runId, scopeId } = effect.request;
             return runFinalization
-              .finalize({
-                threadId: effect.threadId,
-                runId: effect.request.runId,
-                scopeId: effect.request.scopeId,
-              })
+              .finalize({ willRetry, threadId: effect.threadId, runId, scopeId })
               .pipe(
+                // A redelivered capture emits no terminal event to wake the parent.
+                Effect.flatMap((result) =>
+                  result === "already-captured"
+                    ? threads.recoverCheckpointDelegation(effect.threadId, runId)
+                    : Effect.void,
+                ),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
@@ -631,6 +648,7 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          }
           case "terminal.cleanup":
             return resourceCleanup.cleanupTerminals(effect.threadId).pipe(
               Effect.mapError(

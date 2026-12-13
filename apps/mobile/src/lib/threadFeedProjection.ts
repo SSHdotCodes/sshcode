@@ -132,7 +132,7 @@ export function createThreadFeedProjector() {
         readonly version: ReturnType<typeof visibleTurnItemsRevision>;
         readonly options: Parameters<typeof buildThreadFeed>[1];
         readonly feed: ThreadFeedEntry[];
-        readonly messageIndices: ReadonlyMap<string, number>;
+        readonly messageIndices: Map<string, number>;
       }
     | undefined;
   return (
@@ -261,6 +261,34 @@ export function createThreadFeedProjector() {
             return feed;
           }
         }
+      }
+    }
+    // Ordinary replies break activity groups. A command after a message starts a
+    // fresh group, too. Neither changes earlier cards or notices when the prefix
+    // is intact and the new ordinal cannot reorder a restart and its wake.
+    if (
+      previous &&
+      sameOptions &&
+      !options?.anchoredMessages?.length &&
+      rows.length === previous.rows.length + 1
+    ) {
+      const last = rows[rows.length - 1]!;
+      const item = last.item;
+      if (
+        ((item.type === "assistant_message" &&
+          item.cutText === undefined &&
+          !previous.messageIndices.has(item.messageId)) ||
+          (item.type === "command_execution" && previous.feed.at(-1)?.type === "message")) &&
+        previous.rows.every((row, i) => row === rows[i] && row.item.ordinal <= item.ordinal)
+      ) {
+        const tail = buildThreadFeed([last], options);
+        const feed = tail.length === 0 ? previous.feed : [...previous.feed, ...tail];
+        for (const [offset, entry] of tail.entries()) {
+          if (entry.type === "message")
+            previous.messageIndices.set(entry.id, previous.feed.length + offset);
+        }
+        previous = { ...previous, rows, version: update, options, feed };
+        return feed;
       }
     }
     const feed = buildThreadFeed(rows, options);

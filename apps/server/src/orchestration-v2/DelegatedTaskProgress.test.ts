@@ -90,6 +90,38 @@ it("keeps later follow-ups independent while awaiting the task's own descendants
   );
 });
 
+it("keeps an earlier task waiting on its own work when a follow-up uses the same provider", () => {
+  const providerThreadId = ProviderThreadId.make("shared");
+  const task = { id: NodeId.make("first"), prompt: "Start", startedAt: null };
+  const later = { ...task, id: NodeId.make("second") };
+  const runs = [task, later].map(({ id }, index) => ({
+    id: RunId.make(id),
+    delegatedTaskId: id,
+    providerThreadId,
+    ordinal: index + 1,
+    status: "completed",
+    startedAt: DateTime.makeUnsafe(index),
+  }));
+  const job = { taskId: "one", kind: "command" as const };
+  const child = {
+    thread: { forkedFrom: { type: "node", nodeId: task.id } },
+    runs,
+    messages: [],
+    subagents: [],
+    providerThreads: [
+      { id: providerThreadId, pendingBackgroundTasks: [{ ...job, runId: runs[0]!.id }] },
+    ],
+  } as unknown as OrchestrationV2ThreadProjection;
+  assert.equal(delegatedTaskProgressForTask(child, task).state, "waiting_for_children");
+  assert.equal(delegatedTaskProgressForTask(child, later).state, "result_available");
+  const legacy = {
+    ...child,
+    providerThreads: [{ ...child.providerThreads[0]!, pendingBackgroundTasks: [job] }],
+  };
+  assert.equal(delegatedTaskProgressForTask(legacy, task).state, "result_available");
+  assert.equal(delegatedTaskProgressForTask(legacy, later).state, "waiting_for_children");
+});
+
 it("settles a follow-up whose initial run failed before starting", () => {
   const task = { id: NodeId.make("failed-followup"), prompt: "Check", startedAt: null };
   const run = {

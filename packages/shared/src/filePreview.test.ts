@@ -30,6 +30,7 @@ describe("workspace file previews", () => {
     "photo?edited.JPEG",
     "images#archive/icon.png",
     "texture.webp",
+    "photo.JFIF",
     "image.avif",
   ])("recognizes image preview path %s", (path) => {
     expect(isWorkspaceImagePreviewPath(path)).toBe(true);
@@ -86,6 +87,29 @@ describe("media path parsing", () => {
 
 describe("attachment preview classification", () => {
   it.each([
+    ["photo.JFIF", "application/octet-stream", "image"],
+    ["photo.jfif", "application/pdf", "pdf"],
+    ["report.CSV", "application/vnd.ms-excel", "text"],
+    ["report.xls", "application/vnd.ms-excel", "unsupported"],
+    ["report.csv", "application/csv", "text"],
+    ["report.bin", "application/csv", "unsupported"],
+    ["GNUmakefile", "", "text"],
+    ["ios/Podfile", "", "text"],
+    ["Tiltfile", "application/octet-stream", "text"],
+    ["Caddyfile.dev", "", "text"],
+    ["src\\Pipfile", "", "text"],
+    ["Pipfile", "application/zip", "unsupported"],
+    ["Podfiles", "", "unsupported"],
+    ["go.mod", "audio/x-mod", "text"],
+    ["project/go.mod", "audio/mod", "text"],
+    ["src\\go.mod", "application/x-object", "text"],
+    ["go.mod", "application/octet-stream", "text"],
+    ["go.sum", "", "text"],
+    ["go.work", "", "text"],
+    ["go.work.sum", "", "text"],
+    ["go.mod", "application/pdf", "pdf"],
+    ["tracker.mod", "audio/x-mod", "audio"],
+    ["demo.go.mod", "audio/mod", "audio"],
     ["example.json", "application/octet-stream", "text"],
     ["README.md", "text/plain", "markdown"],
     ["component.tsx", "", "text"],

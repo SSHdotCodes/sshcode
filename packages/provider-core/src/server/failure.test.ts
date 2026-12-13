@@ -166,6 +166,25 @@ it.each([
   assert.equal(failure.resetAt, expected);
 });
 
+it("explains a managed Codex permission profile refusal without the rest of the RPC payload", () => {
+  const cause = {
+    _tag: "CodexAppServerRequestError",
+    operation: "receive-response",
+    code: -32600,
+    message: "managed requirements do not allow `:danger-full-access` in /private/workspace",
+  };
+  const failure = makeProviderFailure({ cause: Cause.fail(cause), class: "provider_error" });
+  assert.include(failure.message, ":danger-full-access");
+  assert.include(failure.message, "access mode");
+  assert.notInclude(failure.message, "/private/workspace");
+  assert.equal(failure.class, "validation_error");
+  assert.isFalse(failure.retryable);
+  assert.equal(
+    makeProviderFailure({ cause: { ...cause, message: "Another error" } }).message,
+    "Another error",
+  );
+});
+
 it("retains a Codex RPC 429 inside a turn-start error", () => {
   const cause = {
     _tag: "ProviderAdapterTurnStartError",
@@ -354,6 +373,29 @@ it("names a plain error by its wrapper's tag and reads string causes", () => {
       message: "Run r was not found.",
     },
   );
+});
+
+it.each([
+  [{ diagnosis: "out_of_memory" }, "Codex stopped unexpectedly (out of memory)."],
+  [{ diagnosis: "sign_in_expired" }, "Codex stopped unexpectedly (sign-in expired)."],
+  [{ signal: 9 }, "Codex was killed by signal 9."],
+  [
+    { diagnosis: "/private/path", signal: "provider text", code: 101 },
+    "Codex exited unexpectedly with code 101.",
+  ],
+  [{}, "Codex exited unexpectedly."],
+] as const)("shows only classified Codex exit details for %o", (fields, expected) => {
+  const cause = {
+    _tag: "ProviderAdapterEventStreamError",
+    cause: {
+      _tag: "CodexAppServerProcessExitedError",
+      ...fields,
+      message: "provider text",
+      cause: new Error("/private/path"),
+    },
+  };
+  assert.equal(makeProviderFailure({ cause }).message, expected);
+  assert.equal(knownProviderFailureMessage(cause), expected);
 });
 
 it("does not expose defect text nested inside a known error category", () => {

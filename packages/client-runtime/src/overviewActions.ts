@@ -8,7 +8,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 
-import { NEEDS_YOU_CONTINUE_TEXT } from "./needsYou.ts";
+import { failedRunContinuation, NEEDS_YOU_CONTINUE_TEXT } from "./needsYou.ts";
 import type { InterruptThreadTurnInput, StartThreadTurnInput } from "./operations/commands.ts";
 import { threadLinksOf } from "./threadLinks.ts";
 
@@ -89,9 +89,7 @@ export function overviewActionCommand(
     input: {
       commandId,
       threadId: shell.id,
-      ...(retry && offer.runId !== undefined && shell.lastErrorClass === "usage_limit"
-        ? { manualContinuationOfRunId: offer.runId }
-        : {}),
+      ...(retry ? failedRunContinuation(shell) : {}),
       message: { messageId: MessageId.make(commandId), role: "user", text, attachments: [] },
       runtimeMode: shell.runtimeMode,
       interactionMode: shell.interactionMode,

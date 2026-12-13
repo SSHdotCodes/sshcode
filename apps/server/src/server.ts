@@ -645,7 +645,7 @@ const layerProviderInstallationRefresh = Layer.effectDiscard(
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   AgentAwarenessRelay.layer,
   MonitorDelivery.layer,
-  HeavyInstructions.layer,
+  HeavyInstructions.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
   // Asks T3 Connect to deliver webhooks it held while this environment was offline.
   HeldHooksWaker.layer,
   layerThreadSettlementWorker,

@@ -4,8 +4,9 @@ import {
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { threadPullRequestsOf } from "@t3tools/shared/threadPullRequests";
 import { plainContextText } from "@t3tools/shared/composerContextReferences";
-import type {
-  ThreadLinkedPullRequest,
+import {
+  isProviderNativeSubagentThread,
+  type ThreadLinkedPullRequest,
   EnvironmentId,
   MessageId,
   OrchestrationProjectShell,
@@ -216,7 +217,12 @@ function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary 
     backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
     thread.status !== "failed";
   // A pull request watch can hold a thread that never ran.
-  if (thread.latestRunId === null && thread.activeProviderThreadId === null && !parkAtIdle) {
+  if (
+    thread.latestRunId === null &&
+    thread.activityRunStatus == null &&
+    (thread.activeProviderThreadId === null || isProviderNativeSubagentThread(thread)) &&
+    !parkAtIdle
+  ) {
     return null;
   }
   const status = parkAtIdle ? "idle" : (thread.activityRunStatus ?? thread.status);

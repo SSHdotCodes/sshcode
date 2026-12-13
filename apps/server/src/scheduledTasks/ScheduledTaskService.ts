@@ -954,13 +954,28 @@ export const layer = Layer.effect(
         if (
           trigger === "scheduled" &&
           active.schedule.type !== "once" &&
-          active.threadId !== null &&
-          (yield* hasQueuedOccurrence(active.id, ThreadId.make(active.threadId)).pipe(
-            Effect.orElseSucceed(() => false),
-          ))
+          active.threadId !== null
         ) {
-          yield* rescheduleMissedRun(active, startedAt, "The previous occurrence is still queued.");
-          return active;
+          const queued = yield* hasQueuedOccurrence(active.id, ThreadId.make(active.threadId)).pipe(
+            Effect.orElseSucceed(() => false),
+          );
+          if (queued) {
+            yield* rescheduleMissedRun(
+              active,
+              startedAt,
+              "The previous occurrence is still queued.",
+            );
+            return active;
+          }
+          // The lookup can outlive a pause or edit. Only dispatch the occurrence we checked.
+          const current = yield* findTask(active.id);
+          if (
+            !current?.enabled ||
+            current.updatedAt !== active.updatedAt ||
+            current.createdAt !== active.createdAt ||
+            current.nextRunAt !== active.nextRunAt
+          )
+            return active;
         }
         // A queued delivery must not run a task that was paused, deleted and
         // recreated under the same id, or switched to another trigger while
@@ -1154,7 +1169,10 @@ export const layer = Layer.effect(
         const missingTarget = missingThreadReason(failure);
         const lastRunError = runSucceeded ? null : (missingTarget ?? dispatchErrorMessage(failure));
         const projection = dispatched?.projection;
-        const run = projection?.runs.find((candidate) => candidate.userMessageId === messageId);
+        const run =
+          dispatched && "run" in dispatched
+            ? dispatched.run
+            : projection?.runs.find((candidate) => candidate.userMessageId === messageId);
         yield* saveRun({
           ...occurrence,
           dispatchStatus: runSucceeded ? "dispatched" : "failed",
@@ -1307,8 +1325,11 @@ export const layer = Layer.effect(
             Effect.catch((cause) =>
               Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
             ),
+            // A stalled dispatch must not hold the scheduler permit. activeRuns
+            // still prevents the same task starting twice across ticks.
+            Effect.forkIn(serviceScope, { startImmediately: true }),
           ),
-        { concurrency: 1, discard: true },
+        { discard: true },
       );
     });
 
@@ -2452,26 +2473,37 @@ export const layer = Layer.effect(
         );
         const projections = new Map(
           yield* Effect.forEach(threadIds, (threadId) =>
-            threadManagement.getThreadRecords(threadId, ["runs"]).pipe(
-              // Keep the persisted run history accessible after its chat is removed.
-              Effect.catchIf(
-                (cause) => missingThreadReason(cause) !== null,
-                () => Effect.succeed(null),
+            threadManagement
+              .getThreadRecords(threadId, ["runs", "messages"], {
+                messageIds: page
+                  .filter((entry) => entry.threadId === threadId)
+                  .map((entry) => entry.messageId),
+              })
+              .pipe(
+                // Keep the persisted run history accessible after its chat is removed.
+                Effect.catchIf(
+                  (cause) => missingThreadReason(cause) !== null,
+                  () => Effect.succeed(null),
+                ),
+                Effect.map((projection) => [threadId, projection] as const),
+                Effect.mapError((cause) =>
+                  taskError("Could not read scheduled task run.", { taskId: input.id, cause }),
+                ),
               ),
-              Effect.map((projection) => [threadId, projection] as const),
-              Effect.mapError((cause) =>
-                taskError("Could not read scheduled task run.", { taskId: input.id, cause }),
-              ),
-            ),
           ),
         );
         const refreshed = page.map((entry) => {
-          const run =
-            entry.threadId === null
-              ? undefined
-              : projections
-                  .get(entry.threadId)
-                  ?.runs.find((candidate) => candidate.userMessageId === entry.messageId);
+          if (entry.threadId === null) return entry;
+          const projection = projections.get(entry.threadId);
+          // A steer shares another prompt's run and can move to a follow-up if declined.
+          const assigned = projection?.messages?.find(
+            (message) => message.id === entry.messageId,
+          )?.runId;
+          const run = projection?.runs.find((candidate) =>
+            assigned != null
+              ? candidate.id === assigned
+              : candidate.userMessageId === entry.messageId || candidate.id === entry.runId,
+          );
           if (run === undefined) return entry;
           const finishedAt = run.completedAt === null ? null : iso(run.completedAt);
           return entry.runId === run.id &&

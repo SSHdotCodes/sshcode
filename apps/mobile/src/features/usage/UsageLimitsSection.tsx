@@ -351,7 +351,11 @@ export function useRefreshLimits(
         connected.map(async ([environmentId, presentation]) => {
           const result = await refreshUsageLimits(
             environmentId,
-            () => refreshProviders({ environmentId, input: { omitProviders: true } }),
+            () =>
+              refreshProviders({
+                environmentId,
+                input: { omitProviders: true, ...(automatic ? {} : { fresh: true }) },
+              }),
             automatic,
             afterPending,
           );

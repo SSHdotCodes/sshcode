@@ -34,11 +34,14 @@ import {
 import { makeAntigravityFramingNote } from "../../provider/acp/AntigravityFramingNote.ts";
 import { AntigravityTurnFramingFilter } from "../../provider/acp/AntigravityTurnFraming.ts";
 import {
+  type AntigravityLaunchCache,
   readAntigravityChildImages,
   readAntigravityChildrenAtWork,
+  readAntigravityPromptBackgroundActivity,
+  readAntigravityPendingReply,
   readAntigravitySubagentTranscript,
 } from "../../provider/acp/AntigravityChildWork.ts";
-import { watchAntigravityNativeTurnError } from "../../provider/acp/AntigravityNativeTurnError.ts";
+import { makeAntigravityNativeTurnWatcher } from "../../provider/acp/AntigravityNativeTurnError.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import {
   antigravityApprovalOptions,
@@ -46,6 +49,7 @@ import {
   antigravityPromptStopFailure,
   antigravitySubagentInput,
   antigravitySubagentOutput,
+  antigravityToolMayChangeSubagents,
   antigravitySwarmWorker,
   ANTIGRAVITY_IMAGE_GENERATOR_TYPE,
   classifyAntigravitySubagentToolCall,
@@ -110,6 +114,7 @@ export interface AntigravityAdapterV2Options {
   ) => Effect.Effect<void>;
   readonly onSessionEvent?: AcpAdapterV2Flavor["onSessionEvent"];
   readonly nativeLogging?: Parameters<typeof makeAcpAdapterV2>[0]["nativeLogging"];
+  readonly testHooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
 }
 
@@ -131,7 +136,6 @@ const extractAntigravitySubagentUpdate: NonNullable<AcpAdapterV2Flavor["extractS
       model: worker.model ?? null,
       inheritParentModel: true,
       status,
-      childSessionId: null,
       result:
         status === "failed"
           ? (antigravitySubagentOutput(toolCall) ?? toolCall.detail ?? null)
@@ -177,6 +181,7 @@ interface AntigravityFlavorServices {
 export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
+  const launchCache: AntigravityLaunchCache = new Map();
   // The attachments dir grant lets the agent read pasted files at the paths
   // the turn text references. It is a leaf directory of uploads. A session
   // without a workspace gets no workspace root rather than the server's cwd.
@@ -306,7 +311,10 @@ export function makeAntigravityAcpAdapterFlavor(
     // The runtime waits for the cancelled prompt's response before reusing this
     // session. A failed or timed-out cancellation must fail the resend.
     interruptPromptOnCancel: false,
-    restartRuntimeAfterInterrupt: false,
+    // Stop retires a prompt that may be one reply behind. Soft steering still
+    // uses the live process, including its commands, timers and native agents.
+    restartRuntimeAfterInterrupt: true,
+    cancelAutoResumeBeforeRestart: true,
     // Loading history replays every tool call; resume restores the session
     // without the replay and is what the official client does.
     preferResumeSession: true,
@@ -314,11 +322,43 @@ export function makeAntigravityAcpAdapterFlavor(
     ...(options.childWorkDirectories === undefined
       ? {}
       : {
+          verifySilentReplyAfter: "10 seconds",
+          readPromptBackgroundActivity: (sessionId, agentStartedAt) =>
+            Effect.gen(function* () {
+              for (const dataDirectory of options.childWorkDirectories ?? []) {
+                const activity = yield* readAntigravityPromptBackgroundActivity({
+                  sessionId,
+                  agentStartedAt,
+                  dataDirectory,
+                  fileSystem: options.fileSystem,
+                  path: options.path,
+                });
+                if (activity !== undefined) return activity;
+              }
+              return undefined;
+            }),
+          hasPendingReply: (sessionId) =>
+            Effect.gen(function* () {
+              for (const dataDirectory of options.childWorkDirectories ?? []) {
+                if (
+                  yield* readAntigravityPendingReply({
+                    sessionId,
+                    dataDirectory,
+                    fileSystem: options.fileSystem,
+                    path: options.path,
+                  })
+                )
+                  return true;
+              }
+              return false;
+            }),
+          toolMayChangeSubagents: antigravityToolMayChangeSubagents,
           subagentsOutlivingPrompt: (input) =>
             Effect.gen(function* () {
               for (const dataDirectory of options.childWorkDirectories ?? []) {
                 const atWork = yield* readAntigravityChildrenAtWork({
                   ...input,
+                  includeParked: true,
                   dataDirectory,
                   fileSystem: options.fileSystem,
                   path: options.path,
@@ -330,15 +370,17 @@ export function makeAntigravityAcpAdapterFlavor(
           readSubagentTranscript: (input) =>
             Effect.gen(function* () {
               for (const dataDirectory of options.childWorkDirectories ?? []) {
-                const entries = yield* readAntigravitySubagentTranscript({
+                const transcript = yield* readAntigravitySubagentTranscript({
                   ...input,
+                  launchCache,
                   dataDirectory,
                   fileSystem: options.fileSystem,
                   path: options.path,
                 });
-                if (entries.length > 0) return entries;
+                if (transcript.entries.length > 0 || transcript.model !== undefined)
+                  return transcript;
               }
-              return [];
+              return { entries: [] };
             }),
           subagentImages: (input) =>
             Effect.gen(function* () {
@@ -363,6 +405,8 @@ export function makeAntigravityAcpAdapterFlavor(
     replyEndsWithUsageUpdate: true,
     toolOutlivesPrompt: antigravityCommandOutlivesPrompt,
     isBackgroundCommand: isAntigravityOpenCommand,
+    // Older agy can lose the final update for a command after end_turn.
+    postSettleCommandTimeout: "30 minutes",
     foregroundStdinCommand: (tool) =>
       antigravityCommandOutlivesPrompt(tool) ? tool.command : undefined,
     // A pending `schedule` timer keeps the agent process without holding the run open.
@@ -401,28 +445,32 @@ export function makeAntigravityAcpAdapterFlavor(
     },
     approvalOptions: antigravityApprovalOptions,
     promptStopFailure: (input) => Effect.succeed(antigravityPromptStopFailure(input)),
-    watchPromptFailure: (sessionId) =>
-      Effect.gen(function* () {
-        const readError = yield* watchAntigravityNativeTurnError({
-          sessionId,
-          dataDirectories: options.childWorkDirectories ?? [],
-          fileSystem: options.fileSystem,
-          path: options.path,
-        });
-        return (result) =>
-          Effect.gen(function* () {
-            if (result.stopReason !== "end_turn" && result.stopReason !== "refusal")
-              return undefined;
-            const message = yield* readError;
-            if (message === undefined) return undefined;
-            return antigravityPromptStopFailure({
-              stopReason: "error",
-              error: { code: -32603, message },
-              replyText: undefined,
-              now: yield* DateTime.now,
+    invalidatesSession: (failure) => failure.code === "INVALID_THINKING_SIGNATURE",
+    makePromptOutcomeWatcher: () => {
+      const watch = makeAntigravityNativeTurnWatcher({
+        dataDirectories: options.childWorkDirectories ?? [],
+        fileSystem: options.fileSystem,
+        path: options.path,
+      });
+      return (sessionId) =>
+        Effect.gen(function* () {
+          const readOutcome = yield* watch(sessionId);
+          return (result, retired = false) =>
+            Effect.gen(function* () {
+              if (result.stopReason !== "end_turn" && result.stopReason !== "refusal")
+                return undefined;
+              const step = yield* readOutcome(retired);
+              if (step === undefined || step === "completed") return step;
+              return antigravityPromptStopFailure({
+                stopReason: "error",
+                error: { code: -32603, message: step.message },
+                reachedModel: step.reachedModel,
+                replyText: undefined,
+                now: yield* DateTime.now,
+              });
             });
-          });
-      }),
+        });
+    },
     extractPermissionQuestion: (request) => {
       const question = extractAntigravityUserInputQuestion(request);
       if (question === undefined) return undefined;
@@ -459,6 +507,7 @@ export const makeAntigravityAdapterV2 = Effect.fn("makeAntigravityAdapterV2")(fu
     instanceId: options.instanceId,
     flavor: makeAntigravityAcpAdapterFlavor({ ...options, ...services }),
     selfInvocation: options.selfInvocation,
+    ...(options.testHooks === undefined ? {} : { testHooks: options.testHooks }),
     ...(options.nativeLogging === undefined ? {} : { nativeLogging: options.nativeLogging }),
     ...(options.continuationRequests === undefined
       ? {}

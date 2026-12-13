@@ -14,6 +14,8 @@ export interface ManagedServerProvider {
   }) => Effect.Effect<ProviderMaintenanceCapabilities>;
   readonly getSnapshot: Effect.Effect<ServerProvider>;
   readonly refresh: Effect.Effect<ServerProvider>;
+  /** Recheck rate-limited usage on an explicit refresh of the limits view. */
+  readonly refreshUsage?: Effect.Effect<void>;
   readonly streamChanges: Stream.Stream<ServerProvider>;
   /**
    * Fold a runtime rate-limit update into the published snapshot without

@@ -5,7 +5,7 @@ import type {
   WorkflowRunAgent,
   WorkflowNodeId,
 } from "@t3tools/contracts";
-import { compactWorkflowPlan, workflowChildren } from "@t3tools/shared/workflows";
+import { compactWorkflowPlan, workflowChildren, workflowLabelKey } from "@t3tools/shared/workflows";
 
 /** Policy is scoped to the invoking parent instance, including counts and sibling sequencing. */
 export function planWorkflowDelegation(
@@ -39,13 +39,19 @@ export function planWorkflowDelegation(
       ? n.id === nodeId
       : n.model?.model === model && (instance === undefined || n.model.instanceId === instance),
   );
-  const title = input.title?.trim().toLowerCase() ?? "";
-  if (candidates.length > 1)
-    // Longest name first, so "Sol 1" never claims a "Sol 10" title.
-    candidates = candidates
-      .filter((n) => n.label && title.startsWith(n.label.toLowerCase()))
-      .toSorted((a, b) => b.label.length - a.label.length)
-      .slice(0, 1);
+  const title = workflowLabelKey(input.title ?? "");
+  if (candidates.length > 1) {
+    const matches = candidates.filter(
+      (n) => n.label && title.startsWith(workflowLabelKey(n.label)),
+    );
+    const longest = Math.max(...matches.map((n) => workflowLabelKey(n.label).length));
+    candidates = matches.filter((n) => workflowLabelKey(n.label).length === longest);
+    // Old snapshots can contain labels that differ only in case. Respect an exact spelling.
+    if (candidates.length > 1) {
+      candidates = candidates.filter((n) => input.title?.trim().startsWith(n.label));
+      if (candidates.length !== 1) return denied("Ambiguous box label. Use the exact spelling.");
+    }
+  }
   const node = candidates[0];
   if (!node || candidates.length !== 1 || !node.model)
     return denied("Choose a drawn model and start the title with its box label.");
@@ -82,7 +88,7 @@ export function planWorkflowDelegation(
     slot,
     input: {
       ...input,
-      title: (input.title?.trim().toLowerCase().startsWith(node.label.toLowerCase())
+      title: (input.title && title.startsWith(workflowLabelKey(node.label))
         ? input.title
         : `${node.label}: ${input.title ?? input.task.slice(0, 80)}`
       ).slice(0, 200),

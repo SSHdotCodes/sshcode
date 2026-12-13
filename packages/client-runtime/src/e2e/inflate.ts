@@ -1,12 +1,13 @@
 import { Inflate } from "fflate";
 
-import { inflateRawBounded } from "../rpc/messageCompression.ts";
+import { inflateRawBounded, MAX_DEFLATE_EXPANSION_RATIO } from "../rpc/messageCompression.ts";
 
 /** Largest `ul` the server may announce on a `z: true` response (§8.3). */
 export const MAX_Z_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_STEP_OUTPUT = 64 * 1024;
-// Raw DEFLATE expands at most about 1032x: 63 input bytes stay under 64 KiB of output.
-const STEP_INPUT = 63;
+/** Compressed bytes inflated and credited per read, about 1 MiB of output at most (M7). */
+export const INFLATE_STEP = 1024;
+const MIN_STEP_INPUT = Math.floor(MAX_STEP_OUTPUT / MAX_DEFLATE_EXPANSION_RATIO);
 
 /** The E2E session's `inflateRpc`: the plaintext socket's bounded inflate, returning bytes. */
 export function inflateRpcBounded(compressed: Uint8Array, maxOutputBytes: number): Uint8Array {
@@ -74,10 +75,16 @@ export function createBodyInflater(ul: number) {
   };
   return {
     push(chunk: Uint8Array): Uint8Array[] {
-      for (let offset = 0; offset < chunk.byteLength; offset += STEP_INPUT) {
+      let offset = 0;
+      while (offset < chunk.byteLength) {
         if (streamEnded()) throw new Error("Bytes after the compressed body");
-        inflater.push(chunk.subarray(offset, offset + STEP_INPUT), false);
+        // Each push copies the sliding dictionary. Use the full read budget when
+        // it fits even at maximum expansion, returning to 63 bytes near the limit.
+        const remaining = Math.floor((ul - produced) / MAX_DEFLATE_EXPANSION_RATIO);
+        const size = Math.max(MIN_STEP_INPUT, Math.min(INFLATE_STEP, remaining));
+        inflater.push(chunk.subarray(offset, offset + size), false);
         checkTrailing();
+        offset += size;
       }
       return take();
     },

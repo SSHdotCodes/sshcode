@@ -60,7 +60,7 @@ const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
 
-const VERSION_PROBE_TIMEOUT_MS = 4_000;
+const VERSION_PROBE_TIMEOUT_MS = 10_000;
 // Grok answers initialize after loading settings, discovering skills, and starting
 // file watchers. CLI 1.0.52 measured 9-14s from a home directory.
 // Measured 11-25: the ACP initialize probe takes 8-17 s on a busy Mac and timed out at 20 s,
@@ -524,14 +524,39 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     });
   }
 
+  const probeGrokModels = Effect.gen(function* () {
+    const modelsResult = yield* runGrokCliCommand(grokSettings, ["models"], probeEnvironment).pipe(
+      Effect.timeoutOption(AUTH_PROBE_TIMEOUT_MS),
+      Effect.result,
+    );
+    // Only a clean exit is parsed. Failed invocations print help or error text that
+    // must not be read as model slugs or as a login verdict.
+    const modelsOutput =
+      Result.isSuccess(modelsResult) &&
+      Option.isSome(modelsResult.success) &&
+      modelsResult.success.value.code === 0
+        ? modelsResult.success.value
+        : undefined;
+    const cliModels: GrokModelsCliOutput = modelsOutput
+      ? parseGrokModelsCliOutput(`${modelsOutput.stdout}\n${modelsOutput.stderr}`)
+      : { authenticated: null, models: [] };
+    if (!modelsOutput) {
+      yield* Effect.logWarning("Grok CLI model listing failed or timed out.", {
+        errorTag: Result.isFailure(modelsResult)
+          ? modelsResult.failure._tag
+          : Option.isNone(modelsResult.success)
+            ? "Timeout"
+            : `ExitCode${modelsResult.success.value.code}`,
+      });
+    }
+
+    return cliModels;
+  });
   // The CLI's login and model list, file-backed skills, and ACP metadata have independent
   // deadlines. A slow initialize should not start after both other reads have finished.
-  const { modelsResult, skills, acpExit } = yield* Effect.all(
+  const { firstModels, skills, acpExit } = yield* Effect.all(
     {
-      modelsResult: runGrokCliCommand(grokSettings, ["models"], probeEnvironment).pipe(
-        Effect.timeoutOption(AUTH_PROBE_TIMEOUT_MS),
-        Effect.result,
-      ),
+      firstModels: probeGrokModels,
       skills: discoverGrokSkills(grokSettings, environment, cwd).pipe(
         Effect.tapError((cause) => Effect.logDebug("Grok skill discovery failed.", { cause })),
         Effect.orElseSucceed(() => []),
@@ -543,28 +568,17 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     },
     { concurrency: "unbounded" },
   );
-  // Only a clean exit is parsed. Failed invocations print help or error text that
-  // must not be read as model slugs or as a login verdict.
-  const modelsOutput =
-    Result.isSuccess(modelsResult) &&
-    Option.isSome(modelsResult.success) &&
-    modelsResult.success.value.code === 0
-      ? modelsResult.success.value
-      : undefined;
-  const cliModels: GrokModelsCliOutput = modelsOutput
-    ? parseGrokModelsCliOutput(`${modelsOutput.stdout}\n${modelsOutput.stderr}`)
-    : { authenticated: null, models: [] };
-  if (!modelsOutput) {
-    yield* Effect.logWarning("Grok CLI model listing failed or timed out.", {
-      errorTag: Result.isFailure(modelsResult)
-        ? modelsResult.failure._tag
-        : Option.isNone(modelsResult.success)
-          ? "Timeout"
-          : `ExitCode${modelsResult.success.value.code}`,
-    });
-  }
-
+  let cliModels = firstModels;
   const acpMetadata = Exit.isSuccess(acpExit) ? Option.getOrUndefined(acpExit.value) : undefined;
+  // Grok can print "logged out" and then refresh its login before the process exits.
+  if (
+    firstModels.authenticated === false &&
+    !acpMetadata?.hasCachedLogin &&
+    !environment[GROK_API_KEY_ENV]?.trim()
+  ) {
+    const recheck = yield* probeGrokModels;
+    if (recheck.authenticated !== null) cliModels = recheck;
+  }
   // The agent that will run the chat advertises cached_token only when it sees
   // a cached login. Use that signal even if the separate model listing reports signed out.
   const auth: ServerProviderAuth = environment[GROK_API_KEY_ENV]?.trim()
@@ -606,6 +620,12 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     });
   }
 
+  // A ready inventory replaces the previous one, so fallback models are never authoritative.
+  const incompleteMessage = acpFailed
+    ? "Grok CLI is installed but ACP initialize failed. Model options may be incomplete."
+    : discoveredModels.length === 0
+      ? "Grok CLI did not list any models. Model options may be incomplete."
+      : undefined;
   return buildServerProvider({
     presentation: GROK_PRESENTATION,
     enabled: grokSettings.enabled,
@@ -616,16 +636,9 @@ export const checkGrokProviderStatus = Effect.fn("checkGrokProviderStatus")(func
     probe: {
       installed: true,
       version,
-      // A failed metadata probe degrades the model picker, it does not make chats fail.
-      status: acpFailed ? "warning" : "ready",
+      status: incompleteMessage ? "warning" : "ready",
       auth,
-      ...(acpFailed
-        ? {
-            refreshing: true,
-            message:
-              "Grok CLI is installed but ACP initialize failed. Model options may be incomplete.",
-          }
-        : {}),
+      ...(incompleteMessage ? { refreshing: true, message: incompleteMessage } : {}),
     },
   });
 });

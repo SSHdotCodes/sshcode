@@ -27,6 +27,7 @@ import * as Option from "effect/Option";
 import * as P from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -89,6 +90,7 @@ const DEFAULT_HOSTNAME = "127.0.0.1";
 /** How long a stopped server group may take to exit before it is force-killed. */
 const OPENCODE_SERVER_TERMINATE_GRACE_MS = 1_000;
 const OPENCODE_SERVER_EXIT_POLL_MS = 25;
+const OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT = "500 millis";
 const OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS = 64 * 1024;
 const OPENCODE_SKILL_DISCOVERY_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 export interface OpenCodeServerProcess {
@@ -109,6 +111,7 @@ export interface OpenCodeServerConnection {
 
 const OPENCODE_RUNTIME_ERROR_TAG = "OpenCodeRuntimeError";
 export class OpenCodeRuntimeError extends Data.TaggedError(OPENCODE_RUNTIME_ERROR_TAG)<{
+  readonly reason?: "databaseLocked";
   readonly operation: string;
   readonly cause?: unknown;
   readonly detail: string;
@@ -580,9 +583,10 @@ export function toOpenCodePermissionReply(
   decision: ProviderApprovalDecision,
 ): "once" | "always" | "reject" {
   switch (decision) {
+    // OpenCode 1.x keeps an "always" reply for every session of the project, not just this one.
     case "accept":
-      return "once";
     case "acceptForSession":
+      return "once";
     case "acceptAlways":
       return "always";
     case "decline":
@@ -699,9 +703,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       throwOnError: true,
     });
 
-  const startOpenCodeServerProcess: OpenCodeRuntime["Service"]["startOpenCodeServerProcess"] = (
-    input,
-  ) =>
+  const startServerAttempt: OpenCodeRuntime["Service"]["startOpenCodeServerProcess"] = (input) =>
     Effect.gen(function* () {
       // Bind this server's lifetime to the caller's scope. When the caller's
       // scope closes, the spawned child is killed and all associated fibers
@@ -864,6 +866,13 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       const exitFiber = yield* child.exitCode.pipe(
         Effect.flatMap((code) =>
           Effect.gen(function* () {
+            if (yield* Deferred.isDone(readyDeferred)) return;
+            // The process can exit before its last diagnostic arrives. A descendant
+            // may still own its pipes, so give the readers a bounded time to finish.
+            const drained = yield* Fiber.joinAll([stdoutFiber, stderrFiber]).pipe(
+              Effect.timeoutOption(OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT),
+            );
+            if (Option.isNone(drained)) yield* Fiber.interruptAll([stdoutFiber, stderrFiber]);
             const stdout = (yield* Ref.get(stdoutRef)) ?? "";
             const stderr = (yield* Ref.get(stderrRef)) ?? "";
             const exitCode = Number(code);
@@ -878,6 +887,9 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
                 ]
                   .filter(Boolean)
                   .join("\n\n"),
+                ...(/SQLITE_BUSY|database is locked/i.test(stderr)
+                  ? { reason: "databaseLocked" as const }
+                  : {}),
                 cause: { exitCode, stdout, stderr },
               }),
             ).pipe(Effect.ignore);
@@ -940,6 +952,30 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           Effect.orElseSucceed(() => 0),
         ),
       } satisfies OpenCodeServerProcess;
+    });
+
+  const startOpenCodeServerProcess: OpenCodeRuntime["Service"]["startOpenCodeServerProcess"] = (
+    input,
+  ) =>
+    Effect.gen(function* () {
+      const ownerScope = yield* Scope.Scope;
+      const attempt = Effect.gen(function* () {
+        const attemptScope = yield* Scope.fork(ownerScope);
+        return yield* startServerAttempt(input).pipe(
+          Effect.provideService(Scope.Scope, attemptScope),
+          Effect.onExit((exit) =>
+            Exit.isFailure(exit) ? Scope.close(attemptScope, exit) : Effect.void,
+          ),
+        );
+      });
+      // Concurrent OpenCode instances can briefly hold the shared database lock.
+      return yield* attempt.pipe(
+        Effect.retry({
+          times: 3,
+          schedule: Schedule.spaced("250 millis"),
+          while: (error) => error.reason === "databaseLocked",
+        }),
+      );
     });
 
   const connectToOpenCodeServer: OpenCodeRuntime["Service"]["connectToOpenCodeServer"] = (

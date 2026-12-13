@@ -293,28 +293,39 @@ export const makeAgyUsageProbe = Effect.fn("makeAgyUsageProbe")(function* (input
 }) {
   const semaphore = yield* Semaphore.make(1);
   const state = yield* Ref.make<ProbeState | null>(null);
-  const probe = semaphore.withPermit(
-    Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const last = yield* Ref.get(state);
-      if (last !== null && (now < last.nextAt || !(yield* input.mayRunInBackground))) {
-        return { read: last.read, checkedAt: last.checkedAt };
-      }
-      const read = yield* input.read.pipe(Effect.catchCause(() => Effect.succeed(failed)));
-      const after = yield* Clock.currentTimeMillis;
-      const failures = read._tag === "Failed" ? (last?.failures ?? 0) + 1 : 0;
-      const wait =
-        read._tag === "Buckets"
-          ? AGY_USAGE_FRESH_MS
-          : read._tag === "Unsupported"
-            ? AGY_USAGE_UNSUPPORTED_RECHECK_MS
-            : AGY_USAGE_FAILURE_BACKOFF_MS[
-                Math.min(failures, AGY_USAGE_FAILURE_BACKOFF_MS.length) - 1
-              ]!;
-      const checkedAt = DateTime.formatIso(DateTime.makeUnsafe(after));
-      yield* Ref.set(state, { read, checkedAt, nextAt: after + wait, failures });
-      return { read, checkedAt };
-    }),
-  );
-  return { probe, clear: Ref.set(state, null) };
+  const check = (observed?: ProbeState | null) =>
+    semaphore.withPermit(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const last = yield* Ref.get(state);
+        // A manual request bypasses the cooldown. A read completed since it
+        // arrived already did that work, even if it failed.
+        if (
+          last !== null &&
+          last !== observed &&
+          (now < last.nextAt || !(yield* input.mayRunInBackground))
+        ) {
+          return { read: last.read, checkedAt: last.checkedAt };
+        }
+        const read = yield* input.read.pipe(Effect.catchCause(() => Effect.succeed(failed)));
+        const after = yield* Clock.currentTimeMillis;
+        const failures = read._tag === "Failed" ? (last?.failures ?? 0) + 1 : 0;
+        const wait =
+          read._tag === "Buckets"
+            ? AGY_USAGE_FRESH_MS
+            : read._tag === "Unsupported"
+              ? AGY_USAGE_UNSUPPORTED_RECHECK_MS
+              : AGY_USAGE_FAILURE_BACKOFF_MS[
+                  Math.min(failures, AGY_USAGE_FAILURE_BACKOFF_MS.length) - 1
+                ]!;
+        const checkedAt = DateTime.formatIso(DateTime.makeUnsafe(after));
+        yield* Ref.set(state, { read, checkedAt, nextAt: after + wait, failures });
+        return { read, checkedAt };
+      }),
+    );
+  return {
+    probe: check(),
+    fresh: Ref.get(state).pipe(Effect.flatMap(check)),
+    clear: Ref.set(state, null),
+  };
 });

@@ -1068,6 +1068,15 @@ const threadWorktreePathsReadActiveThreads = Effect.gen(function* () {
     payload: { ...deleted, deletedAt: now },
   });
 
+  const shell = yield* store.getShellSnapshot();
+  assert.sameDeepMembers(
+    [...(yield* store.getThreadWorkspaces())],
+    [...shell.threads, ...shell.archivedThreads].map(({ id, projectId, worktreePath }) => ({
+      id,
+      projectId,
+      worktreePath,
+    })),
+  );
   assert.deepEqual(yield* store.getThreadWorktreePaths(), [
     { threadId: ThreadId.make("thread:active"), worktreePath: "/worktrees/active" },
   ]);
@@ -1181,6 +1190,12 @@ const liveThreadModelsReadOnlyChatsInFlight = Effect.gen(function* () {
   );
   // The same chats the chat list shows as active.
   const shell = yield* store.getShellSnapshot();
+  const board = yield* store.getShellSnapshot({ location: "active", interruptibleRunsOnly: true });
+  assert.deepEqual(
+    board.threads,
+    shell.threads.filter((thread) => thread.activeRunId !== null),
+  );
+  assert.isEmpty(board.archivedThreads);
   assert.sameMembers(
     live.map((thread) => thread.threadId),
     shell.threads
@@ -1328,6 +1343,86 @@ it.effect("memory recovery selection includes unfinished items from missing runs
 
     assert.include(yield* projectionStore.getRecoveryThreadIds("runtime"), threadId);
   }).pipe(Effect.provide(ProjectionStore.layerMemory)),
+);
+
+it.effect("stopping a settled thread's idle provider session keeps its updatedAt", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const createdAt = DateTime.makeUnsafe("2026-10-11T00:00:00.000Z");
+    const settledAt = DateTime.add(createdAt, { minutes: 30 });
+    const restartedAt = DateTime.add(createdAt, { days: 60 });
+    const threadId = ThreadId.make("thread:settled-session-stop");
+    const thread = {
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      id: threadId,
+      projectId: ProjectId.make("project:settled-session-stop"),
+      title: "Settled",
+      providerInstanceId,
+      modelSelection,
+      runtimeMode: "full-access" as const,
+      interactionMode: "default" as const,
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: null,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+      forkedFrom: null,
+      createdAt,
+      updatedAt: createdAt,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      deletedAt: null,
+    };
+    yield* store.apply({
+      id: EventId.make("event:settled-session-stop:created"),
+      type: "thread.created",
+      threadId,
+      occurredAt: createdAt,
+      payload: thread,
+    });
+    const session = {
+      id: ProviderSessionId.make("session:settled-session-stop"),
+      driver,
+      providerInstanceId,
+      status: "ready" as const,
+      cwd: "/workspace",
+      model: modelSelection.model,
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt,
+      updatedAt: createdAt,
+      lastError: null,
+    };
+    yield* store.apply({
+      id: EventId.make("event:settled-session-stop:attached"),
+      type: "provider-session.attached",
+      threadId,
+      driver,
+      providerInstanceId,
+      occurredAt: createdAt,
+      payload: session,
+    });
+    yield* store.apply({
+      id: EventId.make("event:settled-session-stop:settled"),
+      type: "thread.settled",
+      threadId,
+      occurredAt: settledAt,
+      payload: { ...thread, updatedAt: settledAt, settledAt },
+    });
+    // Runtime recovery on server restart stops every session left open.
+    yield* store.apply({
+      id: EventId.make("event:settled-session-stop:stopped"),
+      type: "provider-session.updated",
+      threadId,
+      occurredAt: restartedAt,
+      payload: { ...session, status: "stopped", updatedAt: restartedAt },
+    });
+    const projection = yield* store.getThreadProjection(threadId);
+    const listed = (yield* store.getShellSnapshot()).threads.find((entry) => entry.id === threadId);
+    assert.deepEqual(projection.thread.updatedAt, settledAt);
+    assert.deepEqual(listed?.updatedAt, settledAt);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 const runlessNativeSubagentNeedsRecovery = Effect.gen(function* () {
@@ -1588,7 +1683,11 @@ const assertProjectScopedShells = Effect.fn("assertProjectScopedShells")(functio
   yield* createThread({ threadId: otherThreadId, projectId: otherProjectId });
   yield* createThread({ threadId: activeThreadId, projectId });
   yield* createThread({ threadId: archivedThreadId, projectId, archived: true });
-  yield* createThread({ threadId: forkThreadId, projectId, forkedFromRunOf: sourceThreadId });
+  yield* createThread({
+    threadId: forkThreadId,
+    projectId,
+    forkedFromRunOf: sourceThreadId,
+  });
   yield* projectionStore.apply({
     id: EventId.make(`event:${suffix}:source-run`),
     type: "run.created",
@@ -1741,6 +1840,23 @@ it.effect.each([
     assert.sameMembers([...(yield* family(id("grandchild")))], [id("child"), id("grandchild")]);
     assert.deepEqual([...(yield* family(id("missing")))], []);
 
+    const discovery = yield* store.getPullRequestSnapshot({});
+    const sweep = yield* store.getPullRequestSnapshot({
+      excludeUnlinkedSubagents: true,
+      unsettledOnly: true,
+    });
+    assert.deepEqual(
+      sweep.threads,
+      discovery.threads.filter((thread) => thread.lineage.relationshipToParent !== "subagent"),
+    );
+    const child = discovery.threads.find((thread) => thread.id === id("child"));
+    assert.isDefined(child);
+    const directPr = yield* store.getPullRequestSnapshot({
+      threadId: id("child"),
+      excludeUnlinkedSubagents: true,
+    });
+    assert.deepEqual(directPr.threads, [child]);
+
     const slim = yield* store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" });
     assert.sameMembers(
       slim.threads.map((thread) => thread.id),
@@ -1757,6 +1873,8 @@ it.effect.each([
       [id("child"), id("grandchild"), id("other-child")],
     );
     yield* createThread({ name: "user-child", parent: "child", root: "root", startedByUser: true });
+    const withUserChild = yield* store.getPullRequestSnapshot({ excludeUnlinkedSubagents: true });
+    assert.isTrue(withUserChild.threads.some((thread) => thread.id === id("user-child")));
     const kept = yield* store.getShellSnapshot({ location: "active", omitIdleSubagents: "all" });
     assert.sameMembers(
       kept.threads.map((thread) => thread.id),
@@ -1780,6 +1898,33 @@ it.effect.each([
     assert.sameMembers(
       [...(yield* family(id("root")))],
       [id("child"), id("grandchild"), id("user-child")],
+    );
+    for (const [name, extra] of [
+      ["visited", { lastVisitedAt: now }],
+      [
+        "linked",
+        {
+          linkedPullRequest: {
+            projectId,
+            repository: "acme/project",
+            number: 42,
+            url: "https://github.com/acme/project/pull/42",
+          },
+        },
+      ],
+    ] as const) {
+      yield* store.apply({
+        id: EventId.make(`event:family:${name}`),
+        type: "thread.created",
+        threadId: id(name),
+        occurredAt: now,
+        payload: { ...payloadOf({ name, parent: "other", root: "other" }), ...extra },
+      });
+    }
+    const visible = yield* store.getPullRequestSnapshot({ excludeUnlinkedSubagents: true });
+    assert.sameMembers(
+      visible.threads.map((thread) => thread.id),
+      [id("other"), id("user-child"), id("visited"), id("linked")],
     );
   }).pipe(Effect.provide(layer)),
 );
@@ -1917,6 +2062,16 @@ it.effect.each([
 
     const unsettled = yield* store.getShellSnapshot({ location: "active", unsettledOnly: true });
     const visit = yield* store.getChatVisitSnapshot();
+    const { statements, tracer } = traceSqlStatements();
+    const initial = yield* store
+      .getChatVisitSnapshot({ readMarksOnly: true })
+      .pipe(Effect.withTracer(tracer));
+    assert.deepEqual(initial, { threads: [], readMarks: visit.readMarks });
+    assert.isFalse(
+      statements.some((statement) =>
+        /orchestration_v2_projection_(runs|turn_items|messages)/.test(statement),
+      ),
+    );
     assert.deepEqual(
       visit.threads,
       unsettled.threads.filter((thread) => thread.lineage.relationshipToParent !== "subagent"),
@@ -2426,6 +2581,17 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       });
 
       const replaced = yield* projectionStore.getThreadProjection(threadId);
+      assert.equal(
+        yield* projectionStore.getLatestProviderTurnOrdinal(threadId, providerThreadId),
+        1,
+      );
+      assert.equal(
+        yield* projectionStore.getLatestProviderTurnOrdinal(
+          threadId,
+          ProviderThreadId.make("unrelated"),
+        ),
+        0,
+      );
       assert.deepEqual(replaced.providerTurns[0]?.tokenUsage, replacementUsage);
     }),
   );
@@ -4797,11 +4963,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       // same completed reply again.
       const classify = vi.spyOn(SessionBoxes, "sessionBoxAttention");
       try {
+        const baseline = yield* projectionStore.getShellSnapshot({
+          location: "active",
+          skipSessionBoxReads: true,
+        });
+        assert.isEmpty(classify.mock.calls);
         const snapshot = yield* projectionStore.getShellSnapshot();
         const refreshed = yield* projectionStore.getThreadShell(threadId);
-        assert.equal(
-          snapshot.threads.find((thread) => thread.id === threadId)?.replyAttention,
-          "decision",
+        const full = snapshot.threads.find((thread) => thread.id === threadId);
+        assert.isDefined(full);
+        assert.equal(full.replyAttention, "decision");
+        assert.deepEqual(
+          baseline.threads.find((thread) => thread.id === threadId),
+          {
+            ...full,
+            replyAttention: null,
+            replyPreview: null,
+          },
         );
         assert.equal(refreshed?.replyAttention, "decision");
         assert.lengthOf(classify.mock.calls, 1);
@@ -5593,7 +5771,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             completedAt: status === "cancelled" ? later : null,
           },
         });
-        for (const activityStatus of ["preparing", "running", "waiting", "completed"] as const) {
+        for (const activityStatus of [
+          "preparing",
+          "starting",
+          "running",
+          "waiting",
+          "completed",
+        ] as const) {
           yield* projectionStore.apply({
             id: EventId.make(`event:clock:${status}:${activityStatus}`),
             type: "run.updated",
@@ -5610,6 +5794,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           const sqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
             (row) => row.id === threadId,
           )!;
+          const interruptible = yield* projectionStore.getShellSnapshot({
+            location: "active",
+            interruptibleRunsOnly: true,
+          });
+          const expectedLive = ["preparing", "starting", "running"].includes(activityStatus);
+          assert.deepEqual(
+            interruptible.threads.find((row) => row.id === threadId),
+            expectedLive ? sqlShell : undefined,
+          );
           const memoryShell = ProjectionStore.threadShellFromProjection(projection);
           const expected = activityStatus === "completed" ? null : DateTime.toEpochMillis(now);
           const timestamp = (value: DateTime.Utc | null | undefined) =>
@@ -5961,7 +6154,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           autoResume: true,
           snooze: false,
         });
-        const candidate = candidates.find((row) => row.id === threadId);
+        const matching = candidates.filter((row) => row.id === threadId);
+        assert.isAtMost(matching.length, 1);
+        const candidate = matching[0];
         if (lastErrorClass === "usage_limit") {
           assert.deepEqual(candidate, {
             id: sqlShell.id,
@@ -6360,6 +6555,18 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const expected = [
           { threadId, runId: original.id, providerInstanceId, modelSelection, completedAt: now },
         ];
+        assert.deepEqual(yield* store.getSignedOutStops(options), expected);
+        // Two matching error items in one run must still schedule just one recovery.
+        const error = (yield* store.getThreadProjection(threadId)).turnItems.find(
+          (item) => item.id === "signed-out:error",
+        )!;
+        yield* store.apply({
+          id: EventId.make("event:signed-out:repeat"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...error, id: TurnItemId.make("signed-out:repeat"), ordinal: 3 },
+        });
         assert.deepEqual(yield* store.getSignedOutStops(options), expected);
         // A literal prefix: LIKE wildcards in it match only themselves.
         assert.deepEqual(

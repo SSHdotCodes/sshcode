@@ -1555,6 +1555,83 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerTest))),
   );
 
+  it.effect(
+    "a failed turn's checkpoint cannot reschedule a retry the user cancelled during capture",
+    () =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:retry-before-capture");
+        const runId = RunId.make("run:retry-before-capture");
+        const current: OrchestrationV2Run = {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:retry-before-capture"),
+          rootNodeId: null,
+          activeAttemptId: null,
+          status: "failed",
+          queuePosition: null,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+          automaticProviderRetry: { attempt: 1, status: "cancelled", scheduledAt: null },
+        };
+        yield* sink.write({
+          events: [
+            threadCreatedEvent({
+              id: "event:failed-checkpoint:thread",
+              thread: makeThread(threadId, now),
+              now,
+            }),
+            {
+              id: EventId.make("event:failed-checkpoint:run"),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: current,
+            },
+          ],
+        });
+        const checkpointId = CheckpointId.make("checkpoint:failed-run");
+        const result = yield* sink.commitCommand({
+          commandId: CommandId.make(`command:effect:checkpoint.capture:${runId}`),
+          commandType: "checkpoint.capture",
+          acceptedAt: now,
+          threadId,
+          effects: [],
+          events: [
+            {
+              id: EventId.make("event:failed-checkpoint:saved"),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: now,
+              payload: {
+                ...current,
+                checkpointId,
+                automaticProviderRetry: {
+                  attempt: 1,
+                  status: "scheduled",
+                  scheduledAt: DateTime.formatIso(now),
+                },
+              },
+            },
+          ],
+        });
+        const event = result.storedEvents[0]?.event;
+        assert(event?.type === "run.updated");
+        assert.equal(event.payload.checkpointId, checkpointId);
+        assert.deepEqual(event.payload.automaticProviderRetry, current.automaticProviderRetry);
+      }),
+  );
+
   it.effect("does not publish a stale provider start after an interrupt wins", () =>
     Effect.gen(function* () {
       const eventSink = yield* EventSink.EventSinkV2;
@@ -2422,6 +2499,67 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(layerIsolatedOutbox)),
   );
 
+  it.effect.each([
+    { status: "interrupted", restoreFiles: false, passes: true },
+    { status: "cancelled", restoreFiles: false, passes: true },
+    { status: "failed", restoreFiles: false, passes: true },
+    { status: "waiting", restoreFiles: false, passes: false },
+    { status: "interrupted", restoreFiles: true, passes: false },
+    { status: "failed", restoreFiles: undefined, passes: false },
+  ] as const)(
+    "orders rewind against capture with run=$status, restoreFiles=$restoreFiles",
+    ({ status, restoreFiles, passes }) =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make("thread:rewind");
+        const scopeId = CheckpointScopeId.make("scope:rewind");
+        const runId = RunId.make("run:rewind");
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES (${runId}, ${threadId}, 1, 'codex', ${status}, '2026-01-01T00:00:00Z', '{}')`;
+        const commandId = CommandId.make("command:rewind");
+        yield* outbox.enqueue([
+          {
+            id: "capture",
+            threadId,
+            commandId,
+            request: { type: "checkpoint.capture", runId, scopeId },
+          },
+          {
+            id: "rewind",
+            threadId,
+            commandId,
+            request: {
+              type: "provider-thread.rollback",
+              scopeId,
+              providerThreadId: ProviderThreadId.make("provider-thread:rewind"),
+              checkpointId: CheckpointId.make("checkpoint:rewind"),
+              ...(restoreFiles === undefined ? {} : { restoreFiles }),
+            },
+          },
+          {
+            id: "next",
+            threadId,
+            commandId,
+            request: { type: "provider-turn.start", runId: RunId.make("next") },
+          },
+        ]);
+        const claim = (workerId: string) =>
+          outbox
+            .claimNext({ workerId, leaseDurationMs: 30_000 })
+            .pipe(Effect.map(Option.getOrUndefined));
+        assert.equal((yield* claim("git"))?.id, "capture");
+        assert.equal((yield* claim("worker"))?.id, passes ? "rewind" : undefined);
+        if (passes) {
+          yield* outbox.succeed({ effectId: "rewind", workerId: "worker" });
+          assert.isUndefined(yield* claim("worker"));
+        }
+        yield* outbox.succeed({ effectId: "capture", workerId: "git" });
+        assert.equal((yield* claim("worker"))?.id, passes ? "next" : "rewind");
+      }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
+
   it.effect("prunes settled effects hourly from the layer-owned worker", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -2543,6 +2681,71 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         Exit.isSuccess(claimed) ? Option.getOrUndefined(claimed.value)?.id : undefined,
         "effect:foundation-undecodable:b",
       );
+    }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
+
+  it.effect("rewinds past a stopped provider switch while checkpoints are still capturing", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("thread:switch");
+      const scopeId = CheckpointScopeId.make("scope:switch");
+      const effect = (id: string, request: EffectOutbox.OrchestrationEffectRequestV2) => ({
+        id,
+        threadId,
+        commandId: CommandId.make(id),
+        request,
+      });
+      const capture = (id: string) =>
+        effect(id, { type: "checkpoint.capture", runId: RunId.make(id), scopeId });
+      const claim = (workerId: string) =>
+        outbox
+          .claimNext({ workerId, leaseDurationMs: 30_000 })
+          .pipe(Effect.map(Option.getOrUndefined));
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES
+        ('first', ${threadId}, 1, 'claude', 'interrupted', '2026-01-01T00:00:00Z', '{}'),
+        ('second', ${threadId}, 2, 'codex', 'cancelled', '2026-01-01T00:00:01Z', '{}')`;
+      yield* outbox.enqueue([capture("first")]);
+      assert.equal((yield* claim("git"))?.id, "first");
+
+      // Stop cancels the new turn's start, leaving its capture and child stop in the queue.
+      yield* outbox.enqueue([
+        effect("detach", {
+          type: "provider-session.detach",
+          providerSessionId: ProviderSessionId.make("session:old"),
+          handoffBrief: { targetInstanceId: providerInstanceId },
+        }),
+        capture("second"),
+        effect("stop", { type: "delegated-tasks.stop" }),
+        effect("rewind", {
+          type: "provider-thread.rollback",
+          providerThreadId: ProviderThreadId.make("provider-thread:switch"),
+          checkpointId: CheckpointId.make("checkpoint:before-switch"),
+          scopeId,
+          restoreFiles: false,
+        }),
+      ]);
+
+      for (const effectId of ["detach", "stop", "rewind"]) {
+        assert.equal((yield* claim("worker"))?.id, effectId);
+        assert.isUndefined(yield* claim("other"));
+        yield* outbox.succeed({ effectId, workerId: "worker" });
+      }
+      // A same-native-thread account change still releases the old session in sequence.
+      yield* outbox.enqueue([
+        effect("account", {
+          type: "provider-session.detach",
+          providerSessionId: ProviderSessionId.make("session:account"),
+        }),
+      ]);
+      assert.isUndefined(yield* claim("worker"));
+      yield* outbox.succeed({ effectId: "first", workerId: "git" });
+      assert.equal((yield* claim("git"))?.id, "second");
+      assert.isUndefined(yield* claim("worker"));
+      yield* outbox.succeed({ effectId: "second", workerId: "git" });
+      assert.equal((yield* claim("worker"))?.id, "account");
     }).pipe(Effect.provide(layerIsolatedOutbox)),
   );
 

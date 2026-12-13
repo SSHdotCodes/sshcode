@@ -6,6 +6,7 @@ import type { MediaActionsSource } from "./mediaActionsSource";
 
 export type MediaVideoPreviewSource = {
   readonly type: "media";
+  readonly showDownloadImmediately?: boolean;
   readonly name: string;
   readonly mimeType: string;
   readonly sourceIdentifier?: string;
@@ -73,6 +74,14 @@ export interface LocalVideoPreviewSource {
 }
 
 export type VideoPreviewSource = LocalVideoPreviewSource | MediaVideoPreviewSource;
+
+/** A second tap reveals the pending transfer without replacing its source. */
+export function requestVideoPreview(
+  current: MediaVideoPreviewSource | null,
+  next: MediaVideoPreviewSource,
+): MediaVideoPreviewSource {
+  return current ? { ...current, showDownloadImmediately: true } : next;
+}
 
 export function attachmentVideoPreviewSource(
   environmentId: EnvironmentId,

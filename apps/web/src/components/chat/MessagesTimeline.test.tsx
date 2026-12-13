@@ -1631,6 +1631,62 @@ describe("MessagesTimeline", () => {
     expect(onAnchorReady).not.toHaveBeenCalled();
   });
 
+  it("opens the inline file reference for a photo that also appears in the image grid", async () => {
+    vi.unstubAllGlobals();
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const onFileOpen = vi.fn();
+    const attachment = {
+      type: "file" as const,
+      id: "photo",
+      name: "photo.jpg",
+      mimeType: "application/octet-stream",
+      sizeBytes: 70,
+    };
+    const entry = buildUserTimelineEntry("See [photo.jpg](t3-context://v1/file/file-photo).");
+    const message = {
+      ...entry.message,
+      attachments: [attachment],
+      context: {
+        version: 1,
+        records: [
+          {
+            version: 1,
+            kind: "file",
+            contextId: ComposerContextId.make("file-photo"),
+            label: attachment.name,
+            attachmentId: attachment.id,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            sizeBytes: attachment.sizeBytes,
+          },
+        ],
+      } as const,
+    };
+    try {
+      await act(async () =>
+        root.render(
+          <MessagesTimeline
+            {...buildProps()}
+            onFileOpen={onFileOpen}
+            timelineEntries={[{ ...entry, message }]}
+          />,
+        ),
+      );
+      const chip = host.querySelector<HTMLButtonElement>(
+        '[aria-label^="File attachment, photo.jpg,"]',
+      );
+      expect(chip).not.toBeNull();
+      await act(async () => chip!.click());
+      expect(onFileOpen).toHaveBeenCalledExactlyOnceWith(attachment);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it.each([false, true])(
     "hides attachment-only bubble text and copy actions, preserving previews and captions (optimistic: %s)",
     async (optimistic) => {

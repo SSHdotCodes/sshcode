@@ -459,9 +459,9 @@ const resolveCanonicalWorkspaceFileForRequest = (
  * Reads pixel dimensions from an image's header so clients can reserve the
  * exact box before the bytes arrive. Best effort: an unreadable or unsupported
  * file just leaves the field out, and the client measures after decode. Only
- * formats the parser understands are opened; SVG and the rest are skipped.
+ * formats the parser understands have their headers read.
  */
-const HEADER_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+const HEADER_IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp"]);
 
 /** From the identity-checked, non-blocking handle the caller already holds. */
 const readImageDimensionsFromOpenFile = (filePath: string, file: OpenMediaFile) =>
@@ -470,17 +470,23 @@ const readImageDimensionsFromOpenFile = (filePath: string, file: OpenMediaFile) 
     Effect.orElseSucceed((): ImageDimensions | null => null),
   );
 
-/**
- * Opens through `openMediaFile` so a path swapped for a FIFO cannot block the
- * request; a regular open would wait for a writer that never comes.
- */
-const readImageDimensionsFromHeader = (filePath: string) =>
+const mediaRevision = ({ info }: OpenMediaFile) =>
+  `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+
+// An image needs a fresh revision even when we cannot read its dimensions.
+// Use the same non-blocking handle for both so a FIFO swap cannot hang the request.
+const inspectImage = (filePath: string, readDimensions: boolean) =>
   openMediaFile(filePath).pipe(
     Effect.flatMap((file) =>
-      file === null ? Effect.succeed(null) : readImageDimensionsFromOpenFile(filePath, file),
+      file === null
+        ? Effect.succeed(null)
+        : Effect.map(
+            readDimensions ? readImageDimensionsFromOpenFile(filePath, file) : Effect.succeed(null),
+            (dimensions) => ({ dimensions, fileRevision: mediaRevision(file) }),
+          ),
     ),
     Effect.scoped,
-    Effect.orElseSucceed((): ImageDimensions | null => null),
+    Effect.orElseSucceed(() => null),
   );
 
 const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMediaFileAsset")(
@@ -517,6 +523,7 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
                 ? readImageDimensionsFromOpenFile(canonicalFile, file)
                 : Effect.succeed(null),
               (dimensions) => ({
+                fileRevision: mediaRevision(file),
                 identity: { device: file.info.dev.toString(), inode: file.info.ino.toString() },
                 dimensions,
               }),
@@ -539,6 +546,7 @@ const finalizeAbsoluteMediaFileAsset = Effect.fn("AssetAccess.finalizeAbsoluteMe
         expiresAt: input.expiresAt,
       },
       fileName: path.basename(canonicalFile),
+      fileRevision: opened.fileRevision,
       imageDimensions: opened.dimensions,
     };
   },
@@ -602,13 +610,15 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
           }),
       ),
     );
-    const imageDimensions = HEADER_IMAGE_EXTENSIONS.has(
-      path.extname(resolved.relativePath).toLowerCase(),
-    )
-      ? yield* readImageDimensionsFromHeader(canonicalFile)
+    const isImage = isWorkspaceImagePreviewPath(resolved.relativePath);
+    const image = isImage
+      ? yield* inspectImage(
+          canonicalFile,
+          HEADER_IMAGE_EXTENSIONS.has(path.extname(resolved.relativePath).toLowerCase()),
+        )
       : null;
     return {
-      claims: isWorkspaceImagePreviewPath(resolved.relativePath)
+      claims: isImage
         ? {
             version: 1 as const,
             kind: "workspace-file-exact" as const,
@@ -631,7 +641,8 @@ const finalizeWorkspaceFileAsset = Effect.fn("AssetAccess.finalizeWorkspaceFileA
             expiresAt: input.expiresAt,
           },
       fileName: path.basename(resolved.relativePath),
-      imageDimensions,
+      imageDimensions: image?.dimensions ?? null,
+      fileRevision: image?.fileRevision,
     };
   },
 );
@@ -650,6 +661,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   let claims: AssetClaims;
   let fileName: string;
   let sourcePath: string | undefined;
+  let fileRevision: string | undefined;
   let imageDimensions: ImageDimensions | null = null;
 
   switch (input.resource._tag) {
@@ -716,6 +728,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       claims = finalized.claims;
       fileName = finalized.fileName;
       imageDimensions = finalized.imageDimensions;
+      fileRevision = finalized.fileRevision;
       break;
     }
     case "workspace-file": {
@@ -742,6 +755,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       claims = finalized.claims;
       fileName = finalized.fileName;
       imageDimensions = finalized.imageDimensions;
+      fileRevision = finalized.fileRevision;
       break;
     }
     case "draft-workspace-file": {
@@ -758,6 +772,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         claims = finalized.claims;
         fileName = finalized.fileName;
         imageDimensions = finalized.imageDimensions;
+        fileRevision = finalized.fileRevision;
         break;
       }
       const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(draftWorkspaceRoot).pipe(
@@ -778,6 +793,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       claims = finalized.claims;
       fileName = finalized.fileName;
       imageDimensions = finalized.imageDimensions;
+      fileRevision = finalized.fileRevision;
       break;
     }
     case "attachment": {
@@ -811,7 +827,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
           ? inlinePreviewMimeTypeForExtension(extension)
           : undefined;
       if (!isGenericFile) {
-        imageDimensions = yield* readImageDimensionsFromHeader(attachmentPath);
+        imageDimensions = (yield* inspectImage(attachmentPath, true))?.dimensions ?? null;
       }
       const download = isGenericFile && !isVideo && inlinePreviewMimeType === undefined;
       // A client-named type is kept only where it cannot make the bytes render as a document.
@@ -1048,6 +1064,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
     relativeUrl: `${ASSET_ROUTE_PREFIX}/${token}/${encodeURIComponent(fileName)}`,
     expiresAt,
     ...(sourcePath !== undefined ? { sourcePath } : {}),
+    ...(fileRevision !== undefined ? { fileRevision } : {}),
     ...(imageDimensions !== null ? { imageDimensions } : {}),
   };
 });

@@ -25,12 +25,18 @@ export type BackgroundWorkReport = BackgroundWork & { readonly outcome: Notifica
 
 const LABEL_MAX_LENGTH = 80;
 
+/** Leave room for the ellipsis without splitting a UTF-16 pair. */
+export function truncateWorkLabel(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const end = limit - 1;
+  const split = (text.codePointAt(end - 1) ?? 0) > 0xffff;
+  return `${text.slice(0, split ? end - 1 : end)}…`;
+}
+
 export function reportLabel(label: string | undefined): string | undefined {
   const firstLine = label?.trim().split("\n")[0]?.trim();
   if (firstLine === undefined || firstLine.length === 0) return undefined;
-  return firstLine.length > LABEL_MAX_LENGTH
-    ? `${firstLine.slice(0, LABEL_MAX_LENGTH - 1)}…`
-    : firstLine;
+  return truncateWorkLabel(firstLine, LABEL_MAX_LENGTH);
 }
 
 const KIND_NOUN: Record<BackgroundWork["kind"], readonly [string, string]> = {

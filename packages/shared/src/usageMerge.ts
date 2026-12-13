@@ -38,7 +38,7 @@ export interface UsageInstance {
   readonly provider: UsageProviderKind;
   readonly instanceId?: string;
   readonly displayName?: string;
-  /** Instance ids are local to the environment that owns the physical source. */
+  /** The environment that owns the physical source. */
   readonly environmentId?: EnvironmentId;
 }
 
@@ -175,21 +175,14 @@ function fingerprintKey(fingerprint: UsageSourceFingerprint): string {
   ].join(" ");
 }
 
+// An account keeps its provider instance ID across machines and label changes.
+// Legacy sources without an ID still group by provider.
 export function usageInstanceKey(instance: UsageInstance): string {
-  return JSON.stringify([
-    instance.provider,
-    instance.instanceId ?? null,
-    instance.instanceId === undefined ? null : (instance.environmentId ?? null),
-  ]);
+  return JSON.stringify([instance.provider, instance.instanceId ?? null]);
 }
 
 export function usageModelKey(model: UsageInstance & { readonly model: string }): string {
-  return JSON.stringify([
-    model.provider,
-    model.instanceId ?? null,
-    model.instanceId === undefined ? null : (model.environmentId ?? null),
-    model.model,
-  ]);
+  return JSON.stringify([model.provider, model.instanceId ?? null, model.model]);
 }
 
 function sourceInstance(

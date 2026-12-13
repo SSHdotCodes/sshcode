@@ -10,6 +10,7 @@ import type { WsRpcProtocolClient } from "../../../../packages/client-runtime/sr
 import * as Crypto from "effect/Crypto";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Fiber from "effect/Fiber";
@@ -29,6 +30,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderTurnId,
   ThreadId,
   TurnItemId,
@@ -115,7 +117,7 @@ const send = (threadId: ThreadId, text: string, queued = false) =>
     });
   });
 
-const seedFailedRun = (key: string, queue = false, terminalFailure = failure) =>
+const seedFailedRun = (key: string, queue = false, terminalFailure = failure, restart = false) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSink.EventSinkV2;
@@ -137,8 +139,17 @@ const seedFailedRun = (key: string, queue = false, terminalFailure = failure) =>
     });
     yield* send(threadId, "Do the work.");
     if (queue) yield* send(threadId, "Keep this queued steer.", true);
+    if (restart) {
+      yield* send(threadId, "Second queued message", true);
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(Effect.provide(IdAllocator.layer));
+      yield* recovery.reconcile("startup");
+      yield* continueRestartedRun({ threadId, sourceRunId: first.id });
+    }
     const projection = yield* orchestrator.getThreadProjection(threadId);
-    const run = projection.runs[0]!;
+    const run = restart
+      ? projection.runs.find((r) => r.restartContinuationOfRunId !== undefined)!
+      : projection.runs[0]!;
     const automaticProviderRetry = nextAutomaticProviderRetry(terminalFailure, undefined, now)!;
     const source = {
       ...run,
@@ -200,6 +211,129 @@ const seedFailedRun = (key: string, queue = false, terminalFailure = failure) =>
     yield* sink.write({ events });
     return { source, threadId, error };
   });
+
+it.effect.each(["retry", "stop", "different holds", "legacy", "legacy stop"] as const)(
+  "a retry after a failed restart continuation respects %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const { source, threadId } = yield* seedFailedRun("restart-cohort", true, failure, true);
+      const read = () => orchestrator.getThreadProjection(threadId);
+      yield* orchestrator.streamStoredEventsFrom({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.queueHoldReason?.kind === "failure" &&
+            event.payload.queueHoldReason.sourceRunId === source.id,
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      const queued = (yield* read()).runs.filter((r) => r.status === "queued");
+      assert.lengthOf(queued, 2);
+      const now = yield* DateTime.now;
+      for (const [i, run] of queued.entries()) {
+        if (scenario === "different holds" || scenario.startsWith("legacy")) {
+          yield* projections.apply({
+            id: EventId.make(`hold-${i}`),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              ...run,
+              queueHoldReason: scenario.startsWith("legacy")
+                ? undefined
+                : i === 0
+                  ? { kind: "manual" }
+                  : { kind: "failure", sourceRunId: RunId.make("another-chain") },
+            },
+          });
+        }
+      }
+      if (scenario === "stop" || scenario === "legacy stop") {
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-failed-continuation"),
+          threadId,
+        });
+        if (scenario === "legacy stop") {
+          // Simulate a Stop written before hold reasons existed.
+          for (const run of (yield* read()).runs.filter((r) => r.status === "queued"))
+            yield* projections.apply({
+              id: EventId.make(`legacy-stop-${run.id}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, queueHoldReason: undefined },
+            });
+        }
+      }
+      yield* TestClock.adjust("5 seconds");
+      yield* orchestrator.dispatch(providerRetryCommand(source));
+      yield* sweep();
+      const after = yield* read();
+      const retries = after.runs.filter((r) => r.providerRetryContinuationOfRunId === source.id);
+      const pending = after.runs.filter((r) => r.status === "queued");
+      assert.deepEqual(
+        pending.map((r) => r.id),
+        queued.map((r) => r.id),
+      );
+      if (scenario === "stop" || scenario === "legacy stop") {
+        assert.isEmpty(retries);
+        assert.isTrue(pending.every((r) => r.queueHeld));
+        if (scenario === "stop")
+          assert.isTrue(pending.every((r) => r.queueHoldReason?.kind === "manual"));
+        return;
+      }
+      assert.lengthOf(retries, 1);
+      if (scenario === "different holds") {
+        assert.isTrue(pending.every((r) => r.queueHeld));
+        assert.deepEqual(
+          pending.map((r) => r.queueHoldReason?.kind),
+          ["manual", "failure"],
+        );
+        return;
+      }
+      assert.isTrue(pending.every((r) => !r.queueHeld && !r.queueHoldReason));
+      const sink = yield* EventSink.EventSinkV2;
+      const completedAt = yield* DateTime.now;
+      const retry = retries[0]!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("retry-done"),
+            type: "run.updated",
+            threadId,
+            runId: retry.id,
+            occurredAt: completedAt,
+            payload: { ...retry, startedAt: completedAt, completedAt, status: "completed" },
+          },
+        ],
+      });
+      yield* orchestrator.streamStoredEventsFrom({ threadId, eventType: "run.updated" }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.runId === queued[0]!.id &&
+            event.payload.status === "starting",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+      );
+      const final = yield* read();
+      assert.deepEqual(
+        queued.map((q) => final.runs.find((r) => r.id === q.id)?.status),
+        ["starting", "queued"],
+      );
+      assert.lengthOf(
+        final.runs.filter((r) => r.userMessageId === queued[0]!.userMessageId),
+        1,
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
 
 const layerClientStopCrypto = Layer.succeed(
   Crypto.Crypto,
@@ -390,6 +524,7 @@ it.effect(
         "native:restart",
       );
       assert.equal(retry.providerRetryContinuationOfRunId, source.id);
+      assert.deepEqual(retry.workStartedAt, source.startedAt);
       assert.equal(retry.automaticProviderRetry?.attempt, 1);
       assert.equal(after.runs[1]?.status, "queued");
       assert.equal(after.messages.filter((message) => message.createdBy === "user").length, 2);
@@ -404,7 +539,7 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("re-sends a steer the failed turn may not have read with the retry", () =>
+const seedSteeredFailure = (steerStatus: "completed" | "pending", legacy?: "old" | "missing") =>
   Effect.gen(function* () {
     const { source, threadId } = yield* seedFailedRun("unread-steer");
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -415,7 +550,25 @@ it.effect("re-sends a steer the failed turn may not have read with the retry", (
     const promptItem = seeded.turnItems.find((item) => item.type === "user_message")!;
     const steerId = MessageId.make(`message:${threadId}:steer`);
     // The steer arrived after the last output, then the provider turn failed.
-    yield* sink.write({
+    yield* sink.writeWithEffects({
+      effects:
+        legacy === "missing"
+          ? []
+          : [
+              {
+                id: "offer-before-failure",
+                threadId,
+                commandId: CommandId.make("send-before-failure"),
+                request: {
+                  type: "provider-turn.steer",
+                  providerSessionId: ProviderSessionId.make("session-before-failure"),
+                  providerThreadId: source.providerThreadId!,
+                  providerTurnId: ProviderTurnId.make("turn:unread-steer"),
+                  messageId: steerId,
+                  ...(legacy === "old" ? {} : { afterRunOrdinal: source.ordinal }),
+                },
+              },
+            ],
       events: [
         {
           id: EventId.make("unread-steer:message"),
@@ -433,12 +586,13 @@ it.effect("re-sends a steer the failed turn may not have read with the retry", (
           occurredAt: now,
           payload: {
             ...promptItem,
-            id: TurnItemId.make("turn-item:unread-steer"),
+            id: IdAllocator.derive.userTurnItem({ messageId: steerId }),
             runId: source.id,
             ordinal: 4,
             ...(promptItem.type === "user_message"
               ? {
                   messageId: steerId,
+                  status: steerStatus,
                   inputIntent: "steer" as const,
                   text: "use the staging database",
                 }
@@ -447,13 +601,170 @@ it.effect("re-sends a steer the failed turn may not have read with the retry", (
         },
       ],
     });
+    return { source, threadId, steerId, orchestrator };
+  });
+
+it.effect.each([
+  "manual",
+  "exhausted",
+  "disabled",
+  "declined",
+  "settle",
+  "stop",
+  "old",
+  "missing",
+] as const)("decides an unread steer as soon as a scheduled retry is abandoned (%s)", (reason) =>
+  Effect.gen(function* () {
+    const legacy = reason === "old" || reason === "missing";
+    const { source, threadId, steerId, orchestrator } = yield* seedSteeredFailure(
+      "pending",
+      legacy ? reason : undefined,
+    );
+    yield* orchestrator.recoverDelegatedTasks;
+    if (reason === "manual") yield* send(threadId, "New instructions");
+    else if (reason === "stop")
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("stop-retry"),
+        threadId,
+      });
+    else if (reason === "settle")
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("settle-retry"),
+        threadId,
+      });
+    else if (reason === "disabled") {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* settings.updateSettings({
+        projectSettingsOverrides: {
+          [ProjectId.make("project:automatic-provider-retry")]: {
+            providerInstances: { [instanceId]: { enabled: false } },
+          },
+        },
+      });
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+    } else if (reason === "declined") {
+      yield* TestClock.adjust("5 seconds");
+      yield* orchestrator.dispatch({
+        ...providerRetryCommand(source),
+        modelSelection: { ...modelSelection, model: "another-model" },
+      });
+    } else
+      yield* orchestrator.dispatch({
+        type: "provider-retry.cancel",
+        commandId: CommandId.make("abandon-retry"),
+        threadId,
+        runId: source.id,
+        ...(reason === "exhausted" ? { exhausted: true } : {}),
+      });
+
+    for (const restart of [false, true]) {
+      if (restart) yield* orchestrator.recoverDelegatedTasks;
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(
+        after.runs.find((run) => run.id === source.id)?.automaticProviderRetry?.status,
+        reason === "exhausted" ? "exhausted" : "cancelled",
+      );
+      const restored = after.runs.filter((run) => run.userMessageId === steerId);
+      const item = after.turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === steerId,
+      );
+      if (reason === "stop" || legacy) {
+        assert.lengthOf(restored, 0);
+        assert.equal(item?.status, legacy ? "pending" : "cancelled");
+        continue;
+      }
+      assert.lengthOf(restored, 1);
+      assert.deepInclude(restored[0], {
+        status: "queued",
+        queueHeld: true,
+        queueHoldReason: { kind: "manual" },
+      });
+      assert.equal(item?.runId, restored[0]?.id);
+      if (reason === "manual") {
+        const newer = after.runs.find(
+          (run) => run.userMessageId === MessageId.make(`message:${threadId}:New instructions`),
+        );
+        assert.equal(newer?.status, "queued");
+        assert.isBelow(restored[0]!.queuePosition!, newer!.queuePosition!);
+      }
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a rejected manual resume leaves the scheduled retry and its steer together", () =>
+  Effect.gen(function* () {
+    const { source, threadId, steerId, orchestrator } = yield* seedSteeredFailure("pending");
+    yield* Effect.flip(
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("reject-manual-resume"),
+        messageId: MessageId.make("invalid-manual-resume"),
+        threadId,
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: source.id,
+        text: "An invalid manual resume",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+      }),
+    );
+    const after = yield* orchestrator.getThreadProjection(threadId);
+    assert.equal(after.runs[0]?.automaticProviderRetry?.status, "scheduled");
+    assert.lengthOf(
+      after.runs.filter((run) => run.userMessageId === steerId),
+      0,
+    );
     yield* TestClock.adjust("5 seconds");
     yield* sweep();
-    const retry = (yield* orchestrator.getThreadProjection(threadId)).messages.at(-1);
-    assert.equal(retry?.createdBy, "agent");
-    assert.include(retry?.text ?? "", "use the staging database");
-    assert.include(retry?.text ?? "", "resume unfinished work");
+    const retried = yield* orchestrator.getThreadProjection(threadId);
+    assert.lengthOf(
+      retried.runs.filter((run) => run.providerRetryContinuationOfRunId === source.id),
+      1,
+    );
+    assert.lengthOf(
+      retried.runs.filter((run) => run.userMessageId === steerId),
+      0,
+    );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["completed", "pending"] as const)(
+  "re-sends a %s steer with the retry exactly once",
+  (steerStatus) =>
+    Effect.gen(function* () {
+      const { source, threadId, steerId, orchestrator } = yield* seedSteeredFailure(steerStatus);
+      // Both recovery and a later sweep observe the same pending message.
+      yield* orchestrator.recoverDelegatedTasks;
+      yield* TestClock.adjust("5 seconds");
+      yield* sweep();
+      yield* sweep();
+      yield* orchestrator.recoverDelegatedTasks;
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(
+        projection.runs.filter((run) => run.userMessageId === steerId),
+        0,
+      );
+      const retries = projection.runs.filter(
+        (run) => run.providerRetryContinuationOfRunId === source.id,
+      );
+      assert.lengthOf(retries, 1);
+      const retry = projection.messages.find((message) => message.id === retries[0]?.userMessageId);
+      const marker = projection.turnItems.find(
+        (item) => item.type === "user_message" && item.messageId === steerId,
+      );
+      if (steerStatus === "pending")
+        assert.equal(
+          marker?.type === "user_message" ? marker.steerDeliveryRunId : undefined,
+          retries[0]?.id,
+        );
+      assert.equal(retry?.createdBy, "agent");
+      assert.lengthOf(retry?.text.match(/use the staging database/g) ?? [], 1);
+      assert.include(retry?.text ?? "", "use the staging database");
+      assert.include(retry?.text ?? "", "resume unfinished work");
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(["stop", "manual", "model-change", "archive", "settle", "snooze"] as const)(
@@ -860,6 +1171,17 @@ it.effect.each([
         nextAutomaticProviderRetry({ ...failure, ...patch }, undefined, yield* DateTime.now),
       );
     }),
+);
+
+it.effect("schedules only one continuation for a late Codex interrupt", () =>
+  Effect.gen(function* () {
+    const late = { ...failure, message: "Interrupt arrived late.", code: "codex_late_interrupt" };
+    const { error } = yield* seedFailedRun("late-interrupt", false, late);
+    const retry = error.automaticProviderRetry;
+    assert.equal(retry.status, "scheduled");
+    assert.include(automaticProviderRetryPresentation(error)!.label, "1/1");
+    assert.equal(nextAutomaticProviderRetry(late, retry, yield* DateTime.now)?.status, "exhausted");
+  }).pipe(Effect.provide(layerTest)),
 );
 
 // Vertex's shared-capacity 429. It was retried from 2026-11-11; on 2026-11-16 five retries

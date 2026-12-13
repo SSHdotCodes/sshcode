@@ -21,6 +21,26 @@ describe("Codex App Server child process termination", () => {
     }),
   );
 
+  it.effect("translates the spawner signal without passing through the command or path", () =>
+    Effect.gen(function* () {
+      const error = yield* makeTerminationError({
+        pid: ChildProcessSpawner.ProcessId(42),
+        exitCode: Effect.fail(
+          PlatformError.systemError({
+            _tag: "Unknown",
+            module: "ChildProcess",
+            method: "exitCode",
+            pathOrDescriptor: "/private/fixture",
+            cause: new Error("Process interrupted due to receipt of signal: 'SIGKILL'"),
+          }),
+        ),
+      });
+      assert.instanceOf(error, CodexError.CodexAppServerProcessExitedError);
+      assert.equal(error.signal, 9);
+      assert.notInclude(JSON.stringify(error), "fixture");
+    }),
+  );
+
   it.effect("retains the process identifier and exact exit-status cause", () =>
     Effect.gen(function* () {
       const rootCause = new Error("private process diagnostics");

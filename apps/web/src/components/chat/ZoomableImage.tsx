@@ -8,6 +8,8 @@ import {
   type Ref,
 } from "react";
 
+import { cancelDetachedImage } from "../media/cancelDetachedImage";
+
 const MAX_ZOOM = 8;
 
 export interface ZoomableImageHandle {
@@ -223,6 +225,7 @@ export function ZoomableImage({
         }}
       >
         <img
+          ref={cancelDetachedImage}
           src={src}
           alt={name}
           draggable={false}

@@ -39,7 +39,11 @@ import { deepMerge } from "@t3tools/shared/Struct";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 
-import { checkCodexProviderStatus, type CodexAppServerProviderSnapshot } from "./CodexProvider.ts";
+import {
+  checkCodexProviderStatus,
+  makePendingCodexProvider,
+  type CodexAppServerProviderSnapshot,
+} from "./CodexProvider.ts";
 import { checkClaudeProviderStatus } from "./ClaudeProvider.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
@@ -590,6 +594,18 @@ it.layer(
       }),
     );
 
+    it.effect("keeps the built-in commands until the first Codex probe finishes", () =>
+      Effect.gen(function* () {
+        const status = yield* makePendingCodexProvider(defaultCodexSettings);
+        assert.deepStrictEqual(
+          status.slashCommands.map(({ name }) => name),
+          ["compact", "side", "goal", "feedback"],
+        );
+        const disabled = yield* makePendingCodexProvider(disabledCodexSettings);
+        assert.deepStrictEqual(disabled.slashCommands, []);
+      }),
+    );
+
     it.effect.each([
       "codex",
       "/Applications/Custom App.app/Contents/Resources/codex",
@@ -609,6 +625,10 @@ it.layer(
         assert.strictEqual(status.status, "error");
         assert.strictEqual(status.installed, false);
         assert.strictEqual(status.auth.status, "unknown");
+        assert.deepStrictEqual(
+          status.slashCommands.map(({ name }) => name),
+          ["compact", "side", "goal", "feedback"],
+        );
         assert.include(status.message, binaryPath);
         assert.include(status.message, "Settings → Providers → Codex → Binary path on the server");
         assert.strictEqual(
@@ -649,6 +669,10 @@ it.layer(
 
         const status = yield* Fiber.join(statusFiber);
         assert.strictEqual(status.status, "error");
+        assert.deepStrictEqual(
+          status.slashCommands.map(({ name }) => name),
+          ["compact", "side", "goal", "feedback"],
+        );
         assert.strictEqual(status.refreshing, true);
         assert.strictEqual(
           status.message,
@@ -1134,7 +1158,7 @@ it.layer(
       );
     });
 
-    it("retains stale OpenCode models when a refresh fails", () => {
+    it("retains stale OpenCode models when a refresh fails or lists none", () => {
       const previousProvider = {
         instanceId: ProviderInstanceId.make("opencode"),
         driver: ProviderDriverKind.make("opencode"),
@@ -1184,6 +1208,23 @@ it.layer(
         ProviderRegistry.mergeProviderSnapshot(previousProvider, refreshedProvider).skills,
         previousProvider.skills,
       );
+
+      const emptyCatalogProvider = {
+        ...refreshedProvider,
+        version: "2.2.5",
+        status: "warning",
+        auth: { status: "unknown" },
+        message: "OpenCode 2 is running, but it did not list any models yet.",
+        slashCommands: [],
+        skills: [],
+      } satisfies ServerProvider;
+      const mergedEmptyCatalog = ProviderRegistry.mergeProviderSnapshot(
+        previousProvider,
+        emptyCatalogProvider,
+      );
+      assert.deepStrictEqual(mergedEmptyCatalog.models, [...previousProvider.models]);
+      assert.deepStrictEqual(mergedEmptyCatalog.slashCommands, previousProvider.slashCommands);
+      assert.deepStrictEqual(mergedEmptyCatalog.skills, previousProvider.skills);
     });
 
     it("classifies pending, logout, uninstall, and reconnect OpenCode inventories", () => {
@@ -1697,6 +1738,24 @@ it.layer(
         slashCommands: [],
         skills: [],
       } as const satisfies ServerProvider;
+
+      it("keeps an incomplete inventory only for the same account", () => {
+        const auth = {
+          ...previousProvider.auth,
+          type: "oauth-personal",
+          email: "first@example.com",
+        };
+        const saved = { ...previousProvider, auth };
+        const next = { ...saved, models: [], modelsIncomplete: true as const };
+        const merged = (snapshot: ServerProvider) =>
+          ProviderRegistry.mergeProviderSnapshot(saved, snapshot).models;
+        assert.deepStrictEqual(merged(next), saved.models);
+        assert.isEmpty(merged({ ...next, auth: { ...auth, email: "other@example.com" } }));
+        assert.isEmpty(merged({ ...next, auth: { ...auth, type: "agent-platform" } }));
+        assert.isEmpty(merged({ ...next, auth: { status: "unauthenticated" } }));
+        assert.isEmpty(merged({ ...next, enabled: false }));
+        assert.isEmpty(merged({ ...saved, models: [] }));
+      });
 
       it("removes unavailable models after a successful refresh", () => {
         for (const status of ["ready", "warning"] as const) {
@@ -2649,6 +2708,7 @@ it.layer(
           slashCommands: [],
           skills: [],
         } as const satisfies ServerProvider;
+        const usageReads = yield* Ref.make(0);
         const refreshCalls = yield* Ref.make(0);
         const probeStarted = yield* Deferred.make<void>();
         const releaseProbe = yield* Deferred.make<void>();
@@ -2668,6 +2728,7 @@ it.layer(
                   }),
                 ),
               getSnapshot: Effect.succeed(provider),
+              refreshUsage: Ref.update(usageReads, (n) => n + 1),
               refresh: Effect.gen(function* () {
                 yield* Ref.update(refreshCalls, (count) => count + 1);
                 yield* Deferred.succeed(probeStarted, undefined);
@@ -2718,7 +2779,9 @@ it.layer(
           expect(yield* Fiber.join(second)).toEqual([expect.objectContaining(provider)]);
           assert.strictEqual(yield* Ref.get(refreshCalls), 1);
 
-          yield* registry.refresh();
+          assert.strictEqual(yield* Ref.get(usageReads), 0);
+          yield* registry.refresh(undefined, { freshUsage: true });
+          assert.strictEqual(yield* Ref.get(usageReads), 1);
           assert.strictEqual(yield* Ref.get(refreshCalls), 2);
         }).pipe(Effect.provide(runtimeServices));
       }),

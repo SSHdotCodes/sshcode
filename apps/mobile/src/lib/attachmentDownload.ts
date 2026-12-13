@@ -22,7 +22,7 @@ const MEDIA_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
   "video/x-m4v": ["m4v", "mp4"],
   "video/webm": ["webm"],
   "image/png": ["png"],
-  "image/jpeg": ["jpg", "jpeg"],
+  "image/jpeg": ["jpg", "jpeg", "jfif"],
   "image/gif": ["gif"],
   "image/webp": ["webp"],
   "image/heic": ["heic"],

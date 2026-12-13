@@ -21,6 +21,7 @@ import { QA_MODELS, qaConfigOptions } from "./qaFixture.ts";
 
 import { beginAcpMockPrompt } from "./acpMockCancellationState.ts";
 
+const omitInitializeModelState = process.env.T3_ACP_OMIT_INITIALIZE_MODEL_STATE === "1";
 const hangCloseSession = process.env.T3_ACP_HANG_CLOSE_SESSION === "1";
 const decodeQaMcpCall = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -712,7 +713,7 @@ const program = Effect.gen(function* () {
       return {
         protocolVersion: 2,
         info: { name: "t3-acp-mock-agent", version: agentVersion },
-        _meta: { modelState: modelState() },
+        ...(omitInitializeModelState ? {} : { _meta: { modelState: modelState() } }),
         capabilities: {
           session: {
             ...(supportsSessionLifecycle ? { fork: {}, additionalDirectories: {} } : {}),
@@ -849,7 +850,7 @@ const program = Effect.gen(function* () {
       }
       return {
         modes: modeState(),
-        models: modelState(),
+        ...(process.env.T3_ACP_OMIT_RESUME_MODELS === "1" ? {} : { models: modelState() }),
         configOptions: configOptions(),
         _meta: { nativeResume: true },
       };
@@ -897,6 +898,7 @@ const program = Effect.gen(function* () {
           },
         });
       }
+      if (process.env.T3_ACP_DISCONNECT_ON_LOAD === "1") process.exit(1);
       if (failLoadSession) {
         return yield* AcpError.AcpRequestError.internalError("Mock load session failure");
       }
@@ -3569,6 +3571,9 @@ const program = Effect.gen(function* () {
                   approved: { type: "boolean", title: "Approved" },
                 },
               },
+          ...(process.env.T3_ACP_ALLOW_OTHER === "1"
+            ? { _meta: { "cognition.ai/allowOther": true } }
+            : {}),
           ...(emitMcpToolApprovalElicitation
             ? { _meta: { codex_approval_kind: "mcp_tool_call" } }
             : {}),

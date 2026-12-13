@@ -1,8 +1,38 @@
 import { collectModelLinks } from "@t3tools/shared/modelLinks";
+import { pickProviderPlanRoute, providerPlanGroupKey } from "./accountRoutes.ts";
+import {
+  findMakerModel,
+  type ModelRoute,
+  type ModelRouteMemory,
+  type ModelRouteSource,
+} from "./modelMakers.ts";
+import { createModelPickerCatalog, type ModelPickerCatalogInput } from "./modelPickerCatalog.ts";
 import type { ModelPickerSearchableModel } from "./modelSearch.ts";
+
+const MENTION_LIMIT = 4;
+
+/** A space ends a file query. Allow a following plan word for model suggestions only. */
+export function detectComposerModelPlanTrigger(text: string, cursor: number) {
+  const match = /@([\p{L}\p{N}._-]+ +[\p{L}\p{N}]+)$/u.exec(
+    text.slice(Math.max(0, cursor - 128), cursor),
+  );
+  if (!match) return null;
+  const query = match[1]!;
+  const rangeStart = cursor - query.length - 1;
+  if (rangeStart > 0 && !/\s/u.test(text[rangeStart - 1]!)) return null;
+  return { kind: "path" as const, query, rangeStart, rangeEnd: cursor };
+}
 
 /** Literal word prefixes in picker order; a bare @ keeps the file menu unchanged. */
 export function rankComposerModelMentions<T>(
+  candidates: ReadonlyArray<T>,
+  query: string,
+  toSearchable: (candidate: T) => ModelPickerSearchableModel,
+): T[] {
+  return filterComposerModelMentions(candidates, query, toSearchable).slice(0, MENTION_LIMIT);
+}
+
+function filterComposerModelMentions<T>(
   candidates: ReadonlyArray<T>,
   query: string,
   toSearchable: (candidate: T) => ModelPickerSearchableModel,
@@ -12,23 +42,87 @@ export function rankComposerModelMentions<T>(
     .split(/[\s:/-]+/u)
     .filter(Boolean);
   if (tokens.length === 0) return [];
-  return candidates
-    .filter((candidate) => {
-      const model = toSearchable(candidate);
-      const words = [
-        model.name,
-        model.shortName,
-        model.subProvider,
-        model.driverKind,
-        model.providerDisplayName,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLowerCase()
-        .split(/[\s:/-]+/u);
-      return tokens.every((token) => words.some((word) => word.startsWith(token)));
-    })
-    .slice(0, 4);
+  return candidates.filter((candidate) => {
+    const model = toSearchable(candidate);
+    const words = [
+      model.name,
+      model.shortName,
+      model.slug,
+      model.subProvider,
+      model.driverKind,
+      model.providerDisplayName,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase()
+      .split(/[\s:/-]+/u);
+    return tokens.every((token) => words.some((word) => word.startsWith(token)));
+  });
+}
+
+export type ComposerModelCatalogInput = Pick<
+  ModelPickerCatalogInput,
+  "providerInstances" | "favorites"
+> & {
+  readonly balanceAccounts?: boolean | undefined;
+};
+
+/** Match plans before folding, so a plan word can still select a specific account. */
+export function rankComposerModelRoutes<
+  T extends ModelRouteSource & { readonly shortName?: string | undefined },
+>(
+  candidates: ReadonlyArray<T>,
+  query: string,
+  input: ComposerModelCatalogInput &
+    Pick<ModelPickerCatalogInput, "providers"> & { readonly now: number },
+  readRouteMemory: () => ModelRouteMemory,
+) {
+  const catalog = createModelPickerCatalog(candidates, input);
+  const matches = filterComposerModelMentions(catalog.sources, query, (source) => ({
+    slug: source.slug,
+    name: source.name,
+    ...(source.shortName ? { shortName: source.shortName } : {}),
+    ...(source.subProvider ? { subProvider: source.subProvider } : {}),
+    driverKind: source.driver,
+    providerDisplayName: source.instanceName,
+  }));
+  if (!matches.length) return [];
+  const favorites = new Map(
+    (input.favorites ?? []).map((ref, index) => {
+      const resolved = catalog.resolveFavorite(ref) ?? ref;
+      return [JSON.stringify([resolved.instanceId, resolved.slug]), index];
+    }),
+  );
+  const rank = (source: T) =>
+    favorites.get(JSON.stringify([source.instanceId, source.slug])) ?? Infinity;
+  if (favorites.size) matches.sort((a, b) => rank(a) - rank(b));
+
+  // Keep scanning for later accounts of the first four models, even after the menu fills.
+  const groups = new Map<string, ModelRoute<T>[]>();
+  for (const source of matches) {
+    const route = {
+      key: `${source.instanceId}\u0000${source.slug}`,
+      source,
+      sources: [source],
+      label: source.instanceName,
+    };
+    const key = providerPlanGroupKey(route);
+    const group = groups.get(key);
+    if (group) {
+      if (!group.some((entry) => entry.source.instanceId === source.instanceId)) group.push(route);
+    } else if (groups.size < MENTION_LIMIT) groups.set(key, [route]);
+  }
+
+  const session = { now: input.now, balance: input.balanceAccounts };
+  let memory: ModelRouteMemory | undefined;
+  return Array.from(groups.values(), (group) => {
+    const first = group[0]!.source;
+    if (group.length === 1) return { source: first, description: first.instanceName };
+    const model = session.balance === false ? findMakerModel(catalog.groups, first) : null;
+    const preferred = model ? (memory ??= readRouteMemory())[model.key]?.instanceId : undefined;
+    const chosen = pickProviderPlanRoute(group, input.providers, session, undefined, preferred);
+    return { source: chosen?.source ?? first, description: "" };
+  });
 }
 
 /** Prompt text naming a provider instance and model for the agent. No `@`, which the editor would turn into a file chip. */

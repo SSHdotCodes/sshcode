@@ -1,3 +1,6 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -358,6 +361,69 @@ describe("runProcess", () => {
       expect(result.code).toBe(2);
       expect(result.stderr).toBe("boom");
     }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "stops a SIGTERM-resistant helper on timeout",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-timeout-" });
+        const started = yield* Deferred.make<void>();
+        const runner = yield* ProcessRunner.ProcessRunner;
+        // Exit on our own if escalation regresses, so the fixture cannot outlive a failed test.
+        const helper = `
+          process.on("SIGTERM", () => {});
+          setTimeout(() => require("node:fs").writeFileSync("escaped", "yes"), 5000);
+          process.stdout.write("ready");
+        `;
+        const fiber = yield* runner
+          .run({
+            command: process.execPath,
+            args: ["-e", helper],
+            cwd,
+            timeout: "1 second",
+            onStdoutChunk: () => Deferred.doneUnsafe(started, Effect.void),
+          })
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("1 second");
+        expect((yield* Fiber.join(fiber))._tag).toBe("ProcessTimeoutError");
+        expect(yield* fs.exists(path.join(cwd, "escaped"))).toBe(false);
+      }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+  );
+
+  it.effect.each([1, 10])(
+    "bounds a stuck spawner release after the process timeout and %s s grace",
+    (grace) =>
+      Effect.gen(function* () {
+        // An uninterruptible OS wait can outlast SIGKILL. Release the fixture
+        // even if the caller is still waiting so a regression cannot hang CI.
+        const closing = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.acquireRelease(Effect.succeed(makeHandle({ exitCode: Effect.never })), () =>
+            Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(finish))),
+          ),
+        );
+        const fiber = yield* runWith(spawner)({
+          command: "fake",
+          args: [],
+          timeout: "1 second",
+          ...(grace === 1 ? {} : { forceKillAfter: Duration.seconds(grace) }),
+        }).pipe(Effect.flip, Effect.forkScoped);
+        yield* TestClock.adjust("1 second");
+        yield* Deferred.await(closing);
+        yield* TestClock.adjust(Duration.seconds(grace));
+        const beforeGrace = fiber.pollUnsafe();
+        yield* TestClock.adjust("2 seconds");
+        const returned = fiber.pollUnsafe();
+        yield* Deferred.succeed(finish, undefined);
+        expect(beforeGrace).toBeUndefined();
+        expect(returned, "the caller should have stopped waiting for release").toBeDefined();
+        expect((yield* Fiber.join(fiber))._tag).toBe("ProcessTimeoutError");
+      }),
   );
 
   it.effect("fails on timeout", () =>

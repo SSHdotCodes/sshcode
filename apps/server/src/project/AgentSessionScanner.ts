@@ -134,6 +134,13 @@ const TranscriptRecord = Schema.Struct({
   isMeta: Schema.optional(Schema.Boolean),
   isCompactSummary: Schema.optional(Schema.Boolean),
   message: Schema.optional(TranscriptMessage),
+  attachment: Schema.optional(
+    Schema.Struct({
+      type: Schema.optional(Schema.String),
+      prompt: TranscriptMessage.fields.content,
+      commandMode: Schema.optional(Schema.String),
+    }),
+  ),
   payload: Schema.optional(
     Schema.Struct({
       id: Schema.optional(Schema.String),
@@ -327,6 +334,22 @@ function codexTurnId(metadata: unknown): string | null {
   return decoded.value.turn_id;
 }
 
+// Claude Code saves a prompt the user sent during a turn as a queued command, not a user turn.
+function claudeRole(record: DecodedTranscriptRecord): "user" | "assistant" | undefined {
+  if (record.type === "user" || record.type === "assistant") return record.type;
+  return record.type === "attachment" &&
+    record.attachment?.type === "queued_command" &&
+    record.attachment.commandMode === "prompt"
+    ? "user"
+    : undefined;
+}
+
+// Claude records injected reminders and Claude Desktop project context as user
+// text ahead of the real request. Skip these leading blocks when deriving a
+// title; imported messages keep them, since a user can quote a reminder too.
+const CLAUDE_TITLE_PREAMBLE =
+  /^(?:\s*(?:<system-reminder>[\s\S]*?<\/system-reminder>|<project id="chan_[^"\s]+" type="project">(?:[\s\S]*?<\/project>|$)))+/;
+
 /** Keep visible user and assistant text while ignoring tools, reasoning, and malformed records. */
 export function parseAgentSessionTranscript(
   input: AgentSessionTranscriptMetadata & {
@@ -348,6 +371,7 @@ function parseAgentSessionRecords(
   // timestamp text, so only transcript metadata can provide a resumable ID.
   let providerSessionId = input.source === "codex" ? "" : input.fallbackSessionId;
   let title: string | null = null;
+  let derivedTitle: string | undefined;
   let model: string | null = null;
   let hasCodexSessionId = false;
   const messages: Array<AgentSessionThreadMessage & { readonly codexResponseUser: boolean }> = [];
@@ -413,8 +437,15 @@ function parseAgentSessionRecords(
   const retainMessage = (
     message: AgentSessionThreadMessage & { readonly codexResponseUser: boolean },
   ) => {
-    if (firstUserMessage === undefined && message.role === "user") {
-      firstUserMessage = message;
+    if (message.role === "user") {
+      firstUserMessage ??= message;
+      if (!derivedTitle) {
+        const request =
+          input.source === "claudeAgent"
+            ? message.text.replace(CLAUDE_TITLE_PREAMBLE, "")
+            : message.text;
+        derivedTitle = request.trim().split("\n", 1)[0]?.slice(0, 100).trim();
+      }
     }
     messages.push(message);
     if (messages.length > MAX_IMPORTED_MESSAGES) messages.shift();
@@ -453,14 +484,14 @@ function parseAgentSessionRecords(
       // Claude uses this sentinel for local error responses. It is not a
       // model ID that can be selected when the imported session resumes.
       if (messageModel && messageModel !== "<synthetic>") model = messageModel;
-      if (record.type !== "user" && record.type !== "assistant") {
-        continue;
-      }
-
-      const text = extractText(record.message?.content);
+      const role = claudeRole(record);
+      if (role === undefined) continue;
+      const text = extractText(
+        record.type === "attachment" ? record.attachment?.prompt : record.message?.content,
+      );
       if (text.length === 0) continue;
       retainMessage({
-        role: record.type,
+        role,
         text,
         createdAt: normalizeTimestamp(record.timestamp, fallbackTimestamp),
         codexResponseUser: false,
@@ -542,13 +573,12 @@ function parseAgentSessionRecords(
   const retainedMessages = firstUserMessageRetained
     ? visibleMessages
     : [visibleFirstUserMessage, ...visibleMessages.slice(-(MAX_IMPORTED_MESSAGES - 1))];
-  const derivedTitle = firstUserMessage?.text.trim().split("\n")[0]?.slice(0, 100).trim();
 
   return {
     source: input.source,
     providerInstanceId: input.providerInstanceId,
     providerSessionId,
-    title: title ?? (derivedTitle && derivedTitle.length > 0 ? derivedTitle : "Imported thread"),
+    title: title ?? (derivedTitle || "Imported thread"),
     model,
     createdAt: retainedMessages[0]?.createdAt ?? fallbackTimestamp,
     updatedAt: fallbackTimestamp,
@@ -568,8 +598,7 @@ function shouldRetainDecodedRecord(
   if (extractDecodedCwd(record) !== null) return true;
   if (source === "claudeAgent") {
     return (
-      record.type === "user" ||
-      record.type === "assistant" ||
+      claudeRole(record) !== undefined ||
       record.sessionId !== undefined ||
       record.aiTitle !== undefined ||
       record.message?.model !== undefined
@@ -685,6 +714,7 @@ async function* readNativeHead(file: NativeSessionFile): AsyncGenerator<NativeSe
         (fieldPath) =>
           selectTranscriptPath(fieldPath) &&
           fieldPath[0] !== "message" &&
+          fieldPath[0] !== "attachment" &&
           !(
             fieldPath[0] === "payload" &&
             ["content", "message", "internal_chat_message_metadata_passthrough"].includes(

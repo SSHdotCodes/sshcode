@@ -59,6 +59,73 @@ function cacheWith(entries: readonly [string, number, readonly UsageRecord[]][])
 }
 
 describe("scan cache round trip", () => {
+  it("only skips older files whose durable billed keys the destination already holds", () => {
+    const a = record();
+    const b = record({ dedupeKey: "msg_2:" });
+    const unkeyed = record({ dedupeKey: null });
+    const saved = cacheWith([
+      ["/same", 10, [a]],
+      ["/append", 10, [a]],
+      ["/unkeyed", 10, [unkeyed]],
+      ["/new", 10, [a]],
+      ["/newer", 11, [a]],
+      ["/larger", 10, [a, unkeyed]],
+      ["/rewritten", 10, [a, b]],
+      ["/reordered", 10, [a, b]],
+      ["/different-provider", 10, [a]],
+    ]);
+    const current = cacheWith([
+      ["/same", 10, [a]],
+      ["/append", 11, [a, b]],
+      ["/unkeyed", 11, [a]],
+      ["/newer", 10, [a]],
+      ["/larger", 10, [a]],
+      ["/rewritten", 10, [a, unkeyed]],
+      ["/reordered", 11, [b, a]],
+    ]);
+    current.set("/different-provider", { ...current.get("/same")!, provider: "codex" });
+    const document = encodeScanCache(saved);
+    const delta = decodeScanCache(document, TEST_FORMAT_MAP, { mergingInto: current });
+    expect([...delta.keys()]).toEqual([
+      "/new",
+      "/newer",
+      "/larger",
+      "/rewritten",
+      "/reordered",
+      "/different-provider",
+    ]);
+    for (const [path, entry] of delta) expect(entry).toEqual(saved.get(path));
+    expect(decodeScanCache(document, TEST_FORMAT_MAP)).toEqual(saved);
+  });
+
+  it.each(["s:p:grok-4.5", "s:p:1786000000000:grok-4.5"])(
+    "re-reads only old Grok files and matches saved copies with key %s",
+    (dedupeKey) => {
+      const original = cacheWith([["/claude", 100, [record()]]]);
+      const saved = record({ provider: "grok", model: "grok-4.5", sessionId: "s", dedupeKey });
+      original.set("/grok/updates.jsonl", {
+        size: 90,
+        mtimeMs: 100,
+        provider: "grok",
+        records: [saved],
+        tailRecords: [{ ...saved, dedupeKey: null }],
+        position: position(),
+      });
+
+      const restored = decodeScanCache(
+        { ...encodeScanCache(original), version: 6 },
+        TEST_FORMAT_MAP,
+      );
+      expect(restored.get("/claude")).toEqual(original.get("/claude"));
+      expect(restored.get("/grok/updates.jsonl")).toEqual({
+        ...original.get("/grok/updates.jsonl"),
+        size: -1,
+        position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
+        records: [{ ...saved, dedupeKey: "s:p:1786000000000:grok-4.5" }],
+      });
+    },
+  );
+
   it("retains old billed history but forces live v5 files to re-read for timing", () => {
     const encoded = encodeScanCache(cacheWith([["/a.jsonl", 100, [record()]]]));
     const restored = decodeScanCache({ ...encoded, version: 5 }, TEST_FORMAT_MAP);

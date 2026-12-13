@@ -680,7 +680,7 @@ describe("ThreadTitleRegenerationService", () => {
   );
 });
 
-it.effect.each(["success", "exhausted", "stale", "interrupted"] as const)(
+it.effect.each(["success", "exhausted", "stale", "interrupted", "rate-limited"] as const)(
   "initial title retry: %s",
   (outcome) =>
     Effect.gen(function* () {
@@ -695,6 +695,7 @@ it.effect.each(["success", "exhausted", "stale", "interrupted"] as const)(
             return yield* new TextGenerationError({
               operation: "generateThreadTitle",
               detail: "Temporary failure",
+              ...(outcome === "rate-limited" ? { reason: "usage_limit" as const } : {}),
             });
           }),
       });

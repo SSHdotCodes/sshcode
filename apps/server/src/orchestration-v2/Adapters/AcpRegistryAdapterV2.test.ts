@@ -58,6 +58,7 @@ import {
 } from "@t3tools/provider-acp-registry/testing";
 
 const registryUrl = "https://registry.test/registry.json";
+const isTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const decodeAcpRegistryAdapterSettings = Schema.decodeUnknownEffect(
   AcpRegistryAdapterV2Driver.configSchema,
 );
@@ -1353,7 +1354,11 @@ describe("AcpRegistryAdapterV2", () => {
       }).pipe(
         Effect.match({
           onFailure: (error) => {
-            assert.isDefined(input.rejectedModel);
+            if (input.rejectedModel === undefined) throw error;
+            if (input.turnModels) {
+              if (!isTurnStartError(error)) return assert.fail("Expected a turn start failure.");
+              assert.isTrue(error.refusedBeforePrompt);
+            }
             assert.equal(
               makeProviderFailure({ cause: error }).message,
               `The agent did not accept the model "${input.rejectedModel}". Choose another model for this provider, then retry.`,
@@ -1405,6 +1410,20 @@ describe("AcpRegistryAdapterV2", () => {
       ...updates,
       answer("session/prompt", { stopReason: "end_turn" }),
     ];
+    it.effect("opens when a stored legacy mode is not offered by the mode config option", () =>
+      openWithStoredPicks({
+        setup: {
+          modes: {
+            currentModeId: "default",
+            availableModes: ["default", "autoEdit"].map((id) => ({ id, name: id })),
+          },
+          configOptions: [permissionModeOption("ask")],
+        },
+        pickFrames: [],
+        storedModePick: "autoEdit",
+      }).pipe(Effect.provide(layerTest)),
+    );
+
     it.effect("uses a lower advertised effort and explains it once across turns", () =>
       Effect.gen(function* () {
         const option = (currentValue: string) => ({

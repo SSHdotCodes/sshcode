@@ -301,23 +301,27 @@ export const layer: Layer.Layer<
               providerThreadTurns,
             });
       if (restoreFiles) yield* checkpoints.restore({ scope, checkpoint });
-      const staleCheckpoints = projection.checkpoints.filter(
-        (candidate) =>
-          candidate.scopeId === scope.id &&
-          candidate.appRunOrdinal !== null &&
-          candidate.appRunOrdinal > targetOrdinal &&
-          candidate.status === "ready",
-      );
-      if (staleCheckpoints.length > 0) {
-        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleCheckpoints });
-      }
 
       // Thread commands write full provider thread rows under this lock. Without
       // it, a message sent during the rollback can plan against the old native
       // session and commit after this, undoing the provider's fork.
-      yield* threadCommands.withLock(
+      const discarded = yield* threadCommands.withLock(
         input.threadId,
         Effect.gen(function* () {
+          // A stopped or failed run can finish capturing while the provider rewinds.
+          // Check again under the lock the capture takes to publish its result.
+          const current =
+            !restoreFiles &&
+            runsToRollback.some((run) => run.status !== "completed" && run.checkpointId === null)
+              ? (yield* projections.getThreadRecords(input.threadId, ["checkpoints"])).checkpoints
+              : projection.checkpoints;
+          const staleCheckpoints = current.filter(
+            (candidate) =>
+              candidate.scopeId === scope.id &&
+              candidate.appRunOrdinal !== null &&
+              candidate.appRunOrdinal > targetOrdinal &&
+              candidate.status === "ready",
+          );
           const now = yield* DateTime.now;
           const makeEvent = <Event extends OrchestrationV2DomainEvent>(event: Omit<Event, "id">) =>
             Effect.map(
@@ -385,8 +389,22 @@ export const layer: Layer.Layer<
             }
           }
           yield* eventSink.write({ events });
+          return staleCheckpoints;
         }),
       );
+
+      // Cleanup may block on the workspace lock held by Git. Publish the rewind
+      // first, then finish cleanup before the next turn can take its baseline.
+      if (discarded.length > 0) {
+        yield* checkpoints.deleteStaleRefs({ scope, checkpoints: discarded }).pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not discard rewound checkpoints", {
+              threadId: input.threadId,
+              cause,
+            }),
+          ),
+        );
+      }
     });
 
     return CheckpointRollbackServiceV2.of({

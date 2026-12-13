@@ -373,6 +373,10 @@ it("keeps manual refresh busy until the already-running automatic check settles"
     });
   }
   expect(button().props["aria-busy"]).toBe(false);
+  expect(state.refreshProviders).toHaveBeenCalledTimes(2);
+  expect(state.refreshProviders).toHaveBeenLastCalledWith(
+    expect.objectContaining({ input: { fresh: true } }),
+  );
 });
 
 it("advances the countdown while visible and catches up after returning", async () => {

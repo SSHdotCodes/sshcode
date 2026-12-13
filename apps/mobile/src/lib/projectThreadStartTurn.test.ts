@@ -46,7 +46,6 @@ describe("project thread title", () => {
       branch: null,
       worktreePath: null,
       startFromOrigin: false,
-      worktreeBranchName: "unused",
     });
 
     expect(input.titleSeed).toBe("Image: photo.png");
@@ -93,12 +92,36 @@ describe("project thread title", () => {
       branch: null,
       worktreePath: null,
       startFromOrigin: false,
-      worktreeBranchName: "unused",
     });
 
     expect(input.titleSeed).toBe(title);
     expect(input.bootstrap.createThread.title).toBe(input.titleSeed);
     expect(input.message.text).toBe(text);
+  });
+});
+
+it("leaves the new worktree name to the server without losing its base ref", () => {
+  const input = buildProjectThreadStartTurnInput({
+    projectId: ProjectId.make("project"),
+    projectCwd: "/workspace",
+    threadId: "thread",
+    commandId: "command",
+    messageId: "message",
+    createdAt: "2026-09-01T00:00:00Z",
+    text: "Fix the parser",
+    uploadedAttachments: [],
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.6-sol" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    workspaceMode: "worktree",
+    branch: "release",
+    worktreePath: null,
+    startFromOrigin: true,
+  });
+  expect(input.bootstrap.prepareWorktree).toStrictEqual({
+    projectCwd: "/workspace",
+    baseBranch: "release",
+    startFromOrigin: true,
   });
 });
 
@@ -122,7 +145,6 @@ describe("new thread on an existing branch", () => {
         branch: "feature/existing",
         worktreePath,
         startFromOrigin: false,
-        worktreeBranchName: "unused",
       });
 
       expect(input.bootstrap.createThread).toMatchObject({

@@ -235,6 +235,101 @@ it.effect.each(
     }).pipe(Effect.scoped),
 );
 
+it.effect.each(["follow-up", "absorbed", "between replies"] as const)(
+  "orders an Antigravity mid-reply steer (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const name = "antigravity-mid-reply-steer-" + scenario.replace(" ", "-");
+      const cwd = yield* checkpointWorkspace(name);
+      const usage = update({ sessionUpdate: "usage_update", used: 9000, size: 1048576 });
+      const transcript = yield* harness.decodeTranscript({
+        provider: driver,
+        protocol: "acp.ndjson-jsonrpc",
+        version: "1",
+        scenario: name,
+        entries: [
+          request("initialize"),
+          reply("initialize", {
+            protocolVersion: 1,
+            agentInfo: { name: "agy", version: "1.5.16" },
+            agentCapabilities: { loadSession: false },
+            authMethods: [],
+          }),
+          request("session/new"),
+          reply("session/new", {
+            sessionId: "antigravity-session",
+            modes: { currentModeId: "yolo", availableModes: [{ id: "yolo", name: "Full access" }] },
+          }),
+          request("session/prompt"),
+          ...(scenario === "between replies"
+            ? [chunk("The first check passed."), usage]
+            : [
+                update({
+                  sessionUpdate: "agent_thought_chunk",
+                  content: { type: "text", text: "Checking." },
+                }),
+              ]),
+          request("session/prompt"),
+          ...(scenario === "follow-up" ? [chunk("The first check passed."), usage] : []),
+          chunk("Here is the second result."),
+          usage,
+          reply("session/prompt", { stopReason: "end_turn" }),
+          reply("session/prompt", { stopReason: "end_turn" }),
+        ],
+      });
+      const materialized = yield* materializeFixtureInput({
+        scenario: name,
+        driver,
+        modelSelection: { instanceId, model: ANTIGRAVITY_DEFAULT_MODEL },
+        fixtureInput: {
+          steps: [
+            { type: "message", text: "original" },
+            { type: "steer", text: "new direction", targetRunIndex: 1 },
+          ],
+        },
+      }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+      const result = yield* runOrchestratorV2ProviderReplayScenario(
+        {
+          name,
+          transcript,
+          commands: materialized.commands.map((command) =>
+            command.type === "message.dispatch" && command.text === "new direction"
+              ? {
+                  ...command,
+                  deliveryIntent: "steer" as const,
+                  dispatchMode: { type: "start_immediately" as const },
+                }
+              : command,
+          ),
+          steps: materialized.steps,
+          projectionThreadIds: materialized.projectionThreadIds,
+          runtimePolicyOverride: { cwd },
+        },
+        harness,
+      ).pipe(provideDeterministicTestRuntime);
+      const projection = result.projections.get(materialized.projectionThreadIds[0]!)!;
+      assert.deepEqual(
+        projection.runs.map((run) => run.status),
+        ["completed"],
+      );
+      const texts = projection.turnItems.flatMap((item) =>
+        item.type === "user_message" || item.type === "assistant_message" ? [item.text] : [],
+      );
+      assert.deepEqual(texts, [
+        "original",
+        ...(scenario === "absorbed" ? [] : ["The first check passed."]),
+        "new direction",
+        "Here is the second result.",
+      ]);
+      const steer = projection.turnItems.find(
+        (item) => item.type === "user_message" && item.text === "new direction",
+      );
+      assert(steer?.type === "user_message");
+      assert.equal(steer.status, "completed");
+      assert.isUndefined(steer.steerDeliveryRunId);
+    }),
+);
+
 // agy refuses a prompt sent while its running prompt waits for a permission answer.
 it.effect("queues a monitor notice agy refused while an approval was pending", () =>
   Effect.gen(function* () {

@@ -1009,6 +1009,22 @@ describe("existing chat model follows every device", () => {
     ).toEqual({ selectedModel: currentSelection.model, modelOptions: null });
   });
 
+  it("keeps an explicit empty option list when resetting the base model's effort", () => {
+    const draft = {
+      activeProvider: instanceId,
+      modelSelectionByProvider: { [instanceId]: { ...oldSelection, options: [] } },
+    };
+    expect(
+      deriveEffectiveComposerModelState({
+        ...input,
+        draft,
+        isServerThread: false,
+        threadModelSelection: oldSelection,
+        projectModelSelection: null,
+      }).modelOptions,
+    ).toEqual({ [instanceId]: [] });
+  });
+
   it("restores saved traits when the base model uses an alias", () => {
     const pickedDraft = {
       activeProvider: instanceId,

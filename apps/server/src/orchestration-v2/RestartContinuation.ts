@@ -21,6 +21,7 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   continuesAccountMove,
   cancelledRosterTaskWork,
+  awaitingProviderThreadId,
   cancelledTurnItemWork,
   isAwaitedWork,
   isRestartContinuationSource,
@@ -30,6 +31,7 @@ import {
   QUIET_ACCOUNT_MOVE_PROMPT,
   RESTART_CONTINUE_PROMPT,
   RESTART_LOST_REQUEST_NOTE,
+  onlyProviderExitLoss,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
   restartContinuationMessageId,
@@ -49,8 +51,11 @@ export function undeliveredAccountMove(
   );
 }
 
-/** Consecutive automatic continuations allowed before a person has to step in. */
-const MAX_CONTINUATION_CHAIN = 3;
+// Ten minutes catches repeated crashes during startup and the first tools,
+// while letting hours of work between server updates break the streak.
+const QUICK_CUT_WINDOW_MS = 10 * 60_000;
+const MAX_QUICK_CONTINUATIONS = 3;
+const MAX_CONTINUATION_CHAIN = 20;
 
 /**
  * Whether a restart must leave this run for the user: the thread is put away
@@ -118,9 +123,7 @@ function hasOpenAwaitedWork(
     if (item.type === "subagent" && item.origin === "app_owned" && item.childThreadId !== null)
       return false;
     const work = cancelledTurnItemWork(item);
-    const providerThreadId =
-      item.providerThreadId ??
-      projection.runs.find((run) => run.id === item.runId)?.providerThreadId;
+    const providerThreadId = awaitingProviderThreadId(item, projection.runs);
     return (
       work !== undefined &&
       isAwaitedWork(withDriverShellWake(work, providerThread.driver)) &&
@@ -270,14 +273,16 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       projection.thread.providerInstanceId !== source.providerInstanceId
     )
       return;
-    // A turn that keeps crashing the server would otherwise restart it forever.
+    // Walk newest first. One long run rules out a streak of quick cuts, but
+    // a turn that repeatedly crashes late must still hit the absolute cap.
+    let chainLimit = MAX_QUICK_CONTINUATIONS;
     let chainLength = 0;
     // A user-requested account move starts a new consecutive-restart chain.
     let run: OrchestrationV2Run | undefined = source;
     while (
       input.accountMove === undefined &&
       run?.restartContinuationOfRunId !== undefined &&
-      chainLength < MAX_CONTINUATION_CHAIN
+      chainLength < chainLimit
     ) {
       const previous: OrchestrationV2Run | undefined = projection.runs.find(
         (candidate) => candidate.id === run?.restartContinuationOfRunId,
@@ -287,10 +292,18 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         (previous && previous.providerInstanceId !== run.providerInstanceId)
       )
         break;
+      // A crash before provider startup can leave no start time. Count it as quick.
+      if (
+        run.startedAt &&
+        run.completedAt &&
+        DateTime.toEpochMillis(run.completedAt) - DateTime.toEpochMillis(run.startedAt) >
+          QUICK_CUT_WINDOW_MS
+      )
+        chainLimit = MAX_CONTINUATION_CHAIN;
       chainLength += 1;
       run = previous;
     }
-    const limitReached = chainLength >= MAX_CONTINUATION_CHAIN;
+    const limitReached = chainLength >= chainLimit;
     if (limitReached) {
       yield* Effect.logWarning("Not continuing a run restarted too many times in a row", {
         threadId: input.threadId,
@@ -344,6 +357,10 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       readonly text: string;
       readonly context?: OrchestrationMessageContext | undefined;
       readonly attachments: ReadonlyArray<ChatAttachment>;
+      readonly midTurnReplay?: {
+        readonly prompt: string;
+        readonly messages: typeof projection.messages;
+      };
       readonly summary: string;
       readonly prepare: boolean;
     };
@@ -393,10 +410,13 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       // A settled turn already took its messages; a cut one may not have read them.
       const unread = settled ? [] : yield* unreadMidTurnMessages(threads, input.threadId, source);
       continuation = {
+        ...(unread.length > 0 ? { midTurnReplay: { prompt, messages: unread } } : {}),
         ...withUnreadMessages(prompt, unread),
-        summary: settled
-          ? "SSHCode restarted and stopped background work"
-          : "SSHCode restarted and resumed this turn",
+        summary: onlyProviderExitLoss(note.work)
+          ? "The provider exited and stopped background work"
+          : settled
+            ? "SSHCode restarted and stopped background work"
+            : "SSHCode restarted and resumed this turn",
         prepare: false,
       };
     }
@@ -406,6 +426,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
         commandId: CommandId.make(`command:restart-continuation:${input.sourceRunId}`),
         threadId: input.threadId,
         messageId,
+        ...(continuation.midTurnReplay ? { midTurnReplay: continuation.midTurnReplay } : {}),
         text: continuation.text,
         ...(continuation.context === undefined ? {} : { context: continuation.context }),
         // Shown as a work log row; the prompt the agent got is its detail.
@@ -455,7 +476,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       Effect.tap(
         Effect.gen(function* () {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId);
+          yield* threads.recoverDelegatedTask(input.threadId, input.sourceRunId, "restart");
         }),
       ),
     ),

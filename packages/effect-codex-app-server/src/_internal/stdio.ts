@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -51,13 +52,42 @@ type ChildProcessTerminationHandle = Pick<
 
 export const makeTerminationError = (
   handle: ChildProcessTerminationHandle,
+  diagnosis: Effect.Effect<
+    CodexError.CodexAppServerProcessExitedError["diagnosis"]
+  > = Effect.succeed(undefined),
 ): Effect.Effect<CodexError.CodexAppServerError> =>
-  Effect.match(handle.exitCode, {
-    onFailure: (cause) =>
-      new CodexError.CodexAppServerTransportError({
-        operation: "read-process-exit-status",
-        pid: handle.pid,
-        cause,
-      }),
-    onSuccess: (code) => new CodexError.CodexAppServerProcessExitedError({ code, pid: handle.pid }),
+  Effect.matchEffect(handle.exitCode, {
+    onFailure: (cause): Effect.Effect<CodexError.CodexAppServerError> => {
+      // The Node spawner reports signal exits as a platform failure with the command in its path.
+      const error = cause.reason.cause;
+      const name =
+        error instanceof Error
+          ? /^Process interrupted due to receipt of signal: '(SIG[A-Z0-9]+)'$/u.exec(
+              error.message,
+            )?.[1]
+          : undefined;
+      if (name && Object.hasOwn(NodeOS.constants.signals, name)) {
+        const signal = NodeOS.constants.signals[name as NodeJS.Signals];
+        return Effect.succeed(
+          new CodexError.CodexAppServerProcessExitedError({ signal, pid: handle.pid }),
+        );
+      }
+      return Effect.succeed(
+        new CodexError.CodexAppServerTransportError({
+          operation: "read-process-exit-status",
+          pid: handle.pid,
+          cause,
+        }),
+      );
+    },
+    onSuccess: (code) =>
+      Effect.map(
+        diagnosis,
+        (reason) =>
+          new CodexError.CodexAppServerProcessExitedError({
+            code,
+            pid: handle.pid,
+            diagnosis: reason,
+          }),
+      ),
   });

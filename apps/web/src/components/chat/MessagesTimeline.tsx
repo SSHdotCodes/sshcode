@@ -3538,7 +3538,11 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
         record?.kind === "image"
           ? (userImages.find((image) => image.id === record.attachmentId) ?? null)
           : record?.kind === "file"
-            ? (userFiles.find((file) => file.id === record.attachmentId) ?? null)
+            ? // A legacy file chip can name a picture already shown in the image grid.
+              (row.message.attachments?.find(
+                (file): file is ChatFileAttachment =>
+                  file.type === "file" && file.id === record.attachmentId,
+              ) ?? null)
             : null;
       return (
         <span data-thread-find-ignore>
@@ -3567,7 +3571,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     [
       resolvedContext.recordsById,
       userImages,
-      userFiles,
+      row.message.attachments,
       previewImages,
       annotationRecordIds,
       onImageExpand,
@@ -6240,6 +6244,7 @@ function AssistantChangedFilesSectionInner({
           {
             environmentId: ctx.activeThreadEnvironmentId,
             filePath,
+            openDiff: () => onOpenTurnDiff(turnSummary.runId, filePath),
             workspaceRoot: ctx.workspaceRoot,
             repositoryRoot:
               thread?.worktreePath == null

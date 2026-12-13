@@ -85,6 +85,14 @@ it("keeps a newer environment failure when an older refresh finishes", async () 
   read();
   await state.autoRefresh();
   expect(read().failedLabels).toEqual(["B"]);
+  expect(state.refreshProviders).toHaveBeenCalledWith({
+    environmentId: a,
+    input: { omitProviders: true, fresh: true },
+  });
+  expect(state.refreshProviders).toHaveBeenCalledWith({
+    environmentId: b,
+    input: { omitProviders: true },
+  });
   pending.resolve({ _tag: "Success" });
   await first;
   expect(read().failedLabels).toEqual(["B"]);

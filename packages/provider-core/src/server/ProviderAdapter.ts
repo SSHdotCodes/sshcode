@@ -11,6 +11,7 @@ import {
   NodeId,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2PendingBackgroundTask,
   OrchestrationV2ExecutionNode,
   OrchestrationV2ProviderSession,
   OrchestrationV2PlanArtifact,
@@ -85,6 +86,8 @@ export const ProviderAdapterV2Event = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("app_thread.created"),
     driver: ProviderDriverKind,
+    /** A resumed child already has a saved title and model. */
+    createOnly: Schema.optional(Schema.Boolean),
     appThread: OrchestrationV2AppThread,
     /** Owning run when a background agent creates a child after its root turn settles. */
     runId: Schema.optional(RunId),
@@ -134,6 +137,19 @@ export const ProviderAdapterV2Event = Schema.Union([
     driver: ProviderDriverKind,
     subagent: OrchestrationV2Subagent,
   }),
+  /** A steer the provider queued stays `pending` until the agent reads it; `cancelled` if dropped unread. */
+  Schema.Struct({
+    type: Schema.Literal("steer.updated"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    runId: RunId,
+    messageId: MessageId,
+    status: Schema.Literals(["pending", "completed", "cancelled"]),
+    /** A rejected offer or FIFO match clears the indicator without proving a read. */
+    unconfirmed: Schema.optional(Schema.Literal(true)),
+    /** Acceptance arrived before the provider emitted the reply to this steer. */
+    atPromptStart: Schema.optional(Schema.Literal(true)),
+  }),
   Schema.Struct({
     type: Schema.Literal("message.updated"),
     driver: ProviderDriverKind,
@@ -144,6 +160,14 @@ export const ProviderAdapterV2Event = Schema.Union([
     driver: ProviderDriverKind,
     turnItem: OrchestrationV2TurnItem,
     sessionScoped: Schema.optional(Schema.Literal(true)),
+  }),
+  /** A query process exited under a live session before its work could report back. */
+  Schema.Struct({
+    type: Schema.Literal("background_work.lost"),
+    driver: ProviderDriverKind,
+    threadId: ThreadId,
+    providerThreadId: ProviderThreadId,
+    tasks: Schema.Array(OrchestrationV2PendingBackgroundTask),
   }),
   /**
    * Raw output from a running command. Never persisted: the session manager
@@ -329,6 +353,8 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
     providerThreadId: ProviderThreadId,
     runId: RunId,
     cause: Schema.optional(Schema.Defect()),
+    /** The provider declined this turn before it read the prompt and can reuse the session. */
+    refusedBeforePrompt: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -397,6 +423,8 @@ export class ProviderAdapterRuntimeRequestResponseError extends Schema.TaggedErr
 export class ProviderAdapterEventStreamError extends Schema.TaggedError<ProviderAdapterEventStreamError>()(
   "ProviderAdapterEventStreamError",
   {
+    /** A server-side stream failure is not evidence that the provider process died. */
+    raisedByT3: Schema.optional(Schema.Boolean),
     driver: ProviderDriverKind,
     providerSessionId: ProviderSessionId,
     cause: Schema.optional(Schema.Defect()),
@@ -512,6 +540,11 @@ export interface ProviderAdapterV2TurnInput {
   readonly message: ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+  /** The highest stored turn ordinal of a provider thread in an app thread, or 0. */
+  readonly readLatestProviderTurnOrdinal?: (input: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+  }) => Effect.Effect<number>;
   /** Read only when a failed native session must be replaced mid-turn. */
   readonly recoveryHistory?: Effect.Effect<
     ReadonlyArray<OrchestrationV2HistoricalMessage>,
@@ -749,13 +782,18 @@ export interface ProviderAdapterV2SessionRuntime {
     providerThread: OrchestrationV2ProviderThread,
   ) => Effect.Effect<boolean>;
   /**
-   * Set when every background task this session lists on its provider threads
-   * runs inside the session's own process and ends when it closes. The session
-   * manager then clears those tasks when it releases the session (#15239).
+   * Set when the session's background tasks and tool calls end with its process.
+   * Releasing the session clears its roster and interrupts open calls.
    * Leave unset when a task can outlive the session, for example on a shared
    * server, so its thread keeps showing Waiting.
    */
   readonly backgroundTasksEndWithProcess?: true;
+  /** Confirm a tracked job's own process or CLI-owned schedule. Host liveness alone is insufficient. */
+  readonly hasLiveBackgroundProcess?: Effect.Effect<boolean>;
+  /** Idle diagnostics only. Keep job names and command text out of logs. */
+  readonly backgroundJobs?: Effect.Effect<
+    ReadonlyArray<{ readonly startedAtMs: number | null; readonly command?: true }>
+  >;
   /**
    * Capacity for the requested model/options, independent of native thread usage.
    * `cwd` is the thread's working directory, for providers whose project config
@@ -776,12 +814,16 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly ensureThread: (
     input: ProviderAdapterV2EnsureThreadInput,
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  /** A native runtime can learn that a previously loaded conversation is gone. */
+  readonly canReuseLoadedThread?: (thread: OrchestrationV2ProviderThread) => boolean;
   readonly resumeThread: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly threadId?: ThreadId;
     readonly modelSelection?: ModelSelection;
     readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
   }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  /** Lowercase slash command names advertised for this native session. */
+  readonly advertisedCommandNames?: (nativeThreadId: string) => ReadonlySet<string> | undefined;
   /** False means the native protocol explicitly does not support history injection. */
   readonly injectHistory?: (
     input: ProviderAdapterV2HistoricalContext & {

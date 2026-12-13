@@ -12,6 +12,8 @@ export {
   registerMistralVibeAcpExtensions,
 } from "./server/adapter.ts";
 export {
+  devinAnswerablePermissionOptions,
+  rewriteDevinSkillMentions,
   extractDevinSubagentUpdate,
   normalizeDevinSessionUpdate,
   normalizeDevinToolCall,

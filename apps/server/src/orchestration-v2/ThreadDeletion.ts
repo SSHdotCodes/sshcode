@@ -63,6 +63,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     payload: {
       ...projection.thread,
       deletedAt: projection.thread.deletedAt ?? now,
+      worktreePending: undefined,
       titleRegeneration: null,
       updatedAt: now,
     },

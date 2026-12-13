@@ -12,6 +12,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as HttpClient from "effect/http/HttpClient";
+import * as TestClock from "effect/testing/TestClock";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -251,6 +255,65 @@ it.layer(layerTest)("GrokDriver", (it) => {
         Effect.scoped,
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawner),
       ),
+  );
+
+  it.effect("leaves a healthy Grok CLI idle until a manual refresh", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "grok",
+        source: `
+          import { createInterface } from "node:readline";
+          switch (process.argv[2]) {
+            case "--version": console.log("grok 1.0.97"); break;
+            case "inspect": console.log(JSON.stringify({ skills: [] })); break;
+            case "agent": {
+              for await (const line of createInterface({ input: process.stdin })) {
+                const { id } = JSON.parse(line);
+                const result = {
+                  protocolVersion: 1,
+                  agentCapabilities: {},
+                  _meta: { modelState: {
+                    currentModelId: "grok-4.7",
+                    availableModels: [{ modelId: "grok-4.7", name: "Grok 4.7" }],
+                  } },
+                };
+                console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+              }
+              break;
+            }
+          }
+        `,
+      });
+      let probes = 0;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const counting = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command) && command.args.includes("--version")) probes++;
+        return spawner.spawn(command);
+      });
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* GrokDriver.create({
+        instanceId: ProviderInstanceId.make("grok-healthy"),
+        displayName: undefined,
+        enabled: true,
+        environment: [],
+        config: { ...GrokDriver.defaultConfig(), binaryPath, homePath: dir },
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, counting),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          initialProbeReady: Effect.never,
+          shouldRunBackgroundWork: () => Effect.succeed(true),
+        }),
+      );
+      expect((yield* instance.snapshot.refresh).status).toBe("ready");
+      yield* TestClock.adjust("6 minutes");
+      expect(probes).toBe(1);
+      yield* instance.snapshot.refresh;
+      expect(probes).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect("links before choosing continuation identity and applies homePath to maintenance", () =>

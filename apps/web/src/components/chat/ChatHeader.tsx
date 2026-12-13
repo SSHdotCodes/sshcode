@@ -407,6 +407,7 @@ export const ChatHeader = memo(function ChatHeader({
         key={activeThreadId}
         environmentId={activeThreadEnvironmentId}
         threadId={activeThreadId}
+        compact={inSplitPane}
       />
     ) : null;
   // The header's menu dialogs (link a chat, change its look), placed once per layout.
@@ -743,16 +744,23 @@ export const ChatHeader = memo(function ChatHeader({
                   }
                 >
                   <ProjectFavicon project={activeProject} className="size-3.5" />
-                  <WorkspaceBreadcrumbText className="max-w-40">
-                    {activeProjectName}
-                  </WorkspaceBreadcrumbText>
+                  {/* A split pane keeps the icon and gives the name's room to the title. */}
+                  {inSplitPane ? (
+                    <span className="sr-only">{activeProjectName}</span>
+                  ) : (
+                    <WorkspaceBreadcrumbText className="max-w-40">
+                      {activeProjectName}
+                    </WorkspaceBreadcrumbText>
+                  )}
                 </TooltipTrigger>
                 <TooltipPopup side="top">New chat in {activeProjectName}</TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
-              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbSeparator>
+            {inSplitPane ? null : (
+              <WorkspaceBreadcrumbSeparator>
+                <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
+              </WorkspaceBreadcrumbSeparator>
+            )}
           </>
         ) : activeFolderPath ? (
           <>
@@ -764,18 +772,26 @@ export const ChatHeader = memo(function ChatHeader({
                   }
                 >
                   <FolderIcon aria-hidden className="size-3.5 shrink-0" />
-                  <WorkspaceBreadcrumbText className="max-w-40">
-                    {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
-                  </WorkspaceBreadcrumbText>
+                  {inSplitPane ? (
+                    <span className="sr-only">
+                      {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
+                    </span>
+                  ) : (
+                    <WorkspaceBreadcrumbText className="max-w-40">
+                      {privateLabel("Folder", activeFolderPath, fileBasename(activeFolderPath))}
+                    </WorkspaceBreadcrumbText>
+                  )}
                 </TooltipTrigger>
                 <TooltipPopup side="top">
                   {privacy ? "Hidden workspace path" : activeFolderPath}
                 </TooltipPopup>
               </Tooltip>
             </WorkspaceBreadcrumbItem>
-            <WorkspaceBreadcrumbSeparator>
-              <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
-            </WorkspaceBreadcrumbSeparator>
+            {inSplitPane ? null : (
+              <WorkspaceBreadcrumbSeparator>
+                <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
+              </WorkspaceBreadcrumbSeparator>
+            )}
           </>
         ) : null}
         <WorkflowRunCrumb environmentId={activeThreadEnvironmentId} threadId={activeThreadId} />

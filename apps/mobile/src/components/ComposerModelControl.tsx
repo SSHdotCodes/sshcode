@@ -7,12 +7,8 @@ import type {
 } from "@t3tools/contracts";
 import { composerModelName } from "@t3tools/client-runtime/composer-model-display";
 import { acpSpeedChoices, acpSpeedIcon } from "@t3tools/shared/acpComposer";
-import { getProviderOptionCurrentValue } from "@t3tools/shared/model";
-import {
-  applyProviderOptionSelection,
-  composerModelTraits,
-  resolveProviderOptionDescriptors,
-} from "../lib/providerOptions";
+import { applyProviderOptionSelection, getProviderOptionCurrentValue } from "@t3tools/shared/model";
+import { composerModelTraits, resolveProviderOptionDescriptors } from "../lib/providerOptions";
 import { ComposerInlineControl } from "./ComposerToolbar";
 import { EffortGauge } from "./EffortGauge";
 import { FastModeBolt } from "./FastModeBolt";
@@ -79,7 +75,11 @@ export const ComposerModelControl = memo(function ComposerModelControl({
     speedChoices.off;
   const icon = acpSpeedIcon(current);
   const pickSpeed = (value: string) => {
-    const options = applyProviderOptionSelection(descriptors, { id: speed.id, value });
+    const options = applyProviderOptionSelection(
+      descriptors,
+      { id: speed.id, value },
+      selection?.options,
+    );
     if (options) onAcpSpeedChange(options);
   };
   const bolt = <FastModeBolt lit={icon !== null} ultrafast={icon === "ultrafast"} />;

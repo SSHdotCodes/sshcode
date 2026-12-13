@@ -1,3 +1,4 @@
+import { matchesCsvMimeType } from "./delimitedPreview.ts";
 import { videoMimeType } from "./video.ts";
 
 const ICON_EXTENSION_BY_MIME_TYPE: Readonly<Record<string, string>> = {
@@ -39,14 +40,22 @@ export function filePreviewKind(file: {
   const mime = file.mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
   const name = file.name.toLowerCase();
   const extension = name.slice(name.lastIndexOf("."));
+  const basename = name.split(/[\\/]/).at(-1) ?? "";
   const generic = !mime || mime === "application/octet-stream" || mime === "text/plain";
   if (mime === "application/pdf") return "pdf";
   if (mime === "text/html") return "html";
   if (mime === "text/markdown" || mime === "text/x-markdown") return "markdown";
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";
+  // Some pickers classify Go's module file as tracker audio or a compiled object.
+  if (
+    basename === "go.mod" &&
+    (mime === "audio/x-mod" || mime === "audio/mod" || mime === "application/x-object")
+  )
+    return "text";
   if (mime.startsWith("audio/")) return "audio";
   if (generic) {
+    if (/^go\.(?:mod|sum|work(?:\.sum)?)$/.test(basename)) return "text";
     if (extension === ".pdf") return "pdf";
     if (/^\.html?$/.test(extension)) return "html";
     if (/^\.(md|markdown|mdown|mkd|mdx)$/.test(extension)) return "markdown";
@@ -58,13 +67,14 @@ export function filePreviewKind(file: {
       /^\.(txt|log|json|jsonc|jsonl|ndjson|yaml|yml|toml|ini|conf|config|env|csv|tsv|xml|css|scss|sass|less|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi|rb|go|rs|swift|kt|kts|java|c|h|cc|cpp|hpp|cs|php|sh|bash|zsh|fish|sql|graphql|gql|vue|svelte|r|lua|ex|exs|erl|hs|clj|dart|diff|patch|lock|properties|gradle)$/.test(
         extension,
       ) ||
-      /^(dockerfile|makefile|gemfile|rakefile|license|readme|\.gitignore|\.gitattributes|\.editorconfig|\.env)(\.|$)/i.test(
-        name.split(/[\\/]/).at(-1) ?? "",
+      /^(dockerfile|tiltfile|caddyfile|(?:gnu)?makefile|gemfile|pipfile|podfile|rakefile|license|readme|\.gitignore|\.gitattributes|\.editorconfig|\.env)(\.|$)/i.test(
+        basename,
       )
     )
       return "text";
   }
   if (
+    matchesCsvMimeType(name, mime) ||
     mime.startsWith("text/") ||
     /^(application\/(json|.*\+json|xml|.*\+xml|javascript|x-javascript|yaml|x-yaml|toml|sql))$/.test(
       mime,
@@ -98,6 +108,7 @@ export const WORKSPACE_IMAGE_PREVIEW_EXTENSIONS = [
   ".avif",
   ".gif",
   ".ico",
+  ".jfif",
   ".jpeg",
   ".jpg",
   ".png",
@@ -109,6 +120,7 @@ const IMAGE_MIME_TYPE_BY_EXTENSION = new Map([
   [".avif", "image/avif"],
   [".gif", "image/gif"],
   [".ico", "image/x-icon"],
+  [".jfif", "image/jpeg"],
   [".jpeg", "image/jpeg"],
   [".jpg", "image/jpeg"],
   [".png", "image/png"],

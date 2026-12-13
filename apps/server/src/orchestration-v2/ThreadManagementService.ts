@@ -55,6 +55,7 @@ import {
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import { needsQueuedMessagesForNotice, queuedSendNotice } from "./QueuedRunOrder.ts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -70,6 +71,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as TerminalHandoffState from "./TerminalHandoffState.ts";
+import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { DispatchModeLimit, exceededDispatchModeLimit } from "./DispatchModeLimit.ts";
 import { projectTurnItemForDetail } from "./WireProjection.ts";
@@ -92,8 +94,12 @@ export function withCreationProvenance(
   provenance: ThreadManagementProvenance,
 ): OrchestrationV2Command {
   switch (command.type) {
+    case "message.dispatch": {
+      // Only the server scheduler can mark work exempt from the startup hold.
+      const { scheduledTaskId: _schedule, ...clientCommand } = command;
+      return { ...clientCommand, ...provenance };
+    }
     case "thread.create":
-    case "message.dispatch":
     case "thread.fork":
     case "thread.merge_back":
     case "delegated_task.request":
@@ -168,6 +174,8 @@ export interface ThreadManagementSendInput {
 }
 
 export interface ThreadManagementSendResult {
+  /** Waiting in the app queue or awaiting a provider receipt. */
+  readonly queueNotice?: string;
   readonly dispatch: Orchestrator.OrchestratorV2DispatchResult;
   readonly projection: Pick<
     OrchestrationV2ThreadProjection,
@@ -210,6 +218,7 @@ export type ThreadManagementInterruptResult =
   | { readonly type: "no_active_run" }
   | {
       readonly type: "already_terminal";
+      readonly continuationRunId?: RunId;
       readonly run: OrchestrationV2Run & { readonly status: ThreadManagementTerminalRunStatus };
     };
 
@@ -318,12 +327,22 @@ export class ThreadManagementDurableRunProjectionError extends Schema.TaggedErro
   }
 }
 
+export class ThreadManagementWorktreeRestoreError extends Schema.TaggedError<ThreadManagementWorktreeRestoreError>()(
+  "ThreadManagementWorktreeRestoreError",
+  { threadId: ThreadId, cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return `Message not sent. ${this.cause instanceof Error ? this.cause.message : "The chat's worktree could not be restored."}`;
+  }
+}
+
 export { ThreadManagementProviderInstanceDisabledError };
 
 export const ThreadManagementError = Schema.Union([
   ThreadManagementThreadNotFoundError,
   ThreadManagementRunNotFoundError,
   ThreadManagementThreadArchivedError,
+  ThreadManagementWorktreeRestoreError,
   ThreadManagementNoSteerableRunError,
   ThreadManagementThreadNotInterruptibleError,
   ThreadManagementProjectionLoadError,
@@ -545,6 +564,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
   readonly getThreadEventSequence: Orchestrator.OrchestratorV2["Service"]["getThreadEventSequence"];
+  readonly recoverCheckpointDelegation: Orchestrator.OrchestratorV2["Service"]["recoverCheckpointDelegation"];
   readonly recoverDelegatedTask: Orchestrator.OrchestratorV2["Service"]["recoverDelegatedTask"];
   readonly delegatedTaskResultPending: Orchestrator.OrchestratorV2["Service"]["delegatedTaskResultPending"];
   readonly streamStoredEvents: Orchestrator.OrchestratorV2["Service"]["streamStoredEvents"];
@@ -646,6 +666,7 @@ const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const layerScope = yield* Effect.scope;
+  const worktreeRestore = yield* ThreadWorktreeRestore;
   const legacyImporter = yield* LegacyV1ThreadImporter.LegacyV1ThreadImporter;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
@@ -866,7 +887,17 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const dispatch: ThreadManagementServiceShape["dispatch"] = (command) => {
+  function dispatch(
+    command: OrchestrationV2ServerCommand,
+  ): ReturnType<ThreadManagementServiceShape["dispatch"]>;
+  function dispatch(
+    command: OrchestrationV2ServerCommand,
+    beforeSend: Effect.Effect<void, ThreadManagementWorktreeRestoreError>,
+  ): Effect.Effect<Orchestrator.OrchestratorV2DispatchResult, ThreadManagementFailure>;
+  function dispatch(
+    command: OrchestrationV2ServerCommand,
+    beforeSend?: Effect.Effect<void, ThreadManagementWorktreeRestoreError>,
+  ) {
     const runCommand = orchestrator.dispatch(command);
     const execute = Effect.gen(function* () {
       yield* ensureCommandTranscripts(command);
@@ -884,6 +915,7 @@ const make = Effect.gen(function* () {
         return yield* runCommand;
       }
       yield* assertDispatchTargetEnabled(command);
+      if (beforeSend) yield* beforeSend;
       return yield* runCommand.pipe(
         Effect.provideService(ProjectAdmissionCommandId, command.commandId),
       );
@@ -906,7 +938,7 @@ const make = Effect.gen(function* () {
           }),
         )
       : execute;
-  };
+  }
 
   const getProjectThread: ThreadManagementServiceShape["getProjectThread"] = (input) =>
     getThreadProjection(input.threadId).pipe(
@@ -1017,29 +1049,57 @@ const make = Effect.gen(function* () {
         };
       }
 
-      const dispatched = yield* dispatch({
-        type: "message.dispatch",
-        commandId: input.commandId,
-        threadId: input.threadId,
-        messageId: input.messageId,
-        ...(input.scheduledTaskId === undefined ? {} : { scheduledTaskId: input.scheduledTaskId }),
-        ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
-        ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
-        ...(input.mcpAttachmentSend === true ? { mcpAttachmentSend: true } : {}),
-        ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
-        text: input.text,
-        attachments: input.attachments,
-        ...(input.steerExistingOnly === true && steerableRun !== undefined
-          ? { steerExistingOnly: true, modelSelection: steerableRun.modelSelection }
-          : input.modelSelection === undefined
+      // A live steer needs no new checkout. For a new turn, check after the receipt and
+      // admission gates so a declined or replayed command cannot recreate a workspace.
+      const beforeSend =
+        dispatchMode.type === "steer_active"
+          ? Effect.void
+          : worktreeRestore
+              .restore(target.thread)
+              .pipe(
+                Effect.catch((cause) =>
+                  hasReceipt(input.commandId).pipe(
+                    Effect.flatMap((replayed) =>
+                      replayed
+                        ? Effect.void
+                        : Effect.fail(
+                            new ThreadManagementWorktreeRestoreError({
+                              threadId: input.threadId,
+                              cause,
+                            }),
+                          ),
+                    ),
+                  ),
+                ),
+              );
+      const dispatched = yield* dispatch(
+        {
+          type: "message.dispatch",
+          commandId: input.commandId,
+          threadId: input.threadId,
+          messageId: input.messageId,
+          ...(input.scheduledTaskId === undefined
             ? {}
-            : { modelSelection: input.modelSelection }),
-        ...(input.mode === "auto" ? { deliveryIntent: "auto" as const } : {}),
-        ...(input.mode === "queue" ? { explicitQueue: true as const } : {}),
-        dispatchMode,
-        createdBy: input.createdBy,
-        creationSource: input.creationSource,
-      });
+            : { scheduledTaskId: input.scheduledTaskId }),
+          ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
+          ...(input.notifySenderOnCompletion && { notifySenderOnCompletion: true }),
+          ...(input.mcpAttachmentSend === true ? { mcpAttachmentSend: true } : {}),
+          ...(input.linkedPeer === undefined ? {} : { linkedPeer: input.linkedPeer }),
+          text: input.text,
+          attachments: input.attachments,
+          ...(input.steerExistingOnly === true && steerableRun !== undefined
+            ? { steerExistingOnly: true, modelSelection: steerableRun.modelSelection }
+            : input.modelSelection === undefined
+              ? {}
+              : { modelSelection: input.modelSelection }),
+          ...(input.mode === "auto" ? { deliveryIntent: "auto" as const } : {}),
+          ...(input.mode === "queue" ? { explicitQueue: true as const } : {}),
+          dispatchMode,
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+        },
+        beforeSend,
+      );
       const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
         messageIds: [input.messageId],
         turnItemTypes: ["user_message"],
@@ -1078,7 +1138,30 @@ const make = Effect.gen(function* () {
             : input.mode === "restart"
               ? "restarted"
               : "steered";
-      return { dispatch: dispatched, projection, message, run, turnItem, delivery };
+      return {
+        dispatch: dispatched,
+        projection,
+        message,
+        run,
+        turnItem,
+        delivery,
+        ...(run.status === "queued" && input.creationSource === "mcp"
+          ? {
+              queueNotice: queuedSendNotice(
+                projection.runs,
+                run,
+                yield* DateTime.now,
+                needsQueuedMessagesForNotice(projection.runs, run)
+                  ? (yield* getProjectThreadRecords(input, ["messages"], {
+                      messageIds: projection.runs
+                        .filter((item) => item.status === "queued")
+                        .map((item) => item.userMessageId),
+                    })).messages
+                  : projection.messages,
+              ),
+            }
+          : {}),
+      };
     });
 
   const waitForThreadStartup: ThreadManagementServiceShape["waitForThreadStartup"] = (input) =>
@@ -1429,13 +1512,21 @@ const make = Effect.gen(function* () {
           runId: input.runId,
         });
       }
-      if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+      const terminalResult = (
+        run: OrchestrationV2Run,
+        status: ThreadManagementTerminalRunStatus,
+      ) => {
+        const continuation = latestRestartContinuation(target.runs, run);
         return {
-          type: "already_terminal",
-          run: explicitRun as OrchestrationV2Run & {
-            readonly status: ThreadManagementTerminalRunStatus;
-          },
-        } as const;
+          type: "already_terminal" as const,
+          run: { ...run, status },
+          ...(continuation.id !== run.id && !isTerminalRunStatus(continuation.status)
+            ? { continuationRunId: continuation.id }
+            : {}),
+        };
+      };
+      if (explicitRun !== undefined && isTerminalRunStatus(explicitRun.status)) {
+        return terminalResult(explicitRun, explicitRun.status);
       }
       const interruptibleRun = latestActiveRun(target);
       if (interruptibleRun === undefined) {
@@ -1473,7 +1564,7 @@ const make = Effect.gen(function* () {
           : (target.runs.find((candidate) => candidate.id === signal.event.runId) ??
             interruptibleRun);
       if (isTerminalRunStatus(run.status)) {
-        return { type: "already_terminal", run: { ...run, status: run.status } } as const;
+        return terminalResult(run, run.status);
       }
       return { type: "interrupt_requested", run, dispatch } as const;
     });
@@ -1743,6 +1834,7 @@ const make = Effect.gen(function* () {
     stopWorkflow,
     backgroundToolCall,
     getThreadEventSequence: orchestrator.getThreadEventSequence,
+    recoverCheckpointDelegation: orchestrator.recoverCheckpointDelegation,
     recoverDelegatedTask: orchestrator.recoverDelegatedTask,
     delegatedTaskResultPending: orchestrator.delegatedTaskResultPending,
     streamStoredEvents: orchestrator.streamStoredEvents.pipe(Stream.mapEffect(enrichStored)),
@@ -1770,6 +1862,7 @@ export const layer: Layer.Layer<
   | ServerSettings.ServerSettingsService
   | CommandReceiptStore.CommandReceiptStoreV2
 > = Layer.effect(ThreadManagementService, make).pipe(
+  Layer.provide(Layer.succeed(ThreadWorktreeRestore, { restore: () => Effect.void })),
   Layer.provide(layerLegacyV1ThreadImporterNoop),
   Layer.provide(ThreadCommandExecutor.layer),
   Layer.provide(ExecutionResources.layer),
@@ -1778,6 +1871,7 @@ export const layer: Layer.Layer<
 export const layerWithLegacyImporter: Layer.Layer<
   ThreadManagementService,
   never,
+  | ThreadWorktreeRestore
   | LegacyV1ThreadImporter.LegacyV1ThreadImporter
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2

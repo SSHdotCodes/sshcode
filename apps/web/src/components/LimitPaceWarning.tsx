@@ -1,17 +1,22 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { ServerProviderUsageWindow } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
+import type { ServerProviderResetCredits, ServerProviderUsageWindow } from "@t3tools/contracts";
 import {
+  bankedResetMomentText,
+  bankedResetTip,
   LIMIT_WARNING_MIN_USED_PERCENT,
   limitPaceWarning,
   limitPeriodKey,
   recentUsageRunOut,
 } from "@t3tools/shared/usageLimitForecast";
+import { isUsageWindowLimited, usedPercentLabel } from "@t3tools/shared/usageLimits";
 import { useEffect } from "react";
 
 import { usePrimarySettings } from "../hooks/useSettings";
 import { primaryServerProvidersAtom } from "../state/server";
 import { formatClockTime } from "../timestampFormat";
 import { toastManager } from "./ui/toast";
+import { readUsagePagePreferences, saveUsagePagePreferences } from "./usage/usagePagePreferences";
 
 /** One warning per limit period, for as long as this window stays open. */
 const warned = new Set<string>();
@@ -21,19 +26,35 @@ const shown = new Map<string, { readonly toastId: string; readonly resetKey: str
 function warningText(
   name: string,
   window: ServerProviderUsageWindow,
+  resetCredits: ServerProviderResetCredits | undefined,
   now: number,
   timestampFormat: Parameters<typeof formatClockTime>[1],
+  openLimits: () => void,
 ) {
   const runsOutAt = recentUsageRunOut(window, now);
+  const pace = isUsageWindowLimited(window)
+    ? "It is used up until it resets."
+    : runsOutAt === null
+      ? "At the last hour's pace it lasts until the reset."
+      : `At the last hour's pace it runs out around ${formatClockTime(runsOutAt, timestampFormat)}.`;
+  // The moment a banked reset pays off: this limit runs dry long before its own reset.
+  const banked = bankedResetMomentText(bankedResetTip({ windows: [window], resetCredits }, now));
   return {
-    title: `${name} \u00b7 ${window.label}: ${Math.round(window.usedPercent)}% used`,
-    description:
-      window.usedPercent >= 100
-        ? "It is used up until it resets."
-        : runsOutAt === null
-          ? "At the last hour's pace it lasts until the reset."
-          : `At the last hour's pace it runs out around ${formatClockTime(runsOutAt, timestampFormat)}.`,
+    title: `${name} \u00b7 ${window.label}: ${usedPercentLabel(window)}`,
+    description: banked ? `${pace} ${banked}` : pace,
+    actionProps: banked ? { children: "Open Limits", onClick: openLimits } : undefined,
   };
+}
+
+/** A limit just spent with a banked reset worth using: said once per period, like a pace warning. */
+function bankedResetOutKey(
+  window: ServerProviderUsageWindow,
+  resetCredits: ServerProviderResetCredits | undefined,
+  now: number,
+): string | null {
+  const tip = bankedResetTip({ windows: [window], resetCredits }, now);
+  const resetKey = limitPeriodKey(window);
+  return tip?.kind === "now" && tip.out && resetKey !== null ? `${resetKey}:banked` : null;
 }
 
 /**
@@ -44,11 +65,19 @@ function warningText(
  * The warning then stays until it is dismissed or stops being true: its numbers follow each new
  * reading, and it closes when the window resets, drops back below the warning level, or is no
  * longer reported. A pace that eases for a while does not close it.
+ *
+ * With a banked reset worth spending (the limit runs dry long before its own reset) the warning
+ * says to use it, and a limit spent with days to go speaks once even without a pace warning.
  */
 export function LimitPaceWarning() {
   const providers = useAtomValue(primaryServerProvidersAtom);
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const navigate = useNavigate();
   useEffect(() => {
+    const openLimits = () => {
+      saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
+      void navigate({ to: "/usage" });
+    };
     // Nothing loaded yet (first paint, reconnecting): leave open warnings alone.
     if (providers.length === 0) return;
     const now = Date.now();
@@ -68,6 +97,9 @@ export function LimitPaceWarning() {
         continue;
       }
       const name = provider.displayName?.trim() || String(provider.driver);
+      const resetCredits = provider.usageLimits?.resetCredits;
+      const text = (window: ServerProviderUsageWindow) =>
+        warningText(name, window, resetCredits, now, timestampFormat, openLimits);
       for (const window of windows) {
         const windowKey = `${prefix}${window.id}`;
         const open = shown.get(windowKey);
@@ -77,22 +109,31 @@ export function LimitPaceWarning() {
           window.usedPercent >= LIMIT_WARNING_MIN_USED_PERCENT
         ) {
           kept.add(windowKey);
-          toastManager.update(open.toastId, warningText(name, window, now, timestampFormat));
+          toastManager.update(open.toastId, text(window));
           continue;
         }
-        const warning = limitPaceWarning(window, now);
-        if (warning === null) continue;
-        const key = `${prefix}${warning.resetKey}`;
+        const resetKey =
+          limitPaceWarning(window, now)?.resetKey ??
+          bankedResetOutKey(window, resetCredits, now) ??
+          null;
+        if (resetKey === null) continue;
+        const key = `${prefix}${resetKey}`;
         if (warned.has(key)) continue;
         warned.add(key);
         if (open) toastManager.close(open.toastId);
         kept.add(windowKey);
         const toastId = toastManager.add({
           type: "warning",
-          ...warningText(name, window, now, timestampFormat),
+          ...text(window),
           timeout: 0,
+          // Dismissed, it no longer stands for this window: a later run-out may speak again.
+          data: {
+            onClose: () => {
+              if (shown.get(windowKey)?.toastId === toastId) shown.delete(windowKey);
+            },
+          },
         });
-        shown.set(windowKey, { toastId, resetKey: warning.resetKey });
+        shown.set(windowKey, { toastId, resetKey: limitPeriodKey(window) ?? resetKey });
       }
     }
     // A warning the newest reading no longer backs must not stay up.
@@ -101,6 +142,6 @@ export function LimitPaceWarning() {
       toastManager.close(open.toastId);
       shown.delete(windowKey);
     }
-  }, [providers, timestampFormat]);
+  }, [navigate, providers, timestampFormat]);
   return null;
 }

@@ -10,6 +10,7 @@ import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -24,6 +25,7 @@ import {
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import { configuredOpenCodeEffort } from "./openCodeVariant.ts";
 import type { ProbedOpenCode } from "./versionProbe.ts";
+import { ServiceUnavailableError } from "@opencode/protocol/errors";
 import type { Agent, ProviderListResponse } from "@opencode-ai/sdk/v2";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
 
@@ -424,6 +426,15 @@ export interface OpenCode2ModelList {
  * takes far longer than the few seconds an idle one needs.
  */
 const OPENCODE_2_FIRST_ANSWER_TIMEOUT = "45 seconds";
+// On a busy host each plugin activation reply can take 14 seconds. Bound
+// the whole cold probe independently from an unanswered request.
+const OPENCODE_2_COLD_START_DEADLINE = "2 minutes";
+const isServiceUnavailable = Schema.is(ServiceUnavailableError);
+const isActivatingPlugins = (error: unknown): boolean =>
+  OpenCodeRuntime.isOpenCodeRuntimeError(error)
+    ? isActivatingPlugins(error.cause)
+    : isServiceUnavailable(error) && error.service === "plugin";
+
 /** How long an answering server gets to finish loading a catalog it lists lazily. */
 const OPENCODE_2_CATALOG_WAIT = "5 seconds";
 /**
@@ -477,7 +488,15 @@ export const makeOpenCode2ModelLoader = <E>(
     };
     const remembered = (): OpenCode2ModelList => ({ models: lastLoaded, fresh: false });
     return Effect.gen(function* () {
-      const read = Effect.exit(list.pipe(Effect.timeoutOption(OPENCODE_2_FIRST_ANSWER_TIMEOUT)));
+      const read = Effect.exit(
+        list.pipe(
+          Effect.timeoutOption(OPENCODE_2_FIRST_ANSWER_TIMEOUT),
+          Effect.retry({
+            while: (error) => lastLoaded.length === 0 && isActivatingPlugins(error),
+            schedule: Schedule.spaced("1 second"),
+          }),
+        ),
+      );
       let first = yield* read;
       for (
         let retry = 0, unanswered = 0;
@@ -513,7 +532,12 @@ export const makeOpenCode2ModelLoader = <E>(
       if (later._tag === "Some" && later.value.length > 0) return loaded(later.value);
       // It answered and lists nothing: fresh if it never listed anything.
       return lastLoaded.length > 0 ? remembered() : { models: [], fresh: true };
-    });
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: OPENCODE_2_COLD_START_DEADLINE,
+        orElse: () => Effect.succeed(remembered()),
+      }),
+    );
   });
 
 /** A workspace's skills and commands, as an OpenCode 2 server lists them for its directory. */
@@ -531,19 +555,18 @@ export interface OpenCode2Workspace {
 }
 
 /**
- * A server scans a directory it has not served yet in the background: its
- * first read lists no commands at all (not even the built-ins), and
- * `command.updated` plus `skill.updated` for the directory end the scan. A
- * directory it already serves lists everything at once. `scanned` must be
- * listening before `read` runs, since the read is what starts the scan.
+ * OpenCode can list built-ins before it finishes scanning project skills.
+ * Subscribe before the first read, which can start the scan. A directory
+ * already served before subscription only gets this wait once.
  */
 export const loadOpenCode2Workspace = <E>(
   read: Effect.Effect<OpenCode2Workspace, E>,
   scanned: Effect.Effect<void>,
+  sawScan: boolean,
 ) =>
   Effect.gen(function* () {
     const first = yield* read;
-    if (first.commands.length > 0) return first;
+    if (sawScan && first.commands.length > 0) return first;
     yield* scanned.pipe(Effect.timeoutOption("10 seconds"));
     return yield* read;
   });

@@ -101,7 +101,12 @@ const scopeFor = (threadId: ThreadId): McpInvocationScope => ({
   },
 });
 
-const recordsFor = (threadId: ThreadId, repo: string, callerKind: "lead" | "subagent") => {
+const recordsFor = (
+  threadId: ThreadId,
+  repo: string,
+  callerKind: "lead" | "subagent",
+  followUp = false,
+) => {
   const caller = threadId === leadId;
   return {
     thread: {
@@ -129,6 +134,7 @@ const recordsFor = (threadId: ThreadId, repo: string, callerKind: "lead" | "suba
               sourcePath: repo,
             },
           },
+          ...(followUp ? [{ id: RunId.make("review-follow-up"), status: "completed" }] : []),
         ],
   } as never;
 };
@@ -143,6 +149,7 @@ const serviceLayer = (
   )({
     runForThread: () => Effect.succeed({ status: "no-script" as const }),
   }),
+  followUp = false,
 ) => {
   const home = serviceHomes.get(repo) ?? tempDir("merge-task-home-");
   serviceHomes.set(repo, home);
@@ -155,7 +162,7 @@ const serviceLayer = (
           id: threadId,
         } as never),
       getThreadRecords: (threadId: ThreadId) =>
-        Effect.succeed(recordsFor(threadId, repo, callerKind)),
+        Effect.succeed(recordsFor(threadId, repo, callerKind, followUp)),
     }),
     Layer.mock(ProjectService.ProjectService)({
       getById: () =>
@@ -523,5 +530,47 @@ it.effect("returned apply command works for a checkout path containing a single 
     assert.include(command, "owner'\\''s repo");
     const pasted = NodeChildProcess.spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" });
     assert.equal(pasted.status, 0, `pasted command failed: ${command}\n${pasted.stderr}`);
+  }),
+);
+
+it.effect("a finished follow-up can validate the worktree its first run prepared", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    const taskId = NodeId.make("review-follow-up");
+    const result = yield* MergeTaskMcpService.MergeTaskMcpService.pipe(
+      Effect.flatMap((service) =>
+        service.merge(
+          scopeFor(leadId),
+          { taskId },
+          {
+            ...taskDetails("task/one", worktree),
+            taskId,
+            childRunId: RunId.make("review-follow-up"),
+          },
+        ),
+      ),
+      Effect.provide(serviceLayer(repo, "lead", undefined, true)),
+    );
+    assert.match(result.text, /^Validated/u);
+  }),
+);
+
+it.effect("merge validation cannot silently drop a detached child commit", () =>
+  Effect.gen(function* () {
+    const repo = makeRepo();
+    const worktree = makeTask(repo);
+    gitSync(worktree, ["switch", "--detach"]);
+    NodeFS.writeFileSync(NodePath.join(worktree, "extra.txt"), "last change");
+    gitSync(worktree, ["add", "extra.txt"]);
+    gitSync(worktree, ["commit", "-m", "last change"]);
+    const tip = gitSync(worktree, ["rev-parse", "HEAD"]);
+    const result = yield* Effect.exit(mergeWith(repo, taskDetails("task/one", worktree)));
+    if (result._tag !== "Failure") assert.fail("Expected an unmerged HEAD to be refused");
+    assert.include(String(result.cause), tip);
+    assert.include(String(result.cause), "Keep the commit");
+    assert.isTrue(noTempMergeWorktrees(repo));
+    gitSync(worktree, ["switch", "--detach", "task/one"]);
+    assert.match((yield* mergeWith(repo, taskDetails("task/one", worktree))).text, /^Validated/u);
   }),
 );

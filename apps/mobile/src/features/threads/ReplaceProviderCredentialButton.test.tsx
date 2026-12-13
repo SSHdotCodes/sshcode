@@ -235,6 +235,7 @@ it("saves before retrying with the failed model and existing turn modes, then cl
     environmentId: threadRef.environmentId,
     input: {
       threadId: threadRef.threadId,
+      continueWorkOfRunId: runId,
       message: { messageId: expect.any(String), role: "user", text: "Continue.", attachments: [] },
       modelSelection: failedSelection,
       runtimeMode: "full-access",

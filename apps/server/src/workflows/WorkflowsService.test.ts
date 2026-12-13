@@ -67,7 +67,9 @@ function harness(
   events: Threads.ThreadManagementService["Service"]["streamDomainEvents"] = Stream.never,
   settingsLayer = ServerSettings.layerTest({ workflowsBeta: true }),
   extra: ReadonlyArray<
-    Layer.Layer<Rankings.SubagentRankings> | Layer.Layer<MonitorService.MonitorService>
+    | Layer.Layer<Rankings.SubagentRankings>
+    | Layer.Layer<MonitorService.MonitorService>
+    | Layer.Layer<Folders.ManagedProjectFolders>
   > = [],
   store?: ProjectionStore.ProjectionStoreV2["Service"],
 ) {
@@ -568,6 +570,37 @@ describe("WorkflowsService", () => {
             .pipe(Effect.result))._tag,
         ).toBe("Failure");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("cancelling a workflow during scratch setup prevents the lead from launching", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const h = harness([], Stream.never, undefined, [
+        Layer.mock(Folders.ManagedProjectFolders)({
+          namedProjectsRoot: "",
+          scratchRoot: Effect.succeed(Option.some("/test/scratch")),
+          isScratchProject: () => Effect.succeed(false),
+          ensureScratchProject: Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as({ projectId: liveThreadShell(ThreadId.make("scratch")).projectId }),
+          ),
+        }),
+      ]);
+      const service = yield* h.open;
+      const workflow = workflowFixture();
+      yield* service.mutate({ type: "save", workflow });
+      const starting = yield* service
+        .start({ workflowId: workflow.id, task: "Build" })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(entered);
+      const run = (yield* snapshot(service)).runs[0]!;
+      yield* service.mutate({ type: "cancelRun", runId: run.id });
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(starting);
+      expect(h.launches).toHaveLength(0);
+      expect((yield* snapshot(service)).runs[0]?.status).toBe("cancelled");
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("cancels a reserved start with no thread and refuses to release it on retry", () =>

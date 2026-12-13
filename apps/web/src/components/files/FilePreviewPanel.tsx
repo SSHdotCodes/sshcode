@@ -48,8 +48,10 @@ import {
   opensAsEncryptedDownload,
 } from "~/browser/openFileInPreview";
 import { isEncryptedEnvironmentUrl } from "~/lib/environmentFetch";
-import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
+import { useAssetUrlState } from "~/assets/assetUrls";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
+import { useMediaSource } from "../media/useMediaSource";
+import { cancelDetachedImage } from "../media/cancelDetachedImage";
 import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
 import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
 import { MorphIcon } from "~/components/MorphIcon";
@@ -78,10 +80,12 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
+import { useWorkspaceMedia } from "./useWorkspaceMedia";
 import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame, isPdfPreviewFile } from "./BrowserDocumentFrame";
 import { useWorkspaceHtmlScripts, WorkspaceHtmlScriptsBar } from "./WorkspaceHtmlScripts";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
+import type { WorkspaceDiffAction } from "~/fileContextMenu";
 import FileBrowserPanel from "./FileBrowserPanel";
 import { FileBreadcrumbs } from "./FileBreadcrumbs";
 import { FileMarkdownPreview } from "./FileMarkdownPreview";
@@ -126,6 +130,7 @@ import {
 } from "./projectFilesQueryState";
 
 interface FilePreviewPanelProps {
+  diffForFile?: WorkspaceDiffAction | undefined;
   environmentId: EnvironmentId;
   cwd: string;
   projectName: string;
@@ -154,7 +159,7 @@ type FilePostRender = <LAnnotation>(
   phase: PostRenderPhase,
 ) => void;
 
-function WorkspaceImagePreview(props: {
+export function WorkspaceImagePreview(props: {
   readonly environmentId: EnvironmentId;
   readonly threadRef: ScopedThreadRef;
   /** The thread is a draft the server does not know yet. */
@@ -163,6 +168,7 @@ function WorkspaceImagePreview(props: {
   readonly workspaceRoot: string;
   readonly alt: string;
   readonly workspaceMutationId: string | null;
+  readonly refreshRevision: number;
 }) {
   const resource = useMemo(
     () =>
@@ -175,14 +181,20 @@ function WorkspaceImagePreview(props: {
       }),
     [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath],
   );
-  const assetUrl = useAssetUrlState(props.environmentId, resource);
+  const { src, revision, failed } = useWorkspaceMedia(
+    props.environmentId,
+    resource,
+    props.workspaceMutationId,
+    props.refreshRevision,
+  );
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  const revisionSuffix =
-    props.workspaceMutationId === null
-      ? ""
-      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(props.workspaceMutationId)}`;
-  const source = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
-  const { url: imageUrl, error: loadError } = useEnvironmentObjectUrl(source);
+  // A command can finish before a large image has even downloaded.
+  const image = useMediaSource(src, revision, {
+    failed: failed || failedUrl !== null,
+    holdPending: true,
+  });
+  const { url: imageUrl, error: loadError } = useEnvironmentObjectUrl(image.src);
+  if (loadError && image.src !== src) image.reset();
   const actionsSource: MediaActionSource = {
     kind: "image",
     name: props.alt,
@@ -191,7 +203,7 @@ function WorkspaceImagePreview(props: {
     asset: { environmentId: props.environmentId, resource },
   };
 
-  if (loadError || assetUrl._tag === "Failure" || (imageUrl !== null && failedUrl === imageUrl)) {
+  if (loadError || failed || (imageUrl !== null && failedUrl === imageUrl)) {
     return (
       <MediaActions source={actionsSource}>
         <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
@@ -201,15 +213,20 @@ function WorkspaceImagePreview(props: {
     );
   }
 
-  return assetUrl._tag === "Success" && imageUrl !== null ? (
+  return imageUrl !== null ? (
     // oxlint-disable-next-line t3code/require-centered-scroll-gutter -- The image is capped at max-h-full max-w-full, so this never scrolls.
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
       <MediaActions source={actionsSource}>
         <img
+          ref={cancelDetachedImage}
           className="max-h-full max-w-full object-contain"
           src={imageUrl}
           alt={props.alt}
-          onError={() => setFailedUrl(imageUrl)}
+          onLoad={() => setFailedUrl(null)}
+          onError={() => {
+            image.reset();
+            if (image.src === src) setFailedUrl(imageUrl);
+          }}
         />
       </MediaActions>
     </div>
@@ -319,32 +336,23 @@ function WorkspaceVideoPreview(props: {
       }),
     [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath],
   );
-  const assetUrl = useAssetUrlState(props.environmentId, resource);
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
-  useWorkspaceMutationRefresh({
-    mutationId: props.workspaceMutationId,
-    resourceKey: JSON.stringify([props.environmentId, resource]),
-    refresh: () => {
-      // Failed refreshes flow through assetUrl and can be retried from the player.
-      void refreshAssetUrl().catch(() => undefined);
-    },
-  });
-  const revisionSuffix =
-    props.workspaceMutationId === null
-      ? ""
-      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(props.workspaceMutationId)}`;
-  const latestUrl = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
+  const {
+    src: latestUrl,
+    revision,
+    failed,
+    refresh,
+  } = useWorkspaceMedia(props.environmentId, resource, props.workspaceMutationId);
 
   return (
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
       <MediaVideoPlayer
         src={latestUrl}
-        sourceFailed={assetUrl._tag === "Failure"}
+        sourceFailed={failed}
         label={props.name}
-        revision={props.workspaceMutationId}
+        revision={revision}
         preload="metadata"
         className="flex h-full min-h-0 w-full max-w-5xl items-center justify-center"
-        onRetry={refreshAssetUrl}
+        onRetry={refresh}
         actionsSource={{
           kind: "video",
           name: props.name,
@@ -378,34 +386,33 @@ function WorkspaceAudioPreview(props: {
       }),
     [props.threadRef, props.draft, props.workspaceRoot, props.absolutePath],
   );
-  const assetUrl = useAssetUrlState(props.environmentId, resource);
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
+  const {
+    src: url,
+    revision,
+    failed,
+    refresh,
+  } = useWorkspaceMedia(props.environmentId, resource, props.workspaceMutationId);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  useWorkspaceMutationRefresh({
-    mutationId: props.workspaceMutationId,
-    resourceKey: JSON.stringify([props.environmentId, resource]),
-    refresh: () => {
-      void refreshAssetUrl().catch(() => undefined);
-    },
-  });
-  const revisionSuffix =
-    props.workspaceMutationId === null
-      ? ""
-      : `${assetUrl._tag === "Success" && assetUrl.url.includes("?") ? "&" : "?"}workspace-revision=${encodeURIComponent(props.workspaceMutationId)}`;
-  const url = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
-  if (assetUrl._tag === "Failure" || (url !== null && failedUrl === url)) {
+  if (failed || (url !== null && failedUrl === url)) {
     return (
       <FileSurfaceFailure
         message="Unable to load audio."
         onRetry={() => {
           setFailedUrl(null);
-          void refreshAssetUrl().catch(() => undefined);
+          void refresh().catch(() => undefined);
         }}
       />
     );
   }
   if (url === null) return <FileSurfaceLoading />;
-  return <AudioPreview src={url} name={props.name} onError={() => setFailedUrl(url)} />;
+  return (
+    <AudioPreview
+      src={url}
+      revision={revision}
+      name={props.name}
+      onError={() => setFailedUrl(url)}
+    />
+  );
 }
 
 function clampFileLine(contents: string, requestedLine: number): number {
@@ -1091,6 +1098,7 @@ function CopyFileContentsAction({
 }
 
 export default function FilePreviewPanel({
+  diffForFile,
   environmentId,
   cwd,
   projectName,
@@ -1125,6 +1133,7 @@ export default function FilePreviewPanel({
   const openPreview = useAtomCommand(previewEnvironment.open, {
     reportFailure: false,
   });
+  const [imageRefresh, setImageRefresh] = useState(0);
   const isVideo = relativePath !== null && isWorkspaceVideoPreviewPath(relativePath);
   const isAudio = relativePath !== null && !isVideo && isWorkspaceAudioPreviewPath(relativePath);
   const isImage = relativePath !== null && !isVideo && isWorkspaceImagePreviewPath(relativePath);
@@ -1465,7 +1474,8 @@ export default function FilePreviewPanel({
             />
           ) : relativePath && isImage && absolutePath ? (
             <WorkspaceImagePreview
-              key={absolutePath}
+              key={JSON.stringify([environmentId, threadRef.threadId, draft, absolutePath])}
+              refreshRevision={imageRefresh}
               environmentId={environmentId}
               threadRef={threadRef}
               draft={draft}
@@ -1573,6 +1583,7 @@ export default function FilePreviewPanel({
             )}
           >
             <FileBrowserPanel
+              diffForFile={diffForFile}
               key={`${environmentId}:${cwd}`}
               environmentId={environmentId}
               cwd={cwd}
@@ -1581,9 +1592,11 @@ export default function FilePreviewPanel({
               selectedPathRevealId={revealRequestId}
               onOpenFile={onOpenFile}
               workspaceMutationId={workspaceMutationId}
-              {...(previewPath && !isMedia && !isPdf
-                ? { onRefreshSelectedFile: file.refresh }
-                : {})}
+              {...(previewPath && isImage && !attachment
+                ? { onRefreshSelectedFile: () => setImageRefresh((current) => current + 1) }
+                : previewPath && !isMedia && !isPdf
+                  ? { onRefreshSelectedFile: file.refresh }
+                  : {})}
             />
           </aside>
         ) : null}

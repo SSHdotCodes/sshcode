@@ -111,6 +111,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
     messageId: MessageId,
+    afterRunOrdinal: Schema.optional(Schema.Number),
+    modelSelection: Schema.optional(ModelSelection),
     steerExistingOnly: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
@@ -286,6 +288,10 @@ export interface EffectOutboxV2Shape {
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly listByCommandId: (
     commandId: CommandId,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly steersForMessage: (
+    threadId: ThreadId,
+    messageId: MessageId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
   readonly requeueFailedSteers: (input: {
     readonly threadId: ThreadId;
@@ -480,6 +486,34 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 }
               )
             )
+            -- Only terminal runs can be discarded while Git is capturing. A successful
+            -- run is still waiting for its capture here. File restores always stay in order.
+            AND NOT (
+              active.effect_type = 'checkpoint.capture'
+              -- A stopped switch can leave a detach and child stop ahead of the
+              -- rewind. Only a cross-provider handoff has a brief. Account changes
+              -- and child deletion stay in sequence.
+              AND (
+                (candidate.effect_type = 'provider-thread.rollback'
+                  AND COALESCE(json_extract(candidate.payload_json, '$.restoreFiles'), 1) = 0)
+                OR (candidate.effect_type = 'provider-session.detach'
+                  AND json_extract(candidate.payload_json, '$.handoffBrief.targetInstanceId') IS NOT NULL)
+                OR (candidate.effect_type = 'delegated-tasks.stop'
+                  AND json_extract(candidate.payload_json, '$.deleteSubagentThreads') IS NULL)
+              )
+              AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs AS captured
+                WHERE captured.thread_id = active.thread_id
+                  AND captured.run_id = json_extract(active.payload_json, '$.runId')
+                  AND captured.status IN ('interrupted', 'cancelled', 'failed')
+              )
+            )
+            -- The provider can hold a steer while native children run. Stop must
+            -- still reach the provider. Keep every other ordering constraint.
+            AND NOT (
+              candidate.effect_type = 'provider-turn.interrupt'
+              AND active.effect_type = 'provider-turn.steer'
+            )
             AND (
               CASE candidate.effect_type
                 WHEN 'thread-title.generate' THEN 1
@@ -566,6 +600,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         ),
       awaitAvailable: Queue.take(available),
       notifyAvailable,
+      steersForMessage: (threadId, messageId) =>
+        sql<EffectRow>`
+          SELECT * FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type = 'provider-turn.steer'
+            AND json_extract(payload_json, '$.messageId') = ${messageId}
+          ORDER BY rowid ASC
+        `.pipe(
+          Effect.flatMap((rows) => decodeRows("steers-for-message", rows)),
+          Effect.mapError((cause) =>
+            isEffectOutboxError(cause)
+              ? cause
+              : new EffectOutboxError({ operation: "steers-for-message", cause }),
+          ),
+        ),
       requeueFailedSteers: ({ threadId, providerTurnIds }) =>
         Effect.gen(function* () {
           if (providerTurnIds.length === 0) return 0;

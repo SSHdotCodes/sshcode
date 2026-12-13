@@ -598,6 +598,16 @@ it.effect("keeps a pending secret request answerable when its run is recovered",
     messages: [],
     turnItems: [
       {
+        id: "turn-item:unread-steer:recovery",
+        threadId,
+        runId,
+        nodeId: null,
+        type: "user_message",
+        status: "pending",
+        inputIntent: "steer",
+        messageId: "message:unread-steer",
+      },
+      {
         id: "turn-item:secret-request:recovery",
         threadId,
         runId,
@@ -641,6 +651,11 @@ it.effect("keeps a pending secret request answerable when its run is recovered",
     yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
     const card = committedInput?.events.find(
       (event) => event.type === "turn-item.updated" && event.payload.type === "secret_request",
+    );
+    assert.isFalse(
+      committedInput?.events.some(
+        (event) => event.type === "turn-item.updated" && event.payload.type === "user_message",
+      ),
     );
     assert.isUndefined(card, "the pending secret card remains answerable after process loss");
   }).pipe(Effect.provide(layer));
@@ -756,10 +771,13 @@ it.effect.each(["queued", "preparing"] as const)("recovers $0 work after restart
 });
 
 it.effect(
-  "a restart holds the user's queued messages but not wakes or other agents' messages",
+  "without interrupted work startup leaves known user and automatic messages for normal promotion",
   () => {
     const threadId = ThreadId.make("thread_queued_wake_restart");
     const userMessageId = MessageId.make("message_queued_user");
+    const scheduled = MessageId.make("scheduled-task-message:sample:scheduled");
+    const userSchedule = MessageId.make("scheduled-task-message:user:scheduled");
+    const siblings = MessageId.make("message:held-subagent-updates:sample");
     const wakeMessageId = MessageId.make("message:monitor:0:monitor:abc:3");
     const childResultId = MessageId.make("message_child_result");
     const parentFollowUpId = MessageId.make("message:mcp:parent:thread-send:follow-up-1");
@@ -783,12 +801,19 @@ it.effect(
         queuedRun("run_queued_monitor_wake", wakeMessageId, 2),
         queuedRun("run_queued_child_result", childResultId, 3),
         queuedRun("run_queued_parent_follow_up", parentFollowUpId, 4),
+        queuedRun("run_queued_schedule", scheduled, 5),
+        queuedRun("run_queued_siblings", siblings, 6),
+        queuedRun("run_user_schedule", userSchedule, 7),
       ],
       attempts: [],
       nodes: [],
       subagents: [],
       messages: [
         { id: userMessageId, createdBy: "user", creationSource: "mobile" },
+        { id: scheduled, createdBy: "agent", creationSource: "mcp", scheduledTaskId: "sample" },
+        { id: userSchedule, createdBy: "user", creationSource: "mobile", scheduledTaskId: "user" },
+        // combineHeldMessages omits both sender fields for two different local children.
+        { id: siblings, createdBy: "agent", creationSource: "mcp" },
         {
           id: wakeMessageId,
           createdBy: "agent",
@@ -830,6 +855,8 @@ it.effect(
             runRecoveryOnce: Effect.succeed(false),
           }),
           Layer.mock(EffectOutbox.EffectOutboxV2)({
+            signalCancellations: () => Effect.void,
+            cancelUnsettled: () => Effect.succeed([]),
             reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
           }),
         ),
@@ -841,8 +868,7 @@ it.effect(
       const held = (committedInput?.events ?? []).flatMap((event) =>
         event.type === "run.updated" && event.payload.queueHeld === true ? [event.payload.id] : [],
       );
-      // Only the user's message waits for them; wakes and the parent's follow-up run after startup.
-      assert.deepEqual(held, [RunId.make("run_queued_user")]);
+      assert.deepEqual(held, []);
     }).pipe(Effect.provide(layer));
   },
 );

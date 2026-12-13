@@ -482,26 +482,30 @@ describe("mobile send model options", () => {
   });
 
   it.each(["connected", "disconnected"])(
-    "freezes speed and effort before the %s outbox accepts a send",
+    "freezes speed and respects explicit or cleared effort in the %s outbox",
     async (connectionState) => {
       state.connectionState = connectionState;
       state.grantedEnvironments.add("secondary");
-      state.enqueue.mockClear();
-      state.draft.text = "Send with Fast";
-      const composer = useThreadComposerState();
-      await composer.onSendMessage();
-      expect(state.enqueue).toHaveBeenCalledWith(
-        expect.objectContaining({
-          modelSelection: {
-            instanceId: "codex",
-            model: "gpt-5.4",
-            options: [
-              { id: "reasoningEffort", value: "high" },
-              { id: "serviceTier", value: "priority" },
-            ],
-          },
-        }),
-      );
+      const previous = state.thread.modelSelection;
+      try {
+        for (const options of [[], [{ id: "reasoningEffort", value: "high" }]]) {
+          state.enqueue.mockClear();
+          state.draft.text = "Send with Fast";
+          const modelSelection = { ...previous, options };
+          state.thread.modelSelection = modelSelection;
+          await useThreadComposerState().onSendMessage();
+          expect(state.enqueue).toHaveBeenCalledWith(
+            expect.objectContaining({
+              modelSelection: {
+                ...previous,
+                options: [...options, { id: "serviceTier", value: "priority" }],
+              },
+            }),
+          );
+        }
+      } finally {
+        state.thread.modelSelection = previous;
+      }
     },
   );
 });

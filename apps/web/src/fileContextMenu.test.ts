@@ -1,8 +1,12 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId, RunId } from "@t3tools/contracts";
 import * as NodeAssert from "node:assert/strict";
 import { describe, expect, it } from "vite-plus/test";
 
-import { buildFileContextMenuItems, resolveFileContextMenuAbsolutePath } from "./fileContextMenu";
+import {
+  workspaceFileDiff,
+  buildFileContextMenuItems,
+  resolveFileContextMenuAbsolutePath,
+} from "./fileContextMenu";
 
 const BASE_TARGET = {
   environmentId: EnvironmentId.make("environment-local"),
@@ -99,4 +103,36 @@ describe("buildFileContextMenuItems", () => {
       }),
     ).toEqual([]);
   });
+});
+
+it("offers a diff without a local editor or a resolvable host path", () => {
+  expect(
+    buildFileContextMenuItems({
+      hasAbsolutePath: false,
+      capabilities: EMPTY_CAPABILITIES,
+      canOpenDiff: true,
+    }),
+  ).toEqual([{ id: "open-diff", label: "Open diff" }]);
+});
+
+it("targets working edits before the latest checkpoint and ignores unchanged or unrelated files", () => {
+  const workingTree = {
+    rootPath: "/repo",
+    files: [{ path: "other/index.ts" }, { path: "app/index.ts" }],
+  };
+  const turns = ["first", "last"].map((id) => ({
+    runId: RunId.make(id),
+    files: [{ path: "app/index.ts" }],
+    status: "ready" as const,
+  }));
+  expect(workspaceFileDiff("index.ts", "/repo/app", workingTree, turns)).toEqual({
+    path: "app/index.ts",
+    kind: "unstaged",
+  });
+  expect(workspaceFileDiff("index.ts", "/repo/app", { ...workingTree, files: [] }, turns)).toEqual({
+    path: "app/index.ts",
+    kind: "turn",
+    runId: "last",
+  });
+  expect(workspaceFileDiff("README.md", "/repo/app", workingTree, turns)).toBeUndefined();
 });

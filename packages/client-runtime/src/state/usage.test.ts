@@ -207,6 +207,24 @@ describe("limits refresh cooldown", () => {
     expect(newCheck).toHaveBeenCalledTimes(1);
   });
 
+  it("queues one manual refresh after a pending automatic check, including a failed one", async () => {
+    for (const failed of [true, false]) {
+      const id = EnvironmentId.make(`limits-manual-after-auto-${failed}`);
+      const automatic = Promise.withResolvers<string>();
+      const first = refreshUsageLimits(id, () => automatic.promise, true).catch(() => undefined);
+      const fresh = vi.fn(async () => "fresh");
+      const manual = refreshUsageLimits(id, fresh);
+      const joined = refreshUsageLimits(id, fresh);
+      expect(fresh).not.toHaveBeenCalled();
+      if (failed) automatic.reject(new Error("stale"));
+      else automatic.resolve("old");
+      await first;
+      expect(await manual).toBe("fresh");
+      expect(await joined).toBe("fresh");
+      expect(fresh).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("joins manual calls and gates automatic refreshes after success or failure", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
     try {
@@ -214,7 +232,7 @@ describe("limits refresh cooldown", () => {
         const id = EnvironmentId.make(`limits-${fails}`);
         const pending = Promise.withResolvers<string>();
         const refresh = vi.fn(() => pending.promise);
-        const first = refreshUsageLimits(id, refresh, true);
+        const first = refreshUsageLimits(id, refresh);
         await refreshUsageLimits(id, refresh, true);
         const manual = refreshUsageLimits(id, refresh);
         const settled = vi.fn();

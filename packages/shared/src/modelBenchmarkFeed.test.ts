@@ -222,14 +222,18 @@ describe("benchmarkFeedRowsFor", () => {
 
 describe("the built-in table", () => {
   it.each([
-    ["sol", { max: 40360, xhigh: 24323, high: 20160, medium: 13651, low: 5980 }],
-    ["astra", { max: 41029, xhigh: 22238, high: 17828, medium: 13165, low: 5216 }],
-  ] as const)("pairs GPT-6.2 %s task sizes with the matching live speeds", (family, sizes) => {
-    const model = `codex/gpt-6.2-${family}`;
-    const slug = `gpt-6-2-${family}`;
+    ["gpt-6.2-sol", { max: 40360, xhigh: 24323, high: 20160, medium: 13651, low: 5980 }],
+    ["gpt-6.2-astra", { max: 41029, xhigh: 22238, high: 17828, medium: 13165, low: 5216 }],
+    [
+      "gpt-6.3-astra",
+      { persistent: 83469, max: 44633, xhigh: 20164, high: 13992, medium: 7939, low: 3128 },
+    ],
+  ] as const)("pairs %s task sizes with the matching live speeds", (id, sizes) => {
+    const model = `codex/${id}`;
+    const slug = id.replace(".", "-");
     const rows = Object.keys(sizes).map((effort, index) =>
       row(effort === "max" ? slug : `${slug}-${effort}`, {
-        name: `GPT-6.2 ${family} (${effort})`,
+        name: `${id} (${effort})`,
         intelligenceIndex: 55,
         outputTokensPerSecond: 50 + index,
       }),
@@ -265,6 +269,7 @@ describe("the built-in table", () => {
     ["step-5", "step-5", "high", 53184],
     ["step-5-preview", "step-5-preview", "high", 113473],
     ["muse-ember-1.1", "muse-ember-1-1", "max", 95920],
+    ["gpt-6-3-astra-medium", "gpt-6-3-astra-medium", "medium", 7939],
   ] as const)("pairs %s with its published task size and live speed", (id, slug, effort, size) => {
     const rows = benchmarkFeedRowsFor(
       MODEL_BENCHMARKS,

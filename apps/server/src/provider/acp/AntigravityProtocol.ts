@@ -733,23 +733,65 @@ export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | 
   return typeof output === "string" && output.trim() ? boundText(output.trim()) : undefined;
 }
 
-/** agy reports each named Swarm launch as a separate tool call. A completed add is a launch ACK. */
-export function antigravitySwarmWorker(toolCall: AcpToolCallState) {
+/** Native metadata survives renamed tools. Older agy versions only supply the title. */
+function swarmTool(tool: AcpToolCallState) {
+  const { meta, rawInput } = tool.data;
+  if (Predicate.isObject(meta) && meta.is_mcp_tool_call === true) return undefined;
+  const native = Predicate.isObject(meta) ? meta.antigravity : undefined;
+  const swarm =
+    Predicate.isObject(native) && Predicate.isObject(native.swarm) ? native.swarm : undefined;
+  const name =
+    swarm?.tool ??
+    /^Run(?:ning)? (swarm|post_message|swarm_wait|send_message|manage_subagents|read_board)\??$/u.exec(
+      tool.title?.trim() ?? "",
+    )?.[1];
   if (
-    toolCall.kind !== "other" ||
-    !/^Run(?:ning)? swarm\??$/u.test(toolCall.title ?? "") ||
-    (Predicate.isObject(toolCall.data.meta) && toolCall.data.meta.is_mcp_tool_call === true)
-  ) {
+    name === undefined ||
+    (tool.kind !== undefined &&
+      tool.kind !== "other" &&
+      !(name === "swarm_wait" && tool.kind === "think") &&
+      !(name === "read_board" && tool.kind === "read"))
+  )
     return undefined;
-  }
-  const input = toolCall.data.rawInput;
-  if (!Predicate.isObject(input) || input.action !== "add") return undefined;
-  const title = nonEmptyRawField(input, ["name"]);
-  if (title === undefined) return undefined;
-  const model = nonEmptyRawField(input, ["model"]);
+  const input = Predicate.isObject(rawInput) ? rawInput : {};
+  return { name, input, action: swarm?.action ?? input.action };
+}
+
+export function antigravityToolMayChangeSubagents(tool: AcpToolCallState) {
+  const swarm = swarmTool(tool);
+  if (swarm === undefined || (swarm.name === "swarm" && swarm.action === "add")) return false;
+  return (
+    tool.status === "completed" || (swarm.name === "swarm_wait" && tool.status === "inProgress")
+  );
+}
+
+/** A completed swarm add is a launch acknowledgement. A batch shares one native task id. */
+export function antigravitySwarmWorker(toolCall: AcpToolCallState) {
+  const swarm = swarmTool(toolCall);
+  if (swarm?.name !== "swarm" || swarm.action !== "add") return undefined;
+  const { input } = swarm;
+  const output = toolCall.data.rawOutput;
+  const model =
+    (Predicate.isObject(output) && nonEmptyRawField(output, ["model"])) ||
+    nonEmptyRawField(input, ["model"]);
+  const child = Predicate.isObject(output)
+    ? nonEmptyRawField(output, ["conversation_id"])
+    : undefined;
+  const brief = nonEmptyRawField(input, ["brief"]);
+  // The requested worker count can be arbitrarily large. Only take the supplied tasks.
+  const tasks = Array.isArray(input.tasks)
+    ? input.tasks
+        .slice(0, 64)
+        .flatMap((task: unknown) =>
+          typeof task === "string" && task.trim() ? [boundText(task.trim())] : [],
+        )
+    : [];
+  const batch = tasks.length > 1 || (typeof input.n === "number" && input.n > 1);
+  const title = nonEmptyRawField(input, ["name"]) ?? (batch ? "Swarm workers" : "Swarm worker");
   return {
     title,
-    prompt: nonEmptyRawField(input, ["brief"]) ?? title,
+    childSessionId: !batch && child && /^[a-z0-9_-]{1,128}$/iu.test(child) ? child : null,
+    prompt: boundText([brief, ...tasks].filter(Boolean).join("\n\n")) || title,
     model: model?.toLowerCase() === "inherit" ? undefined : model,
   };
 }
@@ -854,15 +896,46 @@ function cliQuotaResetAt(match: RegExpExecArray, now: DateTime.Utc): string | un
   return DateTime.formatIso(DateTime.add(now, { milliseconds: Math.round(totalSeconds * 1000) }));
 }
 
+// Google reports Go durations, including fractions and sub-second units.
+const DELAY_UNITS: Record<string, number> = {
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+  ms: 1,
+  us: 0.001,
+  µs: 0.001,
+  μs: 0.001,
+  ns: 0.000001,
+};
+function quotaDelayResetAt(delay: string | undefined, now: DateTime.Utc) {
+  if (!delay || delay.length > 128) return undefined;
+  let millis = 0;
+  let offset = 0;
+  for (const part of delay.matchAll(/(\d+(?:\.\d+)?)(ms|ns|us|µs|μs|h|m|s)/gu)) {
+    if (part.index !== offset) return undefined;
+    millis += Number(part[1]) * DELAY_UNITS[part[2]!]!;
+    offset += part[0].length;
+  }
+  if (offset !== delay.length || !Number.isSafeInteger(Math.round(millis))) return undefined;
+  return Option.getOrUndefined(
+    Option.map(DateTime.make(DateTime.toEpochMillis(now) + Math.round(millis)), DateTime.formatIso),
+  );
+}
+
 const VerificationError = Schema.Struct({
   code: Schema.Literal(403),
   status: Schema.Literal("PERMISSION_DENIED"),
   details: Schema.Array(Schema.Unknown),
 });
-const VerificationResponse = Schema.Struct({ error: VerificationError });
-const decodeVerificationResponse = Schema.decodeUnknownOption(VerificationResponse);
-const decodeVerificationBody = Schema.decodeUnknownOption(
-  Schema.fromJsonString(VerificationResponse),
+const QuotaError = Schema.Struct({
+  code: Schema.Literal(429),
+  status: Schema.Literal("RESOURCE_EXHAUSTED"),
+  details: Schema.Array(Schema.Unknown),
+});
+const GoogleErrorResponse = Schema.Struct({ error: Schema.Union([VerificationError, QuotaError]) });
+const decodeGoogleErrorResponse = Schema.decodeUnknownOption(GoogleErrorResponse);
+const decodeGoogleErrorBody = Schema.decodeUnknownOption(
+  Schema.fromJsonString(GoogleErrorResponse),
 );
 const decodeVerificationDetail = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -874,10 +947,30 @@ const decodeVerificationDetail = Schema.decodeUnknownOption(
     ),
   }),
 );
+const decodeQuotaDetail = Schema.decodeUnknownOption(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.ErrorInfo"),
+    domain: Schema.Literal("cloudcode-pa.googleapis.com"),
+    reason: Schema.Literal("QUOTA_EXHAUSTED"),
+    metadata: Schema.optional(
+      Schema.Struct({
+        quotaResetTimeStamp: Schema.optional(Schema.String),
+        quotaResetDelay: Schema.optional(Schema.String),
+      }),
+    ),
+  }),
+);
+const decodeRetryInfo = Schema.decodeUnknownOption(
+  Schema.Struct({
+    "@type": Schema.Literal("type.googleapis.com/google.rpc.RetryInfo"),
+    retryDelay: Schema.String,
+  }),
+);
+
 const isGoogleAccountVerificationUrl = Schema.is(GoogleAccountVerificationUrl);
 
 /** Extracts the HTTP error object when the agent includes it in diagnostic text. */
-function verificationResponseFromText(value: string) {
+function googleErrorFromText(value: string) {
   const text = value.slice(0, 64_000);
   const start = text.search(/\{\s*"error"\s*:/u);
   if (start === -1) return undefined;
@@ -889,18 +982,46 @@ function verificationResponseFromText(value: string) {
     else if (char === '"') inString = !inString;
     else if (!inString && char === "{") depth += 1;
     else if (!inString && char === "}" && --depth === 0) {
-      return Option.getOrUndefined(decodeVerificationBody(text.slice(start, i + 1)));
+      return Option.getOrUndefined(decodeGoogleErrorBody(text.slice(start, i + 1)));
     }
   }
   return undefined;
 }
 
-function verificationFailure(error: NonNullable<EffectAcpSchema.PromptResponse["error"]>) {
+function googleFailure(
+  error: NonNullable<EffectAcpSchema.PromptResponse["error"]>,
+  now: DateTime.Utc,
+) {
   const response =
-    Option.getOrUndefined(decodeVerificationResponse(error.data)) ??
-    (typeof error.data === "string" ? verificationResponseFromText(error.data) : undefined) ??
-    verificationResponseFromText(error.message);
-  for (const detail of response?.error.details ?? []) {
+    Option.getOrUndefined(decodeGoogleErrorResponse(error.data)) ??
+    (typeof error.data === "string" ? googleErrorFromText(error.data) : undefined) ??
+    googleErrorFromText(error.message);
+  if (response === undefined) return undefined;
+  if (response.error.code === 429) {
+    const quota = response.error.details
+      .map((detail) => decodeQuotaDetail(detail))
+      .find(Option.isSome);
+    if (quota === undefined) return undefined;
+    const metadata = quota.value.metadata;
+    const timestamp = metadata?.quotaResetTimeStamp;
+    const reset =
+      timestamp === undefined ? undefined : Option.getOrUndefined(DateTime.make(timestamp));
+    const retry = response.error.details
+      .map((detail) => decodeRetryInfo(detail))
+      .find(Option.isSome);
+    const resetAt =
+      reset === undefined
+        ? (quotaDelayResetAt(metadata?.quotaResetDelay, now) ??
+          quotaDelayResetAt(retry?.value.retryDelay, now))
+        : DateTime.formatIso(reset);
+    return makeProviderFailure({
+      class: "usage_limit",
+      code: "antigravity_quota",
+      message: "You have reached your Antigravity quota for this period.",
+      ...(resetAt === undefined ? {} : { resetAt }),
+    });
+  }
+  for (const detail of response.error.details) {
     const decoded = decodeVerificationDetail(detail);
     if (Option.isNone(decoded)) continue;
     const url = decoded.value.metadata?.validation_url;
@@ -919,6 +1040,54 @@ function verificationFailure(error: NonNullable<EffectAcpSchema.PromptResponse["
   return undefined;
 }
 
+// Match a single error even when agy appends another service's diagnostic.
+const API_ERROR =
+  /Error ([45]\d{2}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/su;
+const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code ([45]\d{2})\): ([^\p{Cc}]+)/u;
+
+// A saved Claude thinking block with no valid signature is rejected on every later send.
+// The protobuf length byte before "messages" can itself be a letter.
+const INVALID_THINKING_SIGNATURE =
+  /messages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/u;
+
+function nativeApiFailure(text: string, reachedModel: boolean) {
+  const api = API_ERROR.exec(text);
+  const status = api === null ? STATUS_ERROR.exec(text) : null;
+  if (api === null && status === null) return undefined;
+  const statusCode = Number(api?.[1] ?? status?.[2]);
+  const code = api?.[3] ?? status?.[1];
+  const message = (api?.[2] ?? status?.[3])?.trim();
+  const failure = makeProviderFailure({
+    class: "provider_error",
+    statusCode,
+    code,
+    message:
+      message && !/^<(?:!doctype|html)/iu.test(message)
+        ? message
+        : `Antigravity returned HTTP ${statusCode}.`,
+  });
+  // A 404 before the first response can mean an unavailable model. Only a
+  // documented transient edge failure in a live turn is safe to continue.
+  if (
+    statusCode === 404 &&
+    code === "NOT_FOUND" &&
+    reachedModel &&
+    failure.class === "provider_error" &&
+    failure.message === "Requested entity was not found."
+  ) {
+    return { ...failure, retryable: true };
+  }
+  return failure;
+}
+
+// Go's HTTP client and Antigravity's stream reader write transport drops without an HTTP status.
+// Protobuf length bytes and field tags can look like letters or digits on either side.
+const STREAM_IDLE_TIMEOUT = /request failed: stream idle timeout(?![A-Za-z_])/u;
+const NETWORK_ISSUE_BANNER =
+  /There was a network issue connecting to the server, please try again\./u;
+const TRANSPORT_ERROR_LINE =
+  /(?:stream reading error|request failed: (?:Post|Get) "https?:\/\/[^"\n]{1,512}"): [^\n]{0,256}(?:unexpected EOF|(?<![A-Za-z0-9_])EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i\/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?![A-Za-z_])/u;
+
 /**
  * Antigravity reports a spent quota as an ordinary reply and then ends the prompt. Its managed
  * ACP runtime writes its own notice, "Usage Limit Reached\n\nYou have reached your current
@@ -931,23 +1100,59 @@ function verificationFailure(error: NonNullable<EffectAcpSchema.PromptResponse["
  */
 export function antigravityPromptStopFailure(input: {
   readonly stopReason: EffectAcpSchema.StopReason;
+  readonly reachedModel?: boolean;
   readonly replyText: string | undefined;
   readonly error?: EffectAcpSchema.PromptResponse["error"];
   readonly now: DateTime.Utc;
 }): OrchestrationV2ProviderFailure | undefined {
   if (input.stopReason === "error" && input.error != null) {
     const error = input.error;
-    const verification = verificationFailure(error);
-    if (verification !== undefined) return verification;
+    const reported = googleFailure(error, input.now);
+    if (reported !== undefined) return reported;
     const wrappedNotice = /RESOURCE_EXHAUSTED \(code 429\):[^\S\r\n]*([^\p{Cc}]+)/u.exec(
       error.message.slice(0, 64_000),
     )?.[1];
     const message = wrappedNotice?.trim() ?? error.message.trim();
     const notice = CLI_QUOTA_NOTICE.exec(message);
     const resetAt = notice === null ? undefined : cliQuotaResetAt(notice, input.now);
-    return resetAt === undefined
-      ? undefined
-      : makeProviderFailure({ class: "usage_limit", code: "antigravity_quota", message, resetAt });
+    if (resetAt !== undefined) {
+      return makeProviderFailure({
+        class: "usage_limit",
+        code: "antigravity_quota",
+        message,
+        resetAt,
+      });
+    }
+    if (input.reachedModel !== undefined) {
+      if (INVALID_THINKING_SIGNATURE.test(error.message)) {
+        return makeProviderFailure({
+          class: "provider_error",
+          code: "INVALID_THINKING_SIGNATURE",
+          message:
+            "Antigravity cannot reuse this conversation. Your next message starts a fresh session with this chat’s history.",
+          retryable: true,
+        });
+      }
+      const failure = nativeApiFailure(error.message, input.reachedModel);
+      if (failure !== undefined) return failure;
+    }
+    // Only native error steps establish whether it is safe to continue from the model's work.
+    if (
+      input.reachedModel === undefined ||
+      /(?:HTTP [45]\d\d|RESOURCE_EXHAUSTED|PERMISSION_DENIED)/u.test(error.message)
+    )
+      return undefined;
+    const timeout = STREAM_IDLE_TIMEOUT.test(message);
+    if (!timeout && !NETWORK_ISSUE_BANNER.test(message) && !TRANSPORT_ERROR_LINE.test(message))
+      return undefined;
+    return {
+      class: "transport_error",
+      code: timeout ? "STREAM_IDLE_TIMEOUT" : "NETWORK_ERROR",
+      message: timeout
+        ? "Antigravity timed out waiting for a response."
+        : "Antigravity lost its connection to the server.",
+      retryable: input.reachedModel,
+    };
   }
   if (input.stopReason !== "refusal" && input.stopReason !== "end_turn") return undefined;
   const message = input.replyText?.trim();

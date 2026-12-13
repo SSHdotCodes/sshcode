@@ -462,12 +462,15 @@ export function providerErrorPresentation(
   };
 }
 
-function projectedWorkEntry(row: OrchestrationV2ProjectedTurnItem): WorkLogEntry {
+function projectedWorkEntry(
+  row: OrchestrationV2ProjectedTurnItem,
+  createdAt: string,
+): WorkLogEntry {
   const { item } = row;
   const title = item.title?.trim() || null;
   const common = {
     id: item.id,
-    createdAt: projectedItemCreatedAt(row),
+    createdAt,
     runId: item.runId,
     tone: projectedWorkEntryTone(item),
     itemType: item.type,
@@ -641,29 +644,40 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
   );
   const nodeById = new Map((input.nodes ?? []).map((node) => [node.id, node] as const));
   const planById = new Map((input.plans ?? []).map((plan) => [plan.id, plan] as const));
-  // A cut notice follows the reply it cut, wherever it was stored, and shows the cut
-  // text. With nothing kept, it stands where the reply would have been.
-  const cutTextByItemId = new Map<string, string>(
-    input.visibleTurnItems.flatMap(({ item }) =>
-      item.type === "assistant_message" && item.cutText !== undefined
-        ? [[item.id, item.cutText] as const]
-        : [],
-    ),
-  );
+  // Cut notices follow the reply they cut. An ask_user answer arrives as a
+  // separate message and replaces the original question with a folded row.
+  const cutTextByItemId = new Map<string, string>();
+  const answerByMessageId = new Map<string, UserInputAttachmentAnswerPayload>();
+  for (const { item } of input.visibleTurnItems) {
+    if (item.type === "assistant_message" && item.cutText !== undefined) {
+      cutTextByItemId.set(item.id, item.cutText);
+    } else if (item.type === "user_input_request" && item.questionAnswer) {
+      answerByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.questionAnswer);
+    }
+  }
   const cutNoticeByReplyId = new Map<string, OrchestrationV2ProjectedTurnItem>();
-  for (const row of input.visibleTurnItems) {
-    const replyId = cutNoticeReplyId(row.item);
-    if (replyId !== undefined && cutTextByItemId.has(replyId)) cutNoticeByReplyId.set(replyId, row);
+  const loadedAnswerMessageIds = new Set<string>();
+  // Both halves can arrive in either order. Most chats have neither.
+  if (cutTextByItemId.size > 0 || answerByMessageId.size > 0) {
+    for (const row of input.visibleTurnItems) {
+      const replyId = cutNoticeReplyId(row.item);
+      if (replyId !== undefined && cutTextByItemId.has(replyId))
+        cutNoticeByReplyId.set(replyId, row);
+      if (row.item.type === "user_message" && answerByMessageId.has(row.item.messageId)) {
+        loadedAnswerMessageIds.add(row.item.messageId);
+      }
+    }
   }
   const pushCutNotice = (replyId: string) => {
     const row = cutNoticeByReplyId.get(replyId);
     if (row === undefined) return;
     const attempt = resolveAttempt(row.item);
+    const createdAt = projectedItemCreatedAt(row);
     entries.push({
       id: row.item.id,
       kind: "work",
-      createdAt: projectedItemCreatedAt(row),
-      entry: { ...projectedWorkEntry(row), cutText: cutTextByItemId.get(replyId)! },
+      createdAt,
+      entry: { ...projectedWorkEntry(row, createdAt), cutText: cutTextByItemId.get(replyId)! },
       ...(attempt === undefined ? {} : { attempt }),
     });
   };
@@ -685,21 +699,6 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
     return undefined;
   };
 
-  // An `ask_user` answer arrives as its own message; it carries the question
-  // and answer so it can show as a folded "Answered question" row.
-  const answerByMessageId = new Map<string, UserInputAttachmentAnswerPayload>(
-    input.visibleTurnItems.flatMap(({ item }) =>
-      item.type === "user_input_request" && item.questionAnswer
-        ? [[`async-answer:${item.questionAnswer.requestId}`, item.questionAnswer] as const]
-        : [],
-    ),
-  );
-  // With its answer message loaded, an answered card shows once, as that folded row.
-  const loadedAnswerMessageIds = new Set<string>(
-    input.visibleTurnItems.flatMap(({ item }) =>
-      item.type === "user_message" && answerByMessageId.has(item.messageId) ? [item.messageId] : [],
-    ),
-  );
   const resumedRestartNotices = resumedRestartNoticeIds(input.visibleTurnItems);
   for (const row of input.visibleTurnItems) {
     // A team board note is never something the person said; older chats recorded it as one.
@@ -779,7 +778,10 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
             }
           : {}),
         createdAt,
-        updatedAt: DateTime.formatIso(item.updatedAt),
+        updatedAt:
+          item.startedAt === null || DateTime.Equivalence(item.startedAt, item.updatedAt)
+            ? createdAt
+            : DateTime.formatIso(item.updatedAt),
         ...(item.type === "user_message" ? { inputIntent: item.inputIntent } : {}),
         ...(item.type === "user_message" && item.agentWasWaiting === true
           ? { agentWasWaiting: true as const }
@@ -886,7 +888,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       id: item.id,
       kind: "work",
       createdAt,
-      entry: projectedWorkEntry(row),
+      entry: projectedWorkEntry(row, createdAt),
       ...attemptMetadata,
     });
   }

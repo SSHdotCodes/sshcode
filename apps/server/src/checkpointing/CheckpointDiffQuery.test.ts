@@ -74,6 +74,31 @@ function layerFor(input: {
   );
 }
 
+it.effect("keeps a text-looking PDF body out of turn diffs", () => {
+  const layer = layerFor({
+    projection: Effect.succeed(makeProjection()),
+    diffCheckpoints: () =>
+      Effect.succeed(
+        [
+          "diff --git a/report.pdf b/report.pdf",
+          "--- /dev/null",
+          "+++ b/report.pdf",
+          "@@ -0,0 +1 @@",
+          "+%PDF-1.4",
+          "",
+        ].join("\n"),
+      ),
+  });
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const result = yield* query.getFullThreadDiff({ threadId, toTurnCount: 2 });
+    assert.equal(
+      result.diff,
+      "diff --git a/report.pdf b/report.pdf\nBinary files /dev/null and b/report.pdf differ\n",
+    );
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect("computes V2 run diffs from projected checkpoint scopes", () => {
   const diffCheckpoints = vi.fn((_input: CheckpointStore.DiffCheckpointsInput) =>
     Effect.succeed("diff --git a/file b/file"),

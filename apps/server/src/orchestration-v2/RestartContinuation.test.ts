@@ -437,6 +437,96 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
   }),
 );
 
+it.effect.each(["running", "waiting"])(
+  "wakes a %s run to restart the native subagent it waited on",
+  (status) =>
+    Effect.gen(function* () {
+      const base = makeProjection();
+      const item = (id: string, extra: Record<string, unknown>) => ({
+        id,
+        threadId,
+        runId,
+        nodeId: null,
+        status: "running",
+        ...extra,
+      });
+      const projection = {
+        ...base,
+        runs: [{ ...base.runs[0]!, status }],
+        providerThreads: [
+          {
+            ...base.providerThreads[0]!,
+            // The child's shell is not a second job to restart.
+            pendingBackgroundTasks: [
+              { taskId: "child-job", kind: "command", parentTaskId: "agent-1" },
+            ],
+          },
+        ],
+        providerTurns: [
+          { ...base.providerTurns[0]!, status: status === "waiting" ? "completed" : "running" },
+        ],
+        turnItems: [
+          // Codex keeps a native subagent on its own child provider thread.
+          item("item:native", {
+            type: "subagent",
+            origin: "provider_native",
+            providerThreadId: ProviderThreadId.make("provider-thread:child"),
+            nativeItemRef: { driver, nativeId: "agent-1" },
+            title: "Sleeper",
+            childThreadId: ThreadId.make("thread:child"),
+          }),
+          item("item:shell", { type: "command_execution", providerThreadId, input: "ls" }),
+        ],
+      } as unknown as OrchestrationV2ThreadProjection;
+      let committed: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | undefined;
+      const recovery = yield* ProviderRuntimeRecovery.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getRecoveryThreadIds: () => Effect.succeed([threadId]),
+              getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+              getNextTurnItemOrdinal: () => Effect.succeed(42),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              commitCommand: (input) => {
+                committed = input;
+                return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+              },
+            }),
+            IdAllocator.layer,
+            Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
+            Layer.mock(EffectOutbox.EffectOutboxV2)({
+              listByCommandId: () => Effect.succeed([]),
+              reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+            }),
+          ),
+        ),
+      );
+      yield* recovery.reconcile("startup");
+      const work = (committed?.events ?? []).flatMap((event) =>
+        event.type === "run.background-work-cancelled" ? [event.payload] : [],
+      );
+      // The subagent is reported on the run that awaited it. A running run's
+      // shell died with its turn.
+      assert.deepEqual(work, [
+        {
+          runId,
+          restartCancelledBackgroundWork: [
+            { kind: "subagent", label: "Sleeper (id agent-1)", id: "item:native" },
+            ...(status === "waiting"
+              ? [{ kind: "shell" as const, label: "ls", id: "item:shell" }]
+              : []),
+          ],
+        },
+      ]);
+      assert.deepEqual(
+        committed?.effects.map((effect) => effect.request),
+        [{ type: "provider-runtime.continue", sourceRunId: runId }],
+      );
+    }),
+);
+
 it.effect("does not duplicate delivery and yields to newer user work or opt-out", () =>
   Effect.gen(function* () {
     let projection = makeProjection();
@@ -834,7 +924,7 @@ it.effect("leaves a restart continuation retryable when settings cannot be read"
   }),
 );
 
-const continuationDispatches = (projection: OrchestrationV2ThreadProjection) =>
+const continuationDispatches = (projection: OrchestrationV2ThreadProjection, enabled = true) =>
   Effect.gen(function* () {
     const dispatches: Array<Extract<OrchestrationV2Command, { type: "message.dispatch" }>> = [];
     yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(
@@ -848,12 +938,63 @@ const continuationDispatches = (projection: OrchestrationV2ThreadProjection) =>
               return Effect.succeed({ storedEvents: [] } as never);
             },
           }),
-          ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+          ServerSettings.layerTest({ continueThreadsAfterServerUpdate: enabled }),
         ),
       ),
     );
     return dispatches;
   });
+
+it.effect("a provider exit wakes the awaiting turn without claiming SSHCode restarted", () =>
+  Effect.gen(function* () {
+    const base = makeProjection();
+    const projection = {
+      ...base,
+      runs: [
+        {
+          ...base.runs[0]!,
+          status: "completed",
+          restartCancelledBackgroundWork: [
+            { kind: "monitor", label: "Watch CI run 42", providerExited: true },
+          ],
+        },
+      ],
+      providerTurns: [{ ...base.providerTurns[0]!, status: "completed" }],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const commands = yield* continuationDispatches(projection);
+    assert.lengthOf(commands, 1);
+    const command = commands[0]!;
+    assert.equal(command.restartContinuationOfRunId, runId);
+    assert.include(command.text, "provider exited");
+    assert.include(command.text, "- monitor: Watch CI run 42");
+    assert.notInclude(command.text, "restarted");
+    assert.include(command.notification?.summary ?? "", "provider exited");
+    assert.deepEqual(yield* continuationDispatches(projection, false), []);
+  }),
+);
+
+it.effect("a mixed provider exit and restart retains the restart summary", () =>
+  Effect.gen(function* () {
+    const base = makeProjection();
+    const commands = yield* continuationDispatches({
+      ...base,
+      runs: [
+        {
+          ...base.runs[0]!,
+          status: "completed",
+          restartCancelledBackgroundWork: [
+            { kind: "monitor", label: "Watch CI", providerExited: true },
+            { kind: "shell", label: "build" },
+          ],
+        },
+      ],
+      providerTurns: [{ ...base.providerTurns[0]!, status: "completed" }],
+    });
+    assert.lengthOf(commands, 1);
+    assert.include(commands[0]!.notification?.summary ?? "", "restarted");
+    assert.include(commands[0]!.text, "restarted");
+  }),
+);
 
 const continuationTexts = (projection: OrchestrationV2ThreadProjection) =>
   continuationDispatches(projection).pipe(
@@ -1098,7 +1239,67 @@ it.effect("prepares later threads' continuations when one thread fails", () =>
   }),
 );
 
-it.effect("stops continuing after three automatic restart continuations in a row", () =>
+// Durations in execution order, starting with the original user turn.
+function cutChain(...minutes: number[]) {
+  const cut = cutMidTurn();
+  let end = now;
+  const runs = minutes.map((duration, index) => {
+    const startedAt = end;
+    end = DateTime.add(startedAt, { minutes: duration });
+    return {
+      ...cut.runs[0]!,
+      id: index === minutes.length - 1 ? runId : RunId.make(`run:${index}`),
+      ordinal: index + 1,
+      startedAt,
+      completedAt: end,
+      restartContinuationOfRunId: index === 0 ? undefined : RunId.make(`run:${index - 1}`),
+    };
+  });
+  return { ...cut, runs };
+}
+
+it.effect("continues the fourth restart after four hours-long runs", () =>
+  Effect.gen(function* () {
+    const [resumed] = yield* continuationDispatches(cutChain(600, 588, 294, 786));
+    assert.equal(resumed?.restartContinuationOfRunId, runId);
+  }),
+);
+
+it.effect("allows two quick cuts but stops after three consecutive quick continuations", () =>
+  Effect.gen(function* () {
+    assert.lengthOf(yield* continuationTexts(cutChain(60, 60, 1, 2)), 1);
+    const tracker = makeNeedsYouTracker();
+    const stopped = yield* continuationTexts(cutChain(60, 60, 1, 2, 1)).pipe(
+      Effect.provideService(NeedsYouTracker, tracker),
+    );
+    assert.deepEqual(stopped, []);
+    assert.equal(tracker.stoppedRuns()[0]?.reason, "limit");
+  }),
+);
+
+it.effect("a long continuation between quick cuts resets the count", () =>
+  Effect.gen(function* () {
+    assert.lengthOf(yield* continuationTexts(cutChain(1, 1, 1, 60, 1, 1)), 1);
+    assert.lengthOf(yield* continuationTexts(cutChain(1, 1, 1, 60, 1, 1, 1)), 0);
+  }),
+);
+
+it.effect("counts a cut at ten minutes and resets after that window", () =>
+  Effect.gen(function* () {
+    assert.lengthOf(yield* continuationTexts(cutChain(60, 1, 1, 10)), 0);
+    assert.lengthOf(yield* continuationTexts(cutChain(60, 1, 1, 11)), 1);
+  }),
+);
+
+it.effect("allows twenty automatic continuations but stops there even after long runs", () =>
+  Effect.gen(function* () {
+    const twentyRuns = Array<number>(20).fill(60);
+    assert.lengthOf(yield* continuationTexts(cutChain(...twentyRuns)), 1);
+    assert.lengthOf(yield* continuationTexts(cutChain(...twentyRuns, 60)), 0);
+  }),
+);
+
+it.effect("stops continuing after three automatic restart continuations without timing data", () =>
   Effect.gen(function* () {
     const first = RunId.make("run:first-continuation");
     const second = RunId.make("run:second-continuation");
@@ -1140,6 +1341,13 @@ it.effect("stops continuing after three automatic restart continuations in a row
       ),
     };
     assert.lengthOf(yield* continuationTexts(afterAccountMove), 1);
+    const sameProviderMove = {
+      ...withThreeLinks,
+      runs: withThreeLinks.runs.map((run) =>
+        run.id === first ? { ...run, accountMoveContinuation: true as const } : run,
+      ),
+    };
+    assert.lengthOf(yield* continuationTexts(sameProviderMove), 1);
   }),
 );
 
@@ -1354,6 +1562,31 @@ it.effect("re-sends them again when the continuation carrying them was cut befor
     assert.include(resumed?.text ?? "", "try the other model");
     assert.notInclude(resumed?.text ?? "", "already seen");
   }),
+);
+
+it.effect(
+  "keeps a pending steer on the continuation chain if the carrier never produced output",
+  () =>
+    Effect.gen(function* () {
+      const cut = cutMidTurn();
+      const original = { ...cut.runs[0]!, id: RunId.make("run:original") };
+      const projection = {
+        ...cut,
+        runs: [original, { ...cut.runs[0]!, ordinal: 2, restartContinuationOfRunId: original.id }],
+        turnItems: [
+          {
+            ...steer("message:read-steer", 81),
+            runId: original.id,
+            steerDeliveryRunId: original.id,
+          },
+          { ...steer("message:unread-steer", 82), runId: original.id, steerDeliveryRunId: runId },
+        ],
+        messages: midTurnMessages,
+      } as unknown as OrchestrationV2ThreadProjection;
+      const [resumed] = yield* continuationDispatches(projection);
+      assert.notInclude(resumed?.text ?? "", "already seen");
+      assert.lengthOf(resumed?.text.match(/look at @screenshot too/g) ?? [], 1);
+    }),
 );
 
 // Shaped on a real restart: a delegated child's first run was still running

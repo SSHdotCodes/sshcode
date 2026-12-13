@@ -14,6 +14,15 @@ import {
   selectHistory,
 } from "@t3tools/provider-core/server/handoffBudget";
 
+// agy may advertise commands after session start. Keep its built-ins inert
+// even then. Leave single-segment paths such as /tmp byte-for-byte intact.
+const AGY_COMMANDS = new Set(["clear", "compact", "goal", "help", "swarm", "teamwork", "usage"]);
+const quoteSlashCommands = (text: string, advertised?: ReadonlySet<string>) =>
+  text.replace(/(?<=^|\s)\/([^\s/]+)(?=\s|$)/gu, (token, name: string) => {
+    const key = name.toLowerCase();
+    return AGY_COMMANDS.has(key) || advertised?.has(key) ? `/\u2060${name}` : token;
+  });
+
 type HandoffBrief = NonNullable<OrchestrationV2ContextHandoff["brief"]>;
 
 /**
@@ -26,6 +35,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     readonly handoffs: ReadonlyArray<OrchestrationV2ContextHandoff>;
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly budget: number | Effect.Effect<number, BudgetError>;
+    readonly advertisedCommandNames?: ReadonlySet<string> | undefined;
     readonly deferInline?: boolean;
     readonly alreadyDeliveredItemIds: ReadonlySet<string>;
     /**
@@ -50,6 +60,10 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     if (pending.length === 0 || (input.deferInline && input.inject === undefined))
       return { context: "", delivered: Effect.void, unsent: Effect.void, briefIncluded: false };
     const budget = typeof input.budget === "number" ? input.budget : yield* input.budget;
+    const historicalText =
+      input.providerThread.driver === "antigravity"
+        ? (text: string) => quoteSlashCommands(text, input.advertisedCommandNames)
+        : (text: string) => text;
     let coverage = pending
       .map(
         (handoff) =>
@@ -59,6 +73,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
           }`,
       )
       .join("\n");
+    coverage = historicalText(coverage);
     // Repeated failures can accumulate many recovery markers. Keep a single
     // thread-level entry point when detailed coverage would crowd out history;
     // its activity includes the original handoff/fork source references.
@@ -83,11 +98,17 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
       positionByItemId.set(message.itemId, messages.length);
       messages.push(message);
     }
+    if (input.providerThread.driver === "antigravity") {
+      for (const [index, message] of messages.entries()) {
+        const text = historicalText(message.text);
+        if (text !== message.text) messages[index] = { ...message, text };
+      }
+    }
     // Old preview handoffs remain readable. Their preformatted context is included
     // as a whole when it fits, otherwise the coverage marker points to retrieval.
     const oldContext = pending
       .filter((handoff) => handoff.history === undefined)
-      .map((handoff) => handoff.summaryText)
+      .map((handoff) => historicalText(handoff.summaryText))
       .join("\n\n");
     const fullCoverage =
       oldContext && historyCost([], `${coverage}\n${oldContext}`) + 512 <= budget
@@ -98,11 +119,11 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     const brief = input.brief ?? pending.findLast((handoff) => handoff.brief)?.brief;
     const fits = (parts: ReadonlyArray<string>) =>
       historyCost([], [...parts, fullCoverage].join("\n\n")) <= budget / 2;
-    const briefText = brief === undefined ? undefined : renderHandoffBrief(brief);
+    const briefText = brief === undefined ? undefined : historicalText(renderHandoffBrief(brief));
     const briefIncluded = briefText !== undefined && fits([briefText]);
     const prefaceParts = briefIncluded ? [briefText] : [];
-    if (input.workspace && fits([...prefaceParts, input.workspace]))
-      prefaceParts.push(input.workspace);
+    const workspace = input.workspace && historicalText(input.workspace);
+    if (workspace && fits([...prefaceParts, workspace])) prefaceParts.push(workspace);
     const preface = prefaceParts.join("\n\n");
     // A brief is kept on the newest pending handoff, so a repeated delivery carries it again.
     const briefHolder = input.brief === undefined ? undefined : pending.at(-1);

@@ -503,9 +503,14 @@ export const makeEnvironmentServerConfigState = Effect.fn("EnvironmentServerConf
           if (Option.isNone(next)) {
             return;
           }
-          yield* Ref.set(pendingPersistence, Option.some(next.value.config));
+          // Themes, usage sources and storage are stripped from the cache.
+          // Still give an earlier pending or failed write its usual retry.
+          const liveOnly =
+            event.type === "environmentThemesUpdated" || event.type === "usageLimitSourcesUpdated";
+          const save = !liveOnly || Option.isSome(yield* Ref.get(pendingPersistence));
+          if (save) yield* Ref.set(pendingPersistence, Option.some(next.value.config));
           yield* SubscriptionRef.set(state, next);
-          yield* Queue.offer(persistence, next.value.config);
+          if (save) yield* Queue.offer(persistence, next.value.config);
         }),
       ),
       Effect.forkScoped,

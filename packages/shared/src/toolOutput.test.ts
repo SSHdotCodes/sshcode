@@ -9,6 +9,20 @@ import {
 } from "./toolOutput.ts";
 
 describe("compactDynamicToolOutput", () => {
+  it("accepts whitespace and quoted result envelopes, rejecting plain tool text", () => {
+    const metadata = { taskId: "task-1", isError: true };
+    const json = JSON.stringify(metadata);
+    for (const result of [json, JSON.stringify(json), JSON.stringify([{ text: json }])]) {
+      expect(compactDynamicToolOutput(" \n\t\r" + result)).toEqual(metadata);
+    }
+    for (const prefix of ["file contents", "false", "0", "null", "true", " "]) {
+      expect(compactDynamicToolOutput(prefix)).toBeUndefined();
+    }
+    expect(
+      compactDynamicToolOutput([{ text: "x".repeat(16_383) }, { text: json }]),
+    ).toBeUndefined();
+  });
+
   it("extracts IDs through the MCP result envelopes used by T3 summaries", () => {
     const metadata = { threadId: "thread-1", messageId: "message-1" };
     const json = JSON.stringify({ ...metadata, response: "Private response body" });
